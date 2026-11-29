@@ -119,6 +119,12 @@ type DevBoxSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	Image string `json:"image"`
 
+	// imagePullSecrets references pull secrets in the same namespace used to
+	// resolve and pull a private base image.
+	// +optional
+	// +listType=atomic
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
 	// command overrides the image ENTRYPOINT/CMD. Empty inherits them; when the
 	// image has no long running command the container falls back to sleep infinity.
 	// +optional

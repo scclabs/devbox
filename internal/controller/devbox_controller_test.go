@@ -669,6 +669,58 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.PendingRebaseImage).To(BeEmpty())
 		Expect(box.Status.RebaseCount).To(Equal(int32(1)))
 	})
+
+	It("marks DevBox Pending on ResourceQuota exceeded and recovers automatically when quota increases", func() {
+		rq := &corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "tight-quota", Namespace: namespace},
+			Spec: corev1.ResourceQuotaSpec{
+				Hard: corev1.ResourceList{
+					corev1.ResourceName("requests.nvidia.com/gpu"): resource.MustParse("0"),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rq)).To(Succeed())
+		rq.Status.Hard = rq.Spec.Hard.DeepCopy()
+		rq.Status.Used = corev1.ResourceList{
+			corev1.ResourceName("requests.nvidia.com/gpu"): resource.MustParse("0"),
+		}
+		Expect(k8sClient.Status().Update(ctx, rq)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, rq))
+		})
+
+		box := newTestDevBox("quota-box", namespace)
+		key := create(box)
+		_, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
+
+		res, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhasePending))
+		Expect(box.Status.StartingStep).To(Equal(devpilotv1alpha1.StartingStepAllocatingResources))
+		Expect(box.Status.Message).To(ContainSubstring("exceeded quota"))
+		Expect(metaConditionStatus(box, ConditionReady)).To(Equal(metav1.ConditionFalse))
+		readyCond := conditionOf(box, ConditionReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Reason).To(Equal("QuotaExceeded"))
+
+		By("raising ResourceQuota and verifying the DevBox starts on the next reconcile")
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rq), rq)).To(Succeed())
+		rq.Spec.Hard[corev1.ResourceName("requests.nvidia.com/gpu")] = resource.MustParse("2")
+		Expect(k8sClient.Update(ctx, rq)).To(Succeed())
+		rq.Status.Hard = rq.Spec.Hard.DeepCopy()
+		Expect(k8sClient.Status().Update(ctx, rq)).To(Succeed())
+
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
+		Expect(box.Status.PodName).To(Equal(box.Name + PodSuffix))
+	})
 })
 
 // metaConditionStatus reads one condition's status, failing if it is absent.

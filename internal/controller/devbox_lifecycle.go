@@ -345,6 +345,7 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Command     []string
 		Args        []string
 		Env         []corev1.EnvVar
+		PullSecrets []corev1.LocalObjectReference
 		Resources   devpilotv1alpha1.DevBoxResources
 		Volumes     []devpilotv1alpha1.DevBoxVolume
 		NodeSelect  map[string]string
@@ -373,6 +374,7 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Command:          box.Spec.Command,
 		Args:             box.Spec.Args,
 		Env:              box.Spec.Env,
+		PullSecrets:      box.Spec.ImagePullSecrets,
 		Resources:        box.Spec.Resources,
 		Volumes:          box.Spec.Volumes,
 		NodeSelect:       box.Spec.NodeSelector,

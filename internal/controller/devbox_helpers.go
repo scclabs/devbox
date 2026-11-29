@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,6 +52,14 @@ func isAlreadyExists(err error) bool {
 
 func isConflict(err error) bool {
 	return apierrors.IsConflict(err)
+}
+
+func isQuotaExceeded(err error) bool {
+	if !apierrors.IsForbidden(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "exceeded quota") || strings.Contains(msg, "status unknown for quota")
 }
 
 // timeNow is the single clock read by the controller.

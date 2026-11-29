@@ -337,13 +337,17 @@ func (r *DevBoxReconciler) reconcilePrepull(
 		if !r.shouldTwoPhasePrepull(box, info, summary) {
 			return true, ctrl.Result{}, nil
 		}
-		desired, err := r.buildPrepullPod(box, info)
+		desired, err := r.buildPrepullPod(ctx, box, info)
 		if err != nil {
 			r.setFailed(ctx, box, "PrepullSpecInvalid", err)
 			return false, ctrl.Result{}, err
 		}
 		log.Info("Creating GPU-free prepull pod", "pod", desired.Name, "image", info.ImageRef, "sizeBytes", info.TotalSizeBytes)
 		if err := r.Create(ctx, desired); err != nil && !isAlreadyExists(err) {
+			if isQuotaExceeded(err) {
+				r.setQuotaExceeded(ctx, box, desired.Name, err)
+				return false, ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+			}
 			r.setFailed(ctx, box, "PrepullCreateFailed", err)
 			return false, ctrl.Result{}, fmt.Errorf("create prepull pod %s: %w", desired.Name, err)
 		}
@@ -382,7 +386,7 @@ func (r *DevBoxReconciler) reconcilePrepull(
 	}
 }
 
-func (r *DevBoxReconciler) buildPrepullPod(box *devpilotv1alpha1.DevBox, info ImageInfo) (*corev1.Pod, error) {
+func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1alpha1.DevBox, info ImageInfo) (*corev1.Pod, error) {
 	var affinity *corev1.Affinity
 	if stickyNodeAffinityEnabled(box) && box.Status.LastNodeName != "" {
 		affinity = hostnameAffinity(box.Status.LastNodeName, stickyNodeAffinityWeight)
@@ -405,7 +409,8 @@ func (r *DevBoxReconciler) buildPrepullPod(box *devpilotv1alpha1.DevBox, info Im
 			SecurityContext: &corev1.PodSecurityContext{
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
-			InitContainers: []corev1.Container{initContainer(r.Config.InitImage)},
+			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
+			InitContainers:   []corev1.Container{initContainer(r.Config.InitImage)},
 			Containers: []corev1.Container{
 				{
 					Name:            "prepull",
