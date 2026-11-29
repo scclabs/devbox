@@ -107,6 +107,34 @@ func (r *DevBoxReconciler) applyAction(ctx context.Context, box *devpilotv1alpha
 	return true, nil
 }
 
+// applyRebaseAnnotation consumes the one-shot devpilot.wutz.dev/rebase
+// annotation, removes any running pod, and schedules a root disk rebase onto
+// spec.image while preserving /workspace.
+func (r *DevBoxReconciler) applyRebaseAnnotation(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
+	if !isTruthyAnnotation(box.Annotations[AnnotationRebase]) {
+		return false, nil
+	}
+	delete(box.Annotations, AnnotationRebase)
+
+	status := box.Status
+	if err := r.Update(ctx, box); err != nil {
+		return false, fmt.Errorf("consume rebase annotation: %w", err)
+	}
+	box.Status = status
+
+	if err := r.deletePod(ctx, box.Name+PodSuffix, box.Namespace); err != nil {
+		return false, err
+	}
+	if err := r.deletePrepullPod(ctx, box); err != nil {
+		return false, err
+	}
+	box.Status.PendingRebaseImage = box.Spec.Image
+	box.Status.PrepulledNode = ""
+	box.Status.Message = "Rebasing the root disk onto " + box.Spec.Image
+	logf.FromContext(ctx).Info("Scheduled DevBox rebase from annotation", "devbox", box.Name, "image", box.Spec.Image)
+	return true, nil
+}
+
 // deletePod removes the named pod, tolerating absence.
 func (r *DevBoxReconciler) deletePod(ctx context.Context, name, namespace string) error {
 	if name == "" {
@@ -263,17 +291,19 @@ func (r *DevBoxReconciler) buildPod(box *devpilotv1alpha1.DevBox, pvc *corev1.Pe
 		{Name: "HOME", Value: "/root"},
 	}, box.Spec.Env...)
 
+	labels := filterPrefixedMetadata(box.Labels, LabelManagedBy, LabelDevBoxName)
+	labels[LabelManagedBy] = ValueManagedBy
+	labels[LabelDevBoxName] = box.Name
+
+	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash, AnnotationAction, AnnotationRebase)
+	annotations[AnnotationSpecHash] = hash
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      box.Name + PodSuffix,
-			Namespace: box.Namespace,
-			Labels: map[string]string{
-				LabelManagedBy:  ValueManagedBy,
-				LabelDevBoxName: box.Name,
-			},
-			Annotations: map[string]string{
-				AnnotationSpecHash: hash,
-			},
+			Name:        box.Name + PodSuffix,
+			Namespace:   box.Namespace,
+			Labels:      labels,
+			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
 			RestartPolicy:                corev1.RestartPolicyNever,
@@ -408,6 +438,13 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 			Name:      extra.Name,
 			MountPath: extra.MountPath,
 			ReadOnly:  extra.ReadOnly,
+		})
+	}
+	if persistWorkspaceEnabled(box) {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      RootDiskVolumeName,
+			MountPath: WorkspaceMountPath,
+			SubPath:   WorkspaceSubPath,
 		})
 	}
 	return mounts

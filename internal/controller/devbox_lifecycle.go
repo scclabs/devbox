@@ -53,6 +53,9 @@ const (
 	// The controller removes it once applied, so the same verb can be sent
 	// again later without being mistaken for a replay.
 	AnnotationAction = "devpilot.wutz.dev/action"
+	// AnnotationRebase triggers a one-shot root disk upper-layer rebase onto
+	// spec.image on the next start while keeping /workspace intact.
+	AnnotationRebase = "devpilot.wutz.dev/rebase"
 
 	// InitContainerName copies the devpilot-init binary into the shared volume.
 	InitContainerName = "devpilot-init-install"
@@ -66,6 +69,10 @@ const (
 	InitBinaryPath = InitMountPath + "/devpilot-init"
 	// RootDiskMountPath must match initroot.DefaultRootDisk.
 	RootDiskMountPath = "/mnt/.devpilot-rootdisk"
+	// WorkspaceMountPath is the default persistent /workspace mount path.
+	WorkspaceMountPath = "/workspace"
+	// WorkspaceSubPath is the root disk PVC subPath backing /workspace.
+	WorkspaceSubPath = "workspace"
 
 	// RootDiskVolumeName is the pod volume backed by the root disk claim.
 	RootDiskVolumeName = "rootdisk"
@@ -251,8 +258,84 @@ func nodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
 	return out
 }
 
+// persistWorkspaceEnabled reports whether the controller mounts the root disk
+// subPath "workspace" at /workspace outside the OverlayFS upper/ directory.
+func persistWorkspaceEnabled(box *devpilotv1alpha1.DevBox) bool {
+	if box == nil {
+		return false
+	}
+	if box.Spec.RootDisk.PersistWorkspace != nil && !*box.Spec.RootDisk.PersistWorkspace {
+		return false
+	}
+	for _, extra := range extraVolumes(box) {
+		if strings.TrimRight(extra.MountPath, "/") == WorkspaceMountPath {
+			return false
+		}
+	}
+	return true
+}
+
+func isTruthyAnnotation(raw string) bool {
+	v := strings.TrimSpace(strings.ToLower(raw))
+	return v == "true" || v == "1"
+}
+
+var propagatedMetadataPrefixes = []string{
+	"kueue.x-k8s.io/",
+	"workspace.wutz.dev/",
+	"devpilot.wutz.dev/",
+}
+
+// filterPrefixedMetadata returns a new map holding entries whose keys carry a
+// recognized scheduling/platform prefix, omitting explicitly excluded keys.
+func filterPrefixedMetadata(src map[string]string, skip ...string) map[string]string {
+	out := map[string]string{}
+	if len(src) == 0 {
+		return out
+	}
+	skipped := make(map[string]struct{}, len(skip))
+	for _, k := range skip {
+		skipped[k] = struct{}{}
+	}
+	for k, v := range src {
+		if _, omit := skipped[k]; omit {
+			continue
+		}
+		for _, prefix := range propagatedMetadataPrefixes {
+			if strings.HasPrefix(k, prefix) {
+				out[k] = v
+				break
+			}
+		}
+	}
+	return out
+}
+
+func podHasRebaseFlag(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name != MainContainerName {
+			continue
+		}
+		for _, arg := range c.Command {
+			if arg == "--" {
+				return false
+			}
+			if arg == "--rebase" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // specHash fingerprints everything the pod template depends on. A change that
-// cannot be applied in place replaces the pod; the root disk survives.
+// cannot be applied in place replaces the pod; the root disk survives. Dynamic
+// labels and annotations are excluded intentionally so scheduler/workspace edits
+// never cause pod recreation loops.
 func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (string, error) {
 	payload := struct {
 		Image       string
@@ -269,6 +352,8 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Tolerations []corev1.Toleration
 		InitImage   string
 		PVC         string
+		// PersistWorkspace alters pod mounts so changing it must recreate the pod.
+		PersistWorkspace bool
 		// SSH only records whether the server runs, never the keys themselves:
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
@@ -281,23 +366,24 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
-		Image:       info.ImageRef,
-		Digest:      info.Digest,
-		Entrypoint:  info.Entrypoint,
-		Cmd:         info.Cmd,
-		Command:     box.Spec.Command,
-		Args:        box.Spec.Args,
-		Env:         box.Spec.Env,
-		Resources:   box.Spec.Resources,
-		Volumes:     box.Spec.Volumes,
-		NodeSelect:  box.Spec.NodeSelector,
-		Zone:        box.Spec.Zone,
-		Tolerations: box.Spec.Tolerations,
-		InitImage:   "",
-		PVC:         pvcName,
-		SSH:         sshEnabled(box),
-		Jupyter:     jupyterEnabled(box),
-		JupyterPort: jupyterPort(box),
+		Image:            info.ImageRef,
+		Digest:           info.Digest,
+		Entrypoint:       info.Entrypoint,
+		Cmd:              info.Cmd,
+		Command:          box.Spec.Command,
+		Args:             box.Spec.Args,
+		Env:              box.Spec.Env,
+		Resources:        box.Spec.Resources,
+		Volumes:          box.Spec.Volumes,
+		NodeSelect:       box.Spec.NodeSelector,
+		Zone:             box.Spec.Zone,
+		Tolerations:      box.Spec.Tolerations,
+		InitImage:        "",
+		PVC:              pvcName,
+		PersistWorkspace: persistWorkspaceEnabled(box),
+		SSH:              sshEnabled(box),
+		Jupyter:          jupyterEnabled(box),
+		JupyterPort:      jupyterPort(box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

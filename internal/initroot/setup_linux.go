@@ -106,7 +106,7 @@ func migrateSubmounts(p Paths) error {
 
 	for _, entry := range SubmountsUnderRoot(entries, p.Root, "/run/devpilot") {
 		target := filepath.Join(p.Merged(), entry.Target)
-		if err := ensurePlaceholder(filepath.Dir(target), filepath.Base(target), entry.FSType); err != nil {
+		if err := ensurePlaceholder(filepath.Dir(target), filepath.Base(target), entry.FSType, entry.Target); err != nil {
 			return err
 		}
 		if err := unix.Mount(entry.Target, target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
@@ -120,7 +120,7 @@ func migrateSubmounts(p Paths) error {
 // but only when the path is not already visible through the overlay. The
 // image usually provides the parent directory; creating it unconditionally
 // would copy it up into upper/ and bloat the commit layer with empty dirs.
-func ensurePlaceholder(dir, name, fsType string) error {
+func ensurePlaceholder(dir, name, fsType, sourcePath string) error {
 	target := filepath.Join(dir, name)
 	if _, err := os.Lstat(target); err == nil {
 		return nil
@@ -129,6 +129,9 @@ func ensurePlaceholder(dir, name, fsType string) error {
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create parent of %s: %w", target, err)
+	}
+	if info, statErr := os.Stat(sourcePath); statErr == nil && info.IsDir() {
+		return os.Mkdir(target, 0o755)
 	}
 	// Character/block devices and sockets must be placeholders of the same
 	// kind, otherwise the kernel refuses the bind onto a regular file.

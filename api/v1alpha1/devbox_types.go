@@ -242,6 +242,13 @@ type RootDiskSpec struct {
 	// +kubebuilder:default=15
 	// +kubebuilder:validation:Minimum=0
 	RetentionDaysAfterStop int32 `json:"retentionDaysAfterStop,omitempty"`
+
+	// persistWorkspace mounts the persistent root disk subPath "workspace" at
+	// /workspace outside the OverlayFS upper/ directory so user code survives
+	// image rebases and never bloats snapshot layers. Defaults to true unless a
+	// user volume in spec.volumes already targets /workspace.
+	// +optional
+	PersistWorkspace *bool `json:"persistWorkspace,omitempty"`
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
