@@ -41,7 +41,7 @@
 
 ## M2 `devbox-commit`：离线与 CSI 快照在线固化镜像
 
-目标：跑通「开发机不停机或停机状态下，一键将容器修改秒级打包追加为新 OCI 镜像并推送至 Harbor，新镜像可直接用于新开发机或 `TrainPilot` 训练任务」。
+目标：跑通「开发机不停机或停机状态下，一键将容器修改秒级打包追加为新 OCI 镜像并推送至 Harbor，新镜像可直接用于新开发机或 `TrainJob` 训练任务」。
 
 - [x] 实现 `cmd/devbox-commit` 流式构建引擎：
   - [x] OverlayFS `upper/` 扫描器：字符设备 `0:0` → `.wh.<name>` 转换、`.meta/opaque-dirs.json` / `opaque` xattr → `.wh..wh..opq` 转换、硬链接去重保留
@@ -77,7 +77,7 @@
 - [x] 抢占式（`Spot`）驱逐检测与 `Interrupted` 状态流转、运行段计费账本（`status.segments[]`）
 - [x] 闲置自动关机（`idleShutdownMinutes`）与连续停机/中断 15 天超期自动回收（含提前预警 Event 与 `voltrash` 对接）
 
-> 实测记录（2026-11-12，`devbox-verify/m3-idle` + `m3-retention`，RTX 5090，manager `devpilot:m3-7`）：
+> 实测记录（2026-11-12，`devbox-verify/m3-idle` + `m3-retention`，RTX 5090，manager `devbox:m3-7`）：
 > - 新参数 `--retention-reclaim=trash|delete`（Chart 值 `retention.reclaim`，默认 `trash`），非法值在启动时由 `Config.Validate` 拒绝；
 > - `lifecycle.idleShutdownMinutes: 1` 的 DevBox 开机后，最后一次活动取 `devbox.scclabs.dev/last-active` 心跳与当前打开运行段的**较晚者**；超过阈值后控制器在同一次 reconcile 里关闭运行段为 `endReason=IdleTimeout`、写 `desiredState=Stopped`、`phase=Stopping`、`Ready=False/IdleTimeout` 并发出 `Normal IdleShutdown`，随后一次 reconcile 删除 Pod 落到 `Stopped`；
 > - 实测账本：`segments[0]` `05:10:14Z → 05:11:16Z`、`billedSeconds=62`、`cost=0.048222`、`totalCost=0.048222`（`2.80 × 62/3600` 定点截断），segment 只关闭一次，Pod 删除后未再拉起；
@@ -88,7 +88,7 @@
 > - 断机/中断共用同一计时：`Interrupted` 期间不清 `nonRunningSince`，只有回到 `Running` 才清空 `nonRunningSince`、`scheduledReleaseTime` 与 `RetentionExpiring` 条件；
 > - 每次 reconcile 的唤醒间隔取「下一个阈值」并被 `1h` 上限截断，集群里大量闲置 DevBox 不会变成轮询；
 > - 实测暴露并修复一个缺陷：账本结算原本排在闲置判定之后，心跳过期（上一轮遗留）的 DevBox 在第一次看到 `Running` 的同一次 reconcile 里就被关机，**导致 `segments` 为空、`totalCost` 恒为 `0.00`**（即闲置关机一分不记）；改为先 `settleBilling` 再判定闲置，并补了 envtest 回归用例（断言 `endReason=IdleTimeout`、`billedSeconds>=600`、`totalCost` 非零）；
-> - `devpilot-manager-role` 覆盖所用权限：`persistentvolumeclaims` 的 `update`、`devboxes` 的 `delete`、`events` 的 `create` 均可为（`kubectl auth can-i` 三项均为 `yes`），本次无需改 RBAC。
+> - `devbox-manager-role` 覆盖所用权限：`persistentvolumeclaims` 的 `update`、`devboxes` 的 `delete`、`events` 的 `create` 均可为（`kubectl auth can-i` 三项均为 `yes`），本次无需改 RBAC。
 
 > 实测记录（2026-11-12，`devbox-verify/m3-ssh-verify`，RTX 5090，`devbox-init:m3-2`）：
 > - `<devbox>-hostkey` Secret 在 Pod 之前创建，含 420 字节 OpenSSH 私钥、对应公钥与 `authorized_keys`，owner reference 指向 `DevBox`；
@@ -96,19 +96,19 @@
 > - 删除 Pod 由控制器重建后主机密钥与 Secret `resourceVersion` 均未变化，`known_hosts` 严格校验通过，`/opt/m3/probe.txt` 跨重启保留；
 > - `ssh -tt host 'cmd'` 从无终端脚本发起（`pty-req` 尺寸 0x0）可正常拿到 PTY 并执行完整命令，非 PTY 的 `ssh host cmd` 正确回传退出码（`exit 9` → 9）；
 > - 实测暴露并修复两个缺陷：#23 的 0x0 `pty-req` 被当成「不要 PTY」，以及 stdin 立刻 EOF 时关闭 PTY 主设备导致 shell 被 `SIGHUP` 杀死（Linux 上必现，macOS 上偶发）；
-> - 同期发现并修正：集群上 `devpilot-manager-role` 未随 RBAC 清单更新，缺少 `secrets` 权限导致 Secret informer 无法建立、reconcile 卡在等待 PVC。
+> - 同期发现并修正：集群上 `devbox-manager-role` 未随 RBAC 清单更新，缺少 `secrets` 权限导致 Secret informer 无法建立、reconcile 卡在等待 PVC。
 
-> 实测记录（2026-11-12，`devbox-verify/m3-route` + `forgeai-system/main` 网关，RTX 5090，manager `devpilot:m3-2`）：
-> - 前置：集群上已有 `sshgateway` Chart 0.4.0 控制器（`--gateway-namespace=forgeai-system`，sshpiper `full-v1.6.1`），新建 `SSHGatewayClass/sshgateway` 与 `SSHGateway/forgeai-system/main`（`allowedRoutes.namespaces.from: All`，2222 端口），三个条件 `Accepted/Programmed/Ready` 全部为 True；
+> 实测记录（2026-11-12，`devbox-verify/m3-route` + `forgeai-system/main` 网关，RTX 5090，manager `devbox:m3-2`）：
+> - 前置：集群上已有 `sshgw` Chart 0.4.0 控制器（`--gateway-namespace=forgeai-system`，sshpiper `full-v1.6.1`），新建 `SSHGatewayClass/sshgw` 与 `SSHGateway/forgeai-system/main`（`allowedRoutes.namespaces.from: All`，2222 端口），三个条件 `Accepted/Programmed/Ready` 全部为 True；
 > - DevBox 置 `access.ssh.gatewayRef.name=main, namespace=forgeai-system` 后，控制器在 PVC 绑定阶段即生成同名的 `Service/m3-route`（22/TCP）与 `SSHRoute/m3-route`，用户名 `devbox-verify-m3-route`（命名空间限定，网关内唯一），`backendRefs` 指向 `m3-route:22 / root`；网关侧 `status.listeners[0].attachedRoutes` 由 0 变 1，`Accepted`、`ResolvedRefs` 均为 True，DevBox 条件 `SSHRouteReady=True/RouteAccepted`；
 > - 网关平台身份公钥（`sshgw-identity/ssh-publickey`）被自动并入 `<devbox>-hostkey` 的 `authorized_keys`，与用户客户端密钥并列，路由的 `authorizedKeys` 只含客户端密钥；
 > - `ssh -p 30322 devbox-verify-m3-route@10.243.145.105` 经网关登录成功（`m3-route-pod`，`root`），网关呈现 sshpiper 自身主机密钥（`SSH-2.0-SSHPiper`），对内层 `m3-route.devbox-verify.svc` 按 `known_hosts_data` 校验后端主机密钥，客户端 `known_hosts` 无需感知 Pod 变化；
 > - `-L 127.0.0.1:18022:127.0.0.1:22` 免密转发成功，端口转发（Remote-SSH 的 devcontainer / 调试端口链路）可用；
 > - 关机再开机后 `Service` 与 `SSHRoute` 原样保留（用户名不被释放、不改变），重新连接在 `StrictHostKeyChecking=yes` 下通过，`hostname` 与登录用户不变；
 > - 环境限制：MetalLB 地址池已耗尽（`no available IPs`），`SSHGateway` 的 `status.addresses` 为空，故 `status.endpoints.ssh` 回落到 Pod 级地址；NodePort `30322` 在网关 Pod 所在节点 `gn-10-243-145-105` 上可达，共享 VIP `10.243.147.247` 上不可达，实测即经该 NodePort 完成；
-> - 集群上 `devpilot-manager-role` 再次需随清单补齐 `services` 与 `sshgw.scclabs.dev/sshgateways,sshroutes` 权限（已 patch，未重新 apply 整份清单）。
+> - 集群上 `devbox-manager-role` 再次需随清单补齐 `services` 与 `sshgw.scclabs.dev/sshgws,sshroutes` 权限（已 patch，未重新 apply 整份清单）。
 
-> 实测记录（2026-11-12，`devbox-verify/m3-spot`，RTX 5090，manager `devpilot:m3-5`）：
+> 实测记录（2026-11-12，`devbox-verify/m3-spot`，RTX 5090，manager `devbox:m3-5`）：
 > - `billingMode: Spot` + `pricePerHour: "2.80"` 的 DevBox 进入 `Running` 时 `status.segments[0]` 立即打开（`id=1`、`nodeName` 记录所在节点、`endTime` 为空、`cost` 为空），重复 reconcile 不改写 `startTime`；
 > - 把 Pod 状态改为 `Failed`/`Evicted`（模拟节点回收）后，控制器进入 `Interrupted`：`interruptedAt` 与 `nonRunningSince` 写入、`nodeName`/`podName` 清空、`Ready=False/Preempted`、新增条件 `Preempted=True`、Pod 被删除，且此后不再原地拉起（持续观察 1 分钟无新 Pod）；
 > - 账本在同一个 status patch 里关闭运行段：`endReason=Preempted`、`billedSeconds=24`、`cost=0.018666`（`2.80 × 24/3600` 定点截断），`totalCost` 由账本求和派生；
@@ -117,7 +117,7 @@
 > - 按需（`OnDemand`）DevBox 同样有账本，但被驱逐时走 `Failed` + `endReason=NodeFailure`，不会被标记为抢占；
 > - 实测暴露并修复两个缺陷：① 中断后由 Pod 删除事件触发的 reconcile 从 informer 缓存读到过期的 `Running` 状态，又把 Pod 拉了起来（改为 DevBox 直读 API server），并补了对应 envtest 回归用例；② 新 events API 需要 `events.k8s.io/events` 的 `create;patch` 权限，原 RBAC 只有核心组 `events`，导致中断 Event 被 API server 拒绝。
 
-> 实测记录（2026-11-12，`devbox-verify/m3-route`，RTX 5090，manager `devpilot:m3-3` + `devbox-init:m3-3`）：
+> 实测记录（2026-11-12，`devbox-verify/m3-route`，RTX 5090，manager `devbox:m3-3` + `devbox-init:m3-3`）：
 > - 暴露方式选型：集群 Ingress 控制器为 `ingress-nginx`（`LoadBalancer 10.243.147.247`，`8080:30935,7443:30199/TCP`，`--default-ssl-certificate=cert-manager/default-tls`），现有路由统一为 `ingressClassName: nginx` + 仅写 `tls.hosts` 不写 `secretName`；MetalLB 池已耗尽且 Gateway API 被 agentgateway 占用，故选择 `networking.k8s.io/v1 Ingress` 而非 `HTTPRoute`，URL 统一带 `:7443`；
 > - 新增管理参数 `--ingress-class/--ingress-domain/--ingress-port`（本次 `nginx` / `dev1.bz1.paratera.com` / `7443`），三者任一为空即不发布 HTTP；
 > - `access.jupyter.enabled=true` 后控制器生成 `<devbox>-jupyter` Secret（32 字节随机 hex，key `token`，owner reference 指向 DevBox），以 `JUPYTER_TOKEN` 环境变量交给 `devbox-init`（不进 argv，`/proc/<pid>/cmdline` 无泄漏），挂在 `/run/devbox-jupyter/token`（该路径在 `pivot_root` 后仍可见）并由 `jupyter lab --no-browser --ip=0.0.0.0 --allow-root` 托管；
@@ -125,7 +125,7 @@
 > - 实测 `https://jupyter-…:7443/` 返回 302 → `/lab?`，带 `?token=` 登录 200，`/api/status` 返回 JupyterLab 状态 JSON；`https://api-…:7443/` 在容器内 `python3 -m http.server 3000` 起服务后返回 200 与预期正文（未起服务时正确 502）；
 > - `spec.access.ports[]` 走 `+listType=map` + CEL（保留名 `ssh`/`jupyter`、端口号唯一、`maxItems=16`），Webhook 额外拦截 Jupyter 端口与 22 或自定义端口冲突；
 > - `desiredState=Stopped` 后 `Ingress`、`Service`、`<devbox>-jupyter` Secret 均保留，重新开机后主机名与 token 不变，同一 URL 再次返回 200；`specHash` 只纳入 `jupyter` 开关与端口（端口变更替换 Pod，token 轮换不替换）；
-> - 集群上 `devpilot-manager-role` 需随清单补齐 `networking.k8s.io/ingresses` 权限（已 patch），CRD 亦需 `kubectl apply` 更新以带上 `ports[]` 与 Jupyter 校验规则。
+> - 集群上 `devbox-manager-role` 需随清单补齐 `networking.k8s.io/ingresses` 权限（已 patch），CRD 亦需 `kubectl apply` 更新以带上 `ports[]` 与 Jupyter 校验规则。
 
 ---
 
@@ -133,31 +133,31 @@
 
 - [x] `workspace.scclabs.dev` 聚合 RBAC（`devbox-member-edit` / `devbox-member-view`）与 `<project>-build` 命名空间凭证同步
 
-> 实测记录（2026-11-12，`devbox-verify` / `devbox-verify-build`，RTX 5090，manager `devpilot:m4-2`）：
-> - 聚合契约先按集群现状确认：聚合器为 `workspace-edit` / `workspace-view`，选择器是 `matchLabels: workspace.scclabs.dev/aggregate-to-member: edit|view`（与已有 `project-member-edit`、`imagebuild-member-edit` 同形），因此新增的 `config/rbac/devbox_member_edit_role.yaml`、`devbox_member_view_role.yaml` 只带该标签，不改聚合器；`kubectl apply` 后 `workspace-edit` 的 `devbox.scclabs.dev` 规则已自动出现（edit = devboxes/devboxcommits 全量 + 两个 status 的 get；view = get/list/watch + status get）；
+> 实测记录（2026-11-12，`devbox-verify` / `devbox-verify-build`，RTX 5090，manager `devbox:m4-2`）：
+> - 聚合契约先按集群现状确认：聚合器为 `workspace-edit` / `workspace-view`，选择器是 `matchLabels: workspace.scclabs.dev/aggregate-to-member: edit|view`（与已有 `project-member-edit`、`imgbuild-member-edit` 同形），因此新增的 `config/rbac/devbox_member_edit_role.yaml`、`devbox_member_view_role.yaml` 只带该标签，不改聚合器；`kubectl apply` 后 `workspace-edit` 的 `devbox.scclabs.dev` 规则已自动出现（edit = devboxes/devboxcommits 全量 + 两个 status 的 get；view = get/list/watch + status get）；
 > - Chart 侧同规则在 `templates/member-roles.yaml`，由 `rbac.memberRoles`（默认 `true`）控制；没有项目运营方的集群可置 false；
 > - 凭证隔离动因：`project-member-edit` 给项目命名空间授予 `secrets: get/list/watch`，项目内的 push token 对每个成员可读，能覆盖不属于自己的镜像。构造约束是 build Job 必须留在项目命名空间（CSI 克隆与根盘 PVC 同命名空间，Pod 也只能挂本命名空间的 Secret），所以拆成两份：耐久副本放 `<project>-build`，项目命名空间里只有一份随 Job 生灭的 `<commit>-registry` 过渡副本；
 > - 新增参数 `--build-namespace-suffix`（默认 `-build`，Chart `build.namespaceSuffix`），置空即关闭隔离、凭证留在项目命名空间（仅当成员读不到 secrets 时才安全）；后缀会拒绝 `/ : 空格`，否则会折叠回项目命名空间或产生非法名；
 > - 实跑：`m4-cred` commit 开建后自动创建 `devbox-verify-build`（labels `devbox.scclabs.dev/project-namespace: devbox-verify`），`harbor-push` 副本落地（payload 与源一致，labels 带 `project-namespace` / `credential`，不继承源的 helm 注解），项目命名空间里出现 `m4-cred-registry`（注解 `credential-source: devbox-verify-build/harbor-push`，owner reference 指向 commit），build Job 的 `registry` volume 指向它；Job 终态后过渡副本随 `releaseRegistryCredential` 删除，耐久副本保留供下次构建；
 > - 凭证轮换用 envtest 覆盖：源 Secret payload 变更后下一次 `syncRegistryCredential` 覆盖耐久副本（`Immutable` 一并清空）；项目命名空间缺失时回落读 `<project>-build`；两处都没有则以 `RegistryCredentialFailed` 失败；
-> - RBAC：管理器需新增 `namespaces` 的 create/get/list/watch（`make manifests` 与 Chart `clusterrole.yaml` 同步）才能按需建 build 命名空间；集群上 `devpilot-manager-role` 已 patch，`auth can-i create namespaces` 由 no 变 yes；
+> - RBAC：管理器需新增 `namespaces` 的 create/get/list/watch（`make manifests` 与 Chart `clusterrole.yaml` 同步）才能按需建 build 命名空间；集群上 `devbox-manager-role` 已 patch，`auth can-i create namespaces` 由 no 变 yes；
 > - 顺带修掉的线上缺陷：commit 的 finalizer 原先用整对象 `Update` 写入，`spec` 上 `self == oldSelf` 的 CEL 规则会拒绝——typed client 总会序列化可选的 `changes` 结构，而由 YAML 创建的 commit 存的 spec 没有 `changes` 键，于是报 `spec is immutable` 并无限重试（envtest 里所有 commit 都由同一 typed client 创建，`changes` 一开始就存在，所以测不出来）。现改为 metadata merge patch（`patchCommitFinalizer`），`m4-cred` 随即进入 `Building`。
 - [x] GitHub Actions 发布流水线：构建多架构镜像 `ghcr.io/scclabs/devbox` 与 OCI Helm Chart `oci://ghcr.io/scclabs/charts/devbox`
 
 > 实测记录（2026-11-12，tag `v0.1.0`，run [43169173180](https://github.com/scclabs/devbox/actions/runs/43169173180)）：
 > - 触发面只有一个：`push: tags: v*`。没有加 `workflow_dispatch`——版本号由 tag 定，手动跑一个没有 tag 的构建只会产出 `sha-` 前缀的镜像，和 Chart 的 `appVersion` 对不上；
-> - 三个镜像走同一份矩阵（`devpilot` / `devbox-init` / `devbox-commit`），`platforms: linux/amd64,linux/arm64` 但**没有 QEMU**：三个 Dockerfile 本来就是 `TARGETOS`/`TARGETARCH` 交叉编译 + `CGO_ENABLED=0`，buildx 在原生 runner 上直接编出两个架构；
+> - 三个镜像走同一份矩阵（`devbox` / `devbox-init` / `devbox-commit`），`platforms: linux/amd64,linux/arm64` 但**没有 QEMU**：三个 Dockerfile 本来就是 `TARGETOS`/`TARGETARCH` 交叉编译 + `CGO_ENABLED=0`，buildx 在原生 runner 上直接编出两个架构；
 > - 缓存按镜像分域（`type=gha,scope=<name>`），否则三个构建互相污染对方的层；
 > - 四个动作的 `sha` 全部核对过真实 tag（checkout `de0fac2e`、setup-buildx `e468171a`、login `5e57cd11`、metadata `c1e51972`、build-push `1dc73863`、setup-helm `1a275c3b`），没有沿用任何记忆里的版本号——第一版猜的三个里错了三个；
 > - `chart` job `needs: images`：`helm package --version/--app-version "${GITHUB_REF_NAME#v}"` 后 `helm push` 到 `oci://ghcr.io/scclabs/charts`。同时给 `lint.yml` 加了第二个同名 job（`Run on Ubuntu`）跑 `make helm-lint` + `helm package`，让打包缺陷在 PR 阶段暴露而不是在 tag 上；
-> - 顺手修掉的 Chart 缺陷：`init.image.repository` 原先指向管理器镜像，且没有任何地方传 `--devbox-commit-image`，于是**从仓库装出来的 Chart 每次 commit 都会以 `no devbox-commit image is configured` 失败**（这正是 `devbox-verify` 上早先踩到的那个错）。现在 `init`/`commit` 各指向自己的镜像，tag 默认 `.Chart.AppVersion`；`helm template` 渲染出 `devpilot:0.1.0` / `devbox-init:0.1.0` / `devbox-commit:0.1.0` 三个不同引用；
-> - 终态：`Image devbox-init success`、`Image devbox-commit success`、`Image devpilot success`、`Chart success`；`helm show chart oci://ghcr.io/scclabs/charts/devbox --version 0.1.0` 拉取成功（digest `sha256:43a6fced…`），即用户侧 `helm install … --version 0.1.0` 的路径通了。
+> - 顺手修掉的 Chart 缺陷：`init.image.repository` 原先指向管理器镜像，且没有任何地方传 `--devbox-commit-image`，于是**从仓库装出来的 Chart 每次 commit 都会以 `no devbox-commit image is configured` 失败**（这正是 `devbox-verify` 上早先踩到的那个错）。现在 `init`/`commit` 各指向自己的镜像，tag 默认 `.Chart.AppVersion`；`helm template` 渲染出 `devbox:0.1.0` / `devbox-init:0.1.0` / `devbox-commit:0.1.0` 三个不同引用；
+> - 终态：`Image devbox-init success`、`Image devbox-commit success`、`Image devbox success`、`Chart success`；`helm show chart oci://ghcr.io/scclabs/charts/devbox --version 0.1.0` 拉取成功（digest `sha256:43a6fced…`），即用户侧 `helm install … --version 0.1.0` 的路径通了。
 
 - [x] 内置轻量 Web 看板（遵循 `DESIGN.md` 视觉规范：实例卡片、状态流转、一键开关机、一键保存镜像弹窗、计费明细展示）
 
-> 实测记录（2026-11-12，`devbox-verify`，manager `devpilot:m4-dash`，`--dashboard-bind-address=:8082`）：
-> - 权限模型是这套设计的全部要点：看板**不持有任何自己的权限**。每个请求从 `Authorization: Bearer <token>` 取 token，用 `rest.CopyConfig(mgr.GetConfig())` 复制管理器配置后只替换 `BearerToken`（同时清空 `BearerTokenFile`/`Username`/`Password`/`ExecProvider`/`AuthProvider`，否则旧凭据会覆盖 token），每次请求新建 client。于是 API Server 按**调用者本人**的 RBAC 判权，看板既不能绕过上一项做出的 `devpilot-member-*` 聚合角色，也不需要为它单独设计授权；
-> - 实测三态：不带 token → `401 {"error":"an Authorization: Bearer token is required"}`；用 `devbox-verify/default` 身份（无 devpilot RBAC）→ `403 … cannot list resource "devboxes"`，原样透传 API Server 的拒绝；用管理器 SA → 列出 `devbox-verify` 六个实例（`m1-verify`、`m2-verify`、`m3-idle`、`m3-route`、`m3-spot`、`m3-ssh-verify`）及各自 phase/desiredState/totalCost；
+> 实测记录（2026-11-12，`devbox-verify`，manager `devbox:m4-dash`，`--dashboard-bind-address=:8082`）：
+> - 权限模型是这套设计的全部要点：看板**不持有任何自己的权限**。每个请求从 `Authorization: Bearer <token>` 取 token，用 `rest.CopyConfig(mgr.GetConfig())` 复制管理器配置后只替换 `BearerToken`（同时清空 `BearerTokenFile`/`Username`/`Password`/`ExecProvider`/`AuthProvider`，否则旧凭据会覆盖 token），每次请求新建 client。于是 API Server 按**调用者本人**的 RBAC 判权，看板既不能绕过上一项做出的 `devbox-member-*` 聚合角色，也不需要为它单独设计授权；
+> - 实测三态：不带 token → `401 {"error":"an Authorization: Bearer token is required"}`；用 `devbox-verify/default` 身份（无 devbox RBAC）→ `403 … cannot list resource "devboxes"`，原样透传 API Server 的拒绝；用管理器 SA → 列出 `devbox-verify` 六个实例（`m1-verify`、`m2-verify`、`m3-idle`、`m3-route`、`m3-spot`、`m3-ssh-verify`）及各自 phase/desiredState/totalCost；
 > - 写动作走真实 API Server：对 `m3-idle` 发 `{"desiredState":"Stopped"}`（本就是 Stopped，等价于一次空转 patch）返回 200 且 `desiredState` 仍为 Stopped；非法 `compression: brotli` 在**建对象之前**就被拒为 400（`compression must be zstd or gzip`），即校验发生在触碰集群之前，不会留下半成品 commit；
 > - 形态：`internal/dashboard` 用 `go:embed` 把单文件 HTML 打进管理器二进制，静态页与 `/api` 同一 mux；作为 `mgr.Add(Runnable)` 加入管理器，绑定失败会连带管理器退出，随 `ctx.Done()` 优雅关停（10s 超时）；
 > - 新参数 `--dashboard-bind-address`（空即关闭），Chart 侧 `dashboard.enabled` / `dashboard.bindAddress` / `dashboard.service.*`。`targetPort` 由 `bindAddress` 末尾端口推导（`devbox.dashboardPort`），`enabled: true` 而地址无端口时**直接渲染失败**，避免 Service 指向一个从未监听的端口；

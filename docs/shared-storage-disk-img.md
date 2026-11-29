@@ -12,7 +12,7 @@
 
 在缺乏独立分布式块存储 CSI（或单节点云盘/块设备 Attach 数量受限）但具备共享并行文件系统（**IBM Storage Scale / GPFS、VAST Data、CephFS**）的 Kubernetes 集群中，**将每个 `DevBox` 的持久化根盘封装为共享存储池上的独立稀疏镜像文件 `disk.img`（内部格式化为 `ext4`），在宿主机侧通过内核 Loopback（开启 `LO_FLAGS_DIRECT_IO`）挂载并向容器暴露标准持久化目录，在容器内运行内核态 `overlay` 承载 `upperdir` 与 `workdir`**——该方案已完成完整编码实现。
 
-这一范式（File-backed Loopback Image on Parallel FS）与超算领域 Singularity/Apptainer `--overlay disk.img` 及虚拟化文件系统盘同源，现已作为 DevPilot 的可选 CSI 后端（驱动名 `loop.devbox.scclabs.dev`）落地。
+这一范式（File-backed Loopback Image on Parallel FS）与超算领域 Singularity/Apptainer `--overlay disk.img` 及虚拟化文件系统盘同源，现已作为 DevBox 的可选 CSI 后端（驱动名 `loop.devbox.scclabs.dev`）落地。
 
 ### 1.2 核心收益
 
@@ -26,7 +26,7 @@
 ### 1.3 架构定位：**可选互补后端，而非替代原生块存储**
 
 - **已具备高性能块存储 CSI 的集群（如 Ceph RBD `block-nvme`、VAST Block `block-vast-cs`）**：**继续优先使用原生块存储**。原生块设备链路更短、存储侧原生具备单写者独占锁，无需部署额外节点 Loop CSI 组件。
-- **纯共享存储集群或受限于单机块设备挂盘配额的集群**：启用 `loopCSI.enabled=true`，使 DevPilot 在保持容器**非特权安全边界**与**内核态 `overlay`** 的前提下跑通全生命周期。
+- **纯共享存储集群或受限于单机块设备挂盘配额的集群**：启用 `loopCSI.enabled=true`，使 DevBox 在保持容器**非特权安全边界**与**内核态 `overlay`** 的前提下跑通全生命周期。
 
 ---
 
@@ -165,7 +165,7 @@
 
 ### 6.1 为什么不在容器内直接 `losetup`
 
-DevPilot 要求所有用户 DevBox Pod 与 `DevBoxCommit` Build Job 保持 `privileged: false`：
+DevBox 要求所有用户 DevBox Pod 与 `DevBoxCommit` Build Job 保持 `privileged: false`：
 1. 非特权容器的 Cgroup v2 设备控制器默认拒绝访问 `/dev/loop-control` 与 `/dev/loop*`；
 2. Linux `/dev/loop*` 属于全局命名空间设备，一旦向容器放行 `b 7:*` 且容器内保留 `CAP_MKNOD`，恶意租户可通过创建他人对应的 `/dev/loopN` 节点直接读写宿主机上其他租户的 `disk.img`。
 
@@ -257,7 +257,7 @@ loopCSI:
     create: true
     name: devbox-loop-snapclass
     strategy: auto           # auto | reflink | copy | cephfs-snapdir
-    allowLiveCopy: true      # 配合 DevPilot 控制器冻结窗口使用
+    allowLiveCopy: true      # 配合 DevBox 控制器冻结窗口使用
     deletionPolicy: Delete
 
 # 若需将 shared-loop-vast 设为默认在线快照映射（也可在 DevBox.spec.rootDisk.volumeSnapshotClassName 中逐个指定）

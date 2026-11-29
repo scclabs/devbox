@@ -1,6 +1,6 @@
 # 用户使用指南与场景示例
 
-本文档从使用者（机器学习研发人员 / 平台用户与运维管理员）视角，汇总 **DevPilot** 的公开使用场景、功能操作方法、注意事项与可直接套用的 YAML 示例。
+本文档从使用者（机器学习研发人员 / 平台用户与运维管理员）视角，汇总 **DevBox** 的公开使用场景、功能操作方法、注意事项与可直接套用的 YAML 示例。
 
 > 若需要深入了解底层切根原理、CRD 字段全表或架构设计，请参阅 [架构总览](architecture.md)、[Operator 与 CRD 规范](operator-and-crd.md)、[持久化与镜像提交机制深潜](persistence-and-commit.md) 与 [接入体系与安全边界](access-and-security.md)。
 
@@ -40,7 +40,7 @@
 
 ### 2.1 前置条件
 
-1. 集群已安装 DevPilot Operator（含 CRD 与 Webhook）。
+1. 集群已安装 DevBox Operator（含 CRD 与 Webhook）。
 2. 目标命名空间可用以下基础设施：
    - **块存储 StorageClass**（推荐 `ReadWriteOnce`，如 `block-nvme`），若需运行中在线 Commit 需配套 `VolumeSnapshotClass`（如 `csi-rbdplugin-snapclass`）。
    - 如需保存镜像到仓库，需配置好镜像推送凭证 Secret（或由平台自动注入）。
@@ -118,7 +118,7 @@ spec:
 
 ### 3.4 自定义启动命令、环境变量与调度约束
 
-- **`spec.command` / `spec.args`**：留空或镜像默认 CMD 为裸 Shell（如 `/bin/bash`、`sh`、`zsh`）时，DevPilot 会自动回退为 `sleep infinity` 以保持容器常驻可连接；若镜像本身需要启动守护进程或自定义训练前初始化脚本，可显式指定 `command`/`args`。
+- **`spec.command` / `spec.args`**：留空或镜像默认 CMD 为裸 Shell（如 `/bin/bash`、`sh`、`zsh`）时，DevBox 会自动回退为 `sleep infinity` 以保持容器常驻可连接；若镜像本身需要启动守护进程或自定义训练前初始化脚本，可显式指定 `command`/`args`。
 - **`spec.env`**：可注入 `HF_ENDPOINT`、`NCCL_DEBUG` 等环境变量（最多 128 项）。注意：**以 `DEVBOX_` 开头的变量名由系统保留**，CRD 与 Webhook 会拒绝用户覆盖。
 - **调度控制**：
   - `spec.zone`：自动映射为 `topology.kubernetes.io/zone`。
@@ -153,13 +153,13 @@ access:
     username: root
     authorizedKeys:
       - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
-    # 可选：若集群部署了 sshgateway，填写网关引用即可获取稳定公网/跳板路由
+    # 可选：若集群部署了 sshgw，填写网关引用即可获取稳定公网/跳板路由
     gatewayRef:
       name: main
       namespace: sshgw-system
 ```
 
-2. **HostKey 持久化**：DevPilot 会在同命名空间自动生成 `<name>-hostkey` Secret 并跨关机/迁移节点永久复用，因此再次开机不会出现客户端 `REMOTE HOST IDENTIFICATION HAS CHANGED` 告警。如需主动轮换，直接删除该 Secret 再重调谐即可。
+2. **HostKey 持久化**：DevBox 会在同命名空间自动生成 `<name>-hostkey` Secret 并跨关机/迁移节点永久复用，因此再次开机不会出现客户端 `REMOTE HOST IDENTIFICATION HAS CHANGED` 告警。如需主动轮换，直接删除该 Secret 再重调谐即可。
 3. **动态增删公钥不中断连接**：向 `authorizedKeys` 追加或删减公钥不会重建 Pod，下一次 SSH 登录即刻生效。
 4. **注意**：`devbox-init` 内置轻量 SSH 服务**仅支持公钥认证（`authorizedKeys`）**；`passwordSecretRef` 字段仅用于自行运行传统 `sshd` 的自定义镜像。
 
@@ -257,7 +257,7 @@ kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="reset-rootdis
 ### 5.3 闲置自动关机与超期数据保留（GC）
 
 - **闲置自动关机（`spec.lifecycle.idleShutdownMinutes`）**：
-  - 设置大于 0 的分钟数后，若自开机或最近一次 `devbox.scclabs.dev/last-active` 活跃时间起超过该阈值未活跃，DevPilot 会自动将实例关机并闭合当前计量段（`endReason: IdleTimeout`）。
+  - 设置大于 0 的分钟数后，若自开机或最近一次 `devbox.scclabs.dev/last-active` 活跃时间起超过该阈值未活跃，DevBox 会自动将实例关机并闭合当前计量段（`endReason: IdleTimeout`）。
 - **停机后保留期（`spec.rootDisk.retentionDaysAfterStop`）**：
   - 默认 `15` 天（`0` 表示永久保留不自动清理）。
   - 自实例进入 `Stopped` 或 `Interrupted` 起累计连续未运行时间（可在 `status.scheduledReleaseTime` 查看预计清理时间）；在到期前 72 小时和 24 小时发送预警（`ShutdownRetentionExpiring` Condition 与 Event）。
@@ -309,7 +309,7 @@ kubectl get devboxcommit commit-pytorch-flashattn-v1 -w
 
 ## 7. 大镜像启动加速与节点预热（Prepull & ImagePrewarm）
 
-PyTorch/CUDA 基础镜像通常达到 15–30 GB。DevPilot 提供两层机制缩短冷启动等待：
+PyTorch/CUDA 基础镜像通常达到 15–30 GB。DevBox 提供两层机制缩短冷启动等待：
 
 1. **DevBox 级缓存亲和与双阶段无卡预拉取（`spec.scheduling`）**：
    - `stickyNodeAffinity: true`（默认）：关机再开机时优先调度回上次运行节点（`status.lastNodeName`），复用本地镜像缓存。
@@ -322,7 +322,7 @@ PyTorch/CUDA 基础镜像通常达到 15–30 GB。DevPilot 提供两层机制�
 
 ## 8. 权限体系（RBAC）与安全提示
 
-DevPilot 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`：
+DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`：
 
 - **`devbox-member-edit`**（开发成员）：允许创建/删除/修改/查看 `devboxes` 与 `devboxcommits`（及读取 `/status`）。
 - **`devbox-member-view`**（只读访客）：仅允许查看 `devboxes`、`devboxcommits`、`imageprewarms`（及 `/status`）。
@@ -348,12 +348,12 @@ DevPilot 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`
    - 调试跑通单机 4 卡/8 卡微调脚本与超参后，可直接在训练运行中提交 `consistency: Sync` 的 `DevBoxCommit`，无需停掉当前微调实验即可把最终环境固化为 OCI 镜像。
    - 通过 `spec.access.ports` 暴露 TensorBoard（`6006/HTTP`）实时观察 Loss/梯度曲线；若使用 `preemptible: true` 跑长时微调，务必将 Checkpoint 定期保存到共享 PVC（`/workspace`），以便被抢占进入 `Interrupted` 后重新开机并从最新 Checkpoint 续训（`resume_from_checkpoint`）。
 
-### 9.2 与多机分布式训练（TrainPilot）的明确边界
+### 9.2 与多机分布式训练（TrainJob）的明确边界
 
 | 能力诉求 | 推荐产品 / 方式 | 原因说明 |
 | --- | --- | --- |
-| 环境调试、单机 1–8 卡 LoRA / SFT 交互式微调、实时改代码看指标 | **DevPilot (`DevBox`)** | 全根盘持久化、SSH/Jupyter 直连、TensorBoard 实时观测、支持随时暂停与固化镜像 |
-| **多机多卡分布式训练**（跨节点 Gang Scheduling、RDMA 自动注入、多机 AllReduce 容错恢复） | **DevBoxCommit 固化镜像 → 投递 TrainPilot (`TrainTask`)** | DevPilot 非目标明确不包含跨节点拓扑编排；应在单机 DevBox 验证好依赖与单卡/单机脚本后，通过 `DevBoxCommit` 出包交由 `TrainPilot` 无人值守扩机跑全量训练 |
+| 环境调试、单机 1–8 卡 LoRA / SFT 交互式微调、实时改代码看指标 | **DevBox (`DevBox`)** | 全根盘持久化、SSH/Jupyter 直连、TensorBoard 实时观测、支持随时暂停与固化镜像 |
+| **多机多卡分布式训练**（跨节点 Gang Scheduling、RDMA 自动注入、多机 AllReduce 容错恢复） | **DevBoxCommit 固化镜像 → 投递 TrainJob (`TrainTask`)** | DevBox 非目标明确不包含跨节点拓扑编排；应在单机 DevBox 验证好依赖与单卡/单机脚本后，通过 `DevBoxCommit` 出包交由 `TrainJob` 无人值守扩机跑全量训练 |
 | **长期无人值守周期性微调流水线** | **CI / 工作流编排 + `TrainTask`** | DevBox 面向人机交互式工作区，受 `idleShutdownMinutes` 等交互保护约束 |
 
 ---

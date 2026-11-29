@@ -1,6 +1,6 @@
 # 持久化与镜像提交机制深潜
 
-本文详细定义 DevPilot 最核心的两大底层组件：**`devbox-init`（容器内 OverlayFS 切根启动器）** 与 **`devbox-commit`（非特权流式 OCI 层构建器）**，并重点剖析 Linux 内核叠层限制、`RuntimeClass: nvidia` 驱动子挂载遮蔽、Whiteout/Opaque 元数据转换及 CSI 快照热提交的实现规范。
+本文详细定义 DevBox 最核心的两大底层组件：**`devbox-init`（容器内 OverlayFS 切根启动器）** 与 **`devbox-commit`（非特权流式 OCI 层构建器）**，并重点剖析 Linux 内核叠层限制、`RuntimeClass: nvidia` 驱动子挂载遮蔽、Whiteout/Opaque 元数据转换及 CSI 快照热提交的实现规范。
 
 ---
 

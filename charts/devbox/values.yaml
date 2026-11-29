@@ -1,4 +1,4 @@
-# Default values for the DevPilot controller chart.
+# Default values for the DevBox controller chart.
 replicaCount: 2
 
 image:
@@ -161,7 +161,7 @@ loopCSI:
     name: devbox-loop-snapclass
     # auto (reflink, else copy) | reflink | copy | cephfs-snapdir
     strategy: auto
-    # The DevPilot controller freezes the root disk around CreateSnapshot,
+    # The DevBox controller freezes the root disk around CreateSnapshot,
     # which makes a copy of a mounted image consistent. The copy then runs
     # while the DevBox is frozen: on filesystems without reflink (Storage
     # Scale, most NFS) raise the manager's --commit-freeze-timeout (via

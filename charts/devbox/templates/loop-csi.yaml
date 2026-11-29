@@ -361,7 +361,7 @@ driver: {{ $driver }}
 deletionPolicy: {{ .deletionPolicy | default "Delete" }}
 parameters:
   snapshotStrategy: {{ .strategy | default "auto" | quote }}
-  # DevPilot freezes the root disk around CreateSnapshot, so a copy of a
+  # DevBox freezes the root disk around CreateSnapshot, so a copy of a
   # mounted image is consistent. Other users of this class must freeze too.
   allowLiveCopy: {{ ternary "true" "false" (ne (toString .allowLiveCopy) "false") | quote }}
 {{- end }}
