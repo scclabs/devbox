@@ -312,13 +312,17 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 			return prepullRes, prepullErr
 		}
 
-		desired, err := r.buildPod(box, pvc, info, rebase)
+		desired, err := r.buildPod(ctx, box, pvc, info, rebase)
 		if err != nil {
 			r.setFailed(ctx, box, "PodSpecInvalid", err)
 			return ctrl.Result{}, err
 		}
 		log.Info("Creating DevBox pod", "pod", desired.Name)
 		if err := r.Create(ctx, desired); err != nil && !isAlreadyExists(err) {
+			if isQuotaExceeded(err) {
+				r.setQuotaExceeded(ctx, box, desired.Name, err)
+				return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+			}
 			r.setFailed(ctx, box, "PodCreateFailed", err)
 			return ctrl.Result{}, fmt.Errorf("create pod %s: %w", desired.Name, err)
 		}
@@ -330,7 +334,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 	}
 
-	desired, err := r.buildPod(box, pvc, info, rebase)
+	desired, err := r.buildPod(ctx, box, pvc, info, rebase)
 	if err != nil {
 		r.setFailed(ctx, box, "PodSpecInvalid", err)
 		return ctrl.Result{}, err
@@ -440,11 +444,28 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 // A pending rebase is the sanctioned way past that: the next start runs on the
 // committed image, clears upper/ and adopts its digest. The pin is not moved
 // here, only once the pod that runs with --rebase is up.
+func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox, image string) (ImageInfo, error) {
+	switch res := r.Images.(type) {
+	case RegistryResolver:
+		if res.Keychain == nil {
+			res.Keychain = r.imageKeychain(ctx, box)
+		}
+		return res.Resolve(ctx, image)
+	case *RegistryResolver:
+		if res != nil && res.Keychain != nil {
+			return res.Resolve(ctx, image)
+		}
+		return (RegistryResolver{Keychain: r.imageKeychain(ctx, box)}).Resolve(ctx, image)
+	default:
+		return r.Images.Resolve(ctx, image)
+	}
+}
+
 func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alpha1.DevBox) (ImageInfo, error) {
 	if pending := box.Status.PendingRebaseImage; pending != "" {
-		return r.Images.Resolve(ctx, pending)
+		return r.resolveImageWithKeychain(ctx, box, pending)
 	}
-	info, err := r.Images.Resolve(ctx, box.Spec.Image)
+	info, err := r.resolveImageWithKeychain(ctx, box, box.Spec.Image)
 	if err != nil {
 		return ImageInfo{}, err
 	}

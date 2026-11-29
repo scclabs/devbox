@@ -273,7 +273,37 @@ func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string
 // stays stable. rebase is left out of the hash on purpose: once the rebase is
 // consumed it turns off, and a flag that only matters at start must not make
 // the running pod look outdated.
-func (r *DevBoxReconciler) buildPod(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, info ImageInfo, rebase bool) (*corev1.Pod, error) {
+func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox) []corev1.LocalObjectReference {
+	if box == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(box.Spec.ImagePullSecrets)+1)
+	out := make([]corev1.LocalObjectReference, 0, len(box.Spec.ImagePullSecrets)+1)
+	for _, ref := range box.Spec.ImagePullSecrets {
+		if ref.Name == "" {
+			continue
+		}
+		if _, dup := seen[ref.Name]; dup {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, corev1.LocalObjectReference{Name: ref.Name})
+	}
+	if regSecret := r.Config.RegistrySecret; regSecret != "" && r.reader() != nil {
+		if _, dup := seen[regSecret]; !dup {
+			sec := &corev1.Secret{}
+			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: regSecret}, sec); err == nil {
+				out = append(out, corev1.LocalObjectReference{Name: regSecret})
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, info ImageInfo, rebase bool) (*corev1.Pod, error) {
 	limits, requests := containerResources(box.Spec.Resources)
 	shm, err := shmSize(box.Spec.Resources)
 	if err != nil {
@@ -318,12 +348,13 @@ func (r *DevBoxReconciler) buildPod(box *devpilotv1alpha1.DevBox, pvc *corev1.Pe
 			SecurityContext: &corev1.PodSecurityContext{
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
 			},
-			InitContainers: []corev1.Container{initContainer(r.Config.InitImage)},
-			Containers:     []corev1.Container{mainContainer(box, info, rebase, env, limits, requests, shm)},
-			Volumes:        volumes(box, pvc, shm),
-			NodeSelector:   nodeSelectors(box),
-			Tolerations:    box.Spec.Tolerations,
-			Affinity:       nodeAffinityForBox(box),
+			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
+			InitContainers:   []corev1.Container{initContainer(r.Config.InitImage)},
+			Containers:       []corev1.Container{mainContainer(box, info, rebase, env, limits, requests, shm)},
+			Volumes:          volumes(box, pvc, shm),
+			NodeSelector:     nodeSelectors(box),
+			Tolerations:      box.Spec.Tolerations,
+			Affinity:         nodeAffinityForBox(box),
 		},
 	}
 	if box.Spec.Resources.GPUs > 0 {
@@ -569,6 +600,16 @@ func extraVolumes(box *devpilotv1alpha1.DevBox) []devpilotv1alpha1.DevBoxVolume 
 		out = append(out, extra)
 	}
 	return out
+}
+
+// setQuotaExceeded records a transient Pending state when a namespace
+// ResourceQuota rejects pod creation so the reconciler retries until quota is freed.
+func (r *DevBoxReconciler) setQuotaExceeded(ctx context.Context, box *devpilotv1alpha1.DevBox, podName string, err error) {
+	box.Status.Phase = devpilotv1alpha1.PhasePending
+	box.Status.StartingStep = devpilotv1alpha1.StartingStepAllocatingResources
+	box.Status.Message = err.Error()
+	r.setCondition(box, ConditionReady, metav1ConditionFalse, "QuotaExceeded", err.Error())
+	logf.FromContext(ctx).Info("Waiting for namespace quota", "devbox", box.Name, "pod", podName, "message", err.Error())
 }
 
 // setFailed marks the DevBox as failed without blocking future reconciles: a

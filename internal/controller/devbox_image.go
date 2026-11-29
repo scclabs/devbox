@@ -18,12 +18,19 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 // DevBoxPlatform is the platform the operator resolves image configs for. The
@@ -53,17 +60,25 @@ type ImageResolver interface {
 
 // RegistryResolver resolves images by asking the registry directly. It only
 // fetches the manifest and the config blob, never the layers.
-type RegistryResolver struct{}
+type RegistryResolver struct {
+	// Keychain authenticates manifest/config reads against private registries.
+	// When nil, authn.DefaultKeychain is used.
+	Keychain authn.Keychain
+}
 
 // Resolve implements ImageResolver.
-func (RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo, error) {
+func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo, error) {
 	ref, err := name.ParseReference(image)
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("parse image reference %q: %w", image, err)
 	}
+	keychain := r.Keychain
+	if keychain == nil {
+		keychain = authn.DefaultKeychain
+	}
 	img, err := remote.Image(ref,
 		remote.WithContext(ctx),
-		remote.WithAuthFromKeychain(authn.DefaultKeychain),
+		remote.WithAuthFromKeychain(keychain),
 		remote.WithPlatform(DevBoxPlatform),
 	)
 	if err != nil {
@@ -93,4 +108,156 @@ func (RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo, e
 		Entrypoint:     append([]string{}, config.Config.Entrypoint...),
 		Cmd:            append([]string{}, config.Config.Cmd...),
 	}, nil
+}
+
+type dockerAuthEntry struct {
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	Auth          string `json:"auth,omitempty"`
+	IdentityToken string `json:"identitytoken,omitempty"`
+	RegistryToken string `json:"registrytoken,omitempty"`
+}
+
+type dockerConfigPayload struct {
+	Auths map[string]dockerAuthEntry `json:"auths"`
+}
+
+type secretKeychain struct {
+	auths map[string]authn.AuthConfig
+}
+
+func (k *secretKeychain) Resolve(target authn.Resource) (authn.Authenticator, error) {
+	if k == nil || len(k.auths) == 0 {
+		return authn.Anonymous, nil
+	}
+	if cfg, ok := k.auths[normalizeRegistryHost(target.RegistryStr())]; ok {
+		return authn.FromConfig(cfg), nil
+	}
+	return authn.Anonymous, nil
+}
+
+// dockerConfigKeychain builds an authn.Keychain from one or more Kubernetes
+// image-pull Secrets (.dockerconfigjson or .dockercfg), falling back to
+// authn.DefaultKeychain when no secret matches the target registry.
+func dockerConfigKeychain(secrets ...*corev1.Secret) authn.Keychain {
+	auths := make(map[string]authn.AuthConfig)
+	for _, sec := range secrets {
+		if sec == nil {
+			continue
+		}
+		for regKey, entry := range parseDockerConfigSecret(sec) {
+			host := normalizeRegistryHost(regKey)
+			if host == "" {
+				continue
+			}
+			if _, exists := auths[host]; exists {
+				continue
+			}
+			if cfg, ok := toAuthConfig(entry); ok {
+				auths[host] = cfg
+			}
+		}
+	}
+	if len(auths) == 0 {
+		return authn.DefaultKeychain
+	}
+	return authn.NewMultiKeychain(&secretKeychain{auths: auths}, authn.DefaultKeychain)
+}
+
+func parseDockerConfigSecret(sec *corev1.Secret) map[string]dockerAuthEntry {
+	if raw := sec.Data[corev1.DockerConfigJsonKey]; len(raw) > 0 {
+		var payload dockerConfigPayload
+		if json.Unmarshal(raw, &payload) == nil && len(payload.Auths) > 0 {
+			return payload.Auths
+		}
+	}
+	if raw := sec.Data[corev1.DockerConfigKey]; len(raw) > 0 {
+		var legacy map[string]dockerAuthEntry
+		if json.Unmarshal(raw, &legacy) == nil && len(legacy) > 0 {
+			return legacy
+		}
+	}
+	return nil
+}
+
+func normalizeRegistryHost(raw string) string {
+	host := strings.TrimSpace(raw)
+	if _, after, ok := strings.Cut(host, "://"); ok {
+		host = after
+	}
+	if before, _, ok := strings.Cut(host, "/"); ok {
+		host = before
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	switch host {
+	case "docker.io", "registry-1.docker.io":
+		return name.DefaultRegistry
+	default:
+		return host
+	}
+}
+
+func toAuthConfig(entry dockerAuthEntry) (authn.AuthConfig, bool) {
+	cfg := authn.AuthConfig{
+		Username:      entry.Username,
+		Password:      entry.Password,
+		IdentityToken: entry.IdentityToken,
+		RegistryToken: entry.RegistryToken,
+	}
+	if cfg.Username == "" && cfg.Password == "" && entry.Auth != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(entry.Auth)); err == nil {
+			if user, pass, ok := strings.Cut(string(decoded), ":"); ok {
+				cfg.Username = user
+				cfg.Password = pass
+			}
+		}
+	}
+	if cfg.Username == "" && cfg.Password == "" && cfg.IdentityToken == "" && cfg.RegistryToken == "" {
+		return authn.AuthConfig{}, false
+	}
+	return cfg, true
+}
+
+type secretRefKey struct {
+	namespace string
+	secret    string
+}
+
+func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox) authn.Keychain {
+	if box == nil || r.reader() == nil {
+		return authn.DefaultKeychain
+	}
+	candidates := make([]secretRefKey, 0, len(box.Spec.ImagePullSecrets)+2)
+	seen := make(map[secretRefKey]struct{}, len(box.Spec.ImagePullSecrets)+2)
+	addCandidate := func(ns, secretName string) {
+		if ns == "" || secretName == "" {
+			return
+		}
+		k := secretRefKey{namespace: ns, secret: secretName}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		candidates = append(candidates, k)
+	}
+	for _, ref := range box.Spec.ImagePullSecrets {
+		addCandidate(box.Namespace, ref.Name)
+	}
+	if r.Config.RegistrySecret != "" {
+		addCandidate(box.Namespace, r.Config.RegistrySecret)
+		if suffix := r.Config.BuildNamespaceSuffixMode(); suffix != "" {
+			addCandidate(box.Namespace+suffix, r.Config.RegistrySecret)
+		}
+	}
+	if len(candidates) == 0 {
+		return authn.DefaultKeychain
+	}
+	secrets := make([]*corev1.Secret, 0, len(candidates))
+	for _, c := range candidates {
+		sec := &corev1.Secret{}
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.namespace, Name: c.secret}, sec); err == nil {
+			secrets = append(secrets, sec)
+		}
+	}
+	return dockerConfigKeychain(secrets...)
 }

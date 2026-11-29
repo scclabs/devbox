@@ -17,13 +17,18 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/base64"
+	"fmt"
 	"slices"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -163,7 +168,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 
 	// Default persistWorkspace=nil -> mounts /workspace subPath="workspace".
 	b1 := baseBox()
-	pod1, err := r.buildPod(b1, pvc, info, false)
+	pod1, err := r.buildPod(t.Context(), b1, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod default: %v", err)
 	}
@@ -195,7 +200,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	bMetaMutated := baseBox()
 	bMetaMutated.Labels["kueue.x-k8s.io/queue-name"] = "spot"
 	bMetaMutated.Annotations["workspace.scclabs.dev/quota"] = "q2"
-	podMutated, err := r.buildPod(bMetaMutated, pvc, info, false)
+	podMutated, err := r.buildPod(t.Context(), bMetaMutated, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod mutated metadata: %v", err)
 	}
@@ -207,7 +212,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	f := false
 	bOff := baseBox()
 	bOff.Spec.RootDisk.PersistWorkspace = &f
-	podOff, err := r.buildPod(bOff, pvc, info, false)
+	podOff, err := r.buildPod(t.Context(), bOff, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod persistWorkspace=false: %v", err)
 	}
@@ -227,7 +232,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		MountPath:             "/workspace/",
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "custom-pvc"},
 	}}
-	podVol, err := r.buildPod(bVol, pvc, info, false)
+	podVol, err := r.buildPod(t.Context(), bVol, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod custom /workspace volume: %v", err)
 	}
@@ -235,5 +240,134 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		if m.Name == RootDiskVolumeName && m.SubPath == WorkspaceSubPath {
 			t.Fatalf("unexpected rootdisk /workspace subPath mount when user volume targets /workspace: %+v", m)
 		}
+	}
+}
+
+func TestDockerConfigKeychainAndImagePullSecrets(t *testing.T) {
+	const (
+		customPullSecret = "custom-pull"
+		regSecretName    = "workspace-registry"
+		teamNS           = "team-a"
+	)
+	harborAuth := base64.StdEncoding.EncodeToString([]byte("robot$e2e:secret-1"))
+	overrideAuth := base64.StdEncoding.EncodeToString([]byte("override-user:secret-2"))
+
+	primarySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: customPullSecret, Namespace: teamNS},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{
+			corev1.DockerConfigJsonKey: fmt.Appendf(nil,
+				`{"auths":{"https://cr.dev1.example.com:7443/v2/":{"auth":%q},"https://index.docker.io/v1/":{"username":"hubuser","password":"hubpass"}}}`,
+				harborAuth),
+		},
+	}
+	fallbackSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: regSecretName, Namespace: teamNS + "-build"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{
+			corev1.DockerConfigJsonKey: fmt.Appendf(nil,
+				`{"auths":{"cr.dev1.example.com:7443":{"auth":%q},"ghcr.io":{"username":"ghuser","password":"ghpass"}}}`,
+				overrideAuth),
+		},
+	}
+	legacySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "legacy-pull", Namespace: teamNS},
+		Data: map[string][]byte{
+			corev1.DockerConfigKey: []byte(`{"internal.reg.local:5000":{"username":"leg","password":"pw"}}`),
+		},
+	}
+
+	kc := dockerConfigKeychain(primarySecret, fallbackSecret, legacySecret)
+
+	checkAuth := func(image, wantUser, wantPass string) {
+		t.Helper()
+		ref, err := name.ParseReference(image)
+		if err != nil {
+			t.Fatalf("parse ref %s: %v", image, err)
+		}
+		authenticator, err := kc.Resolve(ref.Context())
+		if err != nil {
+			t.Fatalf("resolve %s: %v", image, err)
+		}
+		authCfg, err := authenticator.Authorization()
+		if err != nil {
+			t.Fatalf("auth %s: %v", image, err)
+		}
+		if authCfg.Username != wantUser || authCfg.Password != wantPass {
+			t.Fatalf("%s resolved (%q, %q), want (%q, %q)", image, authCfg.Username, authCfg.Password, wantUser, wantPass)
+		}
+	}
+	checkAuth("cr.dev1.example.com:7443/team-a/dev:v1", "robot$e2e", "secret-1")
+	checkAuth("ubuntu:24.04", "hubuser", "hubpass")
+	checkAuth("ghcr.io/scclabs/dev:v1", "ghuser", "ghpass")
+	checkAuth("internal.reg.local:5000/app:v1", "leg", "pw")
+
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+	nsRegistrySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: regSecretName, Namespace: teamNS},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       primarySecret.Data,
+	}
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(primarySecret, nsRegistrySecret, fallbackSecret).Build()
+	rec := &DevBoxReconciler{
+		Client: fc,
+		Scheme: scheme,
+		Config: Config{
+			InitImage:            "init:test",
+			RegistrySecret:       regSecretName,
+			BuildNamespaceSuffix: "-build",
+		},
+	}
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-box", Namespace: teamNS},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:            "cr.dev1.example.com:7443/team-a/dev:v1",
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: customPullSecret}, {Name: customPullSecret}},
+			RootDisk: devpilotv1alpha1.RootDiskSpec{
+				Size:             apiresource.MustParse("20Gi"),
+				StorageClassName: "block-nvme",
+			},
+		},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "priv-box-rootdisk"}}
+	info := ImageInfo{ImageRef: box.Spec.Image, Digest: "sha256:def"}
+
+	pod, err := rec.buildPod(t.Context(), box, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod with pull secrets: %v", err)
+	}
+	wantPullSecrets := []corev1.LocalObjectReference{{Name: customPullSecret}, {Name: regSecretName}}
+	if !slices.Equal(pod.Spec.ImagePullSecrets, wantPullSecrets) {
+		t.Fatalf("pod.Spec.ImagePullSecrets = %+v, want %+v", pod.Spec.ImagePullSecrets, wantPullSecrets)
+	}
+	prepullPod, err := rec.buildPrepullPod(t.Context(), box, info)
+	if err != nil {
+		t.Fatalf("buildPrepullPod with pull secrets: %v", err)
+	}
+	if !slices.Equal(prepullPod.Spec.ImagePullSecrets, wantPullSecrets) {
+		t.Fatalf("prepullPod.Spec.ImagePullSecrets = %+v, want %+v", prepullPod.Spec.ImagePullSecrets, wantPullSecrets)
+	}
+
+	resolvedKC := rec.imageKeychain(t.Context(), box)
+	ref, _ := name.ParseReference("cr.dev1.example.com:7443/team-a/dev:v1")
+	if auth, rErr := resolvedKC.Resolve(ref.Context()); rErr != nil || auth == authn.Anonymous {
+		t.Fatalf("expected non-anonymous auth from imageKeychain, got (%v, %v)", auth, rErr)
+	}
+
+	// Changing spec.imagePullSecrets must change specHash.
+	boxNoPull := box.DeepCopy()
+	boxNoPull.Spec.ImagePullSecrets = nil
+	podNoPull, err := rec.buildPod(t.Context(), boxNoPull, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod without spec.imagePullSecrets: %v", err)
+	}
+	if podNoPull.Annotations[AnnotationSpecHash] == pod.Annotations[AnnotationSpecHash] {
+		t.Fatal("specHash must change when spec.imagePullSecrets changes")
 	}
 }
