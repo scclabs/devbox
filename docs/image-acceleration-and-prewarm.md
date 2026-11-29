@@ -45,7 +45,7 @@
 
 ## 3. 分阶段演进架构规划（P0 → P1 → P2）
 
-结合 DevPilot 当前工程现状（M1–M5 已落地、`bz1-dev1` 具备 `containerd 2.0.5` + `Spegel` + NVMe 块存储），建议按 **三阶段渐进式落地**，在不推翻任何现有架构的前提下将开机体验从「十分钟级」收敛至「秒级」。
+结合 DevBox 当前工程现状（M1–M5 已落地、`bz1-dev1` 具备 `containerd 2.0.5` + `Spegel` + NVMe 块存储），建议按 **三阶段渐进式落地**，在不推翻任何现有架构的前提下将开机体验从「十分钟级」收敛至「秒级」。
 
 ```text
 开机请求 (desiredState: Running)
@@ -133,7 +133,7 @@ P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环�
   1. **GPU 节点独立 NVMe 镜像盘**：将 `/var/lib/containerd` 挂载至独立高性能本地 NVMe SSD（容量建议 **>= 2 TB**，可容纳 20–30 个百 GB 级基础镜像及其共享层）。
   2. **Kubelet GC 阈值调优**：设置 `imageGCHighThresholdPercent: 85`、`imageGCLowThresholdPercent: 70`、`minimumGCAge: 24h`。
   3. **全链路统一 `zstd` 压缩**：
-     - 平台官方基础镜像构建（`imagebuild` / CI）统一输出 `--compression=zstd --compression-level=3`；
+     - 平台官方基础镜像构建（`imgbuild` / CI）统一输出 `--compression=zstd --compression-level=3`；
      - `DevBoxCommit` 保持默认 `compression: zstd`（已在 M2 实现）；
      - 相比 `gzip`，`zstd` 在 `containerd 2.0` 下解压吞吐从 `~100 MB/s` 跃升至 **`500–1200 MB/s`**，单这一项即可将 70 GB 镜像的本地解压耗时从 6 分钟压缩至 **30–50 秒**。
   4. **Golden Base Layer（黄金公共底座）规范**：收敛平台官方镜像的底层 Dockerfile 继承树（例如所有 PyTorch 2.4/2.5、vLLM、Transformers 镜像统一继承同一份 `base-ubuntu22.04-cuda12.4` 镜像层）。一旦这 25 GB 公共 CUDA 层常驻所有 GPU 节点，任何衍生 50 GB 镜像实际需要拉取的差异层骤降至 **5–15 GB**。
@@ -154,7 +154,7 @@ P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环�
 在 `containerd` 配置（`/etc/containerd/config.toml`）中针对超大层调优：
 - 提高并发下载层数：`max_concurrent_downloads = 10`（默认 3，70+ 层的镜像默认串行排队严重）；
 - 提高单层 HTTP 分块并行度与连接复用，避免单个 10 GB CUDA 层阻塞整个拉取流水线；
-- Spegel 配置仅针对私有 Harbor 与公共镜像源开启本地回退（`resolveLatestTag = false`，因 DevPilot 已在 `resolveImage` 阶段将所有镜像精确锁定为不可变 `@sha256:...` Digest，天然与 P2P 内容寻址 100% 契合！）。
+- Spegel 配置仅针对私有 Harbor 与公共镜像源开启本地回退（`resolveLatestTag = false`，因 DevBox 已在 `resolveImage` 阶段将所有镜像精确锁定为不可变 `@sha256:...` Digest，天然与 P2P 内容寻址 100% 契合！）。
 
 ---
 
@@ -177,7 +177,7 @@ P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环�
 
 #### 3.3.2 关键架构校验：懒加载 Snapshotter 与 `devbox-init` 的兼容性分析
 
-DevPilot 与普通无状态 Pod 不同，`devbox-init` 会在容器启动瞬间执行二次 `overlay` 挂载、子挂载迁移与 `pivot_root`（详见 [持久化与镜像提交机制深潜](persistence-and-commit.md)）。引入懒加载前必须严格验证三大内核边界：
+DevBox 与普通无状态 Pod 不同，`devbox-init` 会在容器启动瞬间执行二次 `overlay` 挂载、子挂载迁移与 `pivot_root`（详见 [持久化与镜像提交机制深潜](persistence-and-commit.md)）。引入懒加载前必须严格验证三大内核边界：
 
 1. **Linux 内核 `FILESYSTEM_MAX_STACK_DEPTH = 2` 叠层深度校验（通过）**：
    - 在懒加载 Snapshotter（无论是 FUSE 挂载层还是 EROFS 挂载层）下，每个远程只读镜像层是一个独立的 `fuse` 或 `erofs` 文件系统挂载点，其内核 `sb->s_stack_depth = 0`。

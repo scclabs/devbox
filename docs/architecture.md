@@ -4,7 +4,7 @@
 
 ### 1.1 背景
 
-机器学习研发高度依赖交互式开发机（DevBox）：算法工程师在 GPU 容器中通过 VS Code Remote-SSH 或 JupyterLab 调试代码，期间频繁执行 `apt install` 安装系统库（如 `ffmpeg`、`libgl1`、`ninja-build`）、通过 `conda`/`uv`/`pip` 构建 Python 环境、编译自定义 CUDA 算子（如 FlashAttention），并在确认环境可用后希望将其保存为容器镜像，直接用于后续多机分布式训练（如 `TrainPilot` `TrainTask`）。
+机器学习研发高度依赖交互式开发机（DevBox）：算法工程师在 GPU 容器中通过 VS Code Remote-SSH 或 JupyterLab 调试代码，期间频繁执行 `apt install` 安装系统库（如 `ffmpeg`、`libgl1`、`ninja-build`）、通过 `conda`/`uv`/`pip` 构建 Python 环境、编译自定义 CUDA 算子（如 FlashAttention），并在确认环境可用后希望将其保存为容器镜像，直接用于后续多机分布式训练（如 `TrainJob` `TrainTask`）。
 
 标准 Kubernetes 工作负载（`Deployment` / `StatefulSet` / `Sandbox`）在停止并删除 Pod 释放 GPU 时，容器可写层（containerd ephemeral snapshot）会随 Pod 销毁；若仅将 `/root` 或 `/workspace` 挂载到 PVC，则 `/usr`、`/etc`、`/opt` 中的系统包与动态链接库全部丢失，也无法将这些分散修改直接提交为完整镜像。
 
@@ -13,13 +13,13 @@
 - **全根文件系统（Rootfs）修改关机持久化**：容器内任意目录（除显式挂载的临时内存盘与共享盘外）的新增、修改、权限变更与文件删除（whiteout）在停机或被抢占驱逐后 100% 保留。
 - **停机零算力占用与自由跨节点调度**：关机或中断后立即删除 Pod 释放 GPU/CPU/内存并停止算力计量；再次启动时无需绑定原宿主机，可在集群任意空闲 GPU 节点秒级拉起。
 - **不耦合宿主机运行时的镜像固化（Commit & Push）**：无需在每个 GPU 节点运行挂载 `/run/containerd/containerd.sock` 的特权 DaemonSet；支持停机离线提交与运行中在线热提交（基于 CSI `VolumeSnapshot`），无需拉取几十 GB 基础镜像即可秒级流式追加新层推送到 Harbor。
-- **原生契合现有 AI 平台生态**：独立自包含运行（不强依赖外部 API Server），同时原生兼容 `sshgateway`（SSH 路由）、`workspace`（多租户项目与 Harbor 凭证）、`trainpilot`（固化后的镜像无缝投递训练任务，对齐抢占式中断与运行段计量语义）。
+- **原生契合现有 AI 平台生态**：独立自包含运行（不强依赖外部 API Server），同时原生兼容 `sshgw`（SSH 路由）、`workspace`（多租户项目与 Harbor 凭证）、`trainjob`（固化后的镜像无缝投递训练任务，对齐抢占式中断与运行段计量语义）。
 
 ### 1.3 非目标（v1）
 
 - **不做虚拟机级内核热迁移（CRIU / Live Migration）**：关机与抢占持久化针对文件系统状态（磁盘持久化），内存中的进程状态在关机后不保留。
-- **不在开发机内提供 Docker-in-Docker 守护进程**：构建 Dockerfile 交由独立的 `imagebuild` Operator（rootless BuildKit）负责，开发机专注于交互式编码调试与环境固化。
-- **不内置多机分布式训练编排**：多机 Gang Scheduling、RDMA 自动注入与故障自愈由 `trainpilot` 负责。
+- **不在开发机内提供 Docker-in-Docker 守护进程**：构建 Dockerfile 交由独立的 `imgbuild` Operator（rootless BuildKit）负责，开发机专注于交互式编码调试与环境固化。
+- **不内置多机分布式训练编排**：多机 Gang Scheduling、RDMA 自动注入与故障自愈由 `trainjob` 负责。
 
 ---
 
@@ -75,7 +75,7 @@
 
 | 二进制 / 镜像 | 构建来源 | 职责 |
 | --- | --- | --- |
-| `devpilot-manager` | `cmd/manager` | Operator 控制器与 Webhook，发布为 `ghcr.io/scclabs/devbox:<ver>` |
+| `devbox-manager` | `cmd/manager` | Operator 控制器与 Webhook，发布为 `ghcr.io/scclabs/devbox:<ver>` |
 | `devbox-init` | `cmd/devbox-init`（`CGO_ENABLED=0` 静态编译） | 注入到用户开发机 Pod 内执行 OverlayFS 挂载、NVIDIA/PVC 子挂载迁移、`pivot_root` 及进程托管，零动态库依赖（兼容 Ubuntu/CentOS/Alpine 任意基础镜像） |
 | `devbox-commit` | `cmd/devbox-commit` | 在非特权 Commit Job 中读取 `upper/`、转换 whiteout/opaque、通过 `go-containerregistry` 远端追加层推送到镜像仓库 |
 
@@ -92,11 +92,11 @@
 | **D5** | rootdisk PVC 强制使用 `ReadWriteOnce` 块存储（如 `block-nvme` / `block-vast-cs`） | OverlayFS 的 `upperdir` 与 `workdir` 要求底层文件系统完整支持 POSIX `rename`、`RENAME_WHITEOUT`（字符设备 `0:0`）及 `xattr`，NFS/部分共享文件系统不满足或元数据延迟高；块存储完美匹配单实例独占语义 | 在线热提交不能跨节点多挂读写，需借助 CSI `VolumeSnapshot` 克隆临时只读卷 |
 | **D6** | 在线热提交采用 `sync` + CSI `VolumeSnapshot` → 临时只读 PVC → 独立 Commit Job | `bz1-dev1` 的 Ceph RBD 与 VAST Block 均已配置 `VolumeSnapshotClass`；COW 快照秒级完成，Commit Job 可调度到任意普通 CPU 节点并发压缩上传，完全不抢占 GPU 节点 CPU/内存与磁盘带宽 | 若某个集群的 StorageClass 不支持 CSI 快照，自动降级为同节点 `podAffinity` 只读挂载或要求停机离线提交 |
 | **D7** | 镜像提交采用 `go-containerregistry` 远端 Manifest 追加而非本地 `docker/nerdctl commit` | 无需拉取动辄 15–30 GB 的 PyTorch/CUDA 基础镜像层，仅流式上传增量 `upper/` tar 流（通常几百 MB 到数 GB）并重写几 KB 的 Manifest/Config JSON，速度快一个数量级且无需特权 | 若多次反复 Commit 且不压缩，镜像层数会递增（通过可选 `rebase` 与层数阈值提醒控制） |
-| **D8** | Commit Job 在隔离命名空间（`<ns>-build` 或 `devbox-system`）运行 | 沿用 `imagebuild` 的安全模型：开发机用户对项目命名空间有 `pods/exec` 权限，隔离构建命名空间可确保镜像仓库 Push Secret 永不暴露给终端用户 | 跨命名空间访问快照时，由 Operator 在构建命名空间创建绑定只读快照源或临时 PVC |
+| **D8** | Commit Job 在隔离命名空间（`<ns>-build` 或 `devbox-system`）运行 | 沿用 `imgbuild` 的安全模型：开发机用户对项目命名空间有 `pods/exec` 权限，隔离构建命名空间可确保镜像仓库 Push Secret 永不暴露给终端用户 | 跨命名空间访问快照时，由 Operator 在构建命名空间创建绑定只读快照源或临时 PVC |
 | **D9** | `sshd` 运行在切根后的主容器内部，而非独立 Sidecar 容器 | `forgeai` 现有 Sandbox 的 `sshd` Sidecar 只能看到共享 PVC，看不到主容器内的 Python 环境、GPU 和正在运行的进程；开发机的核心诉求是 VS Code Remote-SSH 直连完整开发环境 | `devbox-init` 负责在无 `sshd` 的精简镜像中兜底或按需托管内置轻量 SSH 服务，并将 HostKey 持久化在 K8s Secret 中保证重启不触发客户端 `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED` |
 | **D10** | 显式区分 `Stopped`（主动关机）与 `Interrupted`（抢占回收）两种非运行态 | 抢占式实例被高优任务回收时转入 `Interrupted`，保留 rootdisk PVC 与共享盘，截断计量段并记录回收原因，累计连续停机时长（默认 15 天自动清理） | 状态机比普通 Deployment 多一个终态分支 |
 | **D11** | 纯计量运行段台账（`status.segments[]` 与 `totalUsageSeconds`），不内置价格或费用计算 | 价格策略、折扣与余额结算属于上层计费平台职责；Operator 只忠实记录每次 `Running` 至停机/中断/释放的起止时间、所在节点、时长秒数与结束原因，供外部平台消费 | CRD Status 需限制历史段最大保留条数（默认 256），防止超过 etcd 1.5MB 限制 |
-| **D12** | 生态松耦合：核心 CRD 零外部强依赖，`sshgateway` / `workspace` 通过可选开关集成 | 既可在纯净 K8s 集群一键 Helm 安装使用，也能在部署了 `workspace`、`sshgateway` 的多租户智算平台上无缝自动创建 `SSHRoute` 和复用 `project-registry` | 控制器对可选外部 CRD 采用动态发现或配置开关，避免未安装时启动失败 |
+| **D12** | 生态松耦合：核心 CRD 零外部强依赖，`sshgw` / `workspace` 通过可选开关集成 | 既可在纯净 K8s 集群一键 Helm 安装使用，也能在部署了 `workspace`、`sshgw` 的多租户智算平台上无缝自动创建 `SSHRoute` 和复用 `project-registry` | 控制器对可选外部 CRD 采用动态发现或配置开关，避免未安装时启动失败 |
 
 ---
 

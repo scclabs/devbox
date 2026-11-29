@@ -1,8 +1,8 @@
 # Reference Helm values for Spegel (stateless P2P OCI registry mirror)
-# tuned for DevPilot GPU clusters.
+# tuned for DevBox GPU clusters.
 
 spegel:
-  # DevPilot resolves every image reference to an immutable @sha256:... digest
+  # DevBox resolves every image reference to an immutable @sha256:... digest
   # before creating Pods, so mutable tag resolution in P2P is unnecessary.
   resolveLatestTag: false
 
