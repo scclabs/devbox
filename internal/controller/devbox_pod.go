@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -27,7 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 // applyAction consumes the one-shot action annotation. It reports whether it
@@ -107,7 +107,7 @@ func (r *DevBoxReconciler) applyAction(ctx context.Context, box *devpilotv1alpha
 	return true, nil
 }
 
-// applyRebaseAnnotation consumes the one-shot devpilot.wutz.dev/rebase
+// applyRebaseAnnotation consumes the one-shot devbox.scclabs.dev/rebase
 // annotation, removes any running pod, and schedules a root disk rebase onto
 // spec.image while preserving /workspace.
 func (r *DevBoxReconciler) applyRebaseAnnotation(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
@@ -285,9 +285,9 @@ func (r *DevBoxReconciler) buildPod(box *devpilotv1alpha1.DevBox, pvc *corev1.Pe
 	}
 
 	env := append([]corev1.EnvVar{
-		{Name: "DEVPILOT_BASE_IMAGE", Value: info.ImageRef},
-		{Name: "DEVPILOT_BASE_IMAGE_DIGEST", Value: info.Digest},
-		{Name: "DEVPILOT_ROOT_DISK", Value: RootDiskMountPath},
+		{Name: "DEVBOX_BASE_IMAGE", Value: info.ImageRef},
+		{Name: "DEVBOX_BASE_IMAGE_DIGEST", Value: info.Digest},
+		{Name: "DEVBOX_ROOT_DISK", Value: RootDiskMountPath},
 		{Name: "HOME", Value: "/root"},
 	}, box.Spec.Env...)
 
@@ -311,10 +311,10 @@ func (r *DevBoxReconciler) buildPod(box *devpilotv1alpha1.DevBox, pvc *corev1.Pe
 			EnableServiceLinks:           new(false),
 			// RuntimeDefault rejects pivot_root with EPERM: the profile only
 			// allows it for CAP_SYS_ADMIN holders when no_new_privs is off, and
-			// allowPrivilegeEscalation=false sets no_new_privs. Both devpilot-init
+			// allowPrivilegeEscalation=false sets no_new_privs. Both devbox-init
 			// and the user entrypoint share this pod, so the profile is lifted
 			// pod-wide; the containers stay non-privileged, keep ALL capabilities
-			// dropped, and devpilot-init narrows to its explicit add list.
+			// dropped, and devbox-init narrows to its explicit add list.
 			SecurityContext: &corev1.PodSecurityContext{
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
 			},
@@ -342,7 +342,7 @@ func initContainer(image string) corev1.Container {
 		Name:            InitContainerName,
 		Image:           image,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         []string{"/devpilot-init"},
+		Command:         []string{"/devbox-init"},
 		Args:            []string{"--install=" + InitBinaryPath},
 		SecurityContext: &corev1.SecurityContext{
 			RunAsUser:                new(int64(0)),
@@ -358,7 +358,7 @@ func initContainer(image string) corev1.Container {
 	}
 }
 
-// mainContainer runs devpilot-init as PID 1, which assembles the overlay and
+// mainContainer runs devbox-init as PID 1, which assembles the overlay and
 // supervises the image's own entrypoint.
 func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, env []corev1.EnvVar, limits, requests corev1.ResourceList, shm *apiresource.Quantity) corev1.Container {
 	_ = shm // reserved for a future explicit tmpfs mount flag
@@ -457,7 +457,7 @@ var shellNames = map[string]struct{}{
 	"bash": {}, "dash": {}, "ash": {}, "sh": {}, "zsh": {}, "fish": {},
 }
 
-// startCommand resolves the process devpilot-init should supervise. An explicit
+// startCommand resolves the process devbox-init should supervise. An explicit
 // spec.command wins; otherwise the image's own ENTRYPOINT/CMD is inherited,
 // unless that only opens a shell or the image declares no CMD at all. A
 // CMD-less image has no command of its own: nvcr.io/nvidia/pytorch sets
@@ -488,7 +488,7 @@ func isBareShell(argv []string) bool {
 	return bare
 }
 
-// devBoxCommand renders the flags and the user command for devpilot-init.
+// devBoxCommand renders the flags and the user command for devbox-init.
 // --rebase clears upper/ before the overlay is assembled, so it must be a flag
 // rather than anything after "--", which is exec'd as the user process.
 func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []string {

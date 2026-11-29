@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -37,7 +37,7 @@ const (
 	// ext4 disk.img on shared storage. The commit build reads its snapshots
 	// with a userspace ext4 reader that cannot replay a journal, so a snapshot
 	// of a mounted loop volume must be taken while the filesystem is frozen.
-	LoopCSIDriverName = "loop.devpilot.wutz.dev"
+	LoopCSIDriverName = "loop.devbox.scclabs.dev"
 
 	// CommitReasonFreezeFailed is the Ready condition reason when the freeze
 	// around an online snapshot did not hold.

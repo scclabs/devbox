@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -180,7 +180,7 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 			Author:    req.Changes.Author,
 			Comment:   req.Changes.Comment,
 			Created:   v1.Time{Time: created},
-			CreatedBy: "devpilot-commit",
+			CreatedBy: "devbox-commit",
 		},
 	})
 	if err != nil {

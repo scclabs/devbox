@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,7 +28,7 @@ import (
 )
 
 // LogFunc receives lifecycle messages: a Kubernetes-style message plus
-// alternating keys and values. devpilot-init renders them to stderr; tests
+// alternating keys and values. devbox-init renders them to stderr; tests
 // route them into the test log.
 type LogFunc func(msg string, kv ...any)
 
@@ -47,7 +47,7 @@ func FormatMessage(msg string, kv ...any) string {
 	return b.String()
 }
 
-// Command describes the process devpilot-init supervises after pivot_root.
+// Command describes the process devbox-init supervises after pivot_root.
 type Command struct {
 	Path string
 	Args []string
@@ -73,7 +73,7 @@ type ShutdownConfig struct {
 	// GracePeriod is how long children get to exit after SIGTERM.
 	GracePeriod time.Duration
 	// Flush persists overlay state and pushes dirty pages to the root disk.
-	// Nil means Sync() only; devpilot-init supplies a closure that also
+	// Nil means Sync() only; devbox-init supplies a closure that also
 	// refreshes the opaque directory index.
 	Flush func() error
 	// Logf receives lifecycle messages as a message plus key/value pairs,

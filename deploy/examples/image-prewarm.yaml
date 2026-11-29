@@ -1,7 +1,7 @@
 # Pre-warm a popular GPU base image across all NVIDIA GPU nodes using
 # zero-GPU pods with rolling concurrency throttling (for Spegel P2P seeding)
 # and an ultra-lightweight sleep sentinel (--hold) to pin layers against GC.
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: ImagePrewarm
 metadata:
   name: official-pytorch-25-08-py3

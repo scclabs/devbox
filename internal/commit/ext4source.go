@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,12 +23,12 @@ import (
 	"path"
 	"strings"
 
-	"github.com/wutz/devpilot/internal/ext4"
+	"github.com/scclabs/devbox/internal/ext4"
 )
 
 // Ext4Source reads the overlay upper tree directly from an ext4 filesystem
 // image (disk.img) without mounting it on the host. This lets the unprivileged
-// devpilot-commit Job package root disks stored as disk.img on shared storage.
+// devbox-commit Job package root disks stored as disk.img on shared storage.
 type Ext4Source struct {
 	Img *ext4.Image
 	// Root is the directory inside the ext4 image to walk, typically "upper".

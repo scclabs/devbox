@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -33,11 +33,11 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
-	testCommitImage = "registry.example.com/devpilot-commit:test"
+	testCommitImage = "registry.example.com/devbox-commit:test"
 	testCommitName  = "commit-1"
 	testCommitTag   = "v1"
 	testSetEnvPair  = "EIN=1"
@@ -165,7 +165,7 @@ func completeBuildJob(job *batchv1.Job, message string) {
 	Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 }
 
-// buildResultMessage is the JSON summary a successful devpilot-commit run
+// buildResultMessage is the JSON summary a successful devbox-commit run
 // writes, for tests that care about the finished commit rather than its fields.
 func buildResultMessage(baseDigest, image string) string {
 	message, err := json.Marshal(map[string]any{

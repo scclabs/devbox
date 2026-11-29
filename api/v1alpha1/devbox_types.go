@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -128,12 +128,12 @@ type DevBoxSpec struct {
 	// +optional
 	Args []string `json:"args,omitempty"`
 
-	// env is appended to the container environment. DEVPILOT_* names are reserved.
+	// env is appended to the container environment. DEVBOX_* names are reserved.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVPILOT_'))",message="spec.env must not override reserved DEVPILOT_* variables"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_'))",message="spec.env must not override reserved DEVBOX_* variables"
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
 	// resources describes the compute shape of the DevBox.
@@ -302,7 +302,7 @@ type SSHAccess struct {
 	// +kubebuilder:default=root
 	Username string `json:"username,omitempty"`
 
-	// authorizedKeys are injected with a managed-by:devpilot marker.
+	// authorizedKeys are injected with a managed-by:devbox marker.
 	// +optional
 	// +listType=set
 	AuthorizedKeys []string `json:"authorizedKeys,omitempty"`

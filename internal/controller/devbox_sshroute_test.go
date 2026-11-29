@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,9 +28,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	sshgatewayv1alpha1 "github.com/wutz/sshgateway/api/v1alpha1"
+	sshgatewayv1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 	testGatewayName = "gw"
 	// testGatewayController is a stand-in for the controller name the gateway
 	// operator writes into a route's parent status.
-	testGatewayController = "sshgateway.wutz.dev/sshpiper"
+	testGatewayController = "sshgw.scclabs.dev/ssh-gateway"
 	// testSSHLoginName is the account the built-in server reports.
 	testSSHLoginName = "root"
 )

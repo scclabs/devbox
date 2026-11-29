@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -37,8 +37,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
-	"github.com/wutz/devpilot/internal/initroot"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/initroot"
 )
 
 // DevBoxCommitReconciler reconciles a DevBoxCommit object. Each commit is one
@@ -70,12 +70,12 @@ type DevBoxCommitReconciler struct {
 	cutPollInterval time.Duration
 }
 
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxcommits,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxcommits/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxcommits/finalizers,verbs=update
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxes,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxes/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits/finalizers,verbs=update
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create
@@ -89,11 +89,11 @@ type DevBoxCommitReconciler struct {
 const (
 	// CommitFinalizer guards the build Job and any temporary snapshot until
 	// the reconciler has released them.
-	CommitFinalizer = "devpilot.wutz.dev/commit"
+	CommitFinalizer = "devbox.scclabs.dev/commit"
 
 	// CommitJobSuffix is appended to the commit name for the build Job.
 	CommitJobSuffix = "-build"
-	// CommitContainerName runs the devpilot-commit binary.
+	// CommitContainerName runs the devbox-commit binary.
 	CommitContainerName = "commit"
 	// CommitScratchMount holds the staged layer blob, which must be on a
 	// writable filesystem: the image is read-only and the root disk is mounted
@@ -105,7 +105,7 @@ const (
 	// the kubelet copies into the container's terminated state.
 	CommitResultPath = "/dev/termination-log"
 	// CommitJobLabel marks the build Job for convenient selection.
-	CommitJobLabel = "devpilot.wutz.dev/commit"
+	CommitJobLabel = "devbox.scclabs.dev/commit"
 
 	requeueWhileCommitting = 5 * time.Second
 	modelCacheWarningBytes = int64(5) << 30
@@ -118,7 +118,7 @@ type buildStats struct {
 	ModelCacheBytes int64 `json:"modelCacheBytes"`
 }
 
-// buildResult is the JSON summary devpilot-commit writes to the termination log.
+// buildResult is the JSON summary devbox-commit writes to the termination log.
 // Every field is optional here so a failure payload, which carries only error,
 // decodes into the same struct.
 type buildResult struct {
@@ -182,7 +182,7 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 
 	if r.Config.CommitImage == "" {
 		return ctrl.Result{}, r.failCommit(ctx, commit, "CommitDisabled",
-			errors.New("no devpilot-commit image is configured; set --devpilot-commit-image"))
+			errors.New("no devbox-commit image is configured; set --devbox-commit-image"))
 	}
 
 	box := &devpilotv1alpha1.DevBox{}
@@ -365,7 +365,7 @@ func (r *DevBoxCommitReconciler) buildJob(
 
 // commitUserID is the identity the build runs as. It has to be root: the
 // snapshot carries an overlay written by root-owned processes inside the
-// DevBox, and devpilot-init leaves its pin in a 0600 .meta/base-image.json, so
+// DevBox, and devbox-init leaves its pin in a 0600 .meta/base-image.json, so
 // a non-root reader fails on the very first file it opens. The image itself
 // still declares USER nonroot; only the pod overrides it.
 const commitUserID = 0

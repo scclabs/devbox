@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -32,7 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -49,10 +49,10 @@ const (
 	// JupyterVolumeName is the pod volume that exposes the token.
 	JupyterVolumeName = "jupyter-token"
 	// JupyterTokenFile is the file name inside that volume. The path must match
-	// initroot.JupyterDir, which sits outside /run/devpilot so the submount
+	// initroot.JupyterDir, which sits outside /run/devbox so the submount
 	// migration carries it into the pivoted root.
-	JupyterMountPath = "/run/devpilot-jupyter"
-	// JupyterTokenFile is the file devpilot-init reads the token from.
+	JupyterMountPath = "/run/devbox-jupyter"
+	// JupyterTokenFile is the file devbox-init reads the token from.
 	JupyterTokenFile = "token"
 
 	// IngressGRPCSuffix names the second Ingress that carries gRPC hosts. The
@@ -174,7 +174,7 @@ func jupyterVolume(box *devpilotv1alpha1.DevBox) corev1.Volume {
 	}
 }
 
-// jupyterCommandFlags tell devpilot-init to host JupyterLab behind the token.
+// jupyterCommandFlags tell devbox-init to host JupyterLab behind the token.
 func jupyterCommandFlags(box *devpilotv1alpha1.DevBox) []string {
 	return []string{
 		fmt.Sprintf("--jupyter-port=%d", jupyterPort(box)),

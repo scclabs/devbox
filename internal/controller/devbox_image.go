@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,7 +28,7 @@ import (
 
 // DevBoxPlatform is the platform the operator resolves image configs for. The
 // cluster nodes are amd64, and a config resolved for another architecture
-// would hand the wrong ENTRYPOINT to devpilot-init.
+// would hand the wrong ENTRYPOINT to devbox-init.
 var DevBoxPlatform = v1.Platform{OS: "linux", Architecture: "amd64"}
 
 // ImageInfo is everything the pod template needs from the base image.

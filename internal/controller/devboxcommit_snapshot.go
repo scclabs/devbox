@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -32,7 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -58,7 +58,7 @@ type RootDiskFlusher interface {
 // RootDiskFreezer freezes the root disk filesystem of a running DevBox so a
 // volume snapshot sees it in the state of a clean unmount: FIFREEZE flushes
 // the journal and clears needs_recovery. The default implementation execs the
-// devpilot-init helper; tests inject a fake.
+// devbox-init helper; tests inject a fake.
 type RootDiskFreezer interface {
 	// Freeze returns once the filesystem is frozen. It stays frozen until the
 	// session is thawed, or until the helper's own timeout expires.

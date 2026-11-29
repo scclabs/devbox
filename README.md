@@ -4,20 +4,20 @@
 
 DevPilot 聚焦解决 K8s 容器开发机的两大核心工程问题：
 
-1. **关机后全系统修改持久化与跨节点自由调度**：通过块存储 PVC（Ceph RBD / VAST Block）持久化内核态 OverlayFS `upperdir`，由静态注入的 `devpilot-init` 完成切根与子挂载迁移。用户通过 `apt`、`conda`、`pip`、源码编译写入 `/usr`、`/etc`、`/opt`、`/root` 的任意变更及文件删除记录（whiteout）在关机或抢占驱逐后完整保留，开机时可调度至任意空闲 GPU 节点秒级恢复。
-2. **零宿主机耦合的流式固化镜像（Commit & Push）**：无需挂载宿主机 `containerd.sock`、无需在构建节点拉取几十 GB 基础 CUDA 镜像，`devpilot-commit` 将持久化 `upperdir`（支持停机离线提交与基于 CSI `VolumeSnapshot` 的在线热提交）流式转换为标准 OCI 增量层，直接追加到远端镜像仓库（Harbor / GHCR）的基础镜像 Manifest 上。
+1. **关机后全系统修改持久化与跨节点自由调度**：通过块存储 PVC（Ceph RBD / VAST Block）持久化内核态 OverlayFS `upperdir`，由静态注入的 `devbox-init` 完成切根与子挂载迁移。用户通过 `apt`、`conda`、`pip`、源码编译写入 `/usr`、`/etc`、`/opt`、`/root` 的任意变更及文件删除记录（whiteout）在关机或抢占驱逐后完整保留，开机时可调度至任意空闲 GPU 节点秒级恢复。
+2. **零宿主机耦合的流式固化镜像（Commit & Push）**：无需挂载宿主机 `containerd.sock`、无需在构建节点拉取几十 GB 基础 CUDA 镜像，`devbox-commit` 将持久化 `upperdir`（支持停机离线提交与基于 CSI `VolumeSnapshot` 的在线热提交）流式转换为标准 OCI 增量层，直接追加到远端镜像仓库（Harbor / GHCR）的基础镜像 Manifest 上。
 
 > 状态：M1–M5 核心功能已完成并在开发集群完成端到端验证；共享存储可选 `disk.img` 根盘后端（`loopCSI`，默认关闭）已完成编码、单测及容器内真实内核 E2E 验证，待目标共享存储集群 PoC。
 
 ## 核心架构
 
 ```text
-DevBox (devpilot.wutz.dev/v1alpha1)                DevBoxCommit (devpilot.wutz.dev/v1alpha1)
+DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs.dev/v1alpha1)
    │  开关机 / 抢占中断 / 闲置停机 / 计量段 / GC         │  停机直读 (Stopped) / CSI 快照克隆 (Running)
    ▼                                                  ▼
 ┌──────────────────── GPU 节点 ────────────────────┐ ┌────────────── 隔离构建任务 (Commit Job) ──────────────┐
 │ DevBox Pod (RuntimeClass: nvidia)                │ │ 非特权 Pod (privileged: false, 无 containerd.sock)    │
-│  ├─ initContainer: 注入静态二进制 devpilot-init    │ │  ├─ 只读挂载 rootdisk PVC 或快照恢复的临时 PVC          │
+│  ├─ initContainer: 注入静态二进制 devbox-init    │ │  ├─ 只读挂载 rootdisk PVC 或快照恢复的临时 PVC          │
 │  └─ devbox 容器:                                  │ │  ├─ 扫描 upper/（或用户态只读解析 disk.img）           │
 │       1. 校验 .meta/base-image.json 锁定镜像摘要   │ │  ├─ 转换 0:0 whiteout 与 opaque xattr                │
 │       2. mount overlay (base / + PVC upper/)     │ │  ├─ 剔除 /tmp、缓存与平台注入密钥，流式压缩 zstd/gzip  │
@@ -25,7 +25,7 @@ DevBox (devpilot.wutz.dev/v1alpha1)                DevBoxCommit (devpilot.wutz.d
 │       4. pivot_root → 拉起 sshd / Jupyter / CMD  │ └──────────────────────────────────────────────────────┘
 └────────────────────────┬─────────────────────────┘
                          │ ReadWriteOnce 块存储 (block-nvme / block-vast-cs)
-                         │ 或可选共享存储稀疏 disk.img (loop.devpilot.wutz.dev)
+                         │ 或可选共享存储稀疏 disk.img (loop.devbox.scclabs.dev)
                          ▼
              rootdisk PVC (upper/ + work/ + .meta/)
 ```
@@ -34,19 +34,19 @@ DevBox (devpilot.wutz.dev/v1alpha1)                DevBoxCommit (devpilot.wutz.d
 
 | 能力维度 | 设计机制 | 关联生态契约 |
 | --- | --- | --- |
-| 全盘持久化 | 块存储 PVC 承载 `upper/` + `work/`，内核原生 `overlay` 零 FUSE 元数据损耗；无块存储时可选 `loopCSI` 承载共享盘 `disk.img` | `block-nvme` (Ceph RBD)、`block-vast-cs` (VAST Block)、可选 `loop.devpilot.wutz.dev` |
+| 全盘持久化 | 块存储 PVC 承载 `upper/` + `work/`，内核原生 `overlay` 零 FUSE 元数据损耗；无块存储时可选 `loopCSI` 承载共享盘 `disk.img` | `block-nvme` (Ceph RBD)、`block-vast-cs` (VAST Block)、可选 `loop.devbox.scclabs.dev` |
 | GPU 驱动兼容 | `pivot_root` 前自动枚举 `/proc/self/mountinfo` 迁移 `nvidia-container-toolkit` 注入的驱动与设备挂载 | `RuntimeClass: nvidia`、HAMi vGPU、RDMA |
 | 开关机与抢占 | 关机删 Pod 释放 GPU/CPU/内存；抢占驱逐转入 `Interrupted` 保留系统盘与共享盘；连续关机/中断超期（默认 15 天）自动回收 | 对齐抢占式中断语义与运行段计量台账 |
-| 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `devpilot-loop-snapclass`、Harbor `project-registry` |
+| 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `devbox-loop-snapclass`、Harbor `project-registry` |
 | 开发环境接入 | 容器内同命名空间 `sshd`（VS Code / Cursor Remote-SSH 直通完整 rootfs 与 GPU）+ JupyterLab / WebIDE 路由 | `sshgateway` (`SSHRoute`)、Gateway API / Ingress (`:7443`) |
 
 ## 文档目录
 
 - [用户使用指南与场景示例](docs/user-guide.md) — 从用户视角出发的快速开始、常见场景（GPU/CPU/微调/共享盘/多端口/抢占/Commit & Rebase）与排查指南
 - [架构总览与方案选型](docs/architecture.md) — 方案对比、整体拓扑、关键设计决策（D1–D12）与核心工作流
-- [持久化与镜像提交机制深潜](docs/persistence-and-commit.md) — `devpilot-init` 切根细节、NVIDIA 子挂载迁移、Whiteout 转 OCI 层、CSI 热快照与 Rebase
+- [持久化与镜像提交机制深潜](docs/persistence-and-commit.md) — `devbox-init` 切根细节、NVIDIA 子挂载迁移、Whiteout 转 OCI 层、CSI 热快照与 Rebase
 - [超大基础镜像加速与预热规划](docs/image-acceleration-and-prewarm.md) — 30–100 GB 镜像冷启动瓶颈拆解、节点缓存亲和、`ImagePrewarm`、Spegel P2P 与 `zstd:chunked`/Nydus 懒加载分阶段设计
-- [共享存储可选 `disk.img` 根盘架构设计与实现说明](docs/shared-storage-disk-img.md) — 基于 `loop.devpilot.wutz.dev` 在 GPFS / VAST Data / CephFS 承载稀疏 `ext4` 根盘的锁围栏、`LO_FLAGS_DIRECT_IO` 与用户态 `ext4` 热固化实现（实验性，Chart 默认关闭）
+- [共享存储可选 `disk.img` 根盘架构设计与实现说明](docs/shared-storage-disk-img.md) — 基于 `loop.devbox.scclabs.dev` 在 GPFS / VAST Data / CephFS 承载稀疏 `ext4` 根盘的锁围栏、`LO_FLAGS_DIRECT_IO` 与用户态 `ext4` 热固化实现（实验性，Chart 默认关闭）
 - [Operator 与 CRD 规范](docs/operator-and-crd.md) — `DevBox` 与 `DevBoxCommit` 完整字段定义、状态机、计量段与生命周期 GC
 - [接入体系与安全边界](docs/access-and-security.md) — SSH 直连、Jupyter/Web 路由（端口 `7443`）、最小权限 `SecurityContext` 与凭证隔离
 - [演进路线图](docs/roadmap.md) — M0–M6 阶段划分与验证状态
@@ -55,14 +55,14 @@ DevBox (devpilot.wutz.dev/v1alpha1)                DevBoxCommit (devpilot.wutz.d
 
 打上 `v*` 标签即触发发布流水线，产出三个多架构镜像（`linux/amd64`、`linux/arm64`）和一个 OCI Helm Chart：
 
-- `ghcr.io/wutz/devpilot` — 控制器管理器
-- `ghcr.io/wutz/devpilot-init` — 注入 DevBox 的切根 / PID 1 辅助镜像
-- `ghcr.io/wutz/devpilot-commit` — `DevBoxCommit` 构建 Job 运行的流式镜像构建器
-- `oci://ghcr.io/wutz/charts/devpilot` — 部署 Chart（镜像 tag 默认跟随 Chart 的 `appVersion`）
+- `ghcr.io/scclabs/devbox` — 控制器管理器
+- `ghcr.io/scclabs/devbox-init` — 注入 DevBox 的切根 / PID 1 辅助镜像
+- `ghcr.io/scclabs/devbox-commit` — `DevBoxCommit` 构建 Job 运行的流式镜像构建器
+- `oci://ghcr.io/scclabs/charts/devbox` — 部署 Chart（镜像 tag 默认跟随 Chart 的 `appVersion`）
 
 ```bash
-helm install devpilot oci://ghcr.io/wutz/charts/devpilot \
-  --namespace devpilot-system --create-namespace --version <version>
+helm install devbox oci://ghcr.io/scclabs/charts/devbox \
+  --namespace devbox-system --create-namespace --version <version>
 ```
 
 ## 示例清单

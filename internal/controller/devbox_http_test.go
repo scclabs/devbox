@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -148,7 +148,7 @@ var _ = Describe("DevBox HTTP exposure", func() {
 			return m.Name == JupyterVolumeName && m.MountPath == JupyterMountPath && m.ReadOnly
 		})))
 
-		By("telling devpilot-init to host JupyterLab behind it")
+		By("telling devbox-init to host JupyterLab behind it")
 		command := strings.Join(pod.Spec.Containers[0].Command, " ")
 		Expect(command).To(ContainSubstring("--jupyter-port=8888"))
 		Expect(command).To(ContainSubstring("--jupyter-token-file=" + JupyterMountPath + "/" + JupyterTokenFile))
@@ -433,7 +433,7 @@ var _ = Describe("DevBox HTTP exposure", func() {
 		Expect(httpConditionReason(stored)).To(BeEmpty(), "a spec with no HTTP left must not keep the verdict")
 	})
 
-	// The port is a flag devpilot-init reads once, so it replaces the pod; the
+	// The port is a flag devbox-init reads once, so it replaces the pod; the
 	// token is read from the mounted secret, so a new one must not.
 	It("replaces the pod when the Jupyter port changes only", func() {
 		box := newJupyterDevBox("http-replace", namespace)

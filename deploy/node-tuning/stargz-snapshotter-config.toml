@@ -1,5 +1,5 @@
 # Reference /etc/containerd-stargz-grpc/config.toml for P2 lazy pulling
-# of OCI zstd:chunked layers produced by devpilot-commit --compression=zstd:chunked.
+# of OCI zstd:chunked layers produced by devbox-commit --compression=zstd:chunked.
 
 [cri_keychain]
 enable_keychain = true

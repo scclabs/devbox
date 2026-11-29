@@ -1,7 +1,7 @@
 # 共享存储承载可选 `disk.img` 根盘架构设计与实现说明
 
 > **状态**：**已实现（实验性可选功能，Helm Chart 中 `loopCSI.enabled` 默认为 `false`）**
-> **关联组件**：[`DevBoxReconciler`](../internal/controller/devbox_controller.go)、[`DevBoxCommitReconciler`](../internal/controller/devboxcommit_controller.go)、`devpilot-init`（[`cmd/devpilot-init`](../cmd/devpilot-init/main.go)）、`devpilot-commit`（[`cmd/devpilot-commit`](../cmd/devpilot-commit/main.go)）、[`devpilot-loop-csi`](../cmd/devpilot-loop-csi/main.go)、[`internal/loopdev`](../internal/loopdev)、[`internal/loopcsi`](../internal/loopcsi)、[`internal/ext4`](../internal/ext4)
+> **关联组件**：[`DevBoxReconciler`](../internal/controller/devbox_controller.go)、[`DevBoxCommitReconciler`](../internal/controller/devboxcommit_controller.go)、`devbox-init`（[`cmd/devbox-init`](../cmd/devbox-init/main.go)）、`devbox-commit`（[`cmd/devbox-commit`](../cmd/devbox-commit/main.go)）、[`devbox-loop-csi`](../cmd/devbox-loop-csi/main.go)、[`internal/loopdev`](../internal/loopdev)、[`internal/loopcsi`](../internal/loopcsi)、[`internal/ext4`](../internal/ext4)
 > **目标存储后端**：IBM Storage Scale（GPFS）、VAST Data（NFSv4.1 / NFSv4.2 / RDMA）、CephFS
 
 ---
@@ -12,7 +12,7 @@
 
 在缺乏独立分布式块存储 CSI（或单节点云盘/块设备 Attach 数量受限）但具备共享并行文件系统（**IBM Storage Scale / GPFS、VAST Data、CephFS**）的 Kubernetes 集群中，**将每个 `DevBox` 的持久化根盘封装为共享存储池上的独立稀疏镜像文件 `disk.img`（内部格式化为 `ext4`），在宿主机侧通过内核 Loopback（开启 `LO_FLAGS_DIRECT_IO`）挂载并向容器暴露标准持久化目录，在容器内运行内核态 `overlay` 承载 `upperdir` 与 `workdir`**——该方案已完成完整编码实现。
 
-这一范式（File-backed Loopback Image on Parallel FS）与超算领域 Singularity/Apptainer `--overlay disk.img` 及虚拟化文件系统盘同源，现已作为 DevPilot 的可选 CSI 后端（驱动名 `loop.devpilot.wutz.dev`）落地。
+这一范式（File-backed Loopback Image on Parallel FS）与超算领域 Singularity/Apptainer `--overlay disk.img` 及虚拟化文件系统盘同源，现已作为 DevPilot 的可选 CSI 后端（驱动名 `loop.devbox.scclabs.dev`）落地。
 
 ### 1.2 核心收益
 
@@ -36,7 +36,7 @@
 
 | 验证维度 | 状态 | 覆盖内容与具体证据 |
 | --- | --- | --- |
-| **Go 静态检查与单元测试（含 `-race`）** | **已通过** | `make lint-fix`（`golangci-lint` 0 告警）、`make test` 全量通过：`internal/ext4`（`clean`/`legacy`/`features`/`tiny`/`dirty`/`dirty-legacy` 夹具、内存 jbd2 重放及 fuzz 种子）、`internal/commit`（`Ext4Source` 单元测试）、`cmd/devpilot-commit`、`internal/loopcsi`（CSI Controller/Node/租约/快照单测）、`internal/initroot`（freeze/thaw 单测）、`internal/controller`（envtest 下 Sync→Freeze 自动提升、Freeze 超时/异常删除快照等）。 |
+| **Go 静态检查与单元测试（含 `-race`）** | **已通过** | `make lint-fix`（`golangci-lint` 0 告警）、`make test` 全量通过：`internal/ext4`（`clean`/`legacy`/`features`/`tiny`/`dirty`/`dirty-legacy` 夹具、内存 jbd2 重放及 fuzz 种子）、`internal/commit`（`Ext4Source` 单元测试）、`cmd/devbox-commit`、`internal/loopcsi`（CSI Controller/Node/租约/快照单测）、`internal/initroot`（freeze/thaw 单测）、`internal/controller`（envtest 下 Sync→Freeze 自动提升、Freeze 超时/异常删除快照等）。 |
 | **Linux 交叉编译与 `vet`** | **已通过** | `GOOS=linux go vet ./...` 与 `GOOS=linux go build ./...` 全量通过（涵盖所有 `//go:build linux` 系统调用代码）。 |
 | **真实 Linux 内核 Loop E2E** | **已通过** | 通过 [`hack/loop-csi-e2e.sh`](../hack/loop-csi-e2e.sh) 在特权容器内以 Docker 宿主机 `ext4` 后端盘运行 [`TestE2ERealKernel`](../internal/loopcsi/e2e_linux_test.go) 与 [`TestLinuxAttach`](../internal/loopdev/loopdev_linux_test.go)（含 GPFS 守卫改动后重跑通过）：实测真实 `/dev/loop*` 绑定、`DirectIO=true` 回读校验、OFD 写锁拒绝第二写者与 `raw` 读、ext4 MMP 约 21s 阻塞拒挂、在线 `NodeExpandVolume`（1 GiB → 2 GiB）、`FIFREEZE` → `CreateSnapshot` → `FITHAW`、`raw` 只读发布后由 `ext4.OpenFile` + `commit.WriteLayer(&commit.Ext4Source{})` 正确打包增量文件/`0:0` whiteout/`trusted.overlay.opaque`/`.meta/base-image.json`、卸载 `FITRIM` 回收（`66988 KiB -> 1388 KiB`）以及跨节点重新挂载。 |
 | **Helm Chart 语法与模板渲染** | **已通过** | `make helm-lint`、`helm package` 与 `make lint-config` 通过；开启 `loopCSI.enabled=true` 的 `helm template`（覆盖 `omitted`、`off`、`false`、`"off"`、`preferred`、`required`）渲染全部通过。 |
@@ -44,7 +44,7 @@
 | **同一次验证中的未覆盖项** | **未验证** | 未测：节点断网后的租约驱逐、网络抖动下 `hard` 挂载的行为、吞吐与延迟（本次只做功能验证，没有性能数据）、`DevBoxCommit` 的 `ExecFreezer` 全链路、`FICLONE`。T4 只证明第二写者被拒，没有区分是 OFD 锁、租约还是 MMP 起的作用。 |
 | **卸载后 `FITRIM` 回收（VAST NFSv3）** | **未回收** | 卸载前后 `disk.img` 实际占用同为 308994048 字节（文件大小 4294967296），NFSv3 池上空间不会随 `FITRIM` 归还。容量规划要按高水位计。 |
 | **GPFS 池（`directIO: required` 崩溃定位与防护）** | **已根因定位并完成运行时防护** | 在 GPFS（`/fs1`，IBM Storage Scale 5.2.3.5，内核 5.15.0-94-generic）上首次尝试以 `O_DIRECT` 发布 loop 卷时，两台节点触发内核空指针崩溃并保留 ERST pstore 记录：内核 `loop` 工作线程（`current->mm == NULL`）经 `loop_workfn` → `lo_rw_aio` 发起异步 `O_DIRECT` I/O，命中 `mmfs26` `gpfs_f_aio_{read,write}_internal`（`file.c:2769/2911`）进入 `CXI_READ_AIO`（`RSI=0x400`），而 `rdwrInternal`（`file.c:2003`）因 `current->mm == NULL` 跳过 `cxiMapUserBuffers`，随后 `dioRdWr + 0x58c` 在 AIO 路径直接解引用未初始化的 `pageListsP->pageListPP[0]` 导致 `Kernel panic`。现已在 [`loopdev`](../internal/loopdev/loopdev_linux.go) 与 [`loopcsi`](../internal/loopcsi/node.go) 落地 `statfs(0x47504653)` 守卫：禁止在 GPFS 上以 `O_DIRECT` 或 `LO_FLAGS_DIRECT_IO` 打开/绑定 loop 设备，`directIO: required` 直接返回 `FailedPrecondition`，`directIO: preferred` 记录告警并安全回退为缓冲 loop。 |
-| **GPFS 池（单节点与跨节点全套实测）** | **单节点 + 跨节点均实测通过** | 在 GPFS 节点 `gn-10-243-145-103` 与 `gn-10-243-145-106`（Scale 5.2.3.5 + Linux 5.15.0-94-generic，`vfs_iter_read` 路径，不受 `IJ60020` 影响；控制器在 `mn-10-243-144-51`）上使用 `verify3-1118` 镜像对 `/fs1/devpilot-loop-verify` 完成 8 项实测：**T1** `directIO: required` 被 `FailedPrecondition` 干净拒绝且节点保持 `Ready`；**T2** `directIO: preferred` 自动回退至 `/dev/loop7`（`DIO=0`）正常读写与卸载；**T3** `directIO: off`（同步验证 Helm YAML 1.1 修复）完成稀疏创建（初始 32 MiB）、256 MiB + 500 小文件 + symlink、在线扩容 `2Gi → 4Gi`、`VolumeSnapshot` + 恢复摘要一致（`50e4a505...`）及 `FITRIM` 回收（`322961408` → `50331648` 字节）；**T4** 跨节点 RW 与 `ModeRaw` 冲突均被 `FailedPrecondition` 拒绝；**T5** 重启 `103` 上 `loop-csi-node` 后插件恢复状态（`Recovered read-write volume`），跨节点 OFD 锁仍生效且租约心跳恢复续期；**T6** 卸载后 `106` 成功接管且摘要一致（`4c5c990f...`），`ModeRaw` 在 `103` 零 loop 设备暴露 `/data/disk.img` 并通过 `F_RDLCK` 互斥 `106` 写者；**T7** 无锁态写伪造活跃租约被 `live lease` 阻塞并在 45s TTL 过期后自动接管；**T8** 在 `256Mi` 容器内存上限下写入 `1.5 GiB` + 1000 小文件并校验 SHA-256 全部 `OK`，挂载维持 `rw`，`dmesg` 无报错。**仍未覆盖**：长周期/全节点级别高内存压力回收压测、`DevBoxCommit` CR 经 `ExecFreezer` 触发 GPFS 快照的全链路、以及 Option B（NBD）编码实现。 |
+| **GPFS 池（单节点与跨节点全套实测）** | **单节点 + 跨节点均实测通过** | 在 GPFS 节点 `gn-10-243-145-103` 与 `gn-10-243-145-106`（Scale 5.2.3.5 + Linux 5.15.0-94-generic，`vfs_iter_read` 路径，不受 `IJ60020` 影响；控制器在 `mn-10-243-144-51`）上使用 `verify3-1118` 镜像对 `/fs1/devbox-loop-verify` 完成 8 项实测：**T1** `directIO: required` 被 `FailedPrecondition` 干净拒绝且节点保持 `Ready`；**T2** `directIO: preferred` 自动回退至 `/dev/loop7`（`DIO=0`）正常读写与卸载；**T3** `directIO: off`（同步验证 Helm YAML 1.1 修复）完成稀疏创建（初始 32 MiB）、256 MiB + 500 小文件 + symlink、在线扩容 `2Gi → 4Gi`、`VolumeSnapshot` + 恢复摘要一致（`50e4a505...`）及 `FITRIM` 回收（`322961408` → `50331648` 字节）；**T4** 跨节点 RW 与 `ModeRaw` 冲突均被 `FailedPrecondition` 拒绝；**T5** 重启 `103` 上 `loop-csi-node` 后插件恢复状态（`Recovered read-write volume`），跨节点 OFD 锁仍生效且租约心跳恢复续期；**T6** 卸载后 `106` 成功接管且摘要一致（`4c5c990f...`），`ModeRaw` 在 `103` 零 loop 设备暴露 `/data/disk.img` 并通过 `F_RDLCK` 互斥 `106` 写者；**T7** 无锁态写伪造活跃租约被 `live lease` 阻塞并在 45s TTL 过期后自动接管；**T8** 在 `256Mi` 容器内存上限下写入 `1.5 GiB` + 1000 小文件并校验 SHA-256 全部 `OK`，挂载维持 `rw`，`dmesg` 无报错。**仍未覆盖**：长周期/全节点级别高内存压力回收压测、`DevBoxCommit` CR 经 `ExecFreezer` 触发 GPFS 快照的全链路、以及 Option B（NBD）编码实现。 |
 | **CephFS 池** | **未验证** | 开发集群的 StorageClass 中只有 Ceph RBD，没有 CephFS，本次没有测 CephFS；`.snap` 快照策略仅有单元测试。 |
 | **服务端协议策略** | **已确认** | 该 VAST 服务端拒绝 NFSv4.x，只能使用 NFSv3；NFSv3 下 `O_DIRECT` 的 loop 挂载与跨节点 OFD 锁拒绝已在上面的 12 项中实测可用。 |
 
@@ -59,7 +59,7 @@
 | **用户态守护进程单点故障（SPOF）** | 无 | **高风险**：容器 Cgroup OOM 杀掉 `fuse-overlayfs` 后，整个 `/` 报 `ENOTCONN` 不可恢复 | **无用户态 SPOF**：`overlay` → `ext4` → `loop` → 存储客户端全链位于内核态 |
 | **小文件安装与树操作特性** | 每次文件/目录创建与 `unlink` 直击远程 MDS/Metanode | FUSE 用户态上下文切换与远程元数据 RTT 叠加 | **元数据全本地化**：`ext4` 内存页缓存与 dcache 处理绝大多数小文件操作，合并为异步块写 |
 | **单实例容量与 Inode 硬限额** | 依赖存储侧目录 Quota | 依赖存储侧目录 Quota | **`disk.img` 内部 `ext4` 天然硬隔离** |
-| **Commit 隔离读取复杂度** | 低 | 低 | **高**：已通过 `devpilot-commit` 内置纯 Go `ext4` 用户态只读解析器彻底消除循环挂载需求 |
+| **Commit 隔离读取复杂度** | 低 | 低 | **高**：已通过 `devbox-commit` 内置纯 Go `ext4` 用户态只读解析器彻底消除循环挂载需求 |
 
 ---
 
@@ -73,7 +73,7 @@
 
 1. **护栏 1 — 直接持在 `disk.img` 上的 OFD 独占写锁（`F_OFD_SETLK`）**：
    - [`lock_linux.go`](../internal/loopcsi/lock_linux.go) 直接对打开的 `disk.img` 文件描述符调用 `fcntl(F_OFD_SETLK, F_WRLCK)`（只读 `raw` 发布则申请共享读锁 `F_RDLCK`）。
-   - **关键设计**：在调用 `LOOP_CONFIGURE` / `LOOP_SET_FD` 时，将这个**已持锁的 open file description** 交给内核 `loop` 驱动引用，随后节点插件关闭自己的用户态 fd（详见 [`AttachFile`](../internal/loopdev/loopdev_linux.go)）。因为 Linux OFD 锁绑定在内核 `struct file`（open file description）而非进程 PID 上，只要 `loop` 设备处于挂载状态，**即使 `devpilot-loop-csi` Pod 重启或升级，跨节点独占写锁也持续有效**；当卸载触发 `LO_FLAGS_AUTOCLEAR` 解绑时，锁由内核自动释放。不再额外维护独立的 `disk.img.lock` 文件。
+   - **关键设计**：在调用 `LOOP_CONFIGURE` / `LOOP_SET_FD` 时，将这个**已持锁的 open file description** 交给内核 `loop` 驱动引用，随后节点插件关闭自己的用户态 fd（详见 [`AttachFile`](../internal/loopdev/loopdev_linux.go)）。因为 Linux OFD 锁绑定在内核 `struct file`（open file description）而非进程 PID 上，只要 `loop` 设备处于挂载状态，**即使 `devbox-loop-csi` Pod 重启或升级，跨节点独占写锁也持续有效**；当卸载触发 `LO_FLAGS_AUTOCLEAR` 解绑时，锁由内核自动释放。不再额外维护独立的 `disk.img.lock` 文件。
    - **存储协议依赖**：要求 CephFS（MDS 会话锁）、GPFS（分布式 Token 锁）与 VAST（**必须使用 `nfsvers=4.1` 或 `4.2`，严禁 NFSv3 或 `nolock`**）正确向上游锁管理器传播 `fcntl` 字节范围锁。
 2. **护栏 2 — 旁路心跳租约文件（`disk.img.lease`）**：
    - [`lease.go`](../internal/loopcsi/lease.go) 以原子临时文件 + `rename` 方式每 `leaseInterval`（默认 `10s`）刷新 `disk.img.lease`（记录 `node`、`bootID`、`volumeID`、`device`、`acquired`、`heartbeat`）。
@@ -128,7 +128,7 @@
 - **禁用实时 `-o discard`**：不在 `ext4` 挂载期开启实时 `discard`，避免用户大量 `rm` 小文件时同步触发海量远端打洞 RPC 拖慢日常交互。
 - **卸载期批量 `FITRIM`**：当 `trimOnUnmount: true`（默认开启）时，[`NodeServer.teardown`](../internal/loopcsi/node.go) 在卸载前先确保 `Thaw`，随后执行 `ioctl(FITRIM)`（默认最小范围 `trimMinLength = 1 MiB`）。若底层共享存储不支持 `FALLOC_FL_PUNCH_HOLE`（如 NFSv3/NFSv4.1）导致失败，仅记录信息日志并继续正常卸载，不影响停机流程；在 GPFS `/fs1` 上实测 `FITRIM` 可正常打洞归还空间（`322961408` 字节 → `50331648` 字节）。
 - **空间回收边界（`rebaseDevBox` vs `reset-rootdisk`）**：
-  - `DevBoxCommit.spec.rebaseDevBox: true` 在下次开机时调用 [`initroot.RebaseUpper`](../internal/initroot/baseimage.go) 清理已有 `disk.img` 内的 `upper/`、`work/`、`merged/`，并未删除原 `disk.img`；因此在**支持打洞的后端**（如 CephFS / GPFS / NFSv4.2）上可通过随后一次卸载 `FITRIM` 回收空间，而在**不支持打洞的后端**（如 NFSv3 / NFSv4.1）上，彻底将高水位物理占用归零需在停机态使用 `devpilot.wutz.dev/action: reset-rootdisk` 注解（控制器直接删除 rootdisk PVC，下次开机重建全新稀疏 `disk.img`）。
+  - `DevBoxCommit.spec.rebaseDevBox: true` 在下次开机时调用 [`initroot.RebaseUpper`](../internal/initroot/baseimage.go) 清理已有 `disk.img` 内的 `upper/`、`work/`、`merged/`，并未删除原 `disk.img`；因此在**支持打洞的后端**（如 CephFS / GPFS / NFSv4.2）上可通过随后一次卸载 `FITRIM` 回收空间，而在**不支持打洞的后端**（如 NFSv3 / NFSv4.1）上，彻底将高水位物理占用归零需在停机态使用 `devbox.scclabs.dev/action: reset-rootdisk` 注解（控制器直接删除 rootdisk PVC，下次开机重建全新稀疏 `disk.img`）。
 
 ---
 
@@ -169,9 +169,9 @@ DevPilot 要求所有用户 DevBox Pod 与 `DevBoxCommit` Build Job 保持 `priv
 1. 非特权容器的 Cgroup v2 设备控制器默认拒绝访问 `/dev/loop-control` 与 `/dev/loop*`；
 2. Linux `/dev/loop*` 属于全局命名空间设备，一旦向容器放行 `b 7:*` 且容器内保留 `CAP_MKNOD`，恶意租户可通过创建他人对应的 `/dev/loopN` 节点直接读写宿主机上其他租户的 `disk.img`。
 
-因此，所有 `loop` 绑定、加锁、格式化、扩容、卸载与 `FITRIM` 全部收敛在宿主机侧的 `devpilot-loop-csi` Node DaemonSet 中完成，**DevBox 容器与 Commit Job 容器均零暴露任何 `/dev/loop*` 块设备**。
+因此，所有 `loop` 绑定、加锁、格式化、扩容、卸载与 `FITRIM` 全部收敛在宿主机侧的 `devbox-loop-csi` Node DaemonSet 中完成，**DevBox 容器与 Commit Job 容器均零暴露任何 `/dev/loop*` 块设备**。
 
-### 6.2 `devpilot-loop-csi` 拓扑与池目录布局
+### 6.2 `devbox-loop-csi` 拓扑与池目录布局
 
 ```text
 <pool_root>/
@@ -186,11 +186,11 @@ DevPilot 要求所有用户 DevBox Pod 与 `DevBoxCommit` Build Job 保持 `priv
         └── meta.json
 ```
 
-运行形态（见 [`charts/devpilot/templates/loop-csi.yaml`](../charts/devpilot/templates/loop-csi.yaml)）：
+运行形态（见 [`charts/devbox/templates/loop-csi.yaml`](../charts/devbox/templates/loop-csi.yaml)）：
 - **CSI Controller（单副本 Deployment）**：挂载与计算节点完全一致的池路径（`--pool=<name>=<path>`），搭配 `csi-provisioner`、`csi-resizer`、`csi-snapshotter` sidecar；容器不访问 `/dev/loop*`，仅需基础文件权限创建/删除/克隆/快照 `disk.img` 与运行 `mkfs.ext4`。
-- **CSI Node（DaemonSet）**：特权容器，挂载 `/dev`、`hostPath` 共享池路径及 `Bidirectional` 传播的 `<kubeletDir>/plugins/loop.devpilot.wutz.dev`（保存节点状态 `state/*.json` 与私有 ext4 挂载点 `mounts/*`），再向 Kubelet 目标路径做常规 bind mount。
+- **CSI Node（DaemonSet）**：特权容器，挂载 `/dev`、`hostPath` 共享池路径及 `Bidirectional` 传播的 `<kubeletDir>/plugins/loop.devbox.scclabs.dev`（保存节点状态 `state/*.json` 与私有 ext4 挂载点 `mounts/*`），再向 Kubelet 目标路径做常规 bind mount。
 - **Publish-only（不实现 `NodeStageVolume`）**：[`NodeGetCapabilities`](../internal/loopcsi/node.go) 有意不宣告 `STAGE_UNSTAGE_VOLUME`，因为 Kubelet 不会向 `NodeStageVolume` 传入 `readonly` 标志；由 `NodePublishVolume` 根据只读属性精确分流两种发布模式：
-  - **读写模式（`ModeReadWrite`）**：DevBox Pod 使用。打开 `disk.img` → 申请 OFD 写锁 → 校验 `disk.img.lease` 并写租约 → 若超块带 `Errors` 则跑 `e2fsck -p` → `AttachFile`（4 KiB + DIO + Autoclear）→ 挂载 `ext4`（触发 MMP 检查）→ 按需 `resize2fs` → bind mount 给 Pod。Pod 内 `devpilot-init` 看到的仍是普通目录 `/mnt/.devpilot-rootdisk`，**代码零差异兼容块存储**。
+  - **读写模式（`ModeReadWrite`）**：DevBox Pod 使用。打开 `disk.img` → 申请 OFD 写锁 → 校验 `disk.img.lease` 并写租约 → 若超块带 `Errors` 则跑 `e2fsck -p` → `AttachFile`（4 KiB + DIO + Autoclear）→ 挂载 `ext4`（触发 MMP 检查）→ 按需 `resize2fs` → bind mount 给 Pod。Pod 内 `devbox-init` 看到的仍是普通目录 `/mnt/.devbox-rootdisk`，**代码零差异兼容块存储**。
   - **只读裸模式（`ModeRaw`）**：Commit Job（以及任意 `ReadOnlyMany` / `readOnly: true` 挂载）使用。对目标卷的 `disk.img` 申请共享读锁 `F_RDLCK`，校验无活跃外国租约后，**直接只读 bind mount 卷目录**把 `disk.img` 文件本身暴露给 Pod（不绑定 loop 设备、不挂载 ext4）。
 
 ---
@@ -199,7 +199,7 @@ DevPilot 要求所有用户 DevBox Pod 与 `DevBoxCommit` Build Job 保持 `priv
 
 ### 7.1 非特权用户态 `ext4` 解析器（[`internal/ext4`](../internal/ext4) + [`Ext4Source`](../internal/commit/ext4source.go)）
 
-当 Commit Job 运行在裸盘（`ModeRaw`）之上时，`/mnt/.devpilot-rootdisk` 下没有 `upper/` 目录，而是直接存在只读的 `disk.img` 文件。[`openCommitInput`](../cmd/devpilot-commit/main.go) 自动探测该布局：
+当 Commit Job 运行在裸盘（`ModeRaw`）之上时，`/mnt/.devbox-rootdisk` 下没有 `upper/` 目录，而是直接存在只读的 `disk.img` 文件。[`openCommitInput`](../cmd/devbox-commit/main.go) 自动探测该布局：
 
 1. **纯只读零特权**：使用 Go 实现的 `ext4.OpenFile` 直接通过 `pread` 解析超级块、块组描述符（支持 32/64 字节）、Inode 表、Extent 树及传统间接块映射、线性与 HTree 目录、`inline_data`、硬链接、快/慢符号链接与扩展属性（in-inode 及外部 xattr 块 / `ea_inode`）。Commit Job 继续保持 `privileged: false`、`capabilities.drop: ["ALL"]`，可调度至任意普通 CPU 节点。
 2. **绕开内核 `EROFS` 与只读 `trusted.*` 限制**：
@@ -211,22 +211,22 @@ DevPilot 要求所有用户 DevBox Pod 与 `DevBoxCommit` Build Job 保持 `priv
 
 > **禁止对运行中写者的活盘直接裸读**：`ModeRaw` 会申请 `F_RDLCK`，并与运行中 DevBox 持有的 `F_WRLCK` 直接冲突；即使绕开锁，跨节点直读正在被修改的 `disk.img` 也会读到撕裂结构。
 
-对于使用 `loop.devpilot.wutz.dev` 驱动的根盘，[`DevBoxCommitReconciler`](../internal/controller/devboxcommit_freeze.go) 的在线快照流程如下：
+对于使用 `loop.devbox.scclabs.dev` 驱动的根盘，[`DevBoxCommitReconciler`](../internal/controller/devboxcommit_freeze.go) 的在线快照流程如下：
 
 ```text
 DevBoxCommit (Running, consistency: "" | Sync | Freeze)
   │
-  ▼ effectiveConsistency() 检测到 PV CSI Driver == loop.devpilot.wutz.dev
+  ▼ effectiveConsistency() 检测到 PV CSI Driver == loop.devbox.scclabs.dev
   │ 自动将 Sync 提升为 Freeze（窗口由 --commit-freeze-timeout 控制，默认 30s）
   │
   ├─► 1. ExecFreezer 通过 pods/exec 调起容器内 /proc/1/exe --freeze --freeze-timeout=<window+10s>
-  │      devpilot-init 执行 syncfs + FIFREEZE，输出 "frozen" 并阻塞等待 stdin 关闭
+  │      devbox-init 执行 syncfs + FIFREEZE，输出 "frozen" 并阻塞等待 stdin 关闭
   ├─► 2. 控制器创建 VolumeSnapshot（由 loopCSI.snapshotClass 处理：cephfs-snapdir / reflink / 稀疏 copy）
   ├─► 3. 控制器轮询 API Server 等待 snapshot Status.CreationTime 或 ReadyToUse == true
   │      - 若在 --commit-freeze-timeout 内确认切点：关闭 stdin 正常解冻（helper 必须以 exit 0 退出）
   │      - 若超时、exec 断连或 helper 提前自动解冻（exit 3）：立即删除不可信快照，commit 标为 FreezeFailed
   ├─► 4. 从已确认快照恢复临时 PVC → 以 ModeRaw 只读挂给隔离命名空间 Commit Job
-  └─► 5. devpilot-commit 用户态解析快照中的 disk.img 生成增量 OCI 层并推送至仓库
+  └─► 5. devbox-commit 用户态解析快照中的 disk.img 生成增量 OCI 层并推送至仓库
 ```
 
 **重要提示（关于无 Reflink 的后端）**：在 `strategy: auto` 且底层共享存储不支持 `FICLONE`（例如部分 NFSv4.1 或 GPFS 配置）时，[`CreateSnapshot`](../internal/loopcsi/controller.go) 在 `allowLiveCopy: true` 下会在**冻结期间执行稀疏拷贝（`copyImage`）**。若 `disk.img` 实际已分配数据较大（数 GB 至数十 GB），拷贝耗时可能超过默认的 `30s` 冻结窗口并导致 `FreezeFailed`。对此类后端：
@@ -237,14 +237,14 @@ DevBoxCommit (Running, consistency: "" | Sync | Freeze)
 
 ## 8. Helm Chart 与参数契约
 
-在 [`charts/devpilot/values.yaml`](../charts/devpilot/values.yaml) 中，`loopCSI` 默认关闭（`enabled: false`）。开启示例：
+在 [`charts/devbox/values.yaml`](../charts/devbox/values.yaml) 中，`loopCSI` 默认关闭（`enabled: false`）。开启示例：
 
 ```yaml
 loopCSI:
   enabled: true
   pools:
     - name: vast
-      path: /mnt/vast/devpilot-rootdisks   # 所有计算节点与 loop-csi controller 须挂载在相同路径
+      path: /mnt/vast/devbox-rootdisks   # 所有计算节点与 loop-csi controller 须挂载在相同路径
   storageClasses:
     - name: shared-loop-vast
       pool: vast
@@ -255,7 +255,7 @@ loopCSI:
       reclaimPolicy: Delete
   snapshotClass:
     create: true
-    name: devpilot-loop-snapclass
+    name: devbox-loop-snapclass
     strategy: auto           # auto | reflink | copy | cephfs-snapdir
     allowLiveCopy: true      # 配合 DevPilot 控制器冻结窗口使用
     deletionPolicy: Delete
@@ -265,7 +265,7 @@ defaults:
   snapshotClassByStorageClass:
     block-nvme: csi-rbdplugin-snapclass
     block-vast-cs: vast-snapshot-cs
-    shared-loop-vast: devpilot-loop-snapclass
+    shared-loop-vast: devbox-loop-snapclass
 ```
 
 用户侧 `DevBox` 资源声明与使用原生块存储完全一致，仅需将 `spec.rootDisk.storageClassName` 设为上述 `shared-loop-vast`（并按需指定 `volumeSnapshotClassName`）。
@@ -290,5 +290,5 @@ defaults:
 | **CSI Node Stage** | 未细化 `NodeStageVolume` 与 `NodePublishVolume` 分工 | **刻意不实现 `NodeStageVolume`（Publish-only）**：Kubelet 不会向 `NodeStageVolume` 传 `readonly`，因此直接在 `NodePublishVolume` 中按请求只读与否分流 `ModeReadWrite`（挂载 ext4）与 `ModeRaw`（只读 bind mount 暴露 `disk.img`）。 |
 | **`ext4` 日志处理能力** | 假设用户态只读解析器要求镜像必须绝对干净、无法处理未重放日志 | 在 [`internal/ext4/journal.go`](../internal/ext4/journal.go) 完整实现了**内存只读 jbd2 日志重放**；同时控制器依然保留 Sync→Freeze 自动提升，保证快照复制窗口内磁盘零并发写入撕裂。 |
 | **在线 Freeze 超时与可信判定** | 仅概略描述 `3s` 硬超时防死锁 | 引入可配置的 `--commit-freeze-timeout`（默认 `30s`，匹配跨节点快照或复制耗时；helper 侧设 `window+10s` 兜底）；且仅当快照切点在冻结窗口内确认且 helper 正常以 `exit 0` 退出时才保留快照，否则立即销毁快照并报错 `FreezeFailed`。 |
-| **Rebase 空间回收行为** | 规划中假设 `rebaseDevBox: true` 直接替换全新空白 `disk.img` | 实际代码中 `rebaseDevBox` 复用现有 PVC 并由 `devpilot-init` 清空其中的 `upper/`/`work/`/`merged/`，因此无打洞能力后端的高水位彻底归零需通过停机 `reset-rootdisk` 注解删除重建 PVC 完成。 |
-| **GPFS `O_DIRECT` 崩溃防护与 Helm YAML 1.1 修复** | 假设所有共享存储均可默认开启 `O_DIRECT + LO_FLAGS_DIRECT_IO` | 实测 IBM Storage Scale `5.2.3-5 + 5.15.0-94` 上 `kworker`（`current->mm == NULL`）异步 `O_DIRECT` 会触发 `mmfs26` `dioRdWr` 空指针 panic；在 [`loopdev`](../internal/loopdev/loopdev_linux.go) 与 [`node.go`](../internal/loopcsi/node.go) 新增 `statfs(0x47504653)` 防护（拒绝 `required`，`preferred` 回退缓冲，禁止对带 `O_DIRECT` 的 GPFS fd 绑定 loop），并修复 [`loop-csi.yaml`](../charts/devpilot/templates/loop-csi.yaml) 中 YAML 1.1 将未加引号 `directIO: off` 解析为布尔 `false` 而被 `default "required"` 覆盖的问题。 |
+| **Rebase 空间回收行为** | 规划中假设 `rebaseDevBox: true` 直接替换全新空白 `disk.img` | 实际代码中 `rebaseDevBox` 复用现有 PVC 并由 `devbox-init` 清空其中的 `upper/`/`work/`/`merged/`，因此无打洞能力后端的高水位彻底归零需通过停机 `reset-rootdisk` 注解删除重建 PVC 完成。 |
+| **GPFS `O_DIRECT` 崩溃防护与 Helm YAML 1.1 修复** | 假设所有共享存储均可默认开启 `O_DIRECT + LO_FLAGS_DIRECT_IO` | 实测 IBM Storage Scale `5.2.3-5 + 5.15.0-94` 上 `kworker`（`current->mm == NULL`）异步 `O_DIRECT` 会触发 `mmfs26` `dioRdWr` 空指针 panic；在 [`loopdev`](../internal/loopdev/loopdev_linux.go) 与 [`node.go`](../internal/loopcsi/node.go) 新增 `statfs(0x47504653)` 防护（拒绝 `required`，`preferred` 回退缓冲，禁止对带 `O_DIRECT` 的 GPFS fd 绑定 loop），并修复 [`loop-csi.yaml`](../charts/devbox/templates/loop-csi.yaml) 中 YAML 1.1 将未加引号 `directIO: off` 解析为布尔 `false` 而被 `default "required"` 覆盖的问题。 |

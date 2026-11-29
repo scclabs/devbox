@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -225,7 +225,7 @@ func assertPushConfig(t *testing.T, read func() (*v1.ConfigFile, error), result 
 	}
 
 	history := config.History[len(config.History)-1]
-	if history.CreatedBy != "devpilot-commit" || history.Comment != "install einops" || history.Author != testAuthor {
+	if history.CreatedBy != "devbox-commit" || history.Comment != "install einops" || history.Author != testAuthor {
 		t.Errorf("last history = %+v", history)
 	}
 	if len(config.History) != len(config.RootFS.DiffIDs) {

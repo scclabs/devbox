@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@ import (
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -42,33 +42,33 @@ const (
 	// LabelManagedBy marks every object the operator owns.
 	LabelManagedBy = "app.kubernetes.io/managed-by"
 	// LabelDevBoxName points back at the owning DevBox.
-	LabelDevBoxName = "devpilot.wutz.dev/devbox"
+	LabelDevBoxName = "devbox.scclabs.dev/devbox"
 	// ValueManagedBy is the LabelManagedBy value.
-	ValueManagedBy = "devpilot"
+	ValueManagedBy = "devbox"
 
 	// AnnotationSpecHash fingerprints the pod template so an in-place
 	// incompatible spec change triggers a pod replacement.
-	AnnotationSpecHash = "devpilot.wutz.dev/spec-hash"
+	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
 	// AnnotationAction carries a one-shot stop/start/restart/reset-rootdisk.
 	// The controller removes it once applied, so the same verb can be sent
 	// again later without being mistaken for a replay.
-	AnnotationAction = "devpilot.wutz.dev/action"
+	AnnotationAction = "devbox.scclabs.dev/action"
 	// AnnotationRebase triggers a one-shot root disk upper-layer rebase onto
 	// spec.image on the next start while keeping /workspace intact.
-	AnnotationRebase = "devpilot.wutz.dev/rebase"
+	AnnotationRebase = "devbox.scclabs.dev/rebase"
 
-	// InitContainerName copies the devpilot-init binary into the shared volume.
-	InitContainerName = "devpilot-init-install"
-	// MainContainerName runs the user command under devpilot-init.
+	// InitContainerName copies the devbox-init binary into the shared volume.
+	InitContainerName = "devbox-init-install"
+	// MainContainerName runs the user command under devbox-init.
 	MainContainerName = "devbox"
 	// InitVolumeName is the emptyDir holding the helper binary.
-	InitVolumeName = "devpilot-init"
+	InitVolumeName = "devbox-init"
 	// InitMountPath is where the emptyDir is mounted in both containers.
-	InitMountPath = "/run/devpilot"
+	InitMountPath = "/run/devbox"
 	// InitBinaryPath is the helper's final path inside the main container.
-	InitBinaryPath = InitMountPath + "/devpilot-init"
+	InitBinaryPath = InitMountPath + "/devbox-init"
 	// RootDiskMountPath must match initroot.DefaultRootDisk.
-	RootDiskMountPath = "/mnt/.devpilot-rootdisk"
+	RootDiskMountPath = "/mnt/.devbox-rootdisk"
 	// WorkspaceMountPath is the default persistent /workspace mount path.
 	WorkspaceMountPath = "/workspace"
 	// WorkspaceSubPath is the root disk PVC subPath backing /workspace.
@@ -100,7 +100,7 @@ const (
 	capabilityDACReadSearch corev1.Capability = "DAC_READ_SEARCH"
 )
 
-// action is a parsed devpilot.wutz.dev/action value.
+// action is a parsed devbox.scclabs.dev/action value.
 type action struct {
 	verb string
 	// raw is the annotation value that was consumed.
@@ -282,8 +282,8 @@ func isTruthyAnnotation(raw string) bool {
 
 var propagatedMetadataPrefixes = []string{
 	"kueue.x-k8s.io/",
-	"workspace.wutz.dev/",
-	"devpilot.wutz.dev/",
+	"workspace.scclabs.dev/",
+	"devbox.scclabs.dev/",
 }
 
 // filterPrefixedMetadata returns a new map holding entries whose keys carry a
@@ -359,7 +359,7 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		// editing the list must not replace a running pod.
 		SSH bool
 		// Jupyter records whether the server runs and on which port. The port is
-		// a flag devpilot-init reads once, so changing it replaces the pod; the
+		// a flag devbox-init reads once, so changing it replaces the pod; the
 		// token is read from the mounted secret, so a new one does not.
 		Jupyter     bool
 		JupyterPort int32

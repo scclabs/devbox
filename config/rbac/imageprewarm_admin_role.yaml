@@ -1,7 +1,7 @@
-# This rule is not used by the project devpilot itself.
+# This rule is not used by the project devbox itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants full permissions ('*') over devpilot.wutz.dev.
+# Grants full permissions ('*') over devbox.scclabs.dev.
 # This role is intended for users authorized to modify roles and bindings within the cluster,
 # enabling them to delegate specific permissions to other users or groups as needed.
 
@@ -9,18 +9,18 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
-    app.kubernetes.io/name: devpilot
+    app.kubernetes.io/name: devbox
     app.kubernetes.io/managed-by: kustomize
   name: imageprewarm-admin-role
 rules:
 - apiGroups:
-  - devpilot.wutz.dev
+  - devbox.scclabs.dev
   resources:
   - imageprewarms
   verbs:
   - '*'
 - apiGroups:
-  - devpilot.wutz.dev
+  - devbox.scclabs.dev
   resources:
   - imageprewarms/status
   verbs:

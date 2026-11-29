@@ -43,15 +43,15 @@
 > 2. **守护进程单点故障（SPOF）**：`fuse-overlayfs` 是运行在容器内的用户态守护进程，一旦用户训练/预处理打满容器内存 Cgroup 触发 OOM 波及该进程或发生崩溃，整个容器根盘立即报 `Transport endpoint is not connected` 彻底瘫痪且无法恢复。
 > 3. **NFS 语义冲突与元数据延迟放大**：NFSv3 删除打开中的文件会产生 `.nfsXXXX`（silly rename）残留，导致 `pip`/`conda`/`apt` 删除非空目录时偶发 `EBUSY / Directory not empty`；同时 `import torch` 数万次串行 `stat()` 经由 FUSE 上下文切换叠加网络 RTT 会导致启动与 IDE 索引显著变慢。
 >
-> 因此职责划分非常清晰：**根盘（`rootdisk`）坚持采用 `ReadWriteOnce` 块存储格式化 `ext4/xfs` 跑内核态 `overlay`**；海量数据集与多机共享目录则挂载 `ReadWriteMany` 共享文件系统（`shared-vast-cs` / `shared-juice`）。针对仅有 GPFS、VAST NFS 或 CephFS 而无独立块存储 CSI 的智算/超算集群，可启用可选的共享存储稀疏 `disk.img` 后端（`loop.devpilot.wutz.dev`，默认关闭）——详见 [共享存储可选 `disk.img` 根盘架构设计与实现说明](shared-storage-disk-img.md)。
+> 因此职责划分非常清晰：**根盘（`rootdisk`）坚持采用 `ReadWriteOnce` 块存储格式化 `ext4/xfs` 跑内核态 `overlay`**；海量数据集与多机共享目录则挂载 `ReadWriteMany` 共享文件系统（`shared-vast-cs` / `shared-juice`）。针对仅有 GPFS、VAST NFS 或 CephFS 而无独立块存储 CSI 的智算/超算集群，可启用可选的共享存储稀疏 `disk.img` 后端（`loop.devbox.scclabs.dev`，默认关闭）——详见 [共享存储可选 `disk.img` 根盘架构设计与实现说明](shared-storage-disk-img.md)。
 
 ---
 
 ## 3. 组件与部署拓扑
 
 ```text
-┌──────────────────────────────────── devpilot-system ────────────────────────────────────┐
-│  devpilot-controller-manager (Deployment, 2 replicas, leader election)                  │
+┌──────────────────────────────────── devbox-system ────────────────────────────────────┐
+│  devbox-controller-manager (Deployment, 2 replicas, leader election)                  │
 │   ├─ DevBoxReconciler      协调 Pod、rootdisk PVC、Service、SSHRoute、HTTPRoute、计量段 │
 │   ├─ DevBoxCommitReconciler 协调 VolumeSnapshot、克隆 PVC、隔离 Commit Job、可选 Rebase │
 │   └─ WebhookServer         准入校验与默认值填充（镜像摘要解析、规格合法性、不可变字段） │
@@ -62,11 +62,11 @@
 │  DevBox CR: pytorch-dev                              │ │  Secret: registry-push (只对构建可见) │
 │   ├─ PVC: pytorch-dev-rootdisk (RWO, block-nvme)     │ │  PVC: commit-xxx-snap (RO, 来自快照)  │
 │   ├─ Pod: pytorch-dev (RuntimeClass: nvidia)         │ │  Job: commit-xxx                      │
-│   │   ├─ init: devpilot-init 注入 /run/devpilot      │ │   └─ devpilot-commit (非特权 UID 65532)│
+│   │   ├─ init: devbox-init 注入 /run/devbox      │ │   └─ devbox-commit (非特权 UID 65532)│
 │   │   └─ main: overlay 切根 + sshd + jupyter + CMD   │ │       流式打包 upper/ → 推送 Harbor   │
 │   ├─ Secret: pytorch-dev-ssh-hostkey (持久化主机密钥)│ └───────────────────┬───────────────────┘
 │   ├─ Service: pytorch-dev (22 / 8888 / 6006)         │                     │ HTTPS OCI Distribution API
-│   ├─ SSHRoute ──► sshgateway-system (端口 2222)      │                     ▼
+│   ├─ SSHRoute ──► sshgw-system (端口 2222)      │                     ▼
 │   └─ HTTPRoute / Ingress ──► 外部访问 (:7443)        │        Harbor / GHCR 容器镜像仓库
 └──────────────────────────────────────────────────────┘
 ```
@@ -75,9 +75,9 @@
 
 | 二进制 / 镜像 | 构建来源 | 职责 |
 | --- | --- | --- |
-| `devpilot-manager` | `cmd/manager` | Operator 控制器与 Webhook，发布为 `ghcr.io/wutz/devpilot:<ver>` |
-| `devpilot-init` | `cmd/devpilot-init`（`CGO_ENABLED=0` 静态编译） | 注入到用户开发机 Pod 内执行 OverlayFS 挂载、NVIDIA/PVC 子挂载迁移、`pivot_root` 及进程托管，零动态库依赖（兼容 Ubuntu/CentOS/Alpine 任意基础镜像） |
-| `devpilot-commit` | `cmd/devpilot-commit` | 在非特权 Commit Job 中读取 `upper/`、转换 whiteout/opaque、通过 `go-containerregistry` 远端追加层推送到镜像仓库 |
+| `devpilot-manager` | `cmd/manager` | Operator 控制器与 Webhook，发布为 `ghcr.io/scclabs/devbox:<ver>` |
+| `devbox-init` | `cmd/devbox-init`（`CGO_ENABLED=0` 静态编译） | 注入到用户开发机 Pod 内执行 OverlayFS 挂载、NVIDIA/PVC 子挂载迁移、`pivot_root` 及进程托管，零动态库依赖（兼容 Ubuntu/CentOS/Alpine 任意基础镜像） |
+| `devbox-commit` | `cmd/devbox-commit` | 在非特权 Commit Job 中读取 `upper/`、转换 whiteout/opaque、通过 `go-containerregistry` 远端追加层推送到镜像仓库 |
 
 ---
 
@@ -86,14 +86,14 @@
 | # | 决策 | 理由 | 代价与约束 |
 | --- | --- | --- | --- |
 | **D1** | 使用内核态 `overlay` 而非 `fuse-overlayfs` | ML 场景 import PyTorch/Transformers 与编译算子涉及数十万次 `stat`/`open`，内核态 `overlay` 无用户态上下文切换损耗 | 容器需授予受控的 `CAP_SYS_ADMIN`（限制在私有 mount namespace 且禁止 `privileged` 与 `hostPath`） |
-| **D2** | 直接以容器初始 `/` 作为 `lowerdir`，不依赖 K8s `ImageVolume` | 实测 `bz1-dev1`（K8s 1.32.5）中 `ImageVolume` 仍处于未启用的 Alpha 门控；利用容器自身 `/` 零集群配置依赖，且 Linux 4.19+ 原生支持栈深 `s_stack_depth = 2` | `devpilot-init` 必须在 `pivot_root` 前处理好初始 `/` 上的子挂载迁移 |
-| **D3** | `pivot_root` 前自动扫描 `/proc/self/mountinfo` 递归 `rbind` 子挂载 | `RuntimeClass: nvidia` 的 OCI prestart hook 会将 `nvidia-smi`、`libcuda.so.*` bind-mount 到初始 `/`；OverlayFS `lowerdir` 不会透传子挂载，显式 `rbind` 才能保证 GPU 驱动与共享存储 PVC 100% 可见 | `devpilot-init` 需严格按挂载路径父子深度排序迁移，并排除 `/mnt/rootdisk` 本身防止循环挂载 |
+| **D2** | 直接以容器初始 `/` 作为 `lowerdir`，不依赖 K8s `ImageVolume` | 实测 `bz1-dev1`（K8s 1.32.5）中 `ImageVolume` 仍处于未启用的 Alpha 门控；利用容器自身 `/` 零集群配置依赖，且 Linux 4.19+ 原生支持栈深 `s_stack_depth = 2` | `devbox-init` 必须在 `pivot_root` 前处理好初始 `/` 上的子挂载迁移 |
+| **D3** | `pivot_root` 前自动扫描 `/proc/self/mountinfo` 递归 `rbind` 子挂载 | `RuntimeClass: nvidia` 的 OCI prestart hook 会将 `nvidia-smi`、`libcuda.so.*` bind-mount 到初始 `/`；OverlayFS `lowerdir` 不会透传子挂载，显式 `rbind` 才能保证 GPU 驱动与共享存储 PVC 100% 可见 | `devbox-init` 需严格按挂载路径父子深度排序迁移，并排除 `/mnt/rootdisk` 本身防止循环挂载 |
 | **D4** | 首次启动将基础镜像解析为不可变 `repo@sha256:...` 写入 `.meta/base-image.json` | 若底层基础镜像 tag（如 `:latest`）被覆盖更新，重启后 `lowerdir` 改变会导致已有 `upper/` 出现 OverlayFS 未定义行为或动态库损坏 | 用户若想升级基础镜像，必须选择「重置系统盘」或先 Commit 再切换 |
 | **D5** | rootdisk PVC 强制使用 `ReadWriteOnce` 块存储（如 `block-nvme` / `block-vast-cs`） | OverlayFS 的 `upperdir` 与 `workdir` 要求底层文件系统完整支持 POSIX `rename`、`RENAME_WHITEOUT`（字符设备 `0:0`）及 `xattr`，NFS/部分共享文件系统不满足或元数据延迟高；块存储完美匹配单实例独占语义 | 在线热提交不能跨节点多挂读写，需借助 CSI `VolumeSnapshot` 克隆临时只读卷 |
 | **D6** | 在线热提交采用 `sync` + CSI `VolumeSnapshot` → 临时只读 PVC → 独立 Commit Job | `bz1-dev1` 的 Ceph RBD 与 VAST Block 均已配置 `VolumeSnapshotClass`；COW 快照秒级完成，Commit Job 可调度到任意普通 CPU 节点并发压缩上传，完全不抢占 GPU 节点 CPU/内存与磁盘带宽 | 若某个集群的 StorageClass 不支持 CSI 快照，自动降级为同节点 `podAffinity` 只读挂载或要求停机离线提交 |
 | **D7** | 镜像提交采用 `go-containerregistry` 远端 Manifest 追加而非本地 `docker/nerdctl commit` | 无需拉取动辄 15–30 GB 的 PyTorch/CUDA 基础镜像层，仅流式上传增量 `upper/` tar 流（通常几百 MB 到数 GB）并重写几 KB 的 Manifest/Config JSON，速度快一个数量级且无需特权 | 若多次反复 Commit 且不压缩，镜像层数会递增（通过可选 `rebase` 与层数阈值提醒控制） |
-| **D8** | Commit Job 在隔离命名空间（`<ns>-build` 或 `devpilot-system`）运行 | 沿用 `imagebuild` 的安全模型：开发机用户对项目命名空间有 `pods/exec` 权限，隔离构建命名空间可确保镜像仓库 Push Secret 永不暴露给终端用户 | 跨命名空间访问快照时，由 Operator 在构建命名空间创建绑定只读快照源或临时 PVC |
-| **D9** | `sshd` 运行在切根后的主容器内部，而非独立 Sidecar 容器 | `forgeai` 现有 Sandbox 的 `sshd` Sidecar 只能看到共享 PVC，看不到主容器内的 Python 环境、GPU 和正在运行的进程；开发机的核心诉求是 VS Code Remote-SSH 直连完整开发环境 | `devpilot-init` 负责在无 `sshd` 的精简镜像中兜底或按需托管内置轻量 SSH 服务，并将 HostKey 持久化在 K8s Secret 中保证重启不触发客户端 `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED` |
+| **D8** | Commit Job 在隔离命名空间（`<ns>-build` 或 `devbox-system`）运行 | 沿用 `imagebuild` 的安全模型：开发机用户对项目命名空间有 `pods/exec` 权限，隔离构建命名空间可确保镜像仓库 Push Secret 永不暴露给终端用户 | 跨命名空间访问快照时，由 Operator 在构建命名空间创建绑定只读快照源或临时 PVC |
+| **D9** | `sshd` 运行在切根后的主容器内部，而非独立 Sidecar 容器 | `forgeai` 现有 Sandbox 的 `sshd` Sidecar 只能看到共享 PVC，看不到主容器内的 Python 环境、GPU 和正在运行的进程；开发机的核心诉求是 VS Code Remote-SSH 直连完整开发环境 | `devbox-init` 负责在无 `sshd` 的精简镜像中兜底或按需托管内置轻量 SSH 服务，并将 HostKey 持久化在 K8s Secret 中保证重启不触发客户端 `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED` |
 | **D10** | 显式区分 `Stopped`（主动关机）与 `Interrupted`（抢占回收）两种非运行态 | 抢占式实例被高优任务回收时转入 `Interrupted`，保留 rootdisk PVC 与共享盘，截断计量段并记录回收原因，累计连续停机时长（默认 15 天自动清理） | 状态机比普通 Deployment 多一个终态分支 |
 | **D11** | 纯计量运行段台账（`status.segments[]` 与 `totalUsageSeconds`），不内置价格或费用计算 | 价格策略、折扣与余额结算属于上层计费平台职责；Operator 只忠实记录每次 `Running` 至停机/中断/释放的起止时间、所在节点、时长秒数与结束原因，供外部平台消费 | CRD Status 需限制历史段最大保留条数（默认 256），防止超过 etcd 1.5MB 限制 |
 | **D12** | 生态松耦合：核心 CRD 零外部强依赖，`sshgateway` / `workspace` 通过可选开关集成 | 既可在纯净 K8s 集群一键 Helm 安装使用，也能在部署了 `workspace`、`sshgateway` 的多租户智算平台上无缝自动创建 `SSHRoute` 和复用 `project-registry` | 控制器对可选外部 CRD 采用动态发现或配置开关，避免未安装时启动失败 |
@@ -117,18 +117,18 @@
 1. 用户将 `spec.desiredState` 设为 `Stopped`（或触发闲置自动关机 `idleShutdownMinutes`）。
 2. `DevBoxReconciler` 将阶段置为 `Stopping`，优雅终止 Pod（默认 `terminationGracePeriodSeconds: 30` 让容器内进程落盘退出），闭合当前计量段（`endReason: UserStopped` 或 `IdleTimeout`）。
 3. Pod 删除后块存储 PVC 自动 detach，`status.phase` 变为 `Stopped`，记录 `status.stoppedAt`（启动 15 天停机保留倒计时）。
-4. 用户改回 `spec.desiredState: Running`：Operator 使用锁定的 `status.activeImageDigest` 重新创建 Pod，调度器挑选任意空闲 GPU 节点，PVC 重新挂载，`devpilot-init` 挂载 `upper/` 恢复全部环境，开启新计量段并清零连续停机计时。
+4. 用户改回 `spec.desiredState: Running`：Operator 使用锁定的 `status.activeImageDigest` 重新创建 Pod，调度器挑选任意空闲 GPU 节点，PVC 重新挂载，`devbox-init` 挂载 `upper/` 恢复全部环境，开启新计量段并清零连续停机计时。
 
 ### 5.3 抢占式实例被回收（Preemptible Interruption）
 
 1. 当抢占式（`preemptible: true`）开发机所在节点被高优任务抢占或触发驱逐（Pod 出现 Eviction / Preemption 或节点打上 `node.kubernetes.io/out-of-service` 污点）且 `spec.desiredState` 仍为 `Running` 时：
 2. Operator 不会盲目原地无限拉起，而是闭合计量段（`endReason: Preempted`），保持状态为 `Interrupted`，记录 `status.interruptedAt` 并发送 `Warning Interrupted` Event（同时保留 `spec.desiredState: Running`）。
-3. rootdisk PVC 与共享盘完整保留；用户后续通过 `devpilot.wutz.dev/action: start=<ts>` 或 `restart=<ts>` 手动重启时，若集群有空闲容量则恢复 `Running`，否则停留在 `Starting` 等待调度。
+3. rootdisk PVC 与共享盘完整保留；用户后续通过 `devbox.scclabs.dev/action: start=<ts>` 或 `restart=<ts>` 手动重启时，若集群有空闲容量则恢复 `Running`，否则停留在 `Starting` 等待调度。
 
 ### 5.4 提交环境为新镜像（Commit & Push）
 
 1. 用户创建 `DevBoxCommit` CR，指向目标 `DevBox` 并填写目标镜像仓库与 Tag（如 `pytorch-2.4-flashattn:v1`）。
 2. 若 `DevBox` 处于 `Stopped`：Operator 直接将 rootdisk PVC 只读挂载给 Commit Job。
 3. 若 `DevBox` 处于 `Running`：Operator 先在容器内触发文件系统 `sync`，随后创建 CSI `VolumeSnapshot`，待 `readyToUse` 后恢复出临时只读 PVC 挂载给 Commit Job。
-4. `devpilot-commit` 流式扫描 `upper/`、转换 whiteout、过滤临时文件与密钥、上传增量层并追加 Manifest 到 Harbor，回写 `status.digest` 与 `status.images`。
+4. `devbox-commit` 流式扫描 `upper/`、转换 whiteout、过滤临时文件与密钥、上传增量层并追加 Manifest 到 Harbor，回写 `status.digest` 与 `status.images`。
 5. 若设置了 `spec.rebaseDevBox: true`，Operator 在镜像推送成功后标记 `DevBox` 待 Rebase：在下一次重启时自动把底层镜像切换为新镜像 digest 并清空 `upper/`。

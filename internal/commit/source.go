@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -121,5 +121,5 @@ func (d DirSource) IsWhiteout(info fs.FileInfo) bool {
 }
 
 // Opaque is always false: an unprivileged process cannot read
-// trusted.overlay.opaque, so the index devpilot-init wrote is used instead.
+// trusted.overlay.opaque, so the index devbox-init wrote is used instead.
 func (d DirSource) Opaque(string, fs.FileInfo) bool { return false }

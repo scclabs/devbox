@@ -1,7 +1,7 @@
 //go:build linux
 
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -39,7 +39,7 @@ func lgetxattr(path, attr string) ([]byte, error) {
 }
 
 // BaseLower is where the container's initial / is pinned read-only.
-const BaseLower = "/run/devpilot/base-lower"
+const BaseLower = "/run/devbox/base-lower"
 
 // Setup assembles the overlay root, migrates the container's submounts and
 // pivots into it. When it returns the process runs inside the persistent
@@ -69,9 +69,9 @@ func Setup(p Paths) error {
 	if err := unix.Mount("", p.Lower, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		return fmt.Errorf("remount base-lower read-only: %w", err)
 	}
-	// A recursive bind also cloned /run/devpilot and the root disk inside the
+	// A recursive bind also cloned /run/devbox and the root disk inside the
 	// lower view; detach them so the lower layer is exactly the image.
-	for _, dir := range []string{filepath.Join(p.Lower, strings.TrimSuffix(p.Root, "/")), filepath.Join(p.Lower, "/run/devpilot")} {
+	for _, dir := range []string{filepath.Join(p.Lower, strings.TrimSuffix(p.Root, "/")), filepath.Join(p.Lower, "/run/devbox")} {
 		_ = unix.Unmount(dir, unix.MNT_DETACH)
 	}
 
@@ -104,7 +104,7 @@ func migrateSubmounts(p Paths) error {
 		return err
 	}
 
-	for _, entry := range SubmountsUnderRoot(entries, p.Root, "/run/devpilot") {
+	for _, entry := range SubmountsUnderRoot(entries, p.Root, "/run/devbox") {
 		target := filepath.Join(p.Merged(), entry.Target)
 		if err := ensurePlaceholder(filepath.Dir(target), filepath.Base(target), entry.FSType, entry.Target); err != nil {
 			return err
@@ -170,7 +170,7 @@ func pivotRoot(p Paths) error {
 	return nil
 }
 
-// DropCapabilities removes the capabilities devpilot-init needed for mounting
+// DropCapabilities removes the capabilities devbox-init needed for mounting
 // so the long-running PID 1 (and everything it spawns) cannot remount or
 // bypass the new root. Failures are advisory: without CAP_SETPCAP in the
 // bounding set the drops are already impossible to regain.

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -38,13 +38,13 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
 	// PrewarmFinalizer ensures owned zero-GPU pre-warm Pods are cleaned up
 	// cleanly even in environments without a garbage collector controller.
-	PrewarmFinalizer = "devpilot.wutz.dev/imageprewarm"
+	PrewarmFinalizer = "devbox.scclabs.dev/imageprewarm"
 
 	defaultPrewarmMaxConcurrency int32 = 5
 	prewarmSentinelCPU                 = "5m"
@@ -62,9 +62,9 @@ type ImagePrewarmReconciler struct {
 	Recorder events.EventRecorder
 }
 
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=imageprewarms/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=imageprewarms/finalizers,verbs=update
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch

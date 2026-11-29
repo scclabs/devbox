@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// The flush runs inside the container's own mount namespace, after devpilot-init
+// The flush runs inside the container's own mount namespace, after devbox-init
 // replaced / with the overlay. The emptyDir that holds InitBinaryPath is not
 // part of that overlay, so a flush command that names it fails with
 // "no such file or directory" on every online commit.
@@ -66,7 +66,7 @@ func TestNewExecFreezerOutlivesTheWindow(t *testing.T) {
 func TestLineWatcherSignalsTheFrozenLine(t *testing.T) {
 	w := newLineWatcher(frozenLine)
 	// The line may arrive split across writes, after other output.
-	for _, chunk := range []string{"devpilot-init: starting\nfro", "zen", "\nthawed\n"} {
+	for _, chunk := range []string{"devbox-init: starting\nfro", "zen", "\nthawed\n"} {
 		if _, err := w.Write([]byte(chunk)); err != nil {
 			t.Fatal(err)
 		}

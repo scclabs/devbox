@@ -1,6 +1,6 @@
 # 纯 CPU 开发机示例：零 GPU、默认按需创建且初始为关机（Stopped）状态，
 # 适合代码编辑、数据清洗、CPU 编译调试或先准备系统盘后按需开机。
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
   name: cpu-workspace

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -27,7 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -35,13 +35,13 @@ const (
 	// while somebody works on the devbox. It is an RFC 3339 timestamp; a
 	// devbox whose heartbeat is older than spec.lifecycle.idleShutdownMinutes
 	// is shut down.
-	AnnotationLastActive = "devpilot.wutz.dev/last-active"
+	AnnotationLastActive = "devbox.scclabs.dev/last-active"
 
 	// LabelExpireAt marks a root disk that has left its devbox for the
-	// volumetrash recycler, which deletes the volume once the buffer expires.
+	// voltrash recycler, which deletes the volume once the buffer expires.
 	// The value is the instant the disk became eligible in the compact RFC 3339
 	// layout: a label value cannot carry the colons of the usual one.
-	LabelExpireAt = "volumetrash.wutz.dev/expire-at"
+	LabelExpireAt = "voltrash.scclabs.dev/expire-at"
 
 	// expireAtLayout is the label-safe form of a timestamp: 20260131T235959Z.
 	expireAtLayout = "20060102T150405Z"
@@ -197,7 +197,7 @@ func (r *DevBoxReconciler) warnRetention(box *devpilotv1alpha1.DevBox, remaining
 }
 
 // releaseRetention ends a devbox that sat out its retention window. Depending
-// on the operator's configuration the root disk moves to the volumetrash
+// on the operator's configuration the root disk moves to the voltrash
 // recycler, which holds it for a buffer and then deletes the volume, or it is
 // deleted along with the devbox.
 func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) error {
@@ -254,9 +254,9 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 	}
 	pvc.OwnerReferences = kept
 	if err := r.Update(ctx, pvc); err != nil {
-		return fmt.Errorf("hand root disk %s to volumetrash: %w", name, err)
+		return fmt.Errorf("hand root disk %s to voltrash: %w", name, err)
 	}
-	logf.FromContext(ctx).Info("Handed root disk to volumetrash", "pvc", name, "expireAt", pvc.Labels[LabelExpireAt])
+	logf.FromContext(ctx).Info("Handed root disk to voltrash", "pvc", name, "expireAt", pvc.Labels[LabelExpireAt])
 	return nil
 }
 

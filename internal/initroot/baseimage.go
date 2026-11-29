@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package initroot implements the kernel-level part of devpilot-init: the
+// Package initroot implements the kernel-level part of devbox-init: the
 // OverlayFS assembly over the root disk PVC, migration of the container's
 // initial submounts and the pivot_root handover.
 //

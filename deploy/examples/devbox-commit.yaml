@@ -1,4 +1,4 @@
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBoxCommit
 metadata:
   name: commit-pytorch-flashattn-v1

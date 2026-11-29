@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -55,7 +55,7 @@ type Options struct {
 	// Source overrides UpperDir, e.g. with an ext4 image source.
 	Source Source
 	// OpaqueDirs lists directories whose lower content must be hidden. It is
-	// the snapshot devpilot-init wrote while it still held CAP_SYS_ADMIN; an
+	// the snapshot devbox-init wrote while it still held CAP_SYS_ADMIN; an
 	// unprivileged process cannot read trusted.overlay.opaque itself.
 	OpaqueDirs []string
 	// ExcludePaths are extra globs to skip, relative to the layer root.

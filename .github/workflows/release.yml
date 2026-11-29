@@ -4,6 +4,7 @@ name: Release
 # only trigger: releases are cut from main, and a dispatch could otherwise push
 # a chart whose CRDs do not match the images it points at.
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -12,7 +13,7 @@ permissions: {}
 
 env:
   REGISTRY: ghcr.io
-  CHART_REPOSITORY: oci://ghcr.io/wutz/charts
+  CHART_REPOSITORY: oci://ghcr.io/scclabs/charts
 
 jobs:
   images:
@@ -25,13 +26,13 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - name: devpilot
+          - name: devbox
             dockerfile: Dockerfile
-          - name: devpilot-init
+          - name: devbox-init
             dockerfile: Dockerfile.init
-          - name: devpilot-commit
+          - name: devbox-commit
             dockerfile: Dockerfile.commit
-          - name: devpilot-loop-csi
+          - name: devbox-loop-csi
             dockerfile: Dockerfile.loop-csi
     steps:
       - name: Clone the code
@@ -55,7 +56,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@c1e51972afc2121e065aed6d45c65596fe445f3f # v5.8.0
         with:
-          images: ${{ env.REGISTRY }}/wutz/${{ matrix.name }}
+          images: ${{ env.REGISTRY }}/scclabs/${{ matrix.name }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -94,7 +95,7 @@ jobs:
       - name: Package the chart
         run: |
           version="${GITHUB_REF_NAME#v}"
-          helm package charts/devpilot \
+          helm package charts/devbox \
             --version "${version}" \
             --app-version "${version}" \
             --destination dist
@@ -106,4 +107,4 @@ jobs:
               --username "${{ github.actor }}" --password-stdin
 
       - name: Push the chart
-        run: helm push "dist/devpilot-${GITHUB_REF_NAME#v}.tgz" "${CHART_REPOSITORY}"
+        run: helm push "dist/devbox-${GITHUB_REF_NAME#v}.tgz" "${CHART_REPOSITORY}"

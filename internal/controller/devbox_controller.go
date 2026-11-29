@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -29,9 +29,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	sshgatewayv1alpha1 "github.com/wutz/sshgateway/api/v1alpha1"
+	sshgatewayv1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 // DevBoxReconciler reconciles a DevBox object.
@@ -51,9 +51,9 @@ type DevBoxReconciler struct {
 	APIReader client.Reader
 }
 
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxes/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=devpilot.wutz.dev,resources=devboxes/finalizers,verbs=update
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
@@ -62,8 +62,8 @@ type DevBoxReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshroutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshgateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
 
 // Reconcile drives one DevBox toward its desired state: spec.desiredState
 // selects between the running and stopped halves of the state machine, and
@@ -283,7 +283,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	}
 
 	// A pending rebase switches the base image and clears upper/ on this start,
-	// so the pod runs devpilot-init with --rebase. The flag is derived from
+	// so the pod runs devbox-init with --rebase. The flag is derived from
 	// status on every reconcile, never from spec, so it survives a failed
 	// image pull without ever landing in the spec hash.
 	rebase := box.Status.PendingRebaseImage != ""
@@ -361,7 +361,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 
 	switch pod.Status.Phase {
 	case corev1.PodRunning:
-		// devpilot-init cleared upper/ before this container started, so the
+		// devbox-init cleared upper/ before this container started, so the
 		// root disk now belongs to the committed image. The spec moves to it
 		// in the same reconcile the pin does, so a recycled pod can never run
 		// --rebase twice for the same commit.
@@ -373,7 +373,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		if !podReady(pod) {
 			box.Status.Phase = devpilotv1alpha1.PhaseStarting
 			box.Status.StartingStep = devpilotv1alpha1.StartingStepStartingContainers
-			box.Status.Message = "Starting the devpilot-init supervisor"
+			box.Status.Message = "Starting the devbox-init supervisor"
 			return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 		}
 		box.Status.Phase = devpilotv1alpha1.PhaseRunning

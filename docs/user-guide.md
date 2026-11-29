@@ -119,7 +119,7 @@ spec:
 ### 3.4 自定义启动命令、环境变量与调度约束
 
 - **`spec.command` / `spec.args`**：留空或镜像默认 CMD 为裸 Shell（如 `/bin/bash`、`sh`、`zsh`）时，DevPilot 会自动回退为 `sleep infinity` 以保持容器常驻可连接；若镜像本身需要启动守护进程或自定义训练前初始化脚本，可显式指定 `command`/`args`。
-- **`spec.env`**：可注入 `HF_ENDPOINT`、`NCCL_DEBUG` 等环境变量（最多 128 项）。注意：**以 `DEVPILOT_` 开头的变量名由系统保留**，CRD 与 Webhook 会拒绝用户覆盖。
+- **`spec.env`**：可注入 `HF_ENDPOINT`、`NCCL_DEBUG` 等环境变量（最多 128 项）。注意：**以 `DEVBOX_` 开头的变量名由系统保留**，CRD 与 Webhook 会拒绝用户覆盖。
 - **调度控制**：
   - `spec.zone`：自动映射为 `topology.kubernetes.io/zone`。
   - `spec.nodeSelector`：与 `gpuModel`、`zone` 合并，冲突时以 `spec.nodeSelector` 优先。
@@ -156,12 +156,12 @@ access:
     # 可选：若集群部署了 sshgateway，填写网关引用即可获取稳定公网/跳板路由
     gatewayRef:
       name: main
-      namespace: sshgateway-system
+      namespace: sshgw-system
 ```
 
 2. **HostKey 持久化**：DevPilot 会在同命名空间自动生成 `<name>-hostkey` Secret 并跨关机/迁移节点永久复用，因此再次开机不会出现客户端 `REMOTE HOST IDENTIFICATION HAS CHANGED` 告警。如需主动轮换，直接删除该 Secret 再重调谐即可。
 3. **动态增删公钥不中断连接**：向 `authorizedKeys` 追加或删减公钥不会重建 Pod，下一次 SSH 登录即刻生效。
-4. **注意**：`devpilot-init` 内置轻量 SSH 服务**仅支持公钥认证（`authorizedKeys`）**；`passwordSecretRef` 字段仅用于自行运行传统 `sshd` 的自定义镜像。
+4. **注意**：`devbox-init` 内置轻量 SSH 服务**仅支持公钥认证（`authorizedKeys`）**；`passwordSecretRef` 字段仅用于自行运行传统 `sshd` 的自定义镜像。
 
 **在本地 `~/.ssh/config` 中配置（结合 SSHGateway 时）**：
 
@@ -227,22 +227,22 @@ kubectl patch devbox kcs-pytorch-dev --type=merge -p '{"spec":{"desiredState":"S
 kubectl patch devbox kcs-pytorch-dev --type=merge -p '{"spec":{"desiredState":"Running"}}'
 ```
 
-**方式 B：使用单次动作注解 `devpilot.wutz.dev/action`**（推荐脚本或自动化系统重复触发）：
+**方式 B：使用单次动作注解 `devbox.scclabs.dev/action`**（推荐脚本或自动化系统重复触发）：
 
 控制器会在执行后自动清除该注解，因此相同的动作（例如多次 `stop` 或多次 `restart`）可以带上时间戳反复下发：
 
 ```bash
 # 关机
-kubectl annotate devbox kcs-pytorch-dev devpilot.wutz.dev/action="stop=$(date +%s)" --overwrite
+kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="stop=$(date +%s)" --overwrite
 
 # 开机（也可用于从抢占中断态 Interrupted 恢复）
-kubectl annotate devbox kcs-pytorch-dev devpilot.wutz.dev/action="start=$(date +%s)" --overwrite
+kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="start=$(date +%s)" --overwrite
 
 # 重启容器（删除并重建 Pod，保留全部根盘数据）
-kubectl annotate devbox kcs-pytorch-dev devpilot.wutz.dev/action="restart=$(date +%s)" --overwrite
+kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="restart=$(date +%s)" --overwrite
 
 # 重置系统盘（仅在 Stopped / Interrupted / Failed 状态下允许！）
-kubectl annotate devbox kcs-pytorch-dev devpilot.wutz.dev/action="reset-rootdisk=$(date +%s)" --overwrite
+kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="reset-rootdisk=$(date +%s)" --overwrite
 ```
 
 > **提示**：执行 `reset-rootdisk` 会删除 `<name>-rootdisk` PVC 并清空 `status.activeImageDigest` 与 `status.lastNodeName`——这是**不通过 Commit 直接切换 `spec.image` 基础镜像**的唯一途径；在 `Running` 状态下调用会被拒绝。
@@ -257,7 +257,7 @@ kubectl annotate devbox kcs-pytorch-dev devpilot.wutz.dev/action="reset-rootdisk
 ### 5.3 闲置自动关机与超期数据保留（GC）
 
 - **闲置自动关机（`spec.lifecycle.idleShutdownMinutes`）**：
-  - 设置大于 0 的分钟数后，若自开机或最近一次 `devpilot.wutz.dev/last-active` 活跃时间起超过该阈值未活跃，DevPilot 会自动将实例关机并闭合当前计量段（`endReason: IdleTimeout`）。
+  - 设置大于 0 的分钟数后，若自开机或最近一次 `devbox.scclabs.dev/last-active` 活跃时间起超过该阈值未活跃，DevPilot 会自动将实例关机并闭合当前计量段（`endReason: IdleTimeout`）。
 - **停机后保留期（`spec.rootDisk.retentionDaysAfterStop`）**：
   - 默认 `15` 天（`0` 表示永久保留不自动清理）。
   - 自实例进入 `Stopped` 或 `Interrupted` 起累计连续未运行时间（可在 `status.scheduledReleaseTime` 查看预计清理时间）；在到期前 72 小时和 24 小时发送预警（`ShutdownRetentionExpiring` Condition 与 Event）。
@@ -288,7 +288,7 @@ kubectl get devboxcommit commit-pytorch-flashattn-v1 -w
 
 `consistency` 策略说明：
 - **`Sync`（默认推荐）**：在运行中的 Pod 内执行文件系统落盘同步，然后通过 CSI `VolumeSnapshot` 创建临时只读克隆卷交由构建 Job 读取，无需停机。
-- **`Freeze`**：通过 `fsfreeze` 短暂冻结根盘文件系统完成极高一致性快照后立即解冻（使用 `loop.devpilot.wutz.dev` 共享存储根盘时会自动升级为 `Freeze`）。
+- **`Freeze`**：通过 `fsfreeze` 短暂冻结根盘文件系统完成极高一致性快照后立即解冻（使用 `loop.devbox.scclabs.dev` 共享存储根盘时会自动升级为 `Freeze`）。
 - **`OfflineOnly`**：仅在 DevBox 关机后构建；若创建时 DevBox 仍在运行，`DevBoxCommit` 会停留在 `Pending` 等待关机后自动开始。
 
 ### 6.2 停机离线固化并 Rebase 根盘
@@ -324,8 +324,8 @@ PyTorch/CUDA 基础镜像通常达到 15–30 GB。DevPilot 提供两层机制�
 
 DevPilot 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`：
 
-- **`devpilot-member-edit`**（开发成员）：允许创建/删除/修改/查看 `devboxes` 与 `devboxcommits`（及读取 `/status`）。
-- **`devpilot-member-view`**（只读访客）：仅允许查看 `devboxes`、`devboxcommits`、`imageprewarms`（及 `/status`）。
+- **`devbox-member-edit`**（开发成员）：允许创建/删除/修改/查看 `devboxes` 与 `devboxcommits`（及读取 `/status`）。
+- **`devbox-member-view`**（只读访客）：仅允许查看 `devboxes`、`devboxcommits`、`imageprewarms`（及 `/status`）。
 
 在提交 `DevBoxCommit` 时，若平台配置了隔离构建命名空间（默认 `--build-namespace-suffix=-build`），推送镜像所需的 Registry Secret 会被限制在 `<ns>-build` 命名空间内运行构建任务，普通用户无法在开发机容器或项目命名空间内窃取仓库推送凭证。
 
@@ -362,7 +362,7 @@ DevPilot 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`
 
 1. **为什么修改 `spec.image` 时被 Webhook 拒绝？**
    - 当根盘已创建并绑定了 `status.activeImageDigest` 后，强行更换基础镜像会让已有 `upper/` 中的动态库路径与新底层系统错位。
-   - **解决**：如果希望保留当前系统环境并切换基础镜像，请先关机后创建 `rebaseDevBox: true` 的 `DevBoxCommit`；如果不需要旧根盘数据，先关机再执行 `kubectl annotate devbox <name> devpilot.wutz.dev/action="reset-rootdisk=$(date +%s)" --overwrite`，然后再修改 `spec.image` 开机。
+   - **解决**：如果希望保留当前系统环境并切换基础镜像，请先关机后创建 `rebaseDevBox: true` 的 `DevBoxCommit`；如果不需要旧根盘数据，先关机再执行 `kubectl annotate devbox <name> devbox.scclabs.dev/action="reset-rootdisk=$(date +%s)" --overwrite`，然后再修改 `spec.image` 开机。
 
 2. **执行 `reset-rootdisk` 报错 `reset-rootdisk requires a stopped devbox`？**
    - 仅支持在 `Stopped`、`Interrupted` 或 `Failed` 阶段重置根盘。请先关机并等待 `status.phase` 变为 `Stopped` 后再重试。

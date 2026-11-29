@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -71,7 +71,7 @@ const (
 // root disk's .meta directory.
 var ErrRootDiskNotFound = errors.New(
 	"no descriptor of PID 1 points at the root disk .meta directory; " +
-		"is PID 1 devpilot-init and does this process have CAP_SYS_ADMIN?")
+		"is PID 1 devbox-init and does this process have CAP_SYS_ADMIN?")
 
 // FreezeOptions drives one freeze session. Freeze and Thaw act on the root
 // disk filesystem; they are injectable so the session logic is testable on
@@ -232,7 +232,7 @@ type rootDiskInspector struct {
 
 // findRootDiskMeta walks the descriptors of PID 1 and returns the first one
 // that is the root disk's .meta directory: a directory, not on the overlay,
-// holding base-image.json. devpilot-init opens it before pivot_root and keeps
+// holding base-image.json. devbox-init opens it before pivot_root and keeps
 // it for its whole life, which makes it the only path to the root disk
 // filesystem once the overlay is /.
 func findRootDiskMeta(procRoot string, in rootDiskInspector) (*os.File, error) {

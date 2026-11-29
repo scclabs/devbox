@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ import (
 
 // Install copies the running binary to dest with mode 0755.
 //
-// The operator runs devpilot-init in a tiny init container that copies the
+// The operator runs devbox-init in a tiny init container that copies the
 // binary into an emptyDir shared with the main container, so the user's image
 // needs neither a shell nor cp.
 func Install(dest string) error {

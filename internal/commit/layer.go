@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -72,7 +72,7 @@ func stageLayer(opts Options, compression string, scratchDir string) (*stagedLay
 		return stageZstdChunkedLayer(opts, media, scratchDir)
 	}
 
-	file, err := os.CreateTemp(scratchDir, "devpilot-layer-*.tar")
+	file, err := os.CreateTemp(scratchDir, "devbox-layer-*.tar")
 	if err != nil {
 		return nil, fmt.Errorf("create scratch file: %w", err)
 	}
@@ -120,7 +120,7 @@ func stageLayer(opts Options, compression string, scratchDir string) (*stagedLay
 // stageZstdChunkedLayer writes the raw tar stream to scratch, then builds a
 // seekable zstd:chunked OCI blob with an embedded TOC and landmark priorities.
 func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir string) (*stagedLayer, error) {
-	rawFile, err := os.CreateTemp(scratchDir, "devpilot-raw-*.tar")
+	rawFile, err := os.CreateTemp(scratchDir, "devbox-raw-*.tar")
 	if err != nil {
 		return nil, fmt.Errorf("create raw tar scratch file: %w", err)
 	}
@@ -165,7 +165,7 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 	}
 	defer func() { _ = blob.Close() }()
 
-	file, err := os.CreateTemp(scratchDir, "devpilot-layer-*.tar")
+	file, err := os.CreateTemp(scratchDir, "devbox-layer-*.tar")
 	if err != nil {
 		return nil, fmt.Errorf("create scratch file: %w", err)
 	}

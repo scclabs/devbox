@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2026 wutz.
+# Copyright 2026 scclabs.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -22,9 +22,9 @@ cd "$(dirname "$0")/.."
 GO_IMAGE=${GO_IMAGE:-golang:1.26-bookworm}
 docker run --rm --privileged \
   -v "$PWD":/src -w /src \
-  -v devpilot-gomod:/go/pkg/mod -v devpilot-gocache:/root/.cache/go-build \
-  -v devpilot-loop-pool:/pool \
-  -e DEVPILOT_LOOP_E2E_POOL=/pool \
+  -v devbox-gomod:/go/pkg/mod -v devbox-gocache:/root/.cache/go-build \
+  -v devbox-loop-pool:/pool \
+  -e DEVBOX_LOOP_E2E_POOL=/pool \
   "$GO_IMAGE" bash -c '
     set -e
     command -v mkfs.ext4 >/dev/null && command -v debugfs >/dev/null || { apt-get update -qq && apt-get install -y -qq e2fsprogs >/dev/null; }
