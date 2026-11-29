@@ -37,7 +37,10 @@ var devboxlog = logf.Log.WithName("devbox-resource")
 
 // reservedEnvPrefix is the namespace devpilot-init owns; the CEL rule rejects
 // it too, but a webhook gives a far better message.
-const reservedEnvPrefix = "DEVPILOT_"
+const (
+	reservedEnvPrefix = "DEVPILOT_"
+	annotationRebase  = "devpilot.wutz.dev/rebase"
+)
 
 // SetupDevBoxWebhookWithManager registers the webhook for DevBox in the manager.
 func SetupDevBoxWebhookWithManager(mgr ctrl.Manager) error {
@@ -203,7 +206,8 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 	// over a different base silently corrupts the devbox. The operator's own
 	// rebase is the exception: the new image is the digest the commit published
 	// and devpilot-init clears upper/ before it runs, so the move is safe.
-	rebase := newObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == newObj.Status.PendingRebaseImage
+	rebase := (newObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == newObj.Status.PendingRebaseImage) ||
+		isTruthyRebaseAnnotation(newObj.Annotations[annotationRebase])
 	if oldObj.Status.ActiveImageDigest != "" && oldObj.Spec.Image != newObj.Spec.Image && !rebase {
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "image"),
 			fmt.Sprintf("the root disk was created from %s (%s); commit the devbox or reset the root disk before changing the base image",
@@ -222,4 +226,9 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 			newObj.Spec.RootDisk.Size.String(), "the root disk may only grow"))
 	}
 	return errs
+}
+
+func isTruthyRebaseAnnotation(raw string) bool {
+	v := strings.TrimSpace(strings.ToLower(raw))
+	return v == "true" || v == "1"
 }

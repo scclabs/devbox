@@ -463,6 +463,13 @@ spec:
                 description: rootDisk configures the persistent overlay upperdir block
                   volume.
                 properties:
+                  persistWorkspace:
+                    description: |-
+                      persistWorkspace mounts the persistent root disk subPath "workspace" at
+                      /workspace outside the OverlayFS upper/ directory so user code survives
+                      image rebases and never bloats snapshot layers. Defaults to true unless a
+                      user volume in spec.volumes already targets /workspace.
+                    type: boolean
                   retentionDaysAfterStop:
                     default: 15
                     description: |-

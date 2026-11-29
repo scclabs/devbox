@@ -99,6 +99,19 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		r.settleMetering(box, timeNow())
 		return ctrl.Result{}, r.patchStatus(ctx, original, box)
 	}
+	if rebased, err := r.applyRebaseAnnotation(ctx, box); err != nil {
+		box.Status.Phase = devpilotv1alpha1.PhaseFailed
+		box.Status.Message = err.Error()
+		r.settleMetering(box, timeNow())
+		return ctrl.Result{}, r.patchStatus(ctx, original, box)
+	} else if rebased {
+		r.settleMetering(box, timeNow())
+		res := ctrl.Result{}
+		if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateRunning {
+			res.RequeueAfter = requeueWhileStarting
+		}
+		return res, r.patchStatus(ctx, original, box)
+	}
 
 	result, err := r.reconcileLifecycle(ctx, box)
 	log.V(1).Info("Reconciled DevBox", "phase", box.Status.Phase, "desiredState", box.Spec.DesiredState)
@@ -322,7 +335,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 		r.setFailed(ctx, box, "PodSpecInvalid", err)
 		return ctrl.Result{}, err
 	}
-	if podHash(pod) != desired.Annotations[AnnotationSpecHash] {
+	if podHash(pod) != desired.Annotations[AnnotationSpecHash] || (rebase && !podHasRebaseFlag(pod)) {
 		box.Status.Phase = devpilotv1alpha1.PhaseStarting
 		box.Status.Message = "Restarting the pod to apply the new spec"
 		if pod.DeletionTimestamp.IsZero() {

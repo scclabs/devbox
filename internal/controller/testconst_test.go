@@ -25,4 +25,5 @@ const (
 	testDevBoxImage       = "pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel"
 	testCommitRepository  = "registry.example.com/team/my-devbox"
 	testVolumeSize        = "50Gi"
+	testBoolTrue          = "true"
 )

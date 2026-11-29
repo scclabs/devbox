@@ -225,6 +225,16 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("commit the devbox or reset the root disk"))
 		})
 
+		It("permits an explicit image rebase when the one-shot rebase annotation is set", func() {
+			oldObj.Status.ActiveImage = oldObj.Spec.Image
+			oldObj.Status.ActiveImageDigest = testPinnedDigest
+			obj.Spec.Image = testOtherImage
+			obj.Annotations = map[string]string{annotationRebase: "true"}
+
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
 		It("allows unrelated edits while the image stays put", func() {
 			oldObj.Status.ActiveImageDigest = testPinnedDigest
 			obj.Spec.Resources.GPUs = 1

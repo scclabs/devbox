@@ -629,6 +629,46 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
 		Expect(box.Status.Message).To(ContainSubstring("digest mismatch"))
 	})
+
+	It("consumes the one-shot rebase annotation and relaunches the pod with --rebase", func() {
+		box := newTestDevBox("rebase-annot", namespace)
+		key := create(box)
+		_, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		box.Annotations = map[string]string{AnnotationRebase: testBoolTrue}
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+
+		res, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Annotations).NotTo(HaveKey(AnnotationRebase))
+		Expect(box.Status.PendingRebaseImage).To(Equal(box.Spec.Image))
+
+		// Second reconcile starts the replacement pod with --rebase.
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
+		Expect(podHasRebaseFlag(pod)).To(BeTrue())
+
+		// Marking the pod Running finishes consumeRebase and increments RebaseCount.
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.PendingRebaseImage).To(BeEmpty())
+		Expect(box.Status.RebaseCount).To(Equal(int32(1)))
+	})
 })
 
 // metaConditionStatus reads one condition's status, failing if it is absent.
