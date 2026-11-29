@@ -48,9 +48,9 @@ spec:
             {{- end }}
             - --devbox-init-image={{ .Values.init.image.repository }}:{{ default .Chart.AppVersion .Values.init.image.tag }}
             - --devbox-commit-image={{ .Values.commit.image.repository }}:{{ default .Chart.AppVersion .Values.commit.image.tag }}
-            - --registry-default-snapshot-class={{ include "devbox.defaultSnapshotClasses" . | quote }}
+            - {{ printf "--registry-default-snapshot-class=%s" (include "devbox.defaultSnapshotClasses" .) | quote }}
             - --retention-reclaim={{ .Values.retention.reclaim }}
-            - --build-namespace-suffix={{ .Values.build.namespaceSuffix | quote }}
+            - {{ printf "--build-namespace-suffix=%s" .Values.build.namespaceSuffix | quote }}
             {{- with .Values.prewarm.namespace }}
             - --prewarm-namespace={{ . }}
             {{- end }}
