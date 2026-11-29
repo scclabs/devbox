@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package v1alpha1 contains API Schema definitions for the devpilot v1alpha1 API group.
+// Package v1alpha1 contains API Schema definitions for the devbox v1alpha1 API group.
 // +kubebuilder:object:generate=true
-// +groupName=devpilot.wutz.dev
+// +groupName=devbox.scclabs.dev
 package v1alpha1
 
 import (
@@ -28,7 +28,7 @@ import (
 var (
 	// SchemeGroupVersion is group version used to register these objects.
 	// This name is used by applyconfiguration generators (e.g. controller-gen).
-	SchemeGroupVersion = schema.GroupVersion{Group: "devpilot.wutz.dev", Version: "v1alpha1"}
+	SchemeGroupVersion = schema.GroupVersion{Group: "devbox.scclabs.dev", Version: "v1alpha1"}
 
 	// GroupVersion is an alias for SchemeGroupVersion, for backward compatibility.
 	GroupVersion = SchemeGroupVersion

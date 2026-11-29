@@ -1,7 +1,7 @@
 //go:build linux
 
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -76,7 +76,7 @@ func Trim(mountpoint string, minLen uint64) (uint64, error) {
 }
 
 // Freeze freezes the filesystem mounted at mountpoint. Production freezes run
-// inside the DevBox pod (devpilot-init --freeze); this exists for tests and
+// inside the DevBox pod (devbox-init --freeze); this exists for tests and
 // for operators debugging a node.
 func Freeze(mountpoint string) error {
 	f, err := os.Open(mountpoint)

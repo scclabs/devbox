@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const testInitImage = "ghcr.io/wutz/devpilot-init:v0.1.0"
+const testInitImage = "ghcr.io/scclabs/devbox-init:v0.1.0"
 
 func TestParseSnapshotClassMapping(t *testing.T) {
 	t.Parallel()
@@ -182,12 +182,12 @@ func TestConfigBuildNamespaceSuffix(t *testing.T) {
 }
 
 func TestConfigPrewarmNamespaceOrDefault(t *testing.T) {
-	t.Setenv("DEVPILOT_NAMESPACE", "")
+	t.Setenv("DEVBOX_NAMESPACE", "")
 	if got := (Config{}).PrewarmNamespaceOrDefault(); got != DefaultPrewarmNamespace {
 		t.Fatalf("PrewarmNamespaceOrDefault() = %q, want %q", got, DefaultPrewarmNamespace)
 	}
 
-	t.Setenv("DEVPILOT_NAMESPACE", "operator-ns")
+	t.Setenv("DEVBOX_NAMESPACE", "operator-ns")
 	if got := (Config{}).PrewarmNamespaceOrDefault(); got != "operator-ns" {
 		t.Fatalf("PrewarmNamespaceOrDefault() = %q, want operator-ns", got)
 	}

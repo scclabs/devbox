@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 // fakeResolver returns a fixed digest and command without touching a registry.
@@ -58,7 +58,7 @@ func (f *fakeResolver) Resolve(_ context.Context, image string) (ImageInfo, erro
 
 const (
 	testDigest       = "sha256:0b2f5d3a8db1c8e1a3e25e3a2f4c3b2a1f0e9d8c7b6a5948372615041320ffee"
-	testInit         = "registry.example.com/devpilot-init:test"
+	testInit         = "registry.example.com/devbox-init:test"
 	testGPUModelA100 = "a100"
 )
 
@@ -245,7 +245,7 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(main.SecurityContext.Privileged).To(BeNil())
 		Expect(*main.SecurityContext.AllowPrivilegeEscalation).To(BeFalse())
 		Expect(main.SecurityContext.Capabilities.Drop).To(ConsistOf(capabilityAll))
-		// SYS_ADMIN is only needed while the overlay is mounted; devpilot-init
+		// SYS_ADMIN is only needed while the overlay is mounted; devbox-init
 		// drops it from the bounding set once the root disk is in place.
 		Expect(main.SecurityContext.Capabilities.Add).To(ConsistOf(
 			corev1.Capability("CHOWN"), corev1.Capability("DAC_OVERRIDE"),
@@ -299,7 +299,7 @@ var _ = Describe("DevBox Controller", func() {
 		main := pod.Spec.Containers[0]
 		Expect(main.Image).To(Equal(pending))
 		Expect(main.Command).To(ContainElements("--image-ref="+pending, "--image-digest="+testCommitDigest, "--rebase"))
-		Expect(main.Env).To(ContainElement(corev1.EnvVar{Name: "DEVPILOT_BASE_IMAGE", Value: pending}))
+		Expect(main.Env).To(ContainElement(corev1.EnvVar{Name: "DEVBOX_BASE_IMAGE", Value: pending}))
 
 		By("keeping the pin until the rebase actually ran")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
@@ -327,7 +327,7 @@ var _ = Describe("DevBox Controller", func() {
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
 		hash := podHash(pod)
-		// devpilot-init has cleared upper/ by the time the container runs, so
+		// devbox-init has cleared upper/ by the time the container runs, so
 		// the pod is already Running but not yet ready.
 		pod.Status.Phase = corev1.PodRunning
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
@@ -619,7 +619,7 @@ var _ = Describe("DevBox Controller", func() {
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 		pod.Status.Phase = corev1.PodFailed
-		pod.Status.Message = "devpilot-init: base image digest mismatch"
+		pod.Status.Message = "devbox-init: base image digest mismatch"
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
 		_, err = reconcileOnce(r, key)

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package loopcsi implements the loop.devpilot.wutz.dev CSI driver: DevBox
+// Package loopcsi implements the loop.devbox.scclabs.dev CSI driver: DevBox
 // root disks stored as sparse ext4 images (disk.img) on a shared filesystem
 // (IBM Storage Scale, VAST NFS, CephFS) and mounted on the node through a
 // loop device with direct I/O.
@@ -41,12 +41,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/wutz/devpilot/internal/loopdev"
+	"github.com/scclabs/devbox/internal/loopdev"
 )
 
 const (
 	// DriverName is the CSI driver name and StorageClass provisioner.
-	DriverName = "loop.devpilot.wutz.dev"
+	DriverName = "loop.devbox.scclabs.dev"
 
 	// ImageName is the ext4 image inside a volume directory.
 	ImageName = "disk.img"

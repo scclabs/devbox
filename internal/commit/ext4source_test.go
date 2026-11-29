@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -26,7 +26,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wutz/devpilot/internal/ext4"
+	"github.com/scclabs/devbox/internal/ext4"
 )
 
 func openExt4Fixture(t *testing.T, name string) *ext4.Image {

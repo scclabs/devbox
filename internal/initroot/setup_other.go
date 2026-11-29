@@ -1,7 +1,7 @@
 //go:build !linux
 
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,11 +23,11 @@ import (
 )
 
 // BaseLower is where the container's initial / is pinned read-only.
-const BaseLower = "/run/devpilot/base-lower"
+const BaseLower = "/run/devbox/base-lower"
 
 // ErrUnsupported is returned by the kernel-facing helpers on non-Linux hosts.
 // They exist only so the package builds and its pure logic can be tested
-// during development; devpilot-init itself only ever runs inside a container.
+// during development; devbox-init itself only ever runs inside a container.
 var ErrUnsupported = errors.New("initroot: only supported on linux")
 
 func lgetxattr(string, string) ([]byte, error) { return nil, ErrUnsupported }

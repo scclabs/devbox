@@ -3,7 +3,7 @@
 # - 底座权重（只读）与微调数据集/Checkpoint（读写）全部放在共享 PVC，避免大权重落入系统盘触发镜像膨胀
 # - 将 HF_HOME / TORCH_HOME 环境变量重定向到共享缓存目录
 # - 开启 SSH + JupyterLab + TensorBoard，支持在不中断微调的情况下通过 DevBoxCommit 在线固化环境
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
   name: llm-finetune-4gpu

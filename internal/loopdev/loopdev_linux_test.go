@@ -1,7 +1,7 @@
 //go:build linux
 
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -43,9 +43,9 @@ func sectors(t *testing.T, d *Device) int64 {
 // TestLinuxAttach needs root and a directory on a filesystem with O_DIRECT
 // (see hack/loop-csi-e2e.sh).
 func TestLinuxAttach(t *testing.T) {
-	dir := os.Getenv("DEVPILOT_LOOP_E2E_POOL")
+	dir := os.Getenv("DEVBOX_LOOP_E2E_POOL")
 	if dir == "" || os.Geteuid() != 0 {
-		t.Skip("needs root and DEVPILOT_LOOP_E2E_POOL")
+		t.Skip("needs root and DEVBOX_LOOP_E2E_POOL")
 	}
 	img := filepath.Join(dir, fmt.Sprintf("loopdev-%d.img", os.Getpid()))
 	if err := os.WriteFile(img, nil, 0o600); err != nil {

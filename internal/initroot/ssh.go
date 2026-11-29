@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -20,14 +20,14 @@ import (
 	"context"
 	"os"
 
-	"github.com/wutz/devpilot/internal/sshhost"
+	"github.com/scclabs/devbox/internal/sshhost"
 )
 
 // SSHDir is where the operator binds the per-DevBox host key Secret. It sits
-// outside /run/devpilot on purpose: migrateSubmounts deliberately leaves that
+// outside /run/devbox on purpose: migrateSubmounts deliberately leaves that
 // prefix out of the merged root, so a key mounted there would be invisible to
 // the server after pivot_root.
-const SSHDir = "/run/devpilot-ssh"
+const SSHDir = "/run/devbox-ssh"
 
 // DefaultSSHListen is the port the built-in server takes. Port 22 rather than a
 // high port so an unmodified `ssh <host>` works, and so the Gateway's SSHRoute

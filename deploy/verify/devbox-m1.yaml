@@ -1,10 +1,10 @@
 # M1 verification manifest: a single-GPU PyTorch devbox pinned to node
 # gn-10-243-145-105 so the second start can be moved to gn-10-243-145-106.
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
   name: m1-verify
-  namespace: devpilot-verify
+  namespace: devbox-verify
 spec:
   displayName: "M1 persistence verification"
   desiredState: Running

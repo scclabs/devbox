@@ -1,4 +1,4 @@
-module github.com/wutz/devpilot
+module github.com/scclabs/devbox
 
 go 1.26.0
 
@@ -12,7 +12,7 @@ require (
 	github.com/kubernetes-csi/external-snapshotter/client/v8 v8.7.0
 	github.com/onsi/ginkgo/v2 v2.27.4
 	github.com/onsi/gomega v1.39.0
-	github.com/wutz/sshgateway v0.4.0
+	github.com/scclabs/sshgw v0.4.1-0.20261129091212-1c8d0c456c10
 	golang.org/x/crypto v0.54.0
 	golang.org/x/sys v0.47.0
 	google.golang.org/grpc v1.82.1

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,12 +25,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wutz/devpilot/internal/loopdev"
+	"github.com/scclabs/devbox/internal/loopdev"
 )
 
 func TestParsePool(t *testing.T) {
-	p, err := ParsePool("gpfs=/mnt/gpfs/devpilot/")
-	if err != nil || p.Name != "gpfs" || p.Path != "/mnt/gpfs/devpilot" {
+	p, err := ParsePool("gpfs=/mnt/gpfs/devbox/")
+	if err != nil || p.Name != "gpfs" || p.Path != "/mnt/gpfs/devbox" {
 		t.Fatalf("ParsePool = %+v, %v", p, err)
 	}
 	for _, bad := range []string{"gpfs", "GPFS=/x", "gpfs=relative", "=/x", "a_b=/x"} {
@@ -110,7 +110,7 @@ func TestParseParams(t *testing.T) {
 		"csi.storage.k8s.io/pv/name": "pvc-1",
 		// external-provisioner writes this into the PV's volumeAttributes and
 		// kubelet passes it to NodePublishVolume in the volume context.
-		"storage.kubernetes.io/csiProvisionerIdentity": "1794922185608-3190-loop.devpilot.wutz.dev",
+		"storage.kubernetes.io/csiProvisionerIdentity": "1794922185608-3190-loop.devbox.scclabs.dev",
 	})
 	if err != nil {
 		t.Fatal(err)

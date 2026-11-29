@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,18 +28,18 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 // nolint:unused
 // log is for logging in this package.
 var devboxlog = logf.Log.WithName("devbox-resource")
 
-// reservedEnvPrefix is the namespace devpilot-init owns; the CEL rule rejects
+// reservedEnvPrefix is the namespace devbox-init owns; the CEL rule rejects
 // it too, but a webhook gives a far better message.
 const (
-	reservedEnvPrefix = "DEVPILOT_"
-	annotationRebase  = "devpilot.wutz.dev/rebase"
+	reservedEnvPrefix = "DEVBOX_"
+	annotationRebase  = "devbox.scclabs.dev/rebase"
 )
 
 // SetupDevBoxWebhookWithManager registers the webhook for DevBox in the manager.
@@ -50,7 +50,7 @@ func SetupDevBoxWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/mutate-devpilot-wutz-dev-v1alpha1-devbox,mutating=true,failurePolicy=fail,sideEffects=None,groups=devpilot.wutz.dev,resources=devboxes,verbs=create;update,versions=v1alpha1,name=mdevbox-v1alpha1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/mutate-devbox-scclabs-dev-v1alpha1-devbox,mutating=true,failurePolicy=fail,sideEffects=None,groups=devbox.scclabs.dev,resources=devboxes,verbs=create;update,versions=v1alpha1,name=mdevbox-v1alpha1.kb.io,admissionReviewVersions=v1
 
 // DevBoxDefaulter sets the defaults the CRD schema cannot express, and keeps
 // the zero values meaningful for clients that bypass the schema defaults.
@@ -73,7 +73,7 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 	return nil
 }
 
-// +kubebuilder:webhook:path=/validate-devpilot-wutz-dev-v1alpha1-devbox,mutating=false,failurePolicy=fail,sideEffects=None,groups=devpilot.wutz.dev,resources=devboxes,verbs=create;update,versions=v1alpha1,name=vdevbox-v1alpha1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-devbox-scclabs-dev-v1alpha1-devbox,mutating=false,failurePolicy=fail,sideEffects=None,groups=devbox.scclabs.dev,resources=devboxes,verbs=create;update,versions=v1alpha1,name=vdevbox-v1alpha1.kb.io,admissionReviewVersions=v1
 
 // DevBoxValidator enforces the invariants that protect the persistent root
 // disk. The CEL rules in the CRD cover what they can see in the spec; the base
@@ -205,7 +205,7 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 	// The overlay stores absolute library paths and hardlinks, so mounting it
 	// over a different base silently corrupts the devbox. The operator's own
 	// rebase is the exception: the new image is the digest the commit published
-	// and devpilot-init clears upper/ before it runs, so the move is safe.
+	// and devbox-init clears upper/ before it runs, so the move is safe.
 	rebase := (newObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == newObj.Status.PendingRebaseImage) ||
 		isTruthyRebaseAnnotation(newObj.Annotations[annotationRebase])
 	if oldObj.Status.ActiveImageDigest != "" && oldObj.Spec.Image != newObj.Spec.Image && !rebase {

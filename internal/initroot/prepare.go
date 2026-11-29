@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -26,8 +26,8 @@ import (
 )
 
 // DefaultRootDisk is where the kubelet mounts the root disk PVC in the
-// devpilot-init container.
-const DefaultRootDisk = "/mnt/.devpilot-rootdisk"
+// devbox-init container.
+const DefaultRootDisk = "/mnt/.devbox-rootdisk"
 
 // DefaultCommand keeps the container alive when the image has no long running
 // entrypoint of its own.

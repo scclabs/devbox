@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -133,19 +133,19 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 				Name:      "box-meta",
 				Namespace: podTestNS,
 				Labels: map[string]string{
-					"kueue.x-k8s.io/queue-name": "ondemand",
-					"workspace.wutz.dev/name":   podTestNS,
-					"devpilot.wutz.dev/custom":  "kept",
-					podTestIgnoredKey:           "drop",
-					LabelManagedBy:              "spoofed",
+					"kueue.x-k8s.io/queue-name":  "ondemand",
+					"workspace.scclabs.dev/name": podTestNS,
+					"devbox.scclabs.dev/custom":  "kept",
+					podTestIgnoredKey:            "drop",
+					LabelManagedBy:               "spoofed",
 				},
 				Annotations: map[string]string{
-					"kueue.x-k8s.io/pod-group": "pg-1",
-					"workspace.wutz.dev/quota": "q1",
-					"devpilot.wutz.dev/note":   "hello",
-					podTestIgnoredKey:          "drop",
-					AnnotationAction:           "restart=1",
-					AnnotationRebase:           testBoolTrue,
+					"kueue.x-k8s.io/pod-group":    "pg-1",
+					"workspace.scclabs.dev/quota": "q1",
+					"devbox.scclabs.dev/note":     "hello",
+					podTestIgnoredKey:             "drop",
+					AnnotationAction:              "restart=1",
+					AnnotationRebase:              testBoolTrue,
 				},
 			},
 			Spec: devpilotv1alpha1.DevBoxSpec{
@@ -174,15 +174,15 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		t.Fatalf("expected /workspace subPath mount by default, got %+v", mounts1)
 	}
 	// Label/annotation propagation keeps recognized prefixes & drops transient/unrelated keys.
-	if pod1.Labels["kueue.x-k8s.io/queue-name"] != "ondemand" || pod1.Labels["workspace.wutz.dev/name"] != podTestNS ||
-		pod1.Labels["devpilot.wutz.dev/custom"] != "kept" || pod1.Labels[LabelManagedBy] != ValueManagedBy {
+	if pod1.Labels["kueue.x-k8s.io/queue-name"] != "ondemand" || pod1.Labels["workspace.scclabs.dev/name"] != podTestNS ||
+		pod1.Labels["devbox.scclabs.dev/custom"] != "kept" || pod1.Labels[LabelManagedBy] != ValueManagedBy {
 		t.Fatalf("unexpected pod labels: %+v", pod1.Labels)
 	}
 	if _, leaked := pod1.Labels[podTestIgnoredKey]; leaked {
 		t.Fatalf("unexpected unrelated label leaked to pod: %+v", pod1.Labels)
 	}
-	if pod1.Annotations["kueue.x-k8s.io/pod-group"] != "pg-1" || pod1.Annotations["workspace.wutz.dev/quota"] != "q1" ||
-		pod1.Annotations["devpilot.wutz.dev/note"] != "hello" {
+	if pod1.Annotations["kueue.x-k8s.io/pod-group"] != "pg-1" || pod1.Annotations["workspace.scclabs.dev/quota"] != "q1" ||
+		pod1.Annotations["devbox.scclabs.dev/note"] != "hello" {
 		t.Fatalf("unexpected pod annotations: %+v", pod1.Annotations)
 	}
 	for _, forbidden := range []string{AnnotationAction, AnnotationRebase, podTestIgnoredKey} {
@@ -194,7 +194,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	// Mutating dynamic labels/annotations does not alter specHash.
 	bMetaMutated := baseBox()
 	bMetaMutated.Labels["kueue.x-k8s.io/queue-name"] = "spot"
-	bMetaMutated.Annotations["workspace.wutz.dev/quota"] = "q2"
+	bMetaMutated.Annotations["workspace.scclabs.dev/quota"] = "q2"
 	podMutated, err := r.buildPod(bMetaMutated, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod mutated metadata: %v", err)

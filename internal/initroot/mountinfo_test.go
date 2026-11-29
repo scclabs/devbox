@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -31,8 +31,8 @@ const mountInfoSample = `22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime - pro
 25 23 0:24 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k
 26 1 0:26 / /sys/fs/cgroup ro,nosuid - cgroup2 cgroup2 rw,nsdelegate
 27 24 0:27 / /usr/bin/nvidia-smi ro,relatime - ext4 /dev/nvme0n1p1 rw
-28 1 0:28 / /mnt/.devpilot-rootdisk rw - ext4 /dev/rbd0 rw
-29 1 0:29 / /run/devpilot rw - tmpfs tmpfs rw
+28 1 0:28 / /mnt/.devbox-rootdisk rw - ext4 /dev/rbd0 rw
+29 1 0:29 / /run/devbox rw - tmpfs tmpfs rw
 30 1 0:30 / /var/run/secrets/kubernetes.io/serviceaccount ro - tmpfs tmpfs rw
 31 1 0:31 / /etc/hosts\040with\040space rw - ext4 /dev/vda1 rw
 `
@@ -97,7 +97,7 @@ func TestSubmountsUnderRootSortsParentsFirst(t *testing.T) {
 		t.Fatalf("ParseMountInfo() error = %v", err)
 	}
 
-	got := SubmountsUnderRoot(entries, "/mnt/.devpilot-rootdisk", "/run/devpilot")
+	got := SubmountsUnderRoot(entries, "/mnt/.devbox-rootdisk", "/run/devbox")
 	targets := make([]string, 0, len(got))
 	for _, e := range got {
 		targets = append(targets, e.Target)
@@ -122,12 +122,12 @@ func TestSubmountsUnderRootSortsParentsFirst(t *testing.T) {
 func TestSubmountsUnderRootExcludesChildrenOfExcludedPaths(t *testing.T) {
 	entries := []MountEntry{
 		{Target: "/"},
-		{Target: "/mnt/.devpilot-rootdisk/upper"},
-		{Target: "/run/devpilot/base-lower"},
+		{Target: "/mnt/.devbox-rootdisk/upper"},
+		{Target: "/run/devbox/base-lower"},
 		{Target: "/data"},
 		{Target: "relative/path"},
 	}
-	got := SubmountsUnderRoot(entries, "/mnt/.devpilot-rootdisk", "/run/devpilot")
+	got := SubmountsUnderRoot(entries, "/mnt/.devbox-rootdisk", "/run/devbox")
 	if len(got) != 1 || got[0].Target != "/data" {
 		t.Errorf("SubmountsUnderRoot() = %+v, want only /data", got)
 	}

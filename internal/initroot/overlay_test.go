@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -22,10 +22,10 @@ import (
 )
 
 func TestOverlayOptionsDisablesMetadataOnlyFeatures(t *testing.T) {
-	opts := OverlayOptions("/run/devpilot/base-lower", "/mnt/root/upper", "/mnt/root/work")
+	opts := OverlayOptions("/run/devbox/base-lower", "/mnt/root/upper", "/mnt/root/work")
 
 	for _, want := range []string{
-		"lowerdir=/run/devpilot/base-lower",
+		"lowerdir=/run/devbox/base-lower",
 		"upperdir=/mnt/root/upper",
 		"workdir=/mnt/root/work",
 		"metacopy=off",
@@ -42,11 +42,11 @@ func TestOverlayOptionsDisablesMetadataOnlyFeatures(t *testing.T) {
 }
 
 func TestPathsLayout(t *testing.T) {
-	p := Paths{Root: "/mnt/.devpilot-rootdisk/", Lower: BaseLower}
+	p := Paths{Root: "/mnt/.devbox-rootdisk/", Lower: BaseLower}
 	cases := map[string]string{
-		p.Upper():  "/mnt/.devpilot-rootdisk/upper",
-		p.Work():   "/mnt/.devpilot-rootdisk/work",
-		p.Merged(): "/mnt/.devpilot-rootdisk/merged",
+		p.Upper():  "/mnt/.devbox-rootdisk/upper",
+		p.Work():   "/mnt/.devbox-rootdisk/work",
+		p.Merged(): "/mnt/.devbox-rootdisk/merged",
 	}
 	for got, want := range cases {
 		if got != want {

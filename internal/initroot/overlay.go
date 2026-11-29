@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,7 +23,7 @@ import (
 
 // Paths describes where the overlay layers live for one mount attempt.
 type Paths struct {
-	// Root is the root disk PVC mount, e.g. /mnt/.devpilot-rootdisk.
+	// Root is the root disk PVC mount, e.g. /mnt/.devbox-rootdisk.
 	Root string
 	// Lower is the read-only bind mount of the container's initial /.
 	Lower string

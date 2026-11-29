@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -34,7 +34,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/wutz/devpilot/internal/loopdev"
+	"github.com/scclabs/devbox/internal/loopdev"
 )
 
 // Publish modes recorded in node state.
@@ -87,7 +87,7 @@ type NodeServer struct {
 	NodeID string
 	Pools  Pools
 	// StateDir is the plugin's directory under the kubelet root, e.g.
-	// /var/lib/kubelet/plugins/loop.devpilot.wutz.dev. Private ext4 mounts
+	// /var/lib/kubelet/plugins/loop.devbox.scclabs.dev. Private ext4 mounts
 	// live under it, so it must be mounted with Bidirectional propagation.
 	StateDir      string
 	Host          Host

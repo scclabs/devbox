@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -43,11 +43,11 @@ const (
 	CommitRegistrySuffix = "-registry"
 
 	// LabelProjectNS records the project namespace a durable copy belongs to.
-	LabelProjectNS = "devpilot.wutz.dev/project-namespace"
+	LabelProjectNS = "devbox.scclabs.dev/project-namespace"
 	// LabelCredential records the credential a copy was made from.
-	LabelCredential = "devpilot.wutz.dev/credential"
+	LabelCredential = "devbox.scclabs.dev/credential"
 	// AnnotationCredentialSource records where the durable copy lives.
-	AnnotationCredentialSource = "devpilot.wutz.dev/credential-source"
+	AnnotationCredentialSource = "devbox.scclabs.dev/credential-source"
 )
 
 // buildNamespace is the project's build namespace, or empty when credential

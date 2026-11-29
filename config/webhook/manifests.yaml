@@ -10,12 +10,12 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /mutate-devpilot-wutz-dev-v1alpha1-devbox
+      path: /mutate-devbox-scclabs-dev-v1alpha1-devbox
   failurePolicy: Fail
   name: mdevbox-v1alpha1.kb.io
   rules:
   - apiGroups:
-    - devpilot.wutz.dev
+    - devbox.scclabs.dev
     apiVersions:
     - v1alpha1
     operations:
@@ -36,12 +36,12 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-devpilot-wutz-dev-v1alpha1-devbox
+      path: /validate-devbox-scclabs-dev-v1alpha1-devbox
   failurePolicy: Fail
   name: vdevbox-v1alpha1.kb.io
   rules:
   - apiGroups:
-    - devpilot.wutz.dev
+    - devbox.scclabs.dev
     apiVersions:
     - v1alpha1
     operations:

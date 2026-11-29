@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -34,7 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -147,7 +147,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(box.Status.NonRunningSince).NotTo(BeNil())
 		Expect(box.Status.Segments).To(BeEmpty())
 
-		By("starting on demand via devpilot.wutz.dev/action: start")
+		By("starting on demand via devbox.scclabs.dev/action: start")
 		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
 		box.Annotations = map[string]string{AnnotationAction: "start=" + epochNow()}
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())

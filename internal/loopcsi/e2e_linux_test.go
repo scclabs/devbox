@@ -1,7 +1,7 @@
 //go:build linux
 
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -35,9 +35,9 @@ import (
 	"github.com/go-logr/logr/testr"
 	"google.golang.org/grpc/codes"
 
-	"github.com/wutz/devpilot/internal/commit"
-	"github.com/wutz/devpilot/internal/ext4"
-	"github.com/wutz/devpilot/internal/loopdev"
+	"github.com/scclabs/devbox/internal/commit"
+	"github.com/scclabs/devbox/internal/ext4"
+	"github.com/scclabs/devbox/internal/loopdev"
 )
 
 const (
@@ -51,13 +51,13 @@ const (
 // pool directory on a filesystem with O_DIRECT and hole punching (ext4 or
 // XFS; not overlayfs or tmpfs). Run it in a privileged container:
 //
-//	DEVPILOT_LOOP_E2E_POOL=/pool go test -run E2E ./internal/loopcsi
+//	DEVBOX_LOOP_E2E_POOL=/pool go test -run E2E ./internal/loopcsi
 //
 // See hack/loop-csi-e2e.sh.
 func TestE2ERealKernel(t *testing.T) {
-	poolDir := os.Getenv("DEVPILOT_LOOP_E2E_POOL")
+	poolDir := os.Getenv("DEVBOX_LOOP_E2E_POOL")
 	if poolDir == "" {
-		t.Skip("DEVPILOT_LOOP_E2E_POOL is not set")
+		t.Skip("DEVBOX_LOOP_E2E_POOL is not set")
 	}
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")

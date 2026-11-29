@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -34,7 +34,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/wutz/devpilot/internal/loopdev"
+	"github.com/scclabs/devbox/internal/loopdev"
 )
 
 // fakeHost stands in for the kernel. A "loop device" is a dup of the backing

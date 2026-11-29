@@ -2,9 +2,9 @@
 # since it depends on service name and namespace that are out of this kustomize package.
 # It should be run by config/default
 resources:
-- bases/devpilot.wutz.dev_devboxes.yaml
-- bases/devpilot.wutz.dev_devboxcommits.yaml
-- bases/devpilot.wutz.dev_imageprewarms.yaml
+- bases/devbox.scclabs.dev_devboxes.yaml
+- bases/devbox.scclabs.dev_devboxcommits.yaml
+- bases/devbox.scclabs.dev_imageprewarms.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

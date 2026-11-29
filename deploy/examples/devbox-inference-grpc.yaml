@@ -2,7 +2,7 @@
 # - 挂载只读模型权重共享盘（不会被 DevBoxCommit 捕获）
 # - 同时暴露 HTTP（Web UI / TensorBoard）与 gRPC（Triton / vLLM gRPC）端口
 # - 结合可用区（zone）、抢占模式（preemptible）、污点容忍与闲置自动关机提高资源利用率
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
   name: llm-inference-dev

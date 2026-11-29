@@ -1,0 +1,63 @@
+{{- if and .Values.rbac.create .Values.rbac.memberRoles }}
+{{- /*
+  These two ClusterRoles are aggregated into project members by the
+  workspace.scclabs.dev project operator, which selects them by label. They grant
+  only the devbox API; reading logs and opening a console stays with the
+  project role.
+*/ -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: devbox-member-edit
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+    workspace.scclabs.dev/aggregate-to-member: edit
+rules:
+  - apiGroups:
+      - devbox.scclabs.dev
+    resources:
+      - devboxes
+      - devboxcommits
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - devbox.scclabs.dev
+    resources:
+      - devboxes/status
+      - devboxcommits/status
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: devbox-member-view
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+    workspace.scclabs.dev/aggregate-to-member: view
+rules:
+  - apiGroups:
+      - devbox.scclabs.dev
+    resources:
+      - devboxes
+      - devboxcommits
+      - imageprewarms
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - devbox.scclabs.dev
+    resources:
+      - devboxes/status
+      - devboxcommits/status
+      - imageprewarms/status
+    verbs:
+      - get
+{{- end }}

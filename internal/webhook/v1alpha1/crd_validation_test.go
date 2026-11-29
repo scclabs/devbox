@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -31,7 +31,7 @@ import (
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -163,9 +163,9 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 		})
 
 		It("rejects invalid user inputs via OpenAPI and CEL rules", func() {
-			By("rejecting reserved DEVPILOT_* env variables")
+			By("rejecting reserved DEVBOX_* env variables")
 			envBox := newMinimalDevBox("bad-env", namespace)
-			envBox.Spec.Env = []corev1.EnvVar{{Name: "DEVPILOT_ROOT_DISK", Value: "/bad"}}
+			envBox.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_ROOT_DISK", Value: "/bad"}}
 			Expect(k8sClient.Create(ctx, envBox)).NotTo(Succeed())
 
 			By("rejecting invalid shmRatio formats")

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -34,7 +34,7 @@ import (
 	utilexec "k8s.io/client-go/util/exec"
 )
 
-// ExecFlusher reaches the devpilot-init that runs as PID 1 of the DevBox pod.
+// ExecFlusher reaches the devbox-init that runs as PID 1 of the DevBox pod.
 // The helper binary is copied into an emptyDir that is detached from the
 // overlay's lower layer, so /proc/1/exe is the only path to it after
 // pivot_root; re-executing it with --flush syncs the filesystem behind the
@@ -57,7 +57,7 @@ func flushCommand() []string {
 	return []string{selfExePath, "--flush"}
 }
 
-// selfExePath is PID 1 of the main container, which is always devpilot-init.
+// selfExePath is PID 1 of the main container, which is always devbox-init.
 const selfExePath = "/proc/1/exe"
 
 // Flush runs the flush in the main container of the pod. Anything other than a
@@ -139,7 +139,7 @@ func (b *outputBuffer) String() string {
 }
 
 // ExecFreezer freezes the root disk filesystem of a running DevBox through the
-// devpilot-init helper. Like the flush it re-executes /proc/1/exe, here with
+// devbox-init helper. Like the flush it re-executes /proc/1/exe, here with
 // --freeze and stdin attached: the helper freezes, prints "frozen", and holds
 // the freeze until stdin closes, or until its own --freeze-timeout expires.
 type ExecFreezer struct {

@@ -1,7 +1,7 @@
 //go:build linux
 
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -35,7 +35,7 @@ const (
 )
 
 // FindRootDiskMeta returns the root disk's .meta directory as reached through
-// the descriptors devpilot-init (PID 1) keeps open after pivot_root.
+// the descriptors devbox-init (PID 1) keeps open after pivot_root.
 func FindRootDiskMeta(procRoot string) (*os.File, error) {
 	return findRootDiskMeta(procRoot, linuxRootDiskInspector)
 }

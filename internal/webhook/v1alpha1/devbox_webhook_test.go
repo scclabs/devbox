@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -24,7 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -113,14 +113,14 @@ var _ = Describe("DevBox Webhook", func() {
 		})
 
 		It("rejects reserved environment variables", func() {
-			obj.Spec.Env = []corev1.EnvVar{{Name: "DEVPILOT_BASE_IMAGE_DIGEST", Value: "sha256:deadbeef"}}
+			obj.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_BASE_IMAGE_DIGEST", Value: "sha256:deadbeef"}}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("reserved for the operator"))
 		})
 
 		It("accepts a user variable that merely mentions the prefix", func() {
-			obj.Spec.Env = []corev1.EnvVar{{Name: "MY_DEVPILOT_FLAG", Value: "1"}}
+			obj.Spec.Env = []corev1.EnvVar{{Name: "MY_DEVBOX_FLAG", Value: "1"}}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})

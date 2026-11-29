@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -31,10 +31,10 @@ import (
 // It is populated from manager flags so the same binary can serve clusters
 // with different storage backends and image registries.
 type Config struct {
-	// InitImage is the fully qualified reference of the devpilot-init helper
+	// InitImage is the fully qualified reference of the devbox-init helper
 	// binary image, injected as an init container into every DevBox pod.
 	InitImage string
-	// CommitImage is the fully qualified reference of the devpilot-commit image
+	// CommitImage is the fully qualified reference of the devbox-commit image
 	// that DevBoxCommit build Jobs run. Empty disables commits.
 	CommitImage string
 	// RegistrySecret names a docker config secret in the commit namespace. When
@@ -54,7 +54,7 @@ type Config struct {
 	// omitted from them.
 	IngressPort int32
 	// RetentionReclaim says what happens to a root disk whose DevBox sat out
-	// its retention window: ReclaimTrash labels it for the volumetrash
+	// its retention window: ReclaimTrash labels it for the voltrash
 	// recycler so the data can be recovered for the buffer period, and
 	// ReclaimDelete deletes it at once. Empty means ReclaimTrash.
 	RetentionReclaim string
@@ -65,7 +65,7 @@ type Config struct {
 	BuildNamespaceSuffix string
 	// PrewarmNamespace is the namespace where cluster-scoped ImagePrewarm
 	// resources create their zero-GPU pre-warm and sentinel Pods. When empty,
-	// DEVPILOT_NAMESPACE or DefaultPrewarmNamespace is used.
+	// DEVBOX_NAMESPACE or DefaultPrewarmNamespace is used.
 	PrewarmNamespace string
 	// PrepullThresholdBytes is the minimum base image size (sum of manifest
 	// layer sizes) that triggers automatic two-phase GPU-free pre-pulling when
@@ -92,15 +92,15 @@ func (c Config) CommitFreezeWindow() time.Duration {
 
 // The two ways an expired root disk is reclaimed.
 const (
-	// ReclaimTrash hands the claim to the volumetrash recycler.
+	// ReclaimTrash hands the claim to the voltrash recycler.
 	ReclaimTrash = "trash"
 	// ReclaimDelete deletes the claim together with the DevBox.
 	ReclaimDelete = "delete"
 )
 
 // DefaultPrewarmNamespace is the fallback namespace for ImagePrewarm pods when
-// neither --prewarm-namespace nor DEVPILOT_NAMESPACE is set.
-const DefaultPrewarmNamespace = "devpilot-system"
+// neither --prewarm-namespace nor DEVBOX_NAMESPACE is set.
+const DefaultPrewarmNamespace = "devbox-system"
 
 // DefaultPrepullThreshold is the default CLI threshold for automatic two-phase
 // GPU-free pre-pulling.
@@ -140,7 +140,7 @@ func (c Config) PrewarmNamespaceOrDefault() string {
 	if ns := strings.TrimSpace(c.PrewarmNamespace); ns != "" {
 		return ns
 	}
-	if ns := strings.TrimSpace(os.Getenv("DEVPILOT_NAMESPACE")); ns != "" {
+	if ns := strings.TrimSpace(os.Getenv("DEVBOX_NAMESPACE")); ns != "" {
 		return ns
 	}
 	return DefaultPrewarmNamespace

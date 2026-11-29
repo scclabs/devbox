@@ -1,4 +1,4 @@
-# devpilot - AI Agent Guide
+# devbox - AI Agent Guide
 
 ## Project Structure
 

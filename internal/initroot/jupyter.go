@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,8 +28,8 @@ import (
 )
 
 // JupyterDir is where the operator binds the token Secret. Like SSHDir it sits
-// outside /run/devpilot, so migrateSubmounts carries it into the pivoted root.
-const JupyterDir = "/run/devpilot-jupyter"
+// outside /run/devbox, so migrateSubmounts carries it into the pivoted root.
+const JupyterDir = "/run/devbox-jupyter"
 
 // DefaultJupyterPort is JupyterLab's own default port.
 const DefaultJupyterPort int32 = 8888

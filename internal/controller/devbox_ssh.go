@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -28,8 +28,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
-	"github.com/wutz/devpilot/internal/sshhost"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/sshhost"
 )
 
 const (
@@ -38,9 +38,9 @@ const (
 	// SSHVolumeName is the pod volume backed by that secret.
 	SSHVolumeName = "ssh-hostkey"
 	// SSHMountPath must match initroot.SSHDir. It deliberately does not live
-	// under InitMountPath: devpilot-init keeps that whole prefix out of the
+	// under InitMountPath: devbox-init keeps that whole prefix out of the
 	// merged root, so a key mounted there would vanish after pivot_root.
-	SSHMountPath = "/run/devpilot-ssh"
+	SSHMountPath = "/run/devbox-ssh"
 	// SSHPort is the port the built-in server listens on.
 	SSHPort int32 = 22
 	// SSHPasswordMessage explains why passwordSecretRef does not take effect.
@@ -180,7 +180,7 @@ func sshVolume(box *devpilotv1alpha1.DevBox) corev1.Volume {
 	}
 }
 
-// sshCommandFlags tells devpilot-init to serve SSH with the mounted key. An
+// sshCommandFlags tells devbox-init to serve SSH with the mounted key. An
 // empty authorized_keys file is still passed: the server fails loudly instead
 // of silently starting an endpoint nobody can log in to.
 func sshCommandFlags() []string {

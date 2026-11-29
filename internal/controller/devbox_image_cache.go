@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -38,16 +38,16 @@ const (
 	PrepullPodSuffix = "-prepull"
 
 	// LabelImagePrewarm marks Pods created by an ImagePrewarm resource.
-	LabelImagePrewarm = "devpilot.wutz.dev/imageprewarm"
+	LabelImagePrewarm = "devbox.scclabs.dev/imageprewarm"
 	// LabelPodRole distinguishes auxiliary prewarm/prepull Pods from DevBox pods.
-	LabelPodRole = "devpilot.wutz.dev/role"
+	LabelPodRole = "devbox.scclabs.dev/role"
 	// PodRolePrepull marks two-phase DevBox pre-pull Pods.
 	PodRolePrepull = "prepull"
 	// PodRolePrewarm marks ImagePrewarm Pods.
 	PodRolePrewarm = "prewarm"
 
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.
-	AnnotationPrewarmNode = "devpilot.wutz.dev/prewarm-node"
+	AnnotationPrewarmNode = "devbox.scclabs.dev/prewarm-node"
 
 	stickyNodeAffinityWeight    int32 = 80
 	prepulledNodeAffinityWeight int32 = 100

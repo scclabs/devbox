@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Compression names the layer encodings devpilot-commit can produce.
+// Compression names the layer encodings devbox-commit can produce.
 const (
 	// CompressionNone writes the tar through unchanged. It exists for tests;
 	// registries reject an uncompressed layer whose media type claims gzip.

@@ -1,10 +1,10 @@
 # Operator 与 CRD 规范
 
-API Group：`devpilot.wutz.dev/v1alpha1`（遵循 `*.wutz.dev` 家族统一约定，由 Kubebuilder v4 脚手架生成）。
+API Group：`devbox.scclabs.dev/v1alpha1`（遵循 `*.scclabs.dev` 家族统一约定，由 Kubebuilder v4 脚手架生成）。
 
 本组件仅引入两个 Namespaced CRD：
 1. **`DevBox`**（简称 `dbox`）：声明一台持久化交互式开发机的计算规格、根盘持久化存储、接入方式、生命周期期望与计量状态。
-2. **`DevBoxCommit`**（简称 `dcommit`）：声明一次将指定 `DevBox` 当前根盘修改固化并推送至镜像仓库的不可变构建任务（模型对齐 `imagebuild.wutz.dev/v1alpha1` `ImageBuild`）。
+2. **`DevBoxCommit`**（简称 `dcommit`）：声明一次将指定 `DevBox` 当前根盘修改固化并推送至镜像仓库的不可变构建任务（模型对齐 `imgbuild.scclabs.dev/v1alpha1` `ImageBuild`）。
 
 ---
 
@@ -13,13 +13,13 @@ API Group：`devpilot.wutz.dev/v1alpha1`（遵循 `*.wutz.dev` 家族统一约�
 ### 1.1 示例清单与全量字段结构
 
 ```yaml
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
   name: kcs-mclsrexo
   namespace: forge-demo
   labels:
-    workspace.wutz.dev/project: demo
+    workspace.scclabs.dev/project: demo
 spec:
   displayName: "PyTorch 2.4 FlashAttn 开发机"
   desiredState: Running                  # Running | Stopped
@@ -66,9 +66,9 @@ spec:
       passwordSecretRef:                 # 可选密码登录（如兼容传统控制台掩码密码）
         name: kcs-mclsrexo-ssh-pass
         key: password
-      gatewayRef:                        # 可选对接 sshgateway.wutz.dev
+      gatewayRef:                        # 可选对接 sshgw.scclabs.dev
         name: main
-        namespace: sshgateway-system
+        namespace: sshgw-system
     jupyter:
       enabled: true
       port: 8888
@@ -167,10 +167,10 @@ status:
 ### 1.3 快捷操作注解（兼容 CLI 操作习惯）
 
 除直接 `patch spec.desiredState` 外，支持单次动作注解。控制器在写回 `spec` 的同一次 `Update` 中删除该注解，因此同一个动词可以在之后任意时刻再次下发；不要依赖「已处理」标记去重：`stop` 这类注解的取值每次相同，用标记去重会把第二次请求当成重复投递而静默丢弃。
-- `devpilot.wutz.dev/action: stop=<timestamp>`：关机（等价于置 `desiredState: Stopped`）
-- `devpilot.wutz.dev/action: start=<timestamp>`：启动（等价于置 `desiredState: Running`）
-- `devpilot.wutz.dev/action: restart=<timestamp>`：优雅重启开发机 Pod（若有 `pendingRebaseImage` 则在本次重启时完成 Rebase 并清空 `upper/`）
-- `devpilot.wutz.dev/action: reset-rootdisk=<timestamp>`：仅允许在 `Stopped` / `Interrupted` / `Failed` 状态下执行，清空 `upper/` 并允许更换 `spec.image`
+- `devbox.scclabs.dev/action: stop=<timestamp>`：关机（等价于置 `desiredState: Stopped`）
+- `devbox.scclabs.dev/action: start=<timestamp>`：启动（等价于置 `desiredState: Running`）
+- `devbox.scclabs.dev/action: restart=<timestamp>`：优雅重启开发机 Pod（若有 `pendingRebaseImage` 则在本次重启时完成 Rebase 并清空 `upper/`）
+- `devbox.scclabs.dev/action: reset-rootdisk=<timestamp>`：仅允许在 `Stopped` / `Interrupted` / `Failed` 状态下执行，清空 `upper/` 并允许更换 `spec.image`
 
 ### 1.4 准入校验规则（CEL + ValidatingWebhook）
 
@@ -178,7 +178,7 @@ status:
 2. **`rootDisk.size` 单调不减**：只允许在线扩容（`self.size >= oldSelf.size`），禁止缩容。
 3. **`spec.image` 保护**：当 `DevBox` 已初始化根盘且未同步执行重置时，直接修改 `spec.image` 会被 Webhook 拒绝并提示：「根盘包含基于原镜像的增量修改，请先通过 `DevBoxCommit` 保存镜像，或执行重置系统盘后再切换基础镜像」。
 4. **`preemptible` 不可变**：创建后抢占模式（`true`）与非抢占模式（`false`）不可互转。
-5. **保留环境变量名保护**：禁止 `spec.env` 覆盖 `DEVPILOT_*` 内部系统变量。
+5. **保留环境变量名保护**：禁止 `spec.env` 覆盖 `DEVBOX_*` 内部系统变量。
 
 ---
 
@@ -189,7 +189,7 @@ status:
 `DevBoxCommit` 的 `spec` 为**不可变（Immutable）**——每一次镜像保存都是一个独立的构建记录对象（对齐 `ImageBuild` 的 `+kubebuilder:validation:XValidation:rule="self == oldSelf"` 设计）。
 
 ```yaml
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBoxCommit
 metadata:
   name: commit-pytorch-flashattn-v1
@@ -249,7 +249,7 @@ status:
 ### 2.2 并发互斥与垃圾回收（GC）
 
 1. **同一 `DevBox` 提交串行化**：若同一 `devBoxName` 已有处于 `Snapshotting` / `Building` / `Pushing` 阶段的 `DevBoxCommit`，新提交保持在 `Pending`（`reason: WaitingForActiveCommit`），避免并发生成冗余快照。
-2. **快照期间防误删锁**：`DevBoxCommit` 添加 Finalizer `devpilot.wutz.dev/commit-cleanup`。无论构建成功、失败还是中途被用户删除 CR，Operator 都确保构建命名空间中的临时 PVC、跨命名空间或同命名空间的 `VolumeSnapshot` 以及临时凭据被彻底清理，不留存储泄漏。
+2. **快照期间防误删锁**：`DevBoxCommit` 添加 Finalizer `devbox.scclabs.dev/commit-cleanup`。无论构建成功、失败还是中途被用户删除 CR，Operator 都确保构建命名空间中的临时 PVC、跨命名空间或同命名空间的 `VolumeSnapshot` 以及临时凭据被彻底清理，不留存储泄漏。
 3. **停机期间提交锁**：当离线提交正在读取 `Stopped` 开发机的 rootdisk PVC 时，若用户此刻点击开机（`desiredState: Running`），`DevBoxReconciler` 检测到存在活跃离线 Commit Job，会在 `Starting`（`MountingStorage`）短暂等待 Commit 读取完毕释放 RWO 卷后再挂载启动，避免 RWO Multi-Attach 错误。
 
 ---
@@ -260,4 +260,4 @@ status:
 1. 每当 `DevBox` 进入 `Stopped` 或 `Interrupted` 状态时，若之前未处于非运行态，记录首次进入时间 `nonRunningSince = min(stoppedAt, interruptedAt)`（即从 `Interrupted` 和 `Stopped` 之间切换不重置累计时长；只有真正恢复到 `Running` 才清零该计时器）。
 2. 计算 `status.scheduledReleaseTime = nonRunningSince + retentionDaysAfterStop * 24h`（默认 15 天）。
 3. 释放前预警 Event：在距离 `scheduledReleaseTime` 剩余 72h、24h 时发出标准 K8s Warning Event（`ShutdownRetentionExpiring`），供上层平台消费发送站内信或邮件。
-4. 到期回收：到达 `scheduledReleaseTime` 后，Operator 闭合生命周期记录，可按平台配置执行直接删除 `DevBox`（级联回收 rootdisk PVC）或为 rootdisk PVC 打上 `volumetrash.wutz.dev/expire-at` 标签移入 `volumetrash` 回收站缓冲期。
+4. 到期回收：到达 `scheduledReleaseTime` 后，Operator 闭合生命周期记录，可按平台配置执行直接删除 `DevBox`（级联回收 rootdisk PVC）或为 rootdisk PVC 打上 `voltrash.scclabs.dev/expire-at` 标签移入 `voltrash` 回收站缓冲期。

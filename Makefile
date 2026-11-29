@@ -1,11 +1,11 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
 # IMG_INIT is the helper image the operator injects into DevBox pods.
-IMG_INIT ?= devpilot-init:latest
+IMG_INIT ?= devbox-init:latest
 # IMG_COMMIT is the streaming image builder the DevBoxCommit reconciler runs.
-IMG_COMMIT ?= devpilot-commit:latest
+IMG_COMMIT ?= devbox-commit:latest
 # IMG_LOOP_CSI is the optional CSI driver for root disks on shared filesystems.
-IMG_LOOP_CSI ?= devpilot-loop-csi:latest
+IMG_LOOP_CSI ?= devbox-loop-csi:latest
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -84,7 +84,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # - KUBECTL_KUBERC=true
 # CertManager is installed by default; skip with:
 # - CERT_MANAGER_INSTALL_SKIP=true
-KIND_CLUSTER ?= devpilot-test-e2e
+KIND_CLUSTER ?= devbox-test-e2e
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
@@ -133,39 +133,39 @@ build: manifests generate fmt vet ## Build manager binary.
 GOARCH ?= amd64
 
 .PHONY: build-init
-build-init: ## Build the static devpilot-init binary for Linux.
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags="-s -w" -o bin/devpilot-init ./cmd/devpilot-init
+build-init: ## Build the static devbox-init binary for Linux.
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags="-s -w" -o bin/devbox-init ./cmd/devbox-init
 
 .PHONY: docker-build-init
-docker-build-init: ## Build the devpilot-init image (IMG_INIT).
+docker-build-init: ## Build the devbox-init image (IMG_INIT).
 	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -f Dockerfile.init -t ${IMG_INIT} .
 
 .PHONY: docker-push-init
-docker-push-init: ## Push the devpilot-init image.
+docker-push-init: ## Push the devbox-init image.
 	$(CONTAINER_TOOL) push ${IMG_INIT}
 
 .PHONY: build-commit
-build-commit: ## Build the static devpilot-commit binary for Linux.
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags="-s -w" -o bin/devpilot-commit ./cmd/devpilot-commit
+build-commit: ## Build the static devbox-commit binary for Linux.
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags="-s -w" -o bin/devbox-commit ./cmd/devbox-commit
 
 .PHONY: docker-build-commit
-docker-build-commit: ## Build the devpilot-commit image (IMG_COMMIT).
+docker-build-commit: ## Build the devbox-commit image (IMG_COMMIT).
 	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -f Dockerfile.commit -t ${IMG_COMMIT} .
 
 .PHONY: docker-push-commit
-docker-push-commit: ## Push the devpilot-commit image.
+docker-push-commit: ## Push the devbox-commit image.
 	$(CONTAINER_TOOL) push ${IMG_COMMIT}
 
 .PHONY: build-loop-csi
-build-loop-csi: ## Build the static devpilot-loop-csi binary for Linux.
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags="-s -w" -o bin/devpilot-loop-csi ./cmd/devpilot-loop-csi
+build-loop-csi: ## Build the static devbox-loop-csi binary for Linux.
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -trimpath -ldflags="-s -w" -o bin/devbox-loop-csi ./cmd/devbox-loop-csi
 
 .PHONY: docker-build-loop-csi
-docker-build-loop-csi: ## Build the devpilot-loop-csi image (IMG_LOOP_CSI).
+docker-build-loop-csi: ## Build the devbox-loop-csi image (IMG_LOOP_CSI).
 	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -f Dockerfile.loop-csi -t ${IMG_LOOP_CSI} .
 
 .PHONY: docker-push-loop-csi
-docker-push-loop-csi: ## Push the devpilot-loop-csi image.
+docker-push-loop-csi: ## Push the devbox-loop-csi image.
 	$(CONTAINER_TOOL) push ${IMG_LOOP_CSI}
 
 .PHONY: test-loop-e2e
@@ -200,10 +200,10 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name devpilot-builder
-	$(CONTAINER_TOOL) buildx use devpilot-builder
+	- $(CONTAINER_TOOL) buildx create --name devbox-builder
+	$(CONTAINER_TOOL) buildx use devbox-builder
 	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm devpilot-builder
+	- $(CONTAINER_TOOL) buildx rm devbox-builder
 	rm Dockerfile.cross
 
 .PHONY: build-installer
@@ -215,10 +215,10 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 ##@ Helm
 
 HELM ?= helm
-HELM_RELEASE ?= devpilot
-HELM_NAMESPACE ?= devpilot-system
-HELM_CHART ?= charts/devpilot
-HELM_IMAGE_REPOSITORY ?= ghcr.io/wutz/devpilot
+HELM_RELEASE ?= devbox
+HELM_NAMESPACE ?= devbox-system
+HELM_CHART ?= charts/devbox
+HELM_IMAGE_REPOSITORY ?= ghcr.io/scclabs/devbox
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.

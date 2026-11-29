@@ -1,7 +1,7 @@
 # 超大 AI 基础镜像（30–100 GB）加速与预热架构规划
 
 > **状态**：设计规划（Design Proposal，仅规划与架构文档，尚未进入编码实施）
-> **关联组件**：`DevBoxReconciler`、`devpilot-init`、`devpilot-commit`、集群容器运行时（`containerd 2.0+` / `Spegel`）
+> **关联组件**：`DevBoxReconciler`、`devbox-init`、`devbox-commit`、集群容器运行时（`containerd 2.0+` / `Spegel`）
 
 ---
 
@@ -19,7 +19,7 @@
 | **2. 解压计算（Decompress）** | **35%–45%** | **5–12 分钟** | **最容易被忽视的头号瓶颈**：传统 OCI 镜像默认采用 `gzip`，**`gzip` 无法多线程并行解压**，单核 CPU 解压极限仅约 `80–130 MB/s`，解压 28 GB 压缩流单靠 CPU 就要硬算 4–6 分钟 |
 | **3. 文件系统解包（Unpack / Apply Diff）** | 20%–30% | 2–8 分钟 | `containerd` 必须**严格按层顺序（Layer 0 → Layer N）串行** apply tar 流；数十万个 Python/CUDA 小文件触发海量 `open`/`write`/`chmod`/`utimensat`/`syncfs` 元数据 IOPS |
 
-更关键的矛盾在于：**容器开机启动（拉起 `devpilot-init`、`sshd`、`JupyterLab` 乃至首次 `import torch`）实际读取的热点文件通常只有 1.5–3 GB（不到镜像总量的 5%）**，但标准 OCI 容器运行时强制要求 **100% 下载 + 100% 解压落盘** 后才允许创建容器进程。
+更关键的矛盾在于：**容器开机启动（拉起 `devbox-init`、`sshd`、`JupyterLab` 乃至首次 `import torch`）实际读取的热点文件通常只有 1.5–3 GB（不到镜像总量的 5%）**，但标准 OCI 容器运行时强制要求 **100% 下载 + 100% 解压落盘** 后才允许创建容器进程。
 
 ### 1.2 双重损失：用户体验崩塌与昂贵 GPU 空转
 
@@ -32,14 +32,14 @@
 
 解决 30–100 GB 镜像开机慢，不能靠单一银弹，需要从 **「减少跨节点缓存未命中（调度与预热）」**、**「加速全量拉取与解压（P2P + zstd）」**、**「打破全量下载约束（按需懒加载 / 块级快照）」** 三个层次组合治理：
 
-| 方案维度 | 具体技术手段 | 冷节点首次开机耗时 | 缓存命中开机耗时 | 对 `devpilot-init` 切根兼容性 | 基础设施侵入度 | 适用阶段 |
+| 方案维度 | 具体技术手段 | 冷节点首次开机耗时 | 缓存命中开机耗时 | 对 `devbox-init` 切根兼容性 | 基础设施侵入度 | 适用阶段 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **A. 缓存感知调度** | `lastNodeName` 软亲和 + Kubelet `ImageLocality` 权重调优 | 无改善（仍需冷拉） | **2–5 秒** | 100% 零改动 | **极低**（纯 Operator 调度策略） | **P0 必选** |
 | **B. 声明式镜像预热** | `ImagePrewarm` CRD 预拉取官方底座 + 节点磁盘 GC 水位治理 | **2–5 秒**（提前变热节点） | **2–5 秒** | 100% 零改动 | **低**（仅受控 DaemonJob/Pod） | **P0 必选** |
-| **C. 压缩与分层治理** | 全面切换 `zstd` + 统一 Golden CUDA Base 层共享 | 缩短 **40%–60%**（消除单核 gzip 瓶颈与重复底层传输） | **2–5 秒** | 100% 零改动（`devpilot-commit` 已原生支持 `zstd`） | **低**（镜像构建规范调整） | **P0 必选** |
+| **C. 压缩与分层治理** | 全面切换 `zstd` + 统一 Golden CUDA Base 层共享 | 缩短 **40%–60%**（消除单核 gzip 瓶颈与重复底层传输） | **2–5 秒** | 100% 零改动（`devbox-commit` 已原生支持 `zstd`） | **低**（镜像构建规范调整） | **P0 必选** |
 | **D. 集群内 P2P 分发** | **Spegel**（无状态 DHT P2P）或 Dragonfly 分片并发 | **30–90 秒**（只要集群任一节点有缓存，走 25G/100G 内网拉取） | **2–5 秒** | 100% 零改动 | **中低**（`bz1-dev1` 已部署 Spegel，需深度调优） | **P1 核心** |
 | **E. 按需懒加载（Lazy Pulling）** | **OCI `zstd:chunked`**（containerd soci/stargz）或 **Nydus（EROFS 内核态）** | **3–10 秒**（仅拉元数据索引 + 启动所需 3% 数据块） | **2–5 秒** | **高兼容，但需严格遵守 `s_stack_depth <= 2` 约束（见 §4.2）** | **中高**（需节点额外部署 Snapshotter 插件） | **P2 终局** |
-| **F. 分布式块存储快照底座** | 将预解压 rootfs 存为 Ceph RBD / VAST `VolumeSnapshot`，开机秒级 COW 克隆挂载 | **5–12 秒**（与镜像大小完全解耦，$O(1)$ 克隆） | **5–12 秒** | 需扩展 `devpilot-init` 支持外挂块卷作为 `lowerdir`（实际上更简单，反而少套一层 overlay） | **中**（强依赖块存储 CSI 快照能力，需镜像转卷流水线） | **P2 备选/互补** |
+| **F. 分布式块存储快照底座** | 将预解压 rootfs 存为 Ceph RBD / VAST `VolumeSnapshot`，开机秒级 COW 克隆挂载 | **5–12 秒**（与镜像大小完全解耦，$O(1)$ 克隆） | **5–12 秒** | 需扩展 `devbox-init` 支持外挂块卷作为 `lowerdir`（实际上更简单，反而少套一层 overlay） | **中**（强依赖块存储 CSI 快照能力，需镜像转卷流水线） | **P2 备选/互补** |
 
 ---
 
@@ -63,7 +63,7 @@
 
 ### 3.1 阶段一（P0，立竿见影，零底座侵入）：缓存亲和调度 + 声明式预热 + `zstd` 标准化
 
-P0 阶段完全在 `devpilot` Operator、镜像规范与节点配置层面闭环，无需修改宿主机 containerd snapshotter，即可解决 **85% 以上的日常开机等待问题**。
+P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环，无需修改宿主机 containerd snapshotter，即可解决 **85% 以上的日常开机等待问题**。
 
 #### 3.1.1 `DevBox` 历史节点软亲和（Sticky Cache Affinity）
 
@@ -89,9 +89,9 @@ P0 阶段完全在 `devpilot` Operator、镜像规范与节点配置层面闭环
 
 针对平台提供的 **Top 10–20 官方高频基础镜像**（如 `pytorch:2.5-cuda12.4`、`vllm-openai:latest`、`cuda:12.6-devel`），不能等第一个倒霉用户开机时才去触发拉取。
 
-- **新增轻量集群级/管理级资源 `ImagePrewarm`（`devpilot.wutz.dev/v1alpha1`）**：
+- **新增轻量集群级/管理级资源 `ImagePrewarm`（`devbox.scclabs.dev/v1alpha1`）**：
   ```yaml
-  apiVersion: devpilot.wutz.dev/v1alpha1
+  apiVersion: devbox.scclabs.dev/v1alpha1
   kind: ImagePrewarm
   metadata:
     name: official-pytorch-25-cuda124
@@ -115,13 +115,13 @@ P0 阶段完全在 `devpilot` Operator、镜像规范与节点配置层面闭环
     resolvedDigest: sha256:8f4e2c9a...
   ```
 - **核心设计要点**：
-  1. **零 GPU 占用**：预热 Pod 使用 `pause` / `/devpilot-init --noop` 极简入口，`resources` **绝不申请 `nvidia.com/gpu`**（仅挂 `tolerations` 容忍 GPU 污点），拉完并完成 `containerd` 解包后立即退出（Job 模式）或转为 `1m CPU / 4Mi Memory` 睡眠哨兵。
+  1. **零 GPU 占用**：预热 Pod 使用 `pause` / `/devbox-init --noop` 极简入口，`resources` **绝不申请 `nvidia.com/gpu`**（仅挂 `tolerations` 容忍 GPU 污点），拉完并完成 `containerd` 解包后立即退出（Job 模式）或转为 `1m CPU / 4Mi Memory` 睡眠哨兵。
   2. **并发流控（Concurrency Throttling）**：通过 `maxConcurrency` 控制分批预热（例如先预热 2 台种子节点，随后其余 30 台节点自动走 Spegel P2P 从这 2 台种子节点内网拉取！）。
   3. **新增 GPU 节点自动感知**：控制器 Watch `Node` 资源，新扩容入网的 GPU 节点在开放用户调度前（或入网第一时间）自动补齐预热任务。
 
 #### 3.1.3 `DevBoxCommit` 变基预热闭环（消除 Rebase 后首次开机慢）
 
-当用户执行 `DevBoxCommit` 并开启 `rebaseDevBox: true` 时，虽然 `devpilot-commit` 推送到 Harbor 是流式增量追加，但下次开机 Pod 引用的是新镜像 Digest：
+当用户执行 `DevBoxCommit` 并开启 `rebaseDevBox: true` 时，虽然 `devbox-commit` 推送到 Harbor 是流式增量追加，但下次开机 Pod 引用的是新镜像 Digest：
 - **好消息**：新镜像的前 $N$ 层与原基础镜像完全相同（Digest 100% 一致），若调度回 `lastNodeName`，`containerd` 对前 $N$ 层全部跳过下载与解包，**仅需拉取最后 1 层 `upper` 增量层**！
 - **进一步优化**：`DevBoxCommit.spec` 可增加可选 `prewarmTargetNode: true`（默认对 `rebaseDevBox: true` 开启），在 Commit 推送成功后立即向 `lastNodeName` 异步下发一次无 GPU 预拉取任务，等用户真正点击“开机”时连增量层也已在本地解包完毕。
 
@@ -158,7 +158,7 @@ P0 阶段完全在 `devpilot` Operator、镜像规范与节点配置层面闭环
 
 ---
 
-### 3.3 阶段三（P2，终极冷启动方案）：按需懒加载（Lazy Pulling）与 `devpilot-init` 深度融合
+### 3.3 阶段三（P2，终极冷启动方案）：按需懒加载（Lazy Pulling）与 `devbox-init` 深度融合
 
 对于 **100 GB 规模、低频长尾、或用户刚从外部导入的全新镜像**（全集群无任何节点缓存，P2P 也未命中），若仍要求把开机时间严格控制在 **10 秒以内**，核心路径是引入 **按需懒加载（Lazy Pulling）**。
 
@@ -168,26 +168,26 @@ P0 阶段完全在 `devpilot` Operator、镜像规范与节点配置层面闭环
 | --- | --- | --- |
 | **镜像制品兼容性** | **100% 兼容标准 OCI**！同一个镜像 Tag，安装了懒加载 Snapshotter 的节点秒级按需挂载；未安装的普通节点自动当成普通 `zstd` 镜像正常拉取，**无需维护双份镜像仓库** | 需将 OCI 镜像转换（或构建期双推）为 Nydus RAFS 格式镜像（Harbor 支持 Nydus 转换插件，但存在异步转换延迟） |
 | **内核与挂载路径** | 用户态 FUSE daemon（`stargz-snapshotter`）按文件 chunk 发起 HTTP Range 请求 | **内核原生 `EROFS` + `fscache`（Linux 5.19+）** 或 FUSE 模式；EROFS 走内核页缓存，零用户态上下文切换，无 FUSE 守护进程 OOM 崩溃风险 |
-| **与 `devpilot-commit` 集成成本** | **极低**：`devpilot-commit` 流式写 `zstd` 层时可直接生成 `zstd:chunked` Seeking Footer + TOC 索引，Commit 产物立即可懒加载 | 中：需在 `devpilot-commit` 集成 `nydus-image` 构建逻辑或依赖 Harbor 侧异步转换 |
+| **与 `devbox-commit` 集成成本** | **极低**：`devbox-commit` 流式写 `zstd` 层时可直接生成 `zstd:chunked` Seeking Footer + TOC 索引，Commit 产物立即可懒加载 | 中：需在 `devbox-commit` 集成 `nydus-image` 构建逻辑或依赖 Harbor 侧异步转换 |
 | **冷启动耗时（100G 镜像）** | **4–8 秒** | **3–6 秒** |
 
 **选型建议**：
-- **若节点内核为 Linux 5.15（如当前 `bz1-dev1`）且追求零镜像转换负担**：优先采用 **`zstd:chunked`（搭配 `stargz-snapshotter` 开启后台预取）**，因为制品与标准 OCI 完全合一，`devpilot-commit` 产出的镜像天然支持，且对未启用懒加载的训练集群 100% 向后兼容。
+- **若节点内核为 Linux 5.15（如当前 `bz1-dev1`）且追求零镜像转换负担**：优先采用 **`zstd:chunked`（搭配 `stargz-snapshotter` 开启后台预取）**，因为制品与标准 OCI 完全合一，`devbox-commit` 产出的镜像天然支持，且对未启用懒加载的训练集群 100% 向后兼容。
 - **若后续节点内核升级至 Linux 5.19+ / 6.x 且追求极致大并发 I/O 稳定性**：推荐演进至 **Nydus RAFS v6 + 内核态 `EROFS`（fscache 模式）**，彻底消除用户态 FUSE 进程开销。
 
-#### 3.3.2 关键架构校验：懒加载 Snapshotter 与 `devpilot-init` 的兼容性分析
+#### 3.3.2 关键架构校验：懒加载 Snapshotter 与 `devbox-init` 的兼容性分析
 
-DevPilot 与普通无状态 Pod 不同，`devpilot-init` 会在容器启动瞬间执行二次 `overlay` 挂载、子挂载迁移与 `pivot_root`（详见 [持久化与镜像提交机制深潜](persistence-and-commit.md)）。引入懒加载前必须严格验证三大内核边界：
+DevPilot 与普通无状态 Pod 不同，`devbox-init` 会在容器启动瞬间执行二次 `overlay` 挂载、子挂载迁移与 `pivot_root`（详见 [持久化与镜像提交机制深潜](persistence-and-commit.md)）。引入懒加载前必须严格验证三大内核边界：
 
 1. **Linux 内核 `FILESYSTEM_MAX_STACK_DEPTH = 2` 叠层深度校验（通过）**：
    - 在懒加载 Snapshotter（无论是 FUSE 挂载层还是 EROFS 挂载层）下，每个远程只读镜像层是一个独立的 `fuse` 或 `erofs` 文件系统挂载点，其内核 `sb->s_stack_depth = 0`。
    - `containerd` 将这些只读层拼装成容器初始根 `/` 时，使用的是第 1 层内核 `overlay`（`s_stack_depth = 0 + 1 = 1`）。
-   - 随后 `devpilot-init` 将容器初始 `/` 只读绑定到 `/run/devpilot/base-lower`，并挂载 PVC `upper/` 组成 `merged` 时，这是第 2 层内核 `overlay`（`s_stack_depth = 1 + 1 = 2 <= FILESYSTEM_MAX_STACK_DEPTH(2)`）。
+   - 随后 `devbox-init` 将容器初始 `/` 只读绑定到 `/run/devbox/base-lower`，并挂载 PVC `upper/` 组成 `merged` 时，这是第 2 层内核 `overlay`（`s_stack_depth = 1 + 1 = 2 <= FILESYSTEM_MAX_STACK_DEPTH(2)`）。
    - **结论**：叠层深度严格保持为 `2`，**不会触发内核 `EINVAL` 报错**！
 2. **`metacopy=off,index=off` 与 Copy-Up 行为（通过）**：
-   - 当用户在开发机内执行 `apt` 或修改某个尚未下载到本地的底层大文件时，内核 `overlay` 发起 Copy-Up 读取 `base-lower`，底层懒加载 Snapshotter 透明拦截该 `read()` 系统调用，通过 HTTP Range 从 Harbor/Spegel 拉取对应 chunk 后返回给内核完成 `upper/` 落盘，随后 `devpilot-commit` 看到的依然是完整的 `upper/` 文件。
+   - 当用户在开发机内执行 `apt` 或修改某个尚未下载到本地的底层大文件时，内核 `overlay` 发起 Copy-Up 读取 `base-lower`，底层懒加载 Snapshotter 透明拦截该 `read()` 系统调用，通过 HTTP Range 从 Harbor/Spegel 拉取对应 chunk 后返回给内核完成 `upper/` 落盘，随后 `devbox-commit` 看到的依然是完整的 `upper/` 文件。
 3. **`RuntimeClass: nvidia` 驱动子挂载迁移（通过）**：
-   - `nvidia-container-toolkit` 在 `devpilot-init` 运行前将宿主机 `libcuda.so.*`、`nvidia-smi` bind-mount 到初始 `/`，懒加载目录树中已有对应目录结构（元数据 TOC 在挂载瞬间已全量就绪），子挂载扫描与 `MS_BIND|MS_REC` 迁移行为 100% 一致。
+   - `nvidia-container-toolkit` 在 `devbox-init` 运行前将宿主机 `libcuda.so.*`、`nvidia-smi` bind-mount 到初始 `/`，懒加载目录树中已有对应目录结构（元数据 TOC 在挂载瞬间已全量就绪），子挂载扫描与 `MS_BIND|MS_REC` 迁移行为 100% 一致。
 
 #### 3.3.3 解决懒加载的“二次卡顿”陷阱：智能后台预取（Background Prefetch）
 
@@ -199,7 +199,7 @@ DevPilot 与普通无状态 Pod 不同，`devpilot-init` 会在容器启动瞬�
    - 与此同时，节点侧 Snapshotter 立即在后台以受控带宽（如 `300–500 MB/s`，经由 Spegel P2P 或 Harbor）异步并发拉取该镜像剩余数据块填充本地缓存；
    - 用户从看到“运行中”、打开本地 VS Code、建立 Remote-SSH 连接、打开终端敲命令，通常有 **15–45 秒的人机交互间隔**——这段时间恰好被后台预取用来把核心 Python/CUDA 库静默拉到本地 NVMe！
 2. **AI 框架优先预取清单（Prefetch Landmark / Priority TOC）**：
-   - 在平台构建官方镜像或 `devpilot-commit` 打包时，将以下路径标记为高优先级预取段（eStargz `estargz.toc` landmark）：
+   - 在平台构建官方镜像或 `devbox-commit` 打包时，将以下路径标记为高优先级预取段（eStargz `estargz.toc` landmark）：
      - `/etc/**`、`/usr/bin/**`、`/usr/sbin/sshd`
      - `/opt/conda/bin/**`、`/opt/conda/lib/python*/site-packages/torch/**`
      - `/usr/local/cuda/lib64/libcudart*`、`libcublas*`
@@ -215,10 +215,10 @@ DevPilot 与普通无状态 Pod 不同，`devpilot-init` 会在容器启动瞬�
    - 很多 100 GB 镜像之所以达到 100 GB，是因为用户把 30–70 GB 的 HuggingFace LLM 权重（如 Llama/Qwen）放进了 `/root/.cache/huggingface` 并 Commit 进了镜像。
    - **产品规范引导**：
      - 平台公共模型库统一预置在集群高性能共享并行文件系统（如 `shared-vast-cs` / `shared-juice`）的只读公共目录（如 `/public/models`），所有开发机默认挂载且**零拷贝秒级可见**；
-     - `devpilot-commit` 默认排除提示或控制台扫描提醒：当检测到 `upper/` 下 `root/.cache/huggingface/hub/**` 超过阈值（如 `> 5 GiB`）时，在看板保存镜像弹窗中给出明确提示，引导用户将模型缓存软链或配置 `HF_HOME` 到持久化共享数据盘 PVC，使环境镜像回归 **15–30 GB** 的合理区间。
+     - `devbox-commit` 默认排除提示或控制台扫描提醒：当检测到 `upper/` 下 `root/.cache/huggingface/hub/**` 超过阈值（如 `> 5 GiB`）时，在看板保存镜像弹窗中给出明确提示，引导用户将模型缓存软链或配置 `HF_HOME` 到持久化共享数据盘 PVC，使环境镜像回归 **15–30 GB** 的合理区间。
 2. **基于 Ceph RBD / VAST `VolumeSnapshot` 的预解压块设备底座（备选路线 F）**：
    - 若未来某集群因安全合规禁止在宿主机部署第三方 FUSE/Nydus Snapshotter，可利用 `bz1-dev1` 现有的块存储秒级 COW 快照能力：
-   - 平台将高频 100 GB 镜像提前解包到一块模板黄金 PVC 并生成 `VolumeSnapshot`；开发机创建时，不以容器镜像承载庞大的 AI 环境，而是用一个 `< 50 MB` 的极简引导镜像启动 Pod，同时从黄金快照秒级（`< 3s`）COW 克隆出只读/读写块存储卷挂载给 `devpilot-init` 直接作为根文件系统（甚至省去一层 OverlayFS！）。
+   - 平台将高频 100 GB 镜像提前解包到一块模板黄金 PVC 并生成 `VolumeSnapshot`；开发机创建时，不以容器镜像承载庞大的 AI 环境，而是用一个 `< 50 MB` 的极简引导镜像启动 Pod，同时从黄金快照秒级（`< 3s`）COW 克隆出只读/读写块存储卷挂载给 `devbox-init` 直接作为根文件系统（甚至省去一层 OverlayFS！）。
    - **权衡**：该路线对 K8s 节点完全零插件侵入且冷启动恒定在 5–10 秒，但需要维护“OCI 镜像 ↔ 块存储黄金快照”的异步转换流水线，适合作为不便改造节点 Runtime 时的强力兜底方案。
 
 ---
@@ -249,6 +249,6 @@ DevPilot 与普通无状态 Pod 不同，`devpilot-init` 会在容器启动瞬�
 
 | 阶段 | 核心交付项 | 涉及改造范围 | 预期开机启动耗时（30–100 GB 镜像） | 建议优先级 |
 | --- | --- | --- | --- | --- |
-| **P0：调度亲和 + 预热 + zstd 规范** | 1. `DevBoxStatus.lastNodeName` 软亲和调度<br>2. `ImagePrewarm` CRD 预热官方热门底座<br>3. `DevBoxCommit` 变基后置预拉取<br>4. 节点 `/var/lib/containerd` 独立 NVMe + GC 水位调优 + 全面默认 `zstd` + Golden Base 层收敛<br>5. 看板镜像体积预警（引导 `HF_HOME` 剥离权重） | `devpilot` Operator、`charts/devpilot`、节点运维配置（**零容器运行时插件改造**） | • **关机再开 / 热门官方底座**：`10–30m` ➔ **2–5 秒**<br>• **Commit 变基重启**：`15m` ➔ **3–10 秒**<br>• **无缓存纯冷拉**：`20–30m` ➔ **4–8 分钟** | **最高（推荐立即纳入 M6）** |
-| **P1：Spegel P2P 深度加速 + 两阶段占卡优化** | 1. 节点 `discard_unpacked_layers=false` 固化与 Spegel 大镜像并发调优<br>2. Manifest 体积探测（`> 20 GiB` 冷镜像自动两阶段无卡预拉取，消除 GPU 空转）<br>3. 控制台缓存命中态与拉取进度提示 | `devpilot` Operator、集群 `Spegel` / `containerd` 参数 | • **同集群任一节点已有的跨节点冷调度**：`10–30m` ➔ **20–60 秒**<br>• **GPU 算力空转损耗**：降低 **95%+** | **高（紧随 P0 落地）** |
-| **P2：按需懒加载终局架构** | 1. GPU 节点部署 `zstd:chunked` Snapshotter（或 Linux 6.x 下 Nydus EROFS）+ 开机后台限速全量预取<br>2. `devpilot-commit` 流式直出 `zstd:chunked` 带 TOC 索引增量层 + PyTorch 热点文件优先预读列表 | `devpilot-commit`、节点 Containerd Snapshotter 插件 | • **全集群从未见过的 100 GB 全新冷镜像**：`10–30m` ➔ **5–10 秒**（且无 `import torch` 二次卡顿） | **中长期演进（M7+）** |
+| **P0：调度亲和 + 预热 + zstd 规范** | 1. `DevBoxStatus.lastNodeName` 软亲和调度<br>2. `ImagePrewarm` CRD 预热官方热门底座<br>3. `DevBoxCommit` 变基后置预拉取<br>4. 节点 `/var/lib/containerd` 独立 NVMe + GC 水位调优 + 全面默认 `zstd` + Golden Base 层收敛<br>5. 看板镜像体积预警（引导 `HF_HOME` 剥离权重） | `devbox` Operator、`charts/devbox`、节点运维配置（**零容器运行时插件改造**） | • **关机再开 / 热门官方底座**：`10–30m` ➔ **2–5 秒**<br>• **Commit 变基重启**：`15m` ➔ **3–10 秒**<br>• **无缓存纯冷拉**：`20–30m` ➔ **4–8 分钟** | **最高（推荐立即纳入 M6）** |
+| **P1：Spegel P2P 深度加速 + 两阶段占卡优化** | 1. 节点 `discard_unpacked_layers=false` 固化与 Spegel 大镜像并发调优<br>2. Manifest 体积探测（`> 20 GiB` 冷镜像自动两阶段无卡预拉取，消除 GPU 空转）<br>3. 控制台缓存命中态与拉取进度提示 | `devbox` Operator、集群 `Spegel` / `containerd` 参数 | • **同集群任一节点已有的跨节点冷调度**：`10–30m` ➔ **20–60 秒**<br>• **GPU 算力空转损耗**：降低 **95%+** | **高（紧随 P0 落地）** |
+| **P2：按需懒加载终局架构** | 1. GPU 节点部署 `zstd:chunked` Snapshotter（或 Linux 6.x 下 Nydus EROFS）+ 开机后台限速全量预取<br>2. `devbox-commit` 流式直出 `zstd:chunked` 带 TOC 索引增量层 + PyTorch 热点文件优先预读列表 | `devbox-commit`、节点 Containerd Snapshotter 插件 | • **全集群从未见过的 100 GB 全新冷镜像**：`10–30m` ➔ **5–10 秒**（且无 `import torch` 二次卡顿） | **中长期演进（M7+）** |

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -32,8 +32,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
-	"github.com/wutz/devpilot/internal/sshhost"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/sshhost"
 )
 
 // testClientKey returns a fresh authorized_keys line, used as a stand-in for a
@@ -118,7 +118,7 @@ var _ = Describe("DevBox SSH hosting", func() {
 			return m.Name == SSHVolumeName && m.MountPath == SSHMountPath && m.ReadOnly
 		})))
 
-		By("telling devpilot-init to serve SSH")
+		By("telling devbox-init to serve SSH")
 		command := strings.Join(pod.Spec.Containers[0].Command, " ")
 		Expect(command).To(ContainSubstring("--ssh-listen=:22"))
 		Expect(command).To(ContainSubstring("--ssh-authorized-keys=" + SSHMountPath + "/" + SSHAuthorizedKeyID))

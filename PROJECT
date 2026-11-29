@@ -3,20 +3,20 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
-projectName: devpilot
-repo: github.com/wutz/devpilot
+projectName: devbox
+repo: github.com/scclabs/devbox
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: devpilot
+  domain: scclabs.dev
+  group: devbox
   kind: DevBox
-  path: github.com/wutz/devpilot/api/v1alpha1
+  path: github.com/scclabs/devbox/api/v1alpha1
   version: v1alpha1
   webhooks:
     defaulting: true
@@ -26,17 +26,17 @@ resources:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: devpilot
+  domain: scclabs.dev
+  group: devbox
   kind: DevBoxCommit
-  path: github.com/wutz/devpilot/api/v1alpha1
+  path: github.com/scclabs/devbox/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
   controller: true
-  domain: wutz.dev
-  group: devpilot
+  domain: scclabs.dev
+  group: devbox
   kind: ImagePrewarm
-  path: github.com/wutz/devpilot/api/v1alpha1
+  path: github.com/scclabs/devbox/api/v1alpha1
   version: v1alpha1
 version: "3"

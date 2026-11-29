@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2026 wutz.
+# Copyright 2026 scclabs.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Verifies loop.devpilot.wutz.dev on a real multi-node cluster against a pool
+# Verifies loop.devbox.scclabs.dev on a real multi-node cluster against a pool
 # directory that lives on a shared filesystem (VAST NFS, Storage Scale,
 # CephFS). It provisions a volume, exercises it from two nodes, expands it,
 # snapshots and restores it, and checks the single-writer fence.
@@ -23,17 +23,17 @@
 # needs that mount; use a pool path that is not on the node's local disk.
 #
 #   NODE_A=gn-1 NODE_B=gn-2 \
-#   IMAGE=registry.example/devpilot-loop-csi:v1 \
-#   POOL_DIR=/mnt/vast/devpilot-rootdisks ./hack/loop-csi-cluster-verify.sh
+#   IMAGE=registry.example/devbox-loop-csi:v1 \
+#   POOL_DIR=/mnt/vast/devbox-rootdisks ./hack/loop-csi-cluster-verify.sh
 #
 # Env:
 #   NODE_A, NODE_B   schedulable nodes with the shared filesystem mounted
-#   IMAGE            devpilot-loop-csi image (required)
+#   IMAGE            devbox-loop-csi image (required)
 #   POOL_NAME        pool name used in the StorageClass (default: shared)
-#   POOL_DIR         pool directory on the shared filesystem (default: /mnt/devpilot-loop-pool)
+#   POOL_DIR         pool directory on the shared filesystem (default: /mnt/devbox-loop-pool)
 #   SC_NAME          StorageClass to create (default: loop-verify-$POOL_NAME)
 #   DIRECT_IO        directIO parameter for StorageClass (default: required)
-#   NS               namespace for the test resources (default: devpilot-loop-verify)
+#   NS               namespace for the test resources (default: devbox-loop-verify)
 #   KEEP=1           keep everything on exit instead of cleaning up
 #   PULL_SECRET_SRC  <namespace>/<name> of an image pull secret to copy into NS (optional)
 #   PULL_SECRET      name of the copied secret (default: harbor-pull)
@@ -41,20 +41,20 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-: "${IMAGE:?set IMAGE to the devpilot-loop-csi image reference}"
+: "${IMAGE:?set IMAGE to the devbox-loop-csi image reference}"
 : "${NODE_A:?set NODE_A to the first node}"
 : "${NODE_B:?set NODE_B to the second node}"
 POOL_NAME=${POOL_NAME:-shared}
-POOL_DIR=${POOL_DIR:-/mnt/devpilot-loop-pool}
+POOL_DIR=${POOL_DIR:-/mnt/devbox-loop-pool}
 SC_NAME=${SC_NAME:-loop-verify-$POOL_NAME}
 DIRECT_IO=${DIRECT_IO:-required}
-NS=${NS:-devpilot-loop-verify}
+NS=${NS:-devbox-loop-verify}
 KEEP=${KEEP:-0}
 PULL_SECRET=${PULL_SECRET:-harbor-pull}
 PULL_SECRET_SRC=${PULL_SECRET_SRC:-}
-DRIVER=loop.devpilot.wutz.dev
+DRIVER=loop.devbox.scclabs.dev
 SHELL_IMAGE=${SHELL_IMAGE:-ubuntu:22.04}
-LABEL_KEY=devpilot.wutz.dev/loop-verify
+LABEL_KEY=devbox.scclabs.dev/loop-verify
 
 PASS=0
 FAIL=0
@@ -124,7 +124,7 @@ cleanup() {
 	kubectl delete csidriver "$DRIVER" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete storageclass "$SC_NAME" --ignore-not-found >/dev/null 2>&1 || true
 	kubectl delete volumesnapshotclass "$SC_NAME-snap" --ignore-not-found >/dev/null 2>&1 || true
-	kubectl delete clusterrole,clusterrolebinding loop-verify-devpilot-loop-csi-controller loop-verify-devpilot-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
+	kubectl delete clusterrole,clusterrolebinding loop-verify-devbox-loop-csi-controller loop-verify-devbox-loop-csi-node --ignore-not-found >/dev/null 2>&1 || true
 	kubectl label node "$NODE_A" "$NODE_B" "$LABEL_KEY"- >/dev/null 2>&1 || true
 	# Leftover PVs keep their pool directory, so remove both.
 	kubectl get pv -o json 2>/dev/null |
@@ -250,7 +250,7 @@ loopCSI:
   node:
     nodeSelector: {$LABEL_KEY: "true"}
 EOF
-helm template loop-verify ./charts/devpilot -n "$NS" -f /tmp/loop-verify-values-$$.yaml \
+helm template loop-verify ./charts/devbox -n "$NS" -f /tmp/loop-verify-values-$$.yaml \
 	--show-only templates/loop-csi.yaml >/tmp/loop-verify-rendered-$$.yaml
 kc apply -f /tmp/loop-verify-rendered-$$.yaml >/dev/null
 rm -f /tmp/loop-verify-values-$$.yaml /tmp/loop-verify-rendered-$$.yaml

@@ -64,7 +64,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - devpilot.wutz.dev
+  - devbox.scclabs.dev
   resources:
   - devboxcommits
   - devboxes
@@ -78,7 +78,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - devpilot.wutz.dev
+  - devbox.scclabs.dev
   resources:
   - devboxcommits/finalizers
   - devboxes/finalizers
@@ -86,7 +86,7 @@ rules:
   verbs:
   - update
 - apiGroups:
-  - devpilot.wutz.dev
+  - devbox.scclabs.dev
   resources:
   - devboxcommits/status
   - devboxes/status
@@ -118,7 +118,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - sshgateway.wutz.dev
+  - sshgw.scclabs.dev
   resources:
   - sshgateways
   verbs:
@@ -126,7 +126,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - sshgateway.wutz.dev
+  - sshgw.scclabs.dev
   resources:
   - sshroutes
   verbs:

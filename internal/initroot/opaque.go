@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -29,7 +29,7 @@ import (
 // fs.ErrNotExist. It is injectable so the scanner runs on any platform.
 type XattrReader func(path, attr string) ([]byte, error)
 
-// TrustedOpaqueFirst is what devpilot-init uses: it runs with CAP_SYS_ADMIN
+// TrustedOpaqueFirst is what devbox-init uses: it runs with CAP_SYS_ADMIN
 // before pivot_root and can therefore see trusted.overlay.opaque. The user
 // namespace is tried as a fallback for overlay variants that use it.
 var TrustedOpaqueFirst XattrReader = readOpaqueXattr
@@ -51,7 +51,7 @@ func readOpaqueXattr(path, _ string) ([]byte, error) {
 // ScanOpaqueDirs walks upper/ and returns every directory carrying
 // overlay.opaque=y, as paths relative to upper/, sorted.
 //
-// devpilot-commit runs unprivileged and cannot read trusted.* xattrs itself,
+// devbox-commit runs unprivileged and cannot read trusted.* xattrs itself,
 // so this snapshot is taken here, while CAP_SYS_ADMIN is still held, and
 // persisted for it.
 func ScanOpaqueDirs(upperDir string, reader XattrReader) ([]string, error) {
@@ -91,7 +91,7 @@ func ScanOpaqueDirs(upperDir string, reader XattrReader) ([]string, error) {
 	return opaque, nil
 }
 
-// WriteOpaqueIndex refreshes .meta/opaque-dirs.json for devpilot-commit.
+// WriteOpaqueIndex refreshes .meta/opaque-dirs.json for devbox-commit.
 func WriteOpaqueIndex(root string, reader XattrReader) ([]string, error) {
 	dirs, err := ScanOpaqueDirs(filepath.Join(root, UpperDir), reader)
 	if err != nil {
@@ -103,7 +103,7 @@ func WriteOpaqueIndex(root string, reader XattrReader) ([]string, error) {
 	return dirs, nil
 }
 
-// ReadOpaqueIndex loads the snapshot written by devpilot-init. A missing file
+// ReadOpaqueIndex loads the snapshot written by devbox-init. A missing file
 // yields an empty list: the commit builder then falls back to the user xattr.
 func ReadOpaqueIndex(root string) ([]string, error) {
 	var dirs []string

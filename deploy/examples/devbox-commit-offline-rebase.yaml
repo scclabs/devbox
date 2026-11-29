@@ -3,7 +3,7 @@
 # 在 DevBox 关机状态下离线构建并推包，并在推送完成后自动：
 # 1. 在源 DevBox 上次所在节点预热新镜像（prewarmNode: true）
 # 2. 将 DevBox 基础镜像切换为新推送镜像，下次开机自动清空旧 upper/（rebaseDevBox: true）
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBoxCommit
 metadata:
   name: commit-pytorch-rebase-v2

@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -31,9 +31,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	sshgatewayv1alpha1 "github.com/wutz/sshgateway/api/v1alpha1"
+	sshgatewayv1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 const (
@@ -41,11 +41,11 @@ const (
 	SSHServicePortName = "ssh"
 	// DefaultSSHGatewayNamespace is where the gateway operator serves
 	// SSHGateways when spec.access.ssh.gatewayRef.namespace is empty.
-	DefaultSSHGatewayNamespace = "sshgateway-system"
+	DefaultSSHGatewayNamespace = "sshgw-system"
 	// GatewayIdentitySecretName holds the key the gateway logs in to backends
 	// with. It lives in the gateway namespace and is created by the gateway
 	// operator on first use.
-	GatewayIdentitySecretName = "sshgateway-identity"
+	GatewayIdentitySecretName = "sshgw-identity"
 	// GatewayIdentityPublicKeyKey is the ServiceAccount-style key inside it. The
 	// devbox lists this key in authorized_keys so the gateway may log in.
 	GatewayIdentityPublicKeyKey = "ssh-publickey"
@@ -261,7 +261,7 @@ func (r *DevBoxReconciler) observeSSHRoute(box *devpilotv1alpha1.DevBox, route *
 			return
 		}
 		r.setCondition(box, ConditionSSHRouteReady, metav1ConditionFalse, "GatewayAPIAbsent",
-			"the sshgateway.wutz.dev API is not installed; SSH is reachable on the pod only")
+			"the sshgw.scclabs.dev API is not installed; SSH is reachable on the pod only")
 		return
 	}
 

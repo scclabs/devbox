@@ -1,5 +1,5 @@
 /*
-Copyright 2026 wutz.
+Copyright 2026 scclabs.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -37,12 +37,12 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	sshgatewayv1alpha1 "github.com/wutz/sshgateway/api/v1alpha1"
+	sshgatewayv1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
 
-	devpilotv1alpha1 "github.com/wutz/devpilot/api/v1alpha1"
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 
-	"github.com/wutz/devpilot/internal/controller"
-	webhookv1alpha1 "github.com/wutz/devpilot/internal/webhook/v1alpha1"
+	"github.com/scclabs/devbox/internal/controller"
+	webhookv1alpha1 "github.com/scclabs/devbox/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -105,14 +105,14 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.StringVar(&initImage, "devpilot-init-image", "",
-		"Fully qualified reference of the devpilot-init helper image injected into DevBox pods.")
+	flag.StringVar(&initImage, "devbox-init-image", "",
+		"Fully qualified reference of the devbox-init helper image injected into DevBox pods.")
 	flag.StringVar(&snapshotClassMapping, "registry-default-snapshot-class", "",
 		"Default VolumeSnapshotClass per root disk StorageClass, formatted as "+
 			"storageClass=snapshotClass[,storageClass=snapshotClass...].")
-	flag.StringVar(&commitImage, "devpilot-commit-image", "",
-		"Fully qualified reference of the devpilot-commit image that DevBoxCommit build Jobs run.")
-	flag.StringVar(&registrySecret, "devpilot-registry-secret", "",
+	flag.StringVar(&commitImage, "devbox-commit-image", "",
+		"Fully qualified reference of the devbox-commit image that DevBoxCommit build Jobs run.")
+	flag.StringVar(&registrySecret, "devbox-registry-secret", "",
 		"Name of a docker config secret in the build namespace used to push committed images.")
 	flag.StringVar(&ingressClass, "ingress-class", "",
 		"IngressClass for DevBox HTTP endpoints, e.g. nginx. Empty disables HTTP exposure.")
@@ -122,12 +122,12 @@ func main() {
 		"HTTPS port the ingress controller serves; used only for the URLs reported in status.")
 	flag.StringVar(&retentionReclaim, "retention-reclaim", controller.ReclaimTrash,
 		"What happens to a root disk whose DevBox sat out its retention window: "+
-			"trash hands it to the volumetrash recycler, delete removes it at once.")
+			"trash hands it to the voltrash recycler, delete removes it at once.")
 	flag.StringVar(&buildNamespaceSuffix, "build-namespace-suffix", controller.BuildNamespaceSuffixDefault,
 		"Suffix of the per-project namespace that holds the copied push credential, "+
 			"e.g. -build. Empty keeps the credential in the project namespace.")
 	flag.StringVar(&prewarmNamespace, "prewarm-namespace", "",
-		"Namespace where ImagePrewarm zero-GPU Pods run. Defaults to DEVPILOT_NAMESPACE or devpilot-system.")
+		"Namespace where ImagePrewarm zero-GPU Pods run. Defaults to DEVBOX_NAMESPACE or devbox-system.")
 	flag.StringVar(&prepullThreshold, "prepull-threshold", controller.DefaultPrepullThreshold,
 		"Minimum base image manifest size that triggers automatic two-phase GPU-free pre-pulling "+
 			"(e.g. 20Gi). Set to 0 to disable automatic pre-pulling.")
@@ -253,7 +253,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "08d770ce.wutz.dev",
+		LeaderElectionID:       "devbox.scclabs.dev",
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly

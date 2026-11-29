@@ -1,4 +1,4 @@
-apiVersion: devpilot.wutz.dev/v1alpha1
+apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
   name: kcs-pytorch-dev
@@ -36,7 +36,7 @@ spec:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
       gatewayRef:
         name: main
-        namespace: sshgateway-system
+        namespace: sshgw-system
     jupyter:
       enabled: true
       port: 8888

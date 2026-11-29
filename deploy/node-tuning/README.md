@@ -1,6 +1,6 @@
 # DevPilot GPU Node Tuning Reference (30–100 GB AI Images)
 
-This directory contains reference node and cluster configurations that complement DevPilot's operator-level image acceleration (`lastNodeName` sticky affinity, `ImagePrewarm`, two-phase GPU-free `--prepull`, and `devpilot-commit` `zstd`/`zstd:chunked` output).
+This directory contains reference node and cluster configurations that complement DevPilot's operator-level image acceleration (`lastNodeName` sticky affinity, `ImagePrewarm`, two-phase GPU-free `--prepull`, and `devbox-commit` `zstd`/`zstd:chunked` output).
 
 ## Quick Checklist
 
@@ -18,6 +18,6 @@ This directory contains reference node and cluster configurations that complemen
 4. **kube-scheduler `ImageLocality` Weight**:
    - Increase the `ImageLocality` plugin weight in `KubeSchedulerConfiguration` (e.g., `weight: 3` or higher alongside DevPilot's `weight: 80` `lastNodeName` soft affinity) so multi-node clusters favor nodes that already hold large CUDA base layers.
 5. **P2 Lazy Pulling with `zstd:chunked`** ([stargz-snapshotter-config.toml](stargz-snapshotter-config.toml)):
-   - Deploy `stargz-snapshotter` with `zstd:chunked` and background prefetch enabled (`devpilot-commit --compression=zstd:chunked` emits standard OCI layers with `zstd:chunked` TOC footers and prioritized PyTorch/CUDA landmarks).
+   - Deploy `stargz-snapshotter` with `zstd:chunked` and background prefetch enabled (`devbox-commit --compression=zstd:chunked` emits standard OCI layers with `zstd:chunked` TOC footers and prioritized PyTorch/CUDA landmarks).
    - Kernel overlay stack depth remains `2 <= FILESYSTEM_MAX_STACK_DEPTH`:
-     - Snapshotter layer mount (`fuse`/`erofs`, `s_stack_depth = 0`) -> containerd rootfs `overlay` (`s_stack_depth = 1`) -> `devpilot-init` persistent `upper/` `overlay` (`s_stack_depth = 2`).
+     - Snapshotter layer mount (`fuse`/`erofs`, `s_stack_depth = 0`) -> containerd rootfs `overlay` (`s_stack_depth = 1`) -> `devbox-init` persistent `upper/` `overlay` (`s_stack_depth = 2`).
