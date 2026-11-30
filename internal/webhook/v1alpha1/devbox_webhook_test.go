@@ -132,13 +132,13 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("persistentVolumeClaim"))
 		})
 
-		// The shared access Service carries these names, so a spec port that
-		// reuses one would collide with SSH or JupyterLab.
+		// The shared access Service carries this name, so a spec port that
+		// reuses it would collide with SSH.
 		It("rejects a port named after an operator port", func() {
-			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: "jupyter", Port: 3000}}
+			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: "ssh", Port: 3000}}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring(`"jupyter" is reserved`))
+			Expect(err.Error()).To(ContainSubstring(`"ssh" is reserved`))
 		})
 
 		It("rejects two ports on one number", func() {
@@ -151,25 +151,8 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("port 3000 is already used by \"api\""))
 		})
 
-		It("rejects JupyterLab on the SSH port", func() {
-			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{Enabled: true}
-			obj.Spec.Access.Jupyter = &devpilotv1alpha1.JupyterAccess{Enabled: true, Port: 22}
-			_, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("port 22 is used by the SSH server"))
-		})
-
-		It("rejects JupyterLab on a port the spec already exposes", func() {
-			obj.Spec.Access.Jupyter = &devpilotv1alpha1.JupyterAccess{Enabled: true, Port: 3000}
-			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: testPortName, Port: 3000}}
-			_, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("port 3000 is already used by \"api\""))
-		})
-
 		It("admits a distinct set of access ports", func() {
 			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{Enabled: true}
-			obj.Spec.Access.Jupyter = &devpilotv1alpha1.JupyterAccess{Enabled: true}
 			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 				{Name: testPortName, Port: 3000, Protocol: "HTTP"},
 				{Name: "inference", Port: 50051, Protocol: "GRPC"},

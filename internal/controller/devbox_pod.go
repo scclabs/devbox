@@ -424,12 +424,9 @@ func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, en
 
 // containerPorts lists the ports the container listens on for each access path.
 func containerPorts(box *devpilotv1alpha1.DevBox) []corev1.ContainerPort {
-	ports := make([]corev1.ContainerPort, 0, 2+len(box.Spec.Access.Ports))
+	ports := make([]corev1.ContainerPort, 0, 1+len(box.Spec.Access.Ports))
 	if sshEnabled(box) {
 		ports = append(ports, containerPort(SSHServicePortName, SSHPort))
-	}
-	if jupyterEnabled(box) {
-		ports = append(ports, containerPort(JupyterServicePortName, jupyterPort(box)))
 	}
 	for _, extra := range box.Spec.Access.Ports {
 		ports = append(ports, containerPort(extra.Name, extra.Port))
@@ -454,13 +451,6 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      SSHVolumeName,
 			MountPath: SSHMountPath,
-			ReadOnly:  true,
-		})
-	}
-	if jupyterEnabled(box) {
-		mounts = append(mounts, corev1.VolumeMount{
-			Name:      JupyterVolumeName,
-			MountPath: JupyterMountPath,
 			ReadOnly:  true,
 		})
 	}
@@ -532,9 +522,6 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []
 	if sshEnabled(box) {
 		argv = append(argv, sshCommandFlags()...)
 	}
-	if jupyterEnabled(box) {
-		argv = append(argv, jupyterCommandFlags(box)...)
-	}
 	argv = append(argv, "--")
 	return append(argv, user...)
 }
@@ -567,9 +554,6 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, sh
 	if sshEnabled(box) {
 		vols = append(vols, sshVolume(box))
 	}
-	if jupyterEnabled(box) {
-		vols = append(vols, jupyterVolume(box))
-	}
 	for _, extra := range extraVolumes(box) {
 		vols = append(vols, corev1.Volume{
 			Name: extra.Name,
@@ -589,7 +573,6 @@ func extraVolumes(box *devpilotv1alpha1.DevBox) []devpilotv1alpha1.DevBoxVolume 
 		RootDiskVolumeName: {},
 		ShmVolumeName:      {},
 		SSHVolumeName:      {},
-		JupyterVolumeName:  {},
 	}
 	out := make([]devpilotv1alpha1.DevBoxVolume, 0, len(box.Spec.Volumes))
 	for _, extra := range box.Spec.Volumes {

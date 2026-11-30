@@ -34,9 +34,6 @@ spec:
       username: root
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
-    jupyter:
-      enabled: true
-      port: 8888
     ports:
       - name: tensorboard
         port: 6006

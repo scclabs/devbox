@@ -40,7 +40,6 @@ var defaultExcludeRules = []string{
 	// platform injected credentials and per-instance state
 	"etc/ssh/ssh_host_*_key", "etc/ssh/ssh_host_*_key.pub",
 	"run/secrets/**", "var/run/secrets/**",
-	"root/.local/share/jupyter/runtime/**",
 }
 
 // packageCacheRules are dropped when CleanPackageCache is set. They are large,

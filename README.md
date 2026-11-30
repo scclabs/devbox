@@ -22,7 +22,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 │       1. 校验 .meta/base-image.json 锁定镜像摘要   │ │  ├─ 转换 0:0 whiteout 与 opaque xattr                │
 │       2. mount overlay (base / + PVC upper/)     │ │  ├─ 剔除 /tmp、缓存与平台注入密钥，流式压缩 zstd/gzip  │
 │       3. rbind 迁移 nvidia-smi / libcuda / 共享盘 │ │  └─ go-containerregistry 远端追加层推送至 Harbor       │
-│       4. pivot_root → 拉起 sshd / Jupyter / CMD  │ └──────────────────────────────────────────────────────┘
+│       4. pivot_root → 拉起 sshd / CMD  │ └──────────────────────────────────────────────────────┘
 └────────────────────────┬─────────────────────────┘
                          │ ReadWriteOnce 块存储 (block-nvme / block-vast-cs)
                          │ 或可选共享存储稀疏 disk.img (loop.devbox.scclabs.dev)
@@ -38,7 +38,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 | GPU 驱动兼容 | `pivot_root` 前自动枚举 `/proc/self/mountinfo` 迁移 `nvidia-container-toolkit` 注入的驱动与设备挂载 | `RuntimeClass: nvidia`、HAMi vGPU、RDMA |
 | 开关机与抢占 | 关机删 Pod 释放 GPU/CPU/内存；抢占驱逐转入 `Interrupted` 保留系统盘与共享盘；连续关机/中断超期（默认 15 天）自动回收 | 对齐抢占式中断语义与运行段计量台账 |
 | 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `devbox-loop-snapclass`、Harbor `project-registry` |
-| 开发环境接入 | 容器内同命名空间 `sshd`（VS Code / Cursor Remote-SSH 直通完整 rootfs 与 GPU）+ JupyterLab；共享 ClusterIP `Service` 声明 `appProtocol`，北向路由由外部组装 | `core/v1` Service / Secret 南向契约；`kubeport` 组装 `SSHRoute`、Gateway API / Ingress (`:7443`) |
+| 开发环境接入 | 容器内同命名空间 `sshd`（VS Code / Cursor Remote-SSH 直通完整 rootfs 与 GPU）；共享 ClusterIP `Service` 声明 `appProtocol`，北向路由由外部组装 | `core/v1` Service / Secret 南向契约；`kubeport` 组装 `SSHRoute`、Gateway API (`:7443`) |
 
 ## 文档目录
 

@@ -2,7 +2,7 @@
 # - 申请 4 张 GPU、Guaranteed QoS 内存与大比例 /dev/shm（shmRatio: "0.5"），保障 PyTorch DataLoader 与 NCCL 通信
 # - 底座权重（只读）与微调数据集/Checkpoint（读写）全部放在共享 PVC，避免大权重落入系统盘触发镜像膨胀
 # - 将 HF_HOME / TORCH_HOME 环境变量重定向到共享缓存目录
-# - 开启 SSH + JupyterLab + TensorBoard，支持在不中断微调的情况下通过 DevBoxCommit 在线固化环境
+# - 开启 SSH + TensorBoard，支持在不中断微调的情况下通过 DevBoxCommit 在线固化环境
 apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
@@ -47,9 +47,6 @@ spec:
       username: root
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
-    jupyter:
-      enabled: true
-      port: 8888
     ports:
       - name: tensorboard
         port: 6006

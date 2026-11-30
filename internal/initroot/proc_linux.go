@@ -78,7 +78,7 @@ type osProcess struct {
 
 func (p *osProcess) Pid() int { return p.pid }
 
-// SignalGroup signals the whole group, so sshd, jupyter and anything a shell
+// SignalGroup signals the whole group, so sshd and anything a shell
 // forked all receive it; signalling only the leader would leave them holding
 // the root disk.
 func (p *osProcess) SignalGroup(sig os.Signal) error {

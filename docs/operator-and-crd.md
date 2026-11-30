@@ -66,12 +66,6 @@ spec:
       passwordSecretRef:                 # 可选密码登录（如兼容传统控制台掩码密码）
         name: kcs-mclsrexo-ssh-pass
         key: password
-    jupyter:
-      enabled: true
-      port: 8888
-      tokenSecretRef:                    # 为空则由 Operator 自动生成持久化随机 Token Secret
-        name: kcs-mclsrexo-jupyter-token
-        key: token
     ports:                               # 自定义 Web 端口暴露（TensorBoard / Gradio / Code-Server）
       - name: tensorboard
         port: 6006
@@ -79,7 +73,7 @@ spec:
 
   # 生命周期自动化策略
   lifecycle:
-    idleShutdownMinutes: 0               # 0 关闭；>0 时无活跃 SSH/Jupyter 连接且 GPU 利用率低则自动关机
+    idleShutdownMinutes: 0               # 0 关闭；>0 时无活跃 SSH/HTTP 连接且 GPU 利用率低则自动关机
     maxRuntimeHours: 0                   # 0 不限时
 
 status:

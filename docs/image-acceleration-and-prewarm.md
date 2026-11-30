@@ -19,7 +19,7 @@
 | **2. 解压计算（Decompress）** | **35%–45%** | **5–12 分钟** | **最容易被忽视的头号瓶颈**：传统 OCI 镜像默认采用 `gzip`，**`gzip` 无法多线程并行解压**，单核 CPU 解压极限仅约 `80–130 MB/s`，解压 28 GB 压缩流单靠 CPU 就要硬算 4–6 分钟 |
 | **3. 文件系统解包（Unpack / Apply Diff）** | 20%–30% | 2–8 分钟 | `containerd` 必须**严格按层顺序（Layer 0 → Layer N）串行** apply tar 流；数十万个 Python/CUDA 小文件触发海量 `open`/`write`/`chmod`/`utimensat`/`syncfs` 元数据 IOPS |
 
-更关键的矛盾在于：**容器开机启动（拉起 `devbox-init`、`sshd`、`JupyterLab` 乃至首次 `import torch`）实际读取的热点文件通常只有 1.5–3 GB（不到镜像总量的 5%）**，但标准 OCI 容器运行时强制要求 **100% 下载 + 100% 解压落盘** 后才允许创建容器进程。
+更关键的矛盾在于：**容器开机启动（拉起 `devbox-init`、`sshd` 乃至首次 `import torch`）实际读取的热点文件通常只有 1.5–3 GB（不到镜像总量的 5%）**，但标准 OCI 容器运行时强制要求 **100% 下载 + 100% 解压落盘** 后才允许创建容器进程。
 
 ### 1.2 双重损失：用户体验崩塌与昂贵 GPU 空转
 
@@ -195,7 +195,7 @@ DevBox 与普通无状态 Pod 不同，`devbox-init` 会在容器启动瞬间执
 
 为此，P2 阶段必须配套以下两项机制消除运行时抖动：
 1. **开机即全量限速后台预取（Background Prefetch）**：
-   - 容器在 5 秒内通过按需读取启动 `sshd` 与 `JupyterLab` 进入 `Running`；
+   - 容器在 5 秒内通过按需读取启动 `sshd` 进入 `Running`；
    - 与此同时，节点侧 Snapshotter 立即在后台以受控带宽（如 `300–500 MB/s`，经由 Spegel P2P 或 Harbor）异步并发拉取该镜像剩余数据块填充本地缓存；
    - 用户从看到“运行中”、打开本地 VS Code、建立 Remote-SSH 连接、打开终端敲命令，通常有 **15–45 秒的人机交互间隔**——这段时间恰好被后台预取用来把核心 Python/CUDA 库静默拉到本地 NVMe！
 2. **AI 框架优先预取清单（Prefetch Landmark / Priority TOC）**：

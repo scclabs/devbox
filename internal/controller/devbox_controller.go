@@ -278,18 +278,13 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	// image pull without ever landing in the spec hash.
 	rebase := box.Status.PendingRebaseImage != ""
 
-	// The host key and the Jupyter token must exist before the pod starts,
-	// because the pod mounts them and a missing volume keeps the container in
-	// ContainerCreating.
+	// The host key must exist before the pod starts, because the pod mounts it
+	// and a missing volume keeps the container in ContainerCreating.
 	if sshEnabled(box) {
 		if _, err := r.ensureSSHSecret(ctx, box); err != nil {
 			r.setFailed(ctx, box, "SSHKeyFailed", err)
 			return ctrl.Result{}, err
 		}
-	}
-	if err := r.ensureJupyterSecret(ctx, box); err != nil {
-		r.setFailed(ctx, box, "JupyterTokenFailed", err)
-		return ctrl.Result{}, err
 	}
 
 	if pod == nil {
