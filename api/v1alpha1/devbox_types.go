@@ -158,7 +158,7 @@ type DevBoxSpec struct {
 	// +listMapKey=name
 	Volumes []DevBoxVolume `json:"volumes,omitempty"`
 
-	// access configures SSH, Jupyter and custom web ports.
+	// access configures SSH and custom web ports.
 	// +optional
 	Access DevBoxAccess `json:"access,omitempty"`
 
@@ -281,17 +281,13 @@ type DevBoxAccess struct {
 	// +optional
 	SSH *SSHAccess `json:"ssh,omitempty"`
 
-	// jupyter configures the JupyterLab server.
-	// +optional
-	Jupyter *JupyterAccess `json:"jupyter,omitempty"`
-
 	// ports exposes extra web ports on the shared access Service. A northbound
 	// gateway assembles its own routes from the Service and its appProtocol.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
-	// +kubebuilder:validation:XValidation:rule="self.all(p, !(p.name in ['ssh', 'jupyter']))",message="port names ssh and jupyter are reserved"
+	// +kubebuilder:validation:XValidation:rule="self.all(p, p.name != 'ssh')",message="port name ssh is reserved"
 	// +kubebuilder:validation:XValidation:rule="self.all(p, self.filter(q, q.port == p.port).size() == 1)",message="port numbers must be unique"
 	Ports []DevBoxPort `json:"ports,omitempty"`
 }
@@ -318,25 +314,6 @@ type SSHAccess struct {
 	// passwordSecretRef enables password login from an existing secret.
 	// +optional
 	PasswordSecretRef *corev1.SecretKeySelector `json:"passwordSecretRef,omitempty"`
-}
-
-// JupyterAccess configures JupyterLab.
-type JupyterAccess struct {
-	// enabled turns JupyterLab on.
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-
-	// port is the JupyterLab port, 8888 by default.
-	// +optional
-	// +kubebuilder:default=8888
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=65535
-	Port int32 `json:"port,omitempty"`
-
-	// tokenSecretRef points at an existing token secret; when empty the operator
-	// generates and persists one.
-	// +optional
-	TokenSecretRef *corev1.SecretKeySelector `json:"tokenSecretRef,omitempty"`
 }
 
 // DevBoxPort is an extra HTTP port.
@@ -469,10 +446,10 @@ type DevBoxStatus struct {
 	// +optional
 	PrepulledNode string `json:"prepulledNode,omitempty"`
 
-	// serviceName is the shared cluster-internal Service that fronts the ssh,
-	// jupyter and custom ports. It is stable across stops and pod replacements,
-	// so a northbound gateway can bind its routes to it. Empty when no access
-	// port is enabled.
+	// serviceName is the shared cluster-internal Service that fronts the ssh
+	// and custom ports. It is stable across stops and pod replacements, so a
+	// northbound gateway can bind its routes to it. Empty when no access port
+	// is enabled.
 	// +optional
 	ServiceName string `json:"serviceName,omitempty"`
 

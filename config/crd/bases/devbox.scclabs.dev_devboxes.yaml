@@ -58,48 +58,8 @@ spec:
             description: spec defines the desired state of DevBox
             properties:
               access:
-                description: access configures SSH, Jupyter and custom web ports.
+                description: access configures SSH and custom web ports.
                 properties:
-                  jupyter:
-                    description: jupyter configures the JupyterLab server.
-                    properties:
-                      enabled:
-                        description: enabled turns JupyterLab on.
-                        type: boolean
-                      port:
-                        default: 8888
-                        description: port is the JupyterLab port, 8888 by default.
-                        format: int32
-                        maximum: 65535
-                        minimum: 1
-                        type: integer
-                      tokenSecretRef:
-                        description: |-
-                          tokenSecretRef points at an existing token secret; when empty the operator
-                          generates and persists one.
-                        properties:
-                          key:
-                            description: The key of the secret to select from.  Must
-                              be a valid secret key.
-                            type: string
-                          name:
-                            default: ""
-                            description: |-
-                              Name of the referent.
-                              This field is effectively required, but due to backwards compatibility is
-                              allowed to be empty. Instances of this type with an empty value here are
-                              almost certainly wrong.
-                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-                            type: string
-                          optional:
-                            description: Specify whether the Secret or its key must
-                              be defined
-                            type: boolean
-                        required:
-                        - key
-                        type: object
-                        x-kubernetes-map-type: atomic
-                    type: object
                   ports:
                     description: |-
                       ports exposes extra web ports on the shared access Service. A northbound
@@ -139,8 +99,8 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                     x-kubernetes-validations:
-                    - message: port names ssh and jupyter are reserved
-                      rule: self.all(p, !(p.name in ['ssh', 'jupyter']))
+                    - message: port name ssh is reserved
+                      rule: self.all(p, p.name != 'ssh')
                     - message: port numbers must be unique
                       rule: self.all(p, self.filter(q, q.port == p.port).size() ==
                         1)
@@ -831,10 +791,10 @@ spec:
                 type: array
               serviceName:
                 description: |-
-                  serviceName is the shared cluster-internal Service that fronts the ssh,
-                  jupyter and custom ports. It is stable across stops and pod replacements,
-                  so a northbound gateway can bind its routes to it. Empty when no access
-                  port is enabled.
+                  serviceName is the shared cluster-internal Service that fronts the ssh
+                  and custom ports. It is stable across stops and pod replacements, so a
+                  northbound gateway can bind its routes to it. Empty when no access port
+                  is enabled.
                 type: string
               startingStep:
                 description: startingStep reports granular progress while phase is

@@ -11,7 +11,7 @@
 - [1. 场景速查与示例清单](#1-场景速查与示例清单)
 - [2. 快速开始](#2-快速开始)
 - [3. 常见 DevBox 规格与挂载场景](#3-常见-devbox-规格与挂载场景)
-- [4. 交互式接入（SSH / JupyterLab / HTTP 与 gRPC 端口）](#4-交互式接入ssh--jupyterlab--http-与-grpc-端口)
+- [4. 交互式接入（SSH / HTTP 与 gRPC 端口）](#4-交互式接入ssh--http-与-grpc-端口)
 - [5. 开关机、重启、重置系统盘与计量自动化](#5-开关机重启重置系统盘与计量自动化)
 - [6. 将开发环境固化为容器镜像（DevBoxCommit 与 Rebase）](#6-将开发环境固化为容器镜像devboxcommit-与-rebase)
 - [7. 大镜像启动加速与节点预热（Prepull & ImagePrewarm）](#7-大镜像启动加速与节点预热prepull--imageprewarm)
@@ -25,7 +25,7 @@
 
 | 使用场景 | 核心功能点 | 示例文件 |
 | --- | --- | --- |
-| **GPU 算法开发机（主力场景）** | 单/多卡 GPU、Guaranteed QoS、共享存储 PVC、SSH 网关、JupyterLab、TensorBoard、抢占模式与运行计量 | [devbox-pytorch.yaml](../deploy/examples/devbox-pytorch.yaml) |
+| **GPU 算法开发机（主力场景）** | 单/多卡 GPU、Guaranteed QoS、共享存储 PVC、SSH 网关、TensorBoard、抢占模式与运行计量 | [devbox-pytorch.yaml](../deploy/examples/devbox-pytorch.yaml) |
 | **单机多卡模型微调（LoRA / SFT）** | 多卡 GPU（如 4×/8×）、大比例 `/dev/shm`、只读底座模型 + 读写 Checkpoint 卷、`HF_HOME` 重定向、TensorBoard、训练不断线固化 | [devbox-finetune.yaml](../deploy/examples/devbox-finetune.yaml) |
 | **纯 CPU 调试机 / 按需冷创建** | `gpus: 0`、无 NVIDIA 运行时依赖、初始 `desiredState: Stopped` 预分配系统盘、闲置自动关机 | [devbox-cpu-minimal.yaml](../deploy/examples/devbox-cpu-minimal.yaml) |
 | **模型推理与多端口调试（HTTP + gRPC）** | 只读权重共享盘（`readOnly: true`）、同时暴露 HTTP 与 gRPC 服务、可用区（`zone`）与污点容忍 | [devbox-inference-grpc.yaml](../deploy/examples/devbox-inference-grpc.yaml) |
@@ -71,7 +71,7 @@ kubectl get devbox kcs-pytorch-dev -o yaml
 
 在 `status.serviceName` 中可以看到稳定后端的 Service 名称（存在接入端口时等于 DevBox 名称）：
 - `status.serviceName` 指向同命名空间的 ClusterIP Service，端口带 `appProtocol: ssh/http/grpc`；只要开发机声明了任一接入端口，该 Service 就跨开关机保留。
-- 外部 SSH 连接串与 Jupyter / 自定义端口 URL 由北向组装层（如 `kubeport` 的 `kpctl` 或平台 API）实时合成，不再写入 `DevBox.status`。
+- 外部 SSH 连接串与自定义端口 URL 由北向组装层（如 `kubeport` 的 `kpctl` 或平台 API）实时合成，不再写入 `DevBox.status`。
 - 未部署北向网关的纯净集群，可直接 `kubectl port-forward svc/<name> 2222:22 8888:8888` 访问。
 
 ---
@@ -86,7 +86,7 @@ kubectl get devbox kcs-pytorch-dev -o yaml
   - 容器内的 `/dev/shm` 会按 `memory * shmRatio`（默认 `0.5`，即内存的一半）分配为内存盘，防止 PyTorch `DataLoader` 多进程报错。
 - **纯 CPU 开发机（`spec.resources.gpus: 0`）**：
   - 不要求 GPU 节点，不设置 `nvidia` RuntimeClass，适合代码阅读、数据预处理、CPU 编译测试。
-  - 同样拥有完整的 rootfs 持久化、`/dev/shm` 配比、SSH 与 JupyterLab。参见 [devbox-cpu-minimal.yaml](../deploy/examples/devbox-cpu-minimal.yaml)。
+  - 同样拥有完整的 rootfs 持久化、`/dev/shm` 配比、SSH 与自定义端口。参见 [devbox-cpu-minimal.yaml](../deploy/examples/devbox-cpu-minimal.yaml)。
 
 ### 3.2 创建时先准备磁盘暂不开机（`desiredState: Stopped`）
 
@@ -132,7 +132,7 @@ spec:
 | `resources`（GPU/CPU/内存/`shmRatio`） | 可改 | 修改后会重建 Pod 生效，rootdisk 内容完整保留 |
 | `volumes` / `env` / `command` / `nodeSelector` / `tolerations` | 可改 | 修改后重建 Pod 生效 |
 | `access.ssh.authorizedKeys` | 可改 | **热更新**：直接刷新 Secret，不重启运行中的 Pod |
-| `access.jupyter.port` / `access.ports` | 可改 | 修改端口会同步更新共享 Service 的端口与 `appProtocol`，并按需重建 Pod；北向路由由 `kubeport` 跟随收敛 |
+| `access.ports` | 可改 | 修改端口会同步更新共享 Service 的端口与 `appProtocol`，并按需重建 Pod；北向路由由 `kubeport` 跟随收敛 |
 | `rootDisk.size` | **仅允许扩容** | 不可缩小，支持在线/离线向底层 CSI 扩容 |
 | `rootDisk.storageClassName` | **不可变** | 创建后禁止修改（需重置系统盘场景除外） |
 | `preemptible` | **不可变** | 抢占模式（`true`）与非抢占模式（`false`）创建后不可互转 |
@@ -140,7 +140,7 @@ spec:
 
 ---
 
-## 4. 交互式接入（SSH / JupyterLab / HTTP 与 gRPC 端口）
+## 4. 交互式接入（SSH / HTTP 与 gRPC 端口）
 
 ### 4.1 SSH 接入（VS Code / Cursor Remote-SSH）
 
@@ -171,29 +171,13 @@ Host my-pytorch-dev
   IdentityFile ~/.ssh/id_ed25519
 ```
 
-### 4.2 JupyterLab 接入
+### 4.2 在容器内自行运行 Web 服务
 
-开启 `spec.access.jupyter`：
-
-```yaml
-access:
-  jupyter:
-    enabled: true
-    port: 8888
-```
-
-- 未指定 `tokenSecretRef` 时，Operator 自动创建 `<name>-jupyter` Secret 生成随机 64 位十六进制 Token。查看 Token：
-
-```bash
-kubectl get secret <devbox-name>-jupyter -o jsonpath='{.data.token}' | base64 -d && echo
-```
-
-- 若希望多实例共用固定密码/Token，可提前创建含 `token` 键的 Secret 并通过 `tokenSecretRef` 引用。
-- `jupyter.port` 不能与 SSH `22` 端口或 `access.ports` 端口重复。
+0.5.0 起 DevBox 不再内置托管 JupyterLab。如需使用 JupyterLab，请在镜像或启动命令中自行安装并以 `--ip=0.0.0.0` 启动，再通过 `spec.access.ports` 暴露端口（见 4.3 节）；Token / 密码由镜像或用户进程自行管理。
 
 ### 4.3 自定义 HTTP 与 gRPC 调试端口
 
-通过 `spec.access.ports` 最多可暴露 16 个端口（`ssh` 与 `jupyter` 为保留端口名）：
+通过 `spec.access.ports` 最多可暴露 16 个端口（`ssh` 为保留端口名）：
 
 ```yaml
 access:
@@ -218,7 +202,7 @@ access:
 **方式 A：直接修改 `spec.desiredState`**（适合 Declarative GitOps 或上层平台调用）：
 
 ```bash
-# 关机（立即释放 Pod/GPU，保留 rootdisk PVC、SSH HostKey、Jupyter Token 和路由）
+# 关机（立即释放 Pod/GPU，保留 rootdisk PVC、SSH HostKey 和路由）
 kubectl patch devbox kcs-pytorch-dev --type=merge -p '{"spec":{"desiredState":"Stopped"}}'
 
 # 开机
@@ -350,7 +334,7 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
 
 | 能力诉求 | 推荐产品 / 方式 | 原因说明 |
 | --- | --- | --- |
-| 环境调试、单机 1–8 卡 LoRA / SFT 交互式微调、实时改代码看指标 | **DevBox (`DevBox`)** | 全根盘持久化、SSH/Jupyter 直连、TensorBoard 实时观测、支持随时暂停与固化镜像 |
+| 环境调试、单机 1–8 卡 LoRA / SFT 交互式微调、实时改代码看指标 | **DevBox (`DevBox`)** | 全根盘持久化、SSH/HTTP 直连、TensorBoard 实时观测、支持随时暂停与固化镜像 |
 | **多机多卡分布式训练**（跨节点 Gang Scheduling、RDMA 自动注入、多机 AllReduce 容错恢复） | **DevBoxCommit 固化镜像 → 投递 TrainJob (`TrainTask`)** | DevBox 非目标明确不包含跨节点拓扑编排；应在单机 DevBox 验证好依赖与单卡/单机脚本后，通过 `DevBoxCommit` 出包交由 `TrainJob` 无人值守扩机跑全量训练 |
 | **长期无人值守周期性微调流水线** | **CI / 工作流编排 + `TrainTask`** | DevBox 面向人机交互式工作区，受 `idleShutdownMinutes` 等交互保护约束 |
 

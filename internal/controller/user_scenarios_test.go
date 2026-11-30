@@ -316,10 +316,9 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(box.Status.ActiveImageDigest).To(Equal(scenarioDigestV2))
 	})
 
-	It("publishes SSH, Jupyter, HTTP and GRPC ports on the shared Service", func() {
+	It("publishes SSH, HTTP and GRPC ports on the shared Service", func() {
 		box := newSSHDevBox("multi-access", namespace, testClientKey())
 		box.Spec.Access.SSH.Username = "ubuntu"
-		box.Spec.Access.Jupyter = &devpilotv1alpha1.JupyterAccess{Enabled: true, Port: 8888}
 		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 			{Name: scenarioPortTensorBoard, Port: 6006, Protocol: ProtocolHTTP},
 			{Name: "triton", Port: 8001, Protocol: ProtocolGRPC},
@@ -339,7 +338,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		By("exposing all ports on the shared Service with their appProtocol")
 		svc := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, svc)).To(Succeed())
-		Expect(svc.Spec.Ports).To(HaveLen(4))
+		Expect(svc.Spec.Ports).To(HaveLen(3))
 		Expect(svc.Spec.Ports).To(ContainElement(Satisfy(func(p corev1.ServicePort) bool {
 			return p.Name == "triton" && p.AppProtocol != nil && *p.AppProtocol == AppProtocolGRPC
 		})))

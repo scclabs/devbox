@@ -4,7 +4,7 @@
 
 ### 1.1 背景
 
-机器学习研发高度依赖交互式开发机（DevBox）：算法工程师在 GPU 容器中通过 VS Code Remote-SSH 或 JupyterLab 调试代码，期间频繁执行 `apt install` 安装系统库（如 `ffmpeg`、`libgl1`、`ninja-build`）、通过 `conda`/`uv`/`pip` 构建 Python 环境、编译自定义 CUDA 算子（如 FlashAttention），并在确认环境可用后希望将其保存为容器镜像，直接用于后续多机分布式训练（如 `TrainJob` `TrainTask`）。
+机器学习研发高度依赖交互式开发机（DevBox）：算法工程师在 GPU 容器中通过 VS Code Remote-SSH 调试代码，期间频繁执行 `apt install` 安装系统库（如 `ffmpeg`、`libgl1`、`ninja-build`）、通过 `conda`/`uv`/`pip` 构建 Python 环境、编译自定义 CUDA 算子（如 FlashAttention），并在确认环境可用后希望将其保存为容器镜像，直接用于后续多机分布式训练（如 `TrainJob` `TrainTask`）。
 
 标准 Kubernetes 工作负载（`Deployment` / `StatefulSet` / `Sandbox`）在停止并删除 Pod 释放 GPU 时，容器可写层（containerd ephemeral snapshot）会随 Pod 销毁；若仅将 `/root` 或 `/workspace` 挂载到 PVC，则 `/usr`、`/etc`、`/opt` 中的系统包与动态链接库全部丢失，也无法将这些分散修改直接提交为完整镜像。
 
@@ -63,7 +63,7 @@
 │   ├─ PVC: pytorch-dev-rootdisk (RWO, block-nvme)     │ │  PVC: commit-xxx-snap (RO, 来自快照)  │
 │   ├─ Pod: pytorch-dev (RuntimeClass: nvidia)         │ │  Job: commit-xxx                      │
 │   │   ├─ init: devbox-init 注入 /run/devbox      │ │   └─ devbox-commit (非特权 UID 65532)│
-│   │   └─ main: overlay 切根 + sshd + jupyter + CMD   │ │       流式打包 upper/ → 推送 Harbor   │
+│   │   └─ main: overlay 切根 + sshd + CMD   │ │       流式打包 upper/ → 推送 Harbor   │
 │   ├─ Secret: pytorch-dev-ssh-hostkey (持久化主机密钥)│ └───────────────────┬───────────────────┘
 │   ├─ Service: pytorch-dev (22 / 8888 / 6006, appProtocol)│                     ▼
 │   └─ kubeport 组装 SSHRoute / HTTPRoute (:7443)      │        Harbor / GHCR 容器镜像仓库
@@ -108,7 +108,7 @@
    - 解析并锁定初始镜像摘要（若未指定 `@sha256:...`，通过仓库或首次 Pod `containerStatuses[0].imageID` 固化到 `status.activeImageDigest`）；
    - 创建专属 rootdisk PVC（`<name>-rootdisk`，`ReadWriteOnce`，带 OwnerReference 随 `DevBox` 删除而回收，或配置进回收站）；
    - 生成持久化 SSH HostKey Secret（`<name>-hostkey`，整个 `DevBox` 生命周期不变）；
-   - 创建共享 ClusterIP Service（`ssh` / `jupyter` / 自定义端口，带标准 `appProtocol`）并写入 `status.serviceName`；北向路由与外部地址由 `kubeport` 按集群能力实时组装；
+   - 创建共享 ClusterIP Service（`ssh` / 自定义端口，带标准 `appProtocol`）并写入 `status.serviceName`；北向路由与外部地址由 `kubeport` 按集群能力实时组装；
    - 创建开发机 Pod，`status.phase` 推进至 `Starting` → `Running`，开启首条计量段。
 
 ### 5.2 主动关机与跨节点再启动

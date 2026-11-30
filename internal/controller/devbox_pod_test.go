@@ -81,8 +81,8 @@ func TestStartCommand(t *testing.T) {
 		},
 		{
 			name:     "a long running image command is inherited",
-			info:     ImageInfo{Entrypoint: []string{"/entry.sh"}, Cmd: []string{"jupyter-lab", "--no-browser"}},
-			expected: []string{"/entry.sh", "jupyter-lab", "--no-browser"},
+			info:     ImageInfo{Entrypoint: []string{"/entry.sh"}, Cmd: []string{"python", "train.py"}},
+			expected: []string{"/entry.sh", "python", "train.py"},
 		},
 		{
 			name:     "an explicit spec command wins over the image",

@@ -106,7 +106,7 @@ Linux 内核（`fs/overlayfs/super.c`）规定最大文件系统叠层深度 `FI
 ### 2.4 PID 1 进程托管与优雅停机刷盘
 
 切根完成后，`devbox-init` 继续作为容器的 **PID 1（类似 `tini`）** 运行：
-1. 按配置启动受管后台服务（如内置/容器内 `sshd`、JupyterLab）；
+1. 按配置启动受管后台服务（如内置/容器内 `sshd`）；
 2. 拉起用户的启动命令（默认 `sleep infinity` 或用户自定义脚本）；
 3. 负责回收僵尸进程（`waitpid(-1, WNOHANG)`）；
 4. **优雅关机钩子**：收到 Kubelet 发来的 `SIGTERM` 时，向子进程组转发信号，等待业务进程退出（或超时前），主动调用 `unix.Sync()` 强制将内核缓冲区脏页刷入块存储 PVC，更新健康卸载标记后退出，确保停机持久化零丢数据。
@@ -161,7 +161,6 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
   - `etc/ssh/ssh_host_*_key*`（避免多台基于该镜像创建的开发机共享同一 SSH Host 私钥）
   - `root/.ssh/authorized_keys` 中带有 `# managed-by:devbox` 标记的公钥行（保留用户自行写入的其他配置，剥离平台网关身份公钥与个人公钥）
   - `run/secrets/**`、`var/run/secrets/**`
-  - Jupyter 运行时生成的临时 token 文件（`root/.local/share/jupyter/runtime/**`）
 - **可选缓存清理（`spec.cleanPackageCache: true`，默认开启）**：
   - `var/cache/apt/archives/*.deb`、`var/cache/apt/archives/partial/**`
   - `root/.cache/pip/**`、`home/*/.cache/pip/**`

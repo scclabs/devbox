@@ -23,6 +23,3 @@ spec:
     ssh:
       enabled: true
       username: root
-    jupyter:
-      enabled: true
-      port: 8888

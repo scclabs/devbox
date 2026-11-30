@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,25 +31,6 @@ import (
 )
 
 const (
-	// JupyterServicePortName is the Service port that fronts the hosted
-	// JupyterLab.
-	JupyterServicePortName = "jupyter"
-	// DefaultJupyterPort is JupyterLab's own default port.
-	DefaultJupyterPort int32 = 8888
-	// JupyterSecretSuffix is appended to the DevBox name for the token secret
-	// the operator generates when spec.access.jupyter.tokenSecretRef is empty.
-	JupyterSecretSuffix = "-jupyter"
-	// JupyterTokenKey is the data key inside that secret.
-	JupyterTokenKey = "token"
-	// JupyterVolumeName is the pod volume that exposes the token.
-	JupyterVolumeName = "jupyter-token"
-	// JupyterTokenFile is the file name inside that volume. The path must match
-	// initroot.JupyterDir, which sits outside /run/devbox so the submount
-	// migration carries it into the pivoted root.
-	JupyterMountPath = "/run/devbox-jupyter"
-	// JupyterTokenFile is the file devbox-init reads the token from.
-	JupyterTokenFile = "token"
-
 	// ProtocolHTTP and ProtocolGRPC mirror the DevBoxPort enum.
 	ProtocolHTTP = "HTTP"
 	ProtocolGRPC = "GRPC"
@@ -64,121 +43,11 @@ const (
 	AppProtocolGRPC = "grpc"
 )
 
-// jupyterEnabled reports whether the pod should host JupyterLab.
-func jupyterEnabled(box *devpilotv1alpha1.DevBox) bool {
-	return box.Spec.Access.Jupyter != nil && box.Spec.Access.Jupyter.Enabled
-}
-
-// jupyterPort is the port JupyterLab listens on, defaulted.
-func jupyterPort(box *devpilotv1alpha1.DevBox) int32 {
-	if jupyterEnabled(box) && box.Spec.Access.Jupyter.Port != 0 {
-		return box.Spec.Access.Jupyter.Port
-	}
-	return DefaultJupyterPort
-}
-
-// jupyterTokenRef resolves where the token comes from: the user's own secret
-// when spec.access.jupyter.tokenSecretRef names one, the generated secret
-// otherwise. The second result says which of the two it was.
-func jupyterTokenRef(box *devpilotv1alpha1.DevBox) (corev1.SecretKeySelector, bool) {
-	if jupyterEnabled(box) && box.Spec.Access.Jupyter.TokenSecretRef != nil {
-		return *box.Spec.Access.Jupyter.TokenSecretRef, false
-	}
-	return corev1.SecretKeySelector{
-		LocalObjectReference: corev1.LocalObjectReference{Name: box.Name + JupyterSecretSuffix},
-		Key:                  JupyterTokenKey,
-	}, true
-}
-
-// ensureJupyterSecret materializes the token the hosted JupyterLab authenticates
-// with. A user supplied secret is only checked, never rewritten: the token is
-// theirs.
-func (r *DevBoxReconciler) ensureJupyterSecret(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
-	if !jupyterEnabled(box) {
-		return nil
-	}
-	log := logf.FromContext(ctx)
-	ref, managed := jupyterTokenRef(box)
-
-	if !managed {
-		secret := &corev1.Secret{}
-		key := client.ObjectKey{Namespace: box.Namespace, Name: ref.Name}
-		if err := r.Get(ctx, key, secret); err != nil {
-			return fmt.Errorf("get jupyter token secret %s: %w", key.Name, err)
-		}
-		if _, ok := secret.Data[ref.Key]; !ok {
-			// The pod would sit in ContainerCreating with no useful message, so
-			// this fails the reconcile instead, where the user can see it.
-			return fmt.Errorf("jupyter token secret %s has no key %q", key.Name, ref.Key)
-		}
-		return nil
-	}
-
-	secret := &corev1.Secret{}
-	key := client.ObjectKey{Namespace: box.Namespace, Name: ref.Name}
-	err := r.Get(ctx, key, secret)
-	if isNotFound(err) {
-		token := make([]byte, 32)
-		if _, err := rand.Read(token); err != nil {
-			return fmt.Errorf("generate jupyter token: %w", err)
-		}
-		secret = &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      key.Name,
-				Namespace: key.Namespace,
-				Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name},
-			},
-			Type: corev1.SecretTypeOpaque,
-			Data: map[string][]byte{JupyterTokenKey: []byte(hex.EncodeToString(token))},
-		}
-		if ownerErr := ctrlSetOwner(secret, box, r.Scheme); ownerErr != nil {
-			return fmt.Errorf("set owner reference on secret %s: %w", key.Name, ownerErr)
-		}
-		if createErr := r.Create(ctx, secret); createErr != nil && !isAlreadyExists(createErr) {
-			return fmt.Errorf("create jupyter token secret %s: %w", key.Name, createErr)
-		}
-		log.Info("Created Jupyter token", "secret", key.Name)
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("get jupyter token secret %s: %w", key.Name, err)
-	}
-	if _, ok := secret.Data[JupyterTokenKey]; !ok {
-		// Rotating would lock out a browser tab the user already has open, and
-		// deleting the secret is the deliberate way to rotate.
-		return fmt.Errorf("secret %s has no %s; delete it to issue a new token", key.Name, JupyterTokenKey)
-	}
-	return nil
-}
-
-// jupyterVolume exposes the token to the main container, read-only.
-func jupyterVolume(box *devpilotv1alpha1.DevBox) corev1.Volume {
-	ref, _ := jupyterTokenRef(box)
-	return corev1.Volume{
-		Name: JupyterVolumeName,
-		VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{
-				SecretName:  ref.Name,
-				DefaultMode: new(int32(0o400)),
-				Items:       []corev1.KeyToPath{{Key: ref.Key, Path: JupyterTokenFile}},
-			},
-		},
-	}
-}
-
-// jupyterCommandFlags tell devbox-init to host JupyterLab behind the token.
-func jupyterCommandFlags(box *devpilotv1alpha1.DevBox) []string {
-	return []string{
-		fmt.Sprintf("--jupyter-port=%d", jupyterPort(box)),
-		"--jupyter-token-file=" + JupyterMountPath + "/" + JupyterTokenFile,
-	}
-}
-
-// accessServicePorts lists every port the access Service carries: SSH, the
-// hosted JupyterLab and the user's extra ports, in that order. The Service is
-// shared so every northbound route (SSH, HTTP or gRPC) resolves the same name.
+// accessServicePorts lists every port the access Service carries: SSH and the
+// user's extra ports, in that order. The Service is shared so every northbound
+// route (SSH, HTTP or gRPC) resolves the same name.
 func accessServicePorts(box *devpilotv1alpha1.DevBox) []corev1.ServicePort {
-	ports := make([]corev1.ServicePort, 0, 2+len(box.Spec.Access.Ports))
+	ports := make([]corev1.ServicePort, 0, 1+len(box.Spec.Access.Ports))
 	if sshEnabled(box) {
 		ports = append(ports, corev1.ServicePort{
 			Name:        SSHServicePortName,
@@ -186,16 +55,6 @@ func accessServicePorts(box *devpilotv1alpha1.DevBox) []corev1.ServicePort {
 			TargetPort:  intstr.FromInt32(SSHPort),
 			Protocol:    corev1.ProtocolTCP,
 			AppProtocol: new(AppProtocolSSH),
-		})
-	}
-	if jupyterEnabled(box) {
-		port := jupyterPort(box)
-		ports = append(ports, corev1.ServicePort{
-			Name:        JupyterServicePortName,
-			Port:        port,
-			TargetPort:  intstr.FromInt32(port),
-			Protocol:    corev1.ProtocolTCP,
-			AppProtocol: new(AppProtocolHTTP),
 		})
 	}
 	for _, extra := range box.Spec.Access.Ports {

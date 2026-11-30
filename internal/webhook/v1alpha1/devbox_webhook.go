@@ -153,8 +153,8 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 }
 
 // reservedServicePortNames are the ports the operator reserves on the shared
-// access Service. A spec port reusing one would collide with SSH or JupyterLab.
-var reservedServicePortNames = []string{"ssh", "jupyter"}
+// access Service. A spec port reusing one would collide with SSH.
+var reservedServicePortNames = []string{"ssh"}
 
 // validateAccessPorts rejects port layouts the shared Service cannot express.
 // The schema covers the per-entry rules; only the cross-field ones need a
@@ -177,21 +177,6 @@ func validateAccessPorts(access devpilotv1alpha1.DevBoxAccess) field.ErrorList {
 			continue
 		}
 		seen[extra.Port] = extra.Name
-	}
-
-	if access.Jupyter != nil && access.Jupyter.Enabled {
-		port := access.Jupyter.Port
-		if port == 0 {
-			port = 8888
-		}
-		jupyterPath := field.NewPath("spec", "access", "jupyter", "port")
-		if access.SSH != nil && access.SSH.Enabled && port == 22 {
-			errs = append(errs, field.Invalid(jupyterPath, port, "port 22 is used by the SSH server"))
-		}
-		if other, dup := seen[port]; dup {
-			errs = append(errs, field.Invalid(jupyterPath, port,
-				fmt.Sprintf("port %d is already used by %q", port, other)))
-		}
 	}
 	return errs
 }
