@@ -453,6 +453,15 @@ type DevBoxStatus struct {
 	// +optional
 	ServiceName string `json:"serviceName,omitempty"`
 
+	// endpoints publishes the northbound access addresses of this DevBox so a
+	// platform can watch one resource instead of re-deriving routes. A
+	// northbound gateway fills it while the operator has no public address
+	// configuration; setting the operator's --access-* flags makes the
+	// operator the writer instead. Missing keys mean the address is not
+	// published yet.
+	// +optional
+	Endpoints *DevBoxEndpoints `json:"endpoints,omitempty"`
+
 	// stoppedAt records when the devbox last entered Stopped.
 	// +optional
 	StoppedAt *metav1.Time `json:"stoppedAt,omitempty"`
@@ -483,6 +492,19 @@ type DevBoxStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// DevBoxEndpoints is the northbound access surface of a DevBox.
+type DevBoxEndpoints struct {
+	// ssh is the public SSH target in [user@]host[:port] form. It is empty
+	// when SSH is disabled or no public gateway has been assigned.
+	// +optional
+	SSH string `json:"ssh,omitempty"`
+
+	// ports maps an access port name to its public URL, for example
+	// "web": "https://web-demo.team-a.dev.example.com:7443/".
+	// +optional
+	Ports map[string]string `json:"ports,omitempty"`
 }
 
 // DevBox is the Schema for the devboxes API.

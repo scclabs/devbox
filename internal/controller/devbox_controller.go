@@ -167,6 +167,12 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 		box.Status.ServiceName = ""
 	}
 
+	// status.endpoints is the D3 read contract: publish the public addresses
+	// here so a platform only has to watch the DevBox. Empty access
+	// configuration keeps the field unset, and the northbound layer (when
+	// present) remains the synthesizer.
+	box.Status.Endpoints = accessEndpointsFor(box, r.Config)
+
 	pod, err := r.currentPod(ctx, box)
 	if err != nil {
 		return ctrl.Result{}, err

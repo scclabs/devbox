@@ -667,6 +667,28 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              endpoints:
+                description: |-
+                  endpoints publishes the northbound access addresses of this DevBox so a
+                  platform can watch one resource instead of re-deriving routes. A
+                  northbound gateway fills it while the operator has no public address
+                  configuration; setting the operator's --access-* flags makes the
+                  operator the writer instead. Missing keys mean the address is not
+                  published yet.
+                properties:
+                  ports:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      ports maps an access port name to its public URL, for example
+                      "web": "https://web-demo.team-a.dev.example.com:7443/".
+                    type: object
+                  ssh:
+                    description: |-
+                      ssh is the public SSH target in [user@]host[:port] form. It is empty
+                      when SSH is disabled or no public gateway has been assigned.
+                    type: string
+                type: object
               imageCacheState:
                 description: imageCacheState classifies how the node obtains the base
                   image on start.

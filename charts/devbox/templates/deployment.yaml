@@ -55,6 +55,18 @@ spec:
             - --prewarm-namespace={{ . }}
             {{- end }}
             - --prepull-threshold={{ .Values.prepull.threshold }}
+            {{- with .Values.access.domain }}
+            - --access-domain={{ . }}
+            {{- end }}
+            {{- with .Values.access.scheme }}
+            - --access-scheme={{ . }}
+            {{- end }}
+            {{- if .Values.access.publicPort }}
+            - --access-public-port={{ .Values.access.publicPort }}
+            {{- end }}
+            {{- with .Values.access.sshHost }}
+            - --access-ssh-host={{ . }}
+            {{- end }}
             {{- if .Values.webhook.enabled }}
             - --webhook-port={{ .Values.webhook.port }}
             - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
