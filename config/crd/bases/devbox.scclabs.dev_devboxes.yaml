@@ -101,7 +101,9 @@ spec:
                         x-kubernetes-map-type: atomic
                     type: object
                   ports:
-                    description: ports exposes extra HTTP ports through the gateway/ingress.
+                    description: |-
+                      ports exposes extra web ports on the shared access Service. A northbound
+                      gateway assembles its own routes from the Service and its appProtocol.
                     items:
                       description: DevBoxPort is an extra HTTP port.
                       properties:
@@ -146,8 +148,10 @@ spec:
                     description: ssh configures the in-container SSH server.
                     properties:
                       authorizedKeys:
-                        description: authorizedKeys are injected with a managed-by:devbox
-                          marker.
+                        description: |-
+                          authorizedKeys is the managed login key set. It is a set so a northbound
+                          gateway can SSA-merge its own identity key under a separate field manager
+                          without disturbing the user's keys.
                         items:
                           type: string
                         type: array
@@ -156,14 +160,6 @@ spec:
                         default: true
                         description: enabled turns the in-container sshd on.
                         type: boolean
-                      gatewayRef:
-                        description: gatewayRef asks the operator to publish an SSHRoute.
-                        properties:
-                          name:
-                            type: string
-                          namespace:
-                            type: string
-                        type: object
                       passwordSecretRef:
                         description: passwordSecretRef enables password login from
                           an existing secret.
@@ -711,21 +707,6 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              endpoints:
-                description: endpoints are the externally reachable URLs.
-                properties:
-                  jupyter:
-                    description: jupyter is the JupyterLab URL.
-                    type: string
-                  ports:
-                    additionalProperties:
-                      type: string
-                    description: ports maps a spec port name to its public URL.
-                    type: object
-                  ssh:
-                    description: ssh is the ssh:// gateway URL.
-                    type: string
-                type: object
               imageCacheState:
                 description: imageCacheState classifies how the node obtains the base
                   image on start.
@@ -848,6 +829,13 @@ spec:
                   type: object
                 maxItems: 256
                 type: array
+              serviceName:
+                description: |-
+                  serviceName is the shared cluster-internal Service that fronts the ssh,
+                  jupyter and custom ports. It is stable across stops and pod replacements,
+                  so a northbound gateway can bind its routes to it. Empty when no access
+                  port is enabled.
+                type: string
               startingStep:
                 description: startingStep reports granular progress while phase is
                   Starting.

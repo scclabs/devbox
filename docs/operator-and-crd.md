@@ -66,9 +66,6 @@ spec:
       passwordSecretRef:                 # 可选密码登录（如兼容传统控制台掩码密码）
         name: kcs-mclsrexo-ssh-pass
         key: password
-      gatewayRef:                        # 可选对接 sshgw.scclabs.dev
-        name: main
-        namespace: sshgw-system
     jupyter:
       enabled: true
       port: 8888
@@ -98,14 +95,13 @@ status:
   rootDiskPVC: kcs-mclsrexo-rootdisk
   rebaseCount: 0
 
-  # 运行实例与接入端点
+  # 运行实例与南向后端契约
   podName: kcs-mclsrexo-pod
   nodeName: gn-10-243-145-105
-  endpoints:
-    ssh: "ssh://kcs-mclsrexo@ssh.bz1-dev1.example.com:2222"
-    jupyter: "https://jupyter-kcs-mclsrexo-forge-demo.bz1-dev1.example.com:7443"
-    ports:
-      tensorboard: "https://tensorboard-kcs-mclsrexo-forge-demo.bz1-dev1.example.com:7443"
+  # 稳定 ClusterIP Service 名称（端口带 appProtocol: ssh/http/grpc）。
+  # 北向网关（如 kubeport）据此组装 SSHRoute / HTTPRoute / GRPCRoute 并合成外部 URL；
+  # DevBox 本身不再创建 Ingress / SSHRoute，也不回填公网地址。
+  serviceName: kcs-mclsrexo
 
   # 停机/中断与保留期倒计时
   stoppedAt: null

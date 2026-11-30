@@ -210,3 +210,14 @@
 - [x] 单元测试与容器化真实内核 E2E 验证：`make lint-fix && make test`、`GOOS=linux go vet/build`、`make helm-lint` 与 [`hack/loop-csi-e2e.sh`](../hack/loop-csi-e2e.sh) 全数通过
 - [ ] 待完成：在真实 IBM Storage Scale / VAST Data NFS / CephFS 多节点集群与真实 Kubernetes Kubelet 环境下执行 PoC 验收（OFD 锁断网释放、Direct I/O 实测、大规模热拷贝 freeze 窗口评估、`ExecFreezer` 联调）
 
+---
+
+## M7 北向网关解耦与 `kubeport` 动态组装（`devbox` 侧已落地，`kubeport` 侧待实施）
+
+目标：移除内置 `Ingress` 与 `SSHRoute` 路由投射耦合，收敛为纯 `core/v1` 南向后端契约（共享 `Service` 与凭据 `Secret`），由 `kubeport` 按集群能力通过 SSA 动态组装伴生路由与外部访问地址（详见 [gateway-decoupling-plan.md](gateway-decoupling-plan.md)）。
+
+- [x] 收敛 `DevBox` CRD Schema：移除 `spec.access.ssh.gatewayRef` 与 `status.endpoints`，新增 `status.serviceName` 并在共享 `Service` 端口补充标准 `appProtocol`（`ssh` / `http` / `grpc`）
+- [x] 精简控制器与外部依赖：移除 `devbox_sshroute.go`、`Ingress` 调谐逻辑、`--ingress-*` 启动参数及 `scclabs/sshgw` 模块依赖，收口 `ClusterRole` 中 `ingresses` / `sshroutes` / `sshgateways` 权限
+- [ ] 对接 `kubeport` 组装层：由 `kp-apiserver-projection` 通过独立 SSA `fieldManager` 合并网关公钥并投射伴生 `SSHRoute`、`HTTPRoute` / `GRPCRoute`（或兼容 `Ingress`），在查询端基于动态缓存实时合成 `endpoints`
+- [ ] 完成纯净集群独立部署拓扑与 `kubeport` 完整组装拓扑的端到端回归验证
+

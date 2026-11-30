@@ -93,48 +93,14 @@ rules:
       - get
       - list
       - watch
-  # The preemptible reclaim detector reads node taints, and the HTTP publisher writes
-  # Ingresses; both go through the manager's wide-open default because a Helm
-  # release cannot scope them to a namespace.
-  # persistentvolumes: the commit controller reads the CSI driver of a root
-  # disk's PV to promote Sync to Freeze on loop.devbox.scclabs.dev disks.
+  # The preemptible reclaim detector reads node taints, and the commit
+  # controller reads the CSI driver of a root disk's PV to promote Sync to
+  # Freeze on loop.devbox.scclabs.dev disks.
   - apiGroups:
       - ""
     resources:
       - nodes
       - persistentvolumes
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses
-    verbs:
-      - create
-      - delete
-      - get
-      - list
-      - patch
-      - update
-      - watch
-  - apiGroups:
-      - sshgw.scclabs.dev
-    resources:
-      - sshroutes
-    verbs:
-      - create
-      - delete
-      - get
-      - list
-      - patch
-      - update
-      - watch
-  - apiGroups:
-      - sshgw.scclabs.dev
-    resources:
-      - sshgateways
     verbs:
       - get
       - list

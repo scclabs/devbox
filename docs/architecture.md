@@ -13,7 +13,7 @@
 - **全根文件系统（Rootfs）修改关机持久化**：容器内任意目录（除显式挂载的临时内存盘与共享盘外）的新增、修改、权限变更与文件删除（whiteout）在停机或被抢占驱逐后 100% 保留。
 - **停机零算力占用与自由跨节点调度**：关机或中断后立即删除 Pod 释放 GPU/CPU/内存并停止算力计量；再次启动时无需绑定原宿主机，可在集群任意空闲 GPU 节点秒级拉起。
 - **不耦合宿主机运行时的镜像固化（Commit & Push）**：无需在每个 GPU 节点运行挂载 `/run/containerd/containerd.sock` 的特权 DaemonSet；支持停机离线提交与运行中在线热提交（基于 CSI `VolumeSnapshot`），无需拉取几十 GB 基础镜像即可秒级流式追加新层推送到 Harbor。
-- **原生契合现有 AI 平台生态**：独立自包含运行（不强依赖外部 API Server），同时原生兼容 `sshgw`（SSH 路由）、`workspace`（多租户项目与 Harbor 凭证）、`trainjob`（固化后的镜像无缝投递训练任务，对齐抢占式中断与运行段计量语义）。
+- **原生契合现有 AI 平台生态**：独立自包含运行（不强依赖外部 API Server），同时通过纯 `core/v1` 南向契约（共享 `Service` / 凭据 `Secret`）与 `kubeport` 北向组装层协同，并由其按集群能力投射 `SSHRoute` / Gateway API 路由；与 `workspace`（多租户项目与 Harbor 凭证）、`trainjob`（固化后的镜像无缝投递训练任务，对齐抢占式中断与运行段计量语义）原生兼容。
 
 ### 1.3 非目标（v1）
 
@@ -52,7 +52,7 @@
 ```text
 ┌──────────────────────────────────── devbox-system ────────────────────────────────────┐
 │  devbox-controller-manager (Deployment, 2 replicas, leader election)                  │
-│   ├─ DevBoxReconciler      协调 Pod、rootdisk PVC、Service、SSHRoute、HTTPRoute、计量段 │
+│   ├─ DevBoxReconciler      协调 Pod、rootdisk PVC、共享 Service（appProtocol）、计量段     │
 │   ├─ DevBoxCommitReconciler 协调 VolumeSnapshot、克隆 PVC、隔离 Commit Job、可选 Rebase │
 │   └─ WebhookServer         准入校验与默认值填充（镜像摘要解析、规格合法性、不可变字段） │
 └──────────────────┬───────────────────────────────────────────────────┬──────────────────┘
@@ -65,9 +65,8 @@
 │   │   ├─ init: devbox-init 注入 /run/devbox      │ │   └─ devbox-commit (非特权 UID 65532)│
 │   │   └─ main: overlay 切根 + sshd + jupyter + CMD   │ │       流式打包 upper/ → 推送 Harbor   │
 │   ├─ Secret: pytorch-dev-ssh-hostkey (持久化主机密钥)│ └───────────────────┬───────────────────┘
-│   ├─ Service: pytorch-dev (22 / 8888 / 6006)         │                     │ HTTPS OCI Distribution API
-│   ├─ SSHRoute ──► sshgw-system (端口 2222)      │                     ▼
-│   └─ HTTPRoute / Ingress ──► 外部访问 (:7443)        │        Harbor / GHCR 容器镜像仓库
+│   ├─ Service: pytorch-dev (22 / 8888 / 6006, appProtocol)│                     ▼
+│   └─ kubeport 组装 SSHRoute / HTTPRoute (:7443)      │        Harbor / GHCR 容器镜像仓库
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -96,7 +95,7 @@
 | **D9** | `sshd` 运行在切根后的主容器内部，而非独立 Sidecar 容器 | `forgeai` 现有 Sandbox 的 `sshd` Sidecar 只能看到共享 PVC，看不到主容器内的 Python 环境、GPU 和正在运行的进程；开发机的核心诉求是 VS Code Remote-SSH 直连完整开发环境 | `devbox-init` 负责在无 `sshd` 的精简镜像中兜底或按需托管内置轻量 SSH 服务，并将 HostKey 持久化在 K8s Secret 中保证重启不触发客户端 `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED` |
 | **D10** | 显式区分 `Stopped`（主动关机）与 `Interrupted`（抢占回收）两种非运行态 | 抢占式实例被高优任务回收时转入 `Interrupted`，保留 rootdisk PVC 与共享盘，截断计量段并记录回收原因，累计连续停机时长（默认 15 天自动清理） | 状态机比普通 Deployment 多一个终态分支 |
 | **D11** | 纯计量运行段台账（`status.segments[]` 与 `totalUsageSeconds`），不内置价格或费用计算 | 价格策略、折扣与余额结算属于上层计费平台职责；Operator 只忠实记录每次 `Running` 至停机/中断/释放的起止时间、所在节点、时长秒数与结束原因，供外部平台消费 | CRD Status 需限制历史段最大保留条数（默认 256），防止超过 etcd 1.5MB 限制 |
-| **D12** | 生态松耦合：核心 CRD 零外部强依赖，`sshgw` / `workspace` 通过可选开关集成 | 既可在纯净 K8s 集群一键 Helm 安装使用，也能在部署了 `workspace`、`sshgw` 的多租户智算平台上无缝自动创建 `SSHRoute` 和复用 `project-registry` | 控制器对可选外部 CRD 采用动态发现或配置开关，避免未安装时启动失败 |
+| **D12** | 生态松耦合：核心 CRD 零外部强依赖，北向路由由 `kubeport` 组装 | 既可在纯净 K8s 集群一键 Helm 安装使用（不安装 `sshgw` / Ingress Controller 也能 `kubectl port-forward` 直连），也能在部署了 `workspace`、`kubeport` 的多租户智算平台上由投射层自动创建 `SSHRoute` / `HTTPRoute` 并复用 `project-registry` | 控制器只维护 `core/v1` 南向契约（Service / Secret / Pod），不申请 `ingresses` / `sshroutes` 等集群级权限，也不解析外部网关 CRD |
 
 ---
 
@@ -109,7 +108,7 @@
    - 解析并锁定初始镜像摘要（若未指定 `@sha256:...`，通过仓库或首次 Pod `containerStatuses[0].imageID` 固化到 `status.activeImageDigest`）；
    - 创建专属 rootdisk PVC（`<name>-rootdisk`，`ReadWriteOnce`，带 OwnerReference 随 `DevBox` 删除而回收，或配置进回收站）；
    - 生成持久化 SSH HostKey Secret（`<name>-hostkey`，整个 `DevBox` 生命周期不变）；
-   - 创建 Service、可选 `SSHRoute` 与 Gateway `HTTPRoute` / Ingress（端口 `7443`）；
+   - 创建共享 ClusterIP Service（`ssh` / `jupyter` / 自定义端口，带标准 `appProtocol`）并写入 `status.serviceName`；北向路由与外部地址由 `kubeport` 按集群能力实时组装；
    - 创建开发机 Pod，`status.phase` 推进至 `Starting` → `Running`，开启首条计量段。
 
 ### 5.2 主动关机与跨节点再启动

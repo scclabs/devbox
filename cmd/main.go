@@ -37,8 +37,6 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	sshgatewayv1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
-
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 
 	"github.com/scclabs/devbox/internal/controller"
@@ -57,9 +55,6 @@ func init() {
 	utilruntime.Must(devpilotv1alpha1.AddToScheme(scheme))
 	// VolumeSnapshot is the only external type the commit controller writes.
 	utilruntime.Must(snapshotv1.AddToScheme(scheme))
-	// SSHRoute is the only gateway type the devbox controller writes. The API
-	// may be absent from the cluster; it is only registered, not looked up here.
-	utilruntime.Must(sshgatewayv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -77,9 +72,6 @@ func main() {
 	var commitImage string
 	var registrySecret string
 	var snapshotClassMapping string
-	var ingressClass string
-	var ingressDomain string
-	var ingressPort int
 	var retentionReclaim string
 	var buildNamespaceSuffix string
 	var prewarmNamespace string
@@ -114,12 +106,6 @@ func main() {
 		"Fully qualified reference of the devbox-commit image that DevBoxCommit build Jobs run.")
 	flag.StringVar(&registrySecret, "devbox-registry-secret", "",
 		"Name of a docker config secret in the build namespace used to push committed images.")
-	flag.StringVar(&ingressClass, "ingress-class", "",
-		"IngressClass for DevBox HTTP endpoints, e.g. nginx. Empty disables HTTP exposure.")
-	flag.StringVar(&ingressDomain, "ingress-domain", "",
-		"DNS suffix for DevBox HTTP endpoints, e.g. dev1.example.com. Empty disables HTTP exposure.")
-	flag.IntVar(&ingressPort, "ingress-port", int(controller.DefaultIngressPort),
-		"HTTPS port the ingress controller serves; used only for the URLs reported in status.")
 	flag.StringVar(&retentionReclaim, "retention-reclaim", controller.ReclaimTrash,
 		"What happens to a root disk whose DevBox sat out its retention window: "+
 			"trash hands it to the voltrash recycler, delete removes it at once.")
@@ -158,9 +144,6 @@ func main() {
 		CommitImage:            commitImage,
 		RegistrySecret:         registrySecret,
 		DefaultSnapshotClasses: snapshotClasses,
-		IngressClass:           ingressClass,
-		IngressDomain:          ingressDomain,
-		IngressPort:            int32(ingressPort),
 		RetentionReclaim:       retentionReclaim,
 		BuildNamespaceSuffix:   buildNamespaceSuffix,
 		PrewarmNamespace:       prewarmNamespace,

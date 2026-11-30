@@ -22,14 +22,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-
-	sshgatewayv1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -61,9 +58,6 @@ type DevBoxReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
 
 // Reconcile drives one DevBox toward its desired state: spec.desiredState
 // selects between the running and stopped halves of the state machine, and
@@ -160,21 +154,17 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 		box.Status.RootDiskPVC = pvc.Name
 	}
 
-	// The access Service, the gateway route and the Ingress outlive a stop: the
-	// gateway claims the username for as long as the route exists, and a host
-	// stays the devbox's, so keeping all three means nothing in a user's SSH
-	// config or browser changes when the devbox is shut down and started again.
+	// The access Service outlives a stop: a northbound gateway binds its routes
+	// to the stable name, so stopping and starting the devbox must not take the
+	// Service away. status.serviceName tells that layer where to bind.
 	if err := r.ensureAccessService(ctx, box); err != nil {
 		r.setFailed(ctx, box, "AccessServiceFailed", err)
 		return ctrl.Result{}, err
 	}
-	if err := r.ensureSSHAccess(ctx, box); err != nil {
-		r.setFailed(ctx, box, "SSHRouteFailed", err)
-		return ctrl.Result{}, err
-	}
-	if err := r.ensureHTTPAccess(ctx, box); err != nil {
-		r.setFailed(ctx, box, "HTTPAccessFailed", err)
-		return ctrl.Result{}, err
+	if len(accessServicePorts(box)) > 0 {
+		box.Status.ServiceName = box.Name
+	} else {
+		box.Status.ServiceName = ""
 	}
 
 	pod, err := r.currentPod(ctx, box)
@@ -393,20 +383,6 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 			}
 		}
 		box.Status.Message = ""
-		// The endpoint is only meaningful while the pod exists. A published
-		// devbox reports its gateway address instead, which is the one stable
-		// enough to put in an SSH config.
-		box.Status.Endpoints.SSH = ""
-		if sshEnabled(box) {
-			box.Status.Endpoints.SSH = sshEndpoint(box)
-			if viaGateway := r.sshGatewayEndpoint(ctx, box); viaGateway != "" {
-				box.Status.Endpoints.SSH = viaGateway
-			}
-		}
-		// The HTTP endpoints come from the operator's own configuration and the
-		// spec, so they need no lookup; a devbox with no public route keeps them
-		// empty rather than advertising a host nothing serves.
-		box.Status.Endpoints.Jupyter, box.Status.Endpoints.Ports = r.httpEndpoints(box)
 		box.Status.StoppedAt = nil
 		box.Status.NonRunningSince = nil
 		box.Status.ScheduledReleaseTime = nil
@@ -535,29 +511,5 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Pod{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Owns(&corev1.Service{})
-	// The gateway API is optional: on a cluster that does not run the gateway
-	// operator its kind is not in the RESTMapper, and asking the builder to
-	// watch it would keep the manager from starting at all.
-	if r.hasSSHRouteAPI(mgr) {
-		builder = builder.Owns(&sshgatewayv1alpha1.SSHRoute{})
-	} else {
-		logf.Log.Info("SSH gateway API is not installed; DevBoxes will not publish routes",
-			"apiVersion", sshgatewayv1alpha1.GroupVersion.String())
-	}
 	return builder.Named("devbox").Complete(r)
-}
-
-// hasSSHRouteAPI reports whether the SSHRoute kind is served by this cluster.
-// A nil RESTMapper makes it false: without one there is no way to ask, and
-// starting without the watch is better than failing to start.
-func (r *DevBoxReconciler) hasSSHRouteAPI(mgr ctrl.Manager) bool {
-	mapper := mgr.GetRESTMapper()
-	if mapper == nil {
-		return false
-	}
-	_, err := mapper.RESTMapping(
-		schema.GroupKind{Group: sshgatewayv1alpha1.GroupVersion.Group, Kind: "SSHRoute"},
-		sshgatewayv1alpha1.GroupVersion.Version,
-	)
-	return err == nil
 }
