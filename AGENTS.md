@@ -36,6 +36,8 @@ internal/webhook/<group>/<version>/*   按 Group 与版本组织的 Webhook（�
 
 ## 核心开发规则
 
+- **`instanceTypeRef` 只读集群级 flavor**：DevBox 通过 `spec.instanceTypeRef` 读取 `workspace.scclabs.dev/v1alpha1` 的 cluster-scoped `InstanceType`，仅在内存中展开 resources/nodeSelector/tolerations 并以 `status.instanceType` 回写；不得改写用户 spec，缺失 flavor 或未安装 workspace API 时以 `InstanceTypeUnavailable` 失败。
+
 ### 严禁直接修改以下自动生成文件
 - `config/crd/bases/*.yaml` — 由 `make manifests` 生成
 - `config/rbac/role.yaml` — 由 `make manifests` 生成

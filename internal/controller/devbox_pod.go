@@ -324,6 +324,9 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	labels := filterPrefixedMetadata(box.Labels, LabelManagedBy, LabelDevBoxName)
 	labels[LabelManagedBy] = ValueManagedBy
 	labels[LabelDevBoxName] = box.Name
+	if key, value, ok := instanceTypePodLabel(box); ok {
+		labels[key] = value
+	}
 
 	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash, AnnotationAction, AnnotationRebase)
 	annotations[AnnotationSpecHash] = hash

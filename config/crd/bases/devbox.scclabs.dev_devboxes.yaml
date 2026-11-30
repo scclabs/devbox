@@ -369,6 +369,15 @@ spec:
                   x-kubernetes-map-type: atomic
                 type: array
                 x-kubernetes-list-type: atomic
+              instanceTypeRef:
+                description: |-
+                  instanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
+                  InstanceType flavor. When set, the flavor's compute shape (cpu, memory,
+                  gpus, gpuModel, shmRatio) wins over spec.resources, its nodeSelector and
+                  toleration are merged with the spec values (spec entries win on conflict),
+                  and the resolved flavor name is stamped on the pod. rootDisk stays
+                  explicit because the claim shape is immutable in place.
+                type: string
               lifecycle:
                 description: lifecycle configures idle shutdown and runtime limits.
                 properties:
@@ -704,6 +713,12 @@ spec:
                   the image manifest.
                 format: int64
                 type: integer
+              instanceType:
+                description: |-
+                  instanceType is the flavor whose compute shape and scheduling
+                  constraints were applied from spec.instanceTypeRef. It is empty when no
+                  reference is set.
+                type: string
               interruptedAt:
                 description: interruptedAt records when the devbox last entered Interrupted.
                 format: date-time

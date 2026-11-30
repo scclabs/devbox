@@ -26,4 +26,20 @@ const (
 	testCommitRepository  = "registry.example.com/team/my-devbox"
 	testVolumeSize        = "50Gi"
 	testBoolTrue          = "true"
+
+	// InstanceType flavor fixture values shared by the unit and envtest specs.
+	testFlavorCPU          = int64(32)
+	testFlavorMemory       = "256Gi"
+	testFlavorGPUType      = "h100"
+	testFlavorSharedMemory = "64Gi"
+	testFlavorPoolKey      = "scclabs.dev/pool"
+	testFlavorPool         = "bare-metal"
+	testMaintenanceTaint   = "maintenance"
+	testFlavorTaintKey     = "gpu"
+	testShmQuarter         = "0.25"
+
+	// instanceTypeSpecKey* are the InstanceType spec map keys under test.
+	instanceTypeSpecKeyCPU    = "cpu"
+	instanceTypeSpecKeyMemory = "memory"
+	instanceTypeSpecKeyGPU    = "gpu"
 )

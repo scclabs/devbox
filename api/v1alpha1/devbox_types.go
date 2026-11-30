@@ -145,6 +145,15 @@ type DevBoxSpec struct {
 	// +optional
 	Resources DevBoxResources `json:"resources,omitempty"`
 
+	// instanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
+	// InstanceType flavor. When set, the flavor's compute shape (cpu, memory,
+	// gpus, gpuModel, shmRatio) wins over spec.resources, its nodeSelector and
+	// toleration are merged with the spec values (spec entries win on conflict),
+	// and the resolved flavor name is stamped on the pod. rootDisk stays
+	// explicit because the claim shape is immutable in place.
+	// +optional
+	InstanceTypeRef string `json:"instanceTypeRef,omitempty"`
+
 	// zone optionally constrains scheduling to a site/zone label value.
 	// +optional
 	Zone string `json:"zone,omitempty"`
@@ -461,6 +470,11 @@ type DevBoxStatus struct {
 	// published yet.
 	// +optional
 	Endpoints *DevBoxEndpoints `json:"endpoints,omitempty"`
+	// instanceType is the flavor whose compute shape and scheduling
+	// constraints were applied from spec.instanceTypeRef. It is empty when no
+	// reference is set.
+	// +optional
+	InstanceType string `json:"instanceType,omitempty"`
 
 	// stoppedAt records when the devbox last entered Stopped.
 	// +optional

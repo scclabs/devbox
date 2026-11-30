@@ -146,4 +146,12 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - workspace.scclabs.dev
+    resources:
+      - instancetypes
+    verbs:
+      - get
+      - list
+      - watch
 {{- end }}

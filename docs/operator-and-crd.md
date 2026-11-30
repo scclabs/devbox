@@ -33,12 +33,18 @@ spec:
       value: https://hf-mirror.com
 
   # 计算与调度规格
+  # 可选：引用集群级 workspace.scclabs.dev/v1alpha1 InstanceType，
+  # 由算子展开 CPU/内存/GPU、nodeSelector 与 toleration；rootDisk 仍需显式声明
+  instanceTypeRef: rtx-4090-1x
+
   resources:
     gpus: 1                              # 0 表示纯 CPU 开发机
     gpuModel: RTX-4090                   # 匹配节点标签（默认 scclabs.dev/gpu）
     cpu: "8"
     memory: 32Gi
     shmRatio: "0.5"                      # /dev/shm 内存占比，默认 0.5（即 16Gi）
+                                         # 设置 instanceTypeRef 时，flavor 的 cpu/memory/gpu/gpuType/shmRatio 优先，
+                                         # spec.nodeSelector 与 spec.tolerations 与 flavor 合并（同键以 spec 为准）
   zone: shandong-1                       # 可选可用区/站点标签约束
 
   # 根文件系统持久化盘（OverlayFS upperdir + workdir）

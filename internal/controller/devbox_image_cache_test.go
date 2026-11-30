@@ -191,7 +191,7 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		}, nil, []string{testDevBoxImage})
 		createTestNode(nodeB, true, map[string]string{
 			corev1.LabelHostname: nodeB,
-			DefaultGPUNodeLabel:  "h100",
+			DefaultGPUNodeLabel:  testFlavorGPUType,
 		}, nil, nil)
 
 		By("observing P2PPulling when another cluster node caches the image but the scheduled node does not")

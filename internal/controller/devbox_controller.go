@@ -21,11 +21,13 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -58,6 +60,7 @@ type DevBoxReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
 
 // Reconcile drives one DevBox toward its desired state: spec.desiredState
 // selects between the running and stopped halves of the state machine, and
@@ -105,6 +108,15 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			res.RequeueAfter = requeueWhileStarting
 		}
 		return res, r.patchStatus(ctx, original, box)
+	}
+
+	// The flavor seeds resources and scheduling constraints in memory only, so
+	// a missing or broken reference fails the DevBox before any workload is
+	// created instead of scheduling a pod with the wrong shape.
+	if err := r.resolveInstanceType(ctx, box); err != nil {
+		r.setFailed(ctx, box, "InstanceTypeUnavailable", err)
+		r.settleMetering(box, timeNow())
+		return ctrl.Result{}, r.patchStatus(ctx, original, box)
 	}
 
 	result, err := r.reconcileLifecycle(ctx, box)
@@ -512,5 +524,12 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Pod{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Owns(&corev1.Service{})
+	// spec.instanceTypeRef is optional: watch flavors only when the workspace
+	// API is installed, because an informer for an absent CRD never syncs.
+	if _, err := mgr.GetRESTMapper().RESTMapping(instanceTypeGVK.GroupKind()); err == nil {
+		flavor := &unstructured.Unstructured{}
+		flavor.SetGroupVersionKind(instanceTypeGVK)
+		builder = builder.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.devBoxesForInstanceType))
+	}
 	return builder.Named("devbox").Complete(r)
 }

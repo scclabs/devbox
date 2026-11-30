@@ -105,3 +105,11 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - instancetypes
+  verbs:
+  - get
+  - list
+  - watch
