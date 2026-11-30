@@ -103,7 +103,7 @@ namespaceOverride: ""
 env: []
 
 # Extra manager arguments appended after the chart-generated ones, for flags
-# the chart does not model yet (e.g. --ingress-class=nginx).
+# the chart does not model yet.
 extraArgs: []
 
 nodeSelector: {}

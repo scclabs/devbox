@@ -69,10 +69,10 @@ kubectl get devbox kcs-pytorch-dev -w
 kubectl get devbox kcs-pytorch-dev -o yaml
 ```
 
-在 `status.endpoints` 中可以看到：
-- `ssh`：若配置了 `gatewayRef`，为网关稳定连接地址；未配置网关时为集群内 Pod 直连地址 `<user>@<name>-pod.<ns>.pod:22`。
-- `jupyter`：JupyterLab 访问 URL（当管理员配置了 `--ingress-domain` 时生成）。
-- `ports`：自定义暴露的 HTTP/gRPC URL 映射。
+在 `status.serviceName` 中可以看到稳定后端的 Service 名称（存在接入端口时等于 DevBox 名称）：
+- `status.serviceName` 指向同命名空间的 ClusterIP Service，端口带 `appProtocol: ssh/http/grpc`；只要开发机声明了任一接入端口，该 Service 就跨开关机保留。
+- 外部 SSH 连接串与 Jupyter / 自定义端口 URL 由北向组装层（如 `kubeport` 的 `kpctl` 或平台 API）实时合成，不再写入 `DevBox.status`。
+- 未部署北向网关的纯净集群，可直接 `kubectl port-forward svc/<name> 2222:22 8888:8888` 访问。
 
 ---
 
@@ -91,7 +91,7 @@ kubectl get devbox kcs-pytorch-dev -o yaml
 ### 3.2 创建时先准备磁盘暂不开机（`desiredState: Stopped`）
 
 创建 `DevBox` 时若将 `spec.desiredState` 设为 `Stopped`：
-- 控制器会提前创建好根盘 PVC（`<name>-rootdisk`）、SSH HostKey Secret、Service 与 Ingress/SSHRoute 占位，确保访问地址和密钥提前固定；
+- 控制器会提前创建好根盘 PVC（`<name>-rootdisk`）、SSH HostKey Secret 与共享 Service，确保后端锚点与密钥提前固定；北向路由由 `kubeport` 按需组装；
 - **不会创建 Pod，不会占用 GPU/CPU 算力，也不会开启计量段**；
 - 需要使用时再开机（见第 5 节）。
 
@@ -132,7 +132,7 @@ spec:
 | `resources`（GPU/CPU/内存/`shmRatio`） | 可改 | 修改后会重建 Pod 生效，rootdisk 内容完整保留 |
 | `volumes` / `env` / `command` / `nodeSelector` / `tolerations` | 可改 | 修改后重建 Pod 生效 |
 | `access.ssh.authorizedKeys` | 可改 | **热更新**：直接刷新 Secret，不重启运行中的 Pod |
-| `access.jupyter.port` / `access.ports` | 可改 | 修改端口会同步更新 Service/Ingress 并按需重建 Pod |
+| `access.jupyter.port` / `access.ports` | 可改 | 修改端口会同步更新共享 Service 的端口与 `appProtocol`，并按需重建 Pod；北向路由由 `kubeport` 跟随收敛 |
 | `rootDisk.size` | **仅允许扩容** | 不可缩小，支持在线/离线向底层 CSI 扩容 |
 | `rootDisk.storageClassName` | **不可变** | 创建后禁止修改（需重置系统盘场景除外） |
 | `preemptible` | **不可变** | 抢占模式（`true`）与非抢占模式（`false`）创建后不可互转 |
@@ -153,10 +153,8 @@ access:
     username: root
     authorizedKeys:
       - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
-    # 可选：若集群部署了 sshgw，填写网关引用即可获取稳定公网/跳板路由
-    gatewayRef:
-      name: main
-      namespace: sshgw-system
+    # 外部 SSH 网关路由不在 DevBox 中声明：部署了 kubeport 时由其投射 SSHRoute，
+    # 并通过 kpctl / 平台 API 返回稳定连接串。
 ```
 
 2. **HostKey 持久化**：DevBox 会在同命名空间自动生成 `<name>-hostkey` Secret 并跨关机/迁移节点永久复用，因此再次开机不会出现客户端 `REMOTE HOST IDENTIFICATION HAS CHANGED` 告警。如需主动轮换，直接删除该 Secret 再重调谐即可。
@@ -169,7 +167,7 @@ access:
 Host my-pytorch-dev
   HostName <gateway-host>
   Port <gateway-port>
-  User <status.endpoints.ssh 中的网关路由用户名>
+  User <kpctl 或平台返回的网关路由用户名>
   IdentityFile ~/.ssh/id_ed25519
 ```
 
@@ -208,8 +206,8 @@ access:
       protocol: GRPC
 ```
 
-- `HTTP` 与 `GRPC` 规则会自动拆分到独立的 Ingress（gRPC Ingress 自动注入 `nginx.ingress.kubernetes.io/backend-protocol: GRPC`），并在 `status.endpoints.ports` 中分别生成 `https://...` 与 `grpcs://...` 地址。
-- **重要细节**：即使 DevBox 处于关机（`Stopped`）状态，Operator 仍会保留 Service、Ingress 与 `SSHRoute`，确保你的域名、SSH 路由用户名与书签长期固定，开机即通。
+- 每个端口都会发布到共享 Service 上，并声明标准 `appProtocol`（`HTTP` → `http`，`GRPC` → `grpc`）；北向组装层据此分别生成 `https://...` 与 `grpcs://...` 路由与地址。
+- **重要细节**：即使 DevBox 处于关机（`Stopped`）状态，Operator 仍会保留 Service，`kubeport` 投射的伴生路由也随 DevBox 保留，确保你的域名、SSH 路由用户名与书签长期固定，开机即通。
 
 ---
 

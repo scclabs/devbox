@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,6 +32,8 @@ import (
 )
 
 const (
+	// SSHServicePortName is the port name of the Service that fronts a devbox.
+	SSHServicePortName = "ssh"
 	// SSHSecretSuffix is appended to the DevBox name for the host key secret.
 	SSHSecretSuffix = "-hostkey"
 	// SSHVolumeName is the pod volume backed by that secret.
@@ -61,17 +62,8 @@ func sshEnabled(box *devpilotv1alpha1.DevBox) bool {
 	return box.Spec.Access.SSH != nil && box.Spec.Access.SSH.Enabled
 }
 
-// sshUsername is the login name sessions report. It is cosmetic for the
-// built-in server, which runs everything as the pod's own uid.
-func sshUsername(box *devpilotv1alpha1.DevBox) string {
-	if box.Spec.Access.SSH != nil && box.Spec.Access.SSH.Username != "" {
-		return box.Spec.Access.SSH.Username
-	}
-	return "root"
-}
-
 // ensureSSHSecret creates the host key on first use and keeps authorized_keys
-// in step with the spec and with the key the gateway logs in with.
+// in step with the spec.
 //
 // The host key is generated once and never rotated: clients pin it in
 // known_hosts, and a new key would greet every user with a host key changed
@@ -80,17 +72,10 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 	log := logf.FromContext(ctx)
 	name := box.Name + SSHSecretSuffix
 
-	// The gateway key is read here rather than at start: the gateway operator
-	// may create its identity after the devbox did, and the extra key must reach
-	// a running pod without a restart, which reads authorized_keys per login.
-	gatewayKey, err := r.gatewayIdentityKey(ctx, box)
-	if err != nil {
-		return nil, err
-	}
-	wanted := authorizedKeysData(box, gatewayKey)
+	wanted := authorizedKeysData(box)
 
 	secret := &corev1.Secret{}
-	err = r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, secret)
+	err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, secret)
 	if isNotFound(err) {
 		private, public, genErr := sshhost.GenerateHostKey("devpilot:" + box.Name)
 		if genErr != nil {
@@ -144,22 +129,13 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 	return secret, nil
 }
 
-// authorizedKeysData renders the spec keys plus the gateway identity key as an
-// authorized_keys file: one key per line, newline terminated. A CRD list cannot
-// carry a trailing blank line, and sshd rejects a final line without one.
-//
-// The gateway key is appended last and deduplicated, so a spec key that already
-// matches it does not appear twice.
-func authorizedKeysData(box *devpilotv1alpha1.DevBox, extra ...string) []byte {
+// authorizedKeysData renders the spec keys as an authorized_keys file: one key
+// per line, newline terminated. A CRD list cannot carry a trailing blank line,
+// and sshd rejects a final line without one.
+func authorizedKeysData(box *devpilotv1alpha1.DevBox) []byte {
 	var lines []string
 	if box.Spec.Access.SSH != nil {
 		lines = append(lines, box.Spec.Access.SSH.AuthorizedKeys...)
-	}
-	for _, line := range extra {
-		line = strings.TrimSpace(line)
-		if line != "" && !slices.Contains(lines, line) {
-			lines = append(lines, line)
-		}
 	}
 	if len(lines) == 0 {
 		return nil
@@ -189,11 +165,4 @@ func sshCommandFlags() []string {
 		"--ssh-host-key=" + SSHMountPath + "/" + SSHHostKeyKey,
 		"--ssh-authorized-keys=" + SSHMountPath + "/" + SSHAuthorizedKeyID,
 	}
-}
-
-// sshEndpoint is the address a client can reach while the pod runs. The
-// gateway's stable route is added separately once an SSHGateway exists.
-func sshEndpoint(box *devpilotv1alpha1.DevBox) string {
-	return fmt.Sprintf("%s@%s%s.%s.pod:%d",
-		sshUsername(box), box.Name, PodSuffix, box.Namespace, SSHPort)
 }

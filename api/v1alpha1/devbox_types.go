@@ -21,7 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 // DesiredState is the user-controlled power state of a DevBox.
@@ -286,7 +285,8 @@ type DevBoxAccess struct {
 	// +optional
 	Jupyter *JupyterAccess `json:"jupyter,omitempty"`
 
-	// ports exposes extra HTTP ports through the gateway/ingress.
+	// ports exposes extra web ports on the shared access Service. A northbound
+	// gateway assembles its own routes from the Service and its appProtocol.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
@@ -308,7 +308,9 @@ type SSHAccess struct {
 	// +kubebuilder:default=root
 	Username string `json:"username,omitempty"`
 
-	// authorizedKeys are injected with a managed-by:devbox marker.
+	// authorizedKeys is the managed login key set. It is a set so a northbound
+	// gateway can SSA-merge its own identity key under a separate field manager
+	// without disturbing the user's keys.
 	// +optional
 	// +listType=set
 	AuthorizedKeys []string `json:"authorizedKeys,omitempty"`
@@ -316,10 +318,6 @@ type SSHAccess struct {
 	// passwordSecretRef enables password login from an existing secret.
 	// +optional
 	PasswordSecretRef *corev1.SecretKeySelector `json:"passwordSecretRef,omitempty"`
-
-	// gatewayRef asks the operator to publish an SSHRoute.
-	// +optional
-	GatewayRef *NamespacedName `json:"gatewayRef,omitempty"`
 }
 
 // JupyterAccess configures JupyterLab.
@@ -373,29 +371,6 @@ type DevBoxLifecycle struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	MaxRuntimeHours int32 `json:"maxRuntimeHours,omitempty"`
-}
-
-// NamespacedName references an object in a namespace.
-type NamespacedName struct {
-	// +optional
-	Name string `json:"name,omitempty"`
-	// +optional
-	Namespace string `json:"namespace,omitempty"`
-}
-
-// DevBoxEndpoint holds the externally reachable URLs.
-type DevBoxEndpoint struct {
-	// ssh is the ssh:// gateway URL.
-	// +optional
-	SSH string `json:"ssh,omitempty"`
-
-	// jupyter is the JupyterLab URL.
-	// +optional
-	Jupyter string `json:"jupyter,omitempty"`
-
-	// ports maps a spec port name to its public URL.
-	// +optional
-	Ports map[string]string `json:"ports,omitempty"`
 }
 
 // UsageSegment is one running interval recorded for resource metering.
@@ -494,9 +469,12 @@ type DevBoxStatus struct {
 	// +optional
 	PrepulledNode string `json:"prepulledNode,omitempty"`
 
-	// endpoints are the externally reachable URLs.
+	// serviceName is the shared cluster-internal Service that fronts the ssh,
+	// jupyter and custom ports. It is stable across stops and pod replacements,
+	// so a northbound gateway can bind its routes to it. Empty when no access
+	// port is enabled.
 	// +optional
-	Endpoints DevBoxEndpoint `json:"endpoints,omitzero"`
+	ServiceName string `json:"serviceName,omitempty"`
 
 	// stoppedAt records when the devbox last entered Stopped.
 	// +optional
@@ -568,17 +546,4 @@ func init() {
 		s.AddKnownTypes(SchemeGroupVersion, &DevBox{}, &DevBoxList{})
 		return nil
 	})
-}
-
-// NamespacedNameValue returns the referenced namespaced name, defaulting the
-// namespace to fallback when unset.
-func (n *NamespacedName) NamespacedNameValue(fallback string) types.NamespacedName {
-	if n == nil {
-		return types.NamespacedName{Namespace: fallback}
-	}
-	ns := n.Namespace
-	if ns == "" {
-		ns = fallback
-	}
-	return types.NamespacedName{Namespace: ns, Name: n.Name}
 }

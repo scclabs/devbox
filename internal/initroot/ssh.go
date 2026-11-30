@@ -30,8 +30,8 @@ import (
 const SSHDir = "/run/devbox-ssh"
 
 // DefaultSSHListen is the port the built-in server takes. Port 22 rather than a
-// high port so an unmodified `ssh <host>` works, and so the Gateway's SSHRoute
-// can forward to the same service port the user's own sshd would use.
+// high port so an unmodified `ssh <host>` works, and so a northbound gateway
+// route can forward to the same service port the user's own sshd would use.
 const DefaultSSHListen = ":22"
 
 // SSHOptions configures the built-in SSH server. A nil SSH in BootOptions

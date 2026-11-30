@@ -26,7 +26,6 @@ import (
 	. "github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -317,8 +316,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(box.Status.ActiveImageDigest).To(Equal(scenarioDigestV2))
 	})
 
-	It("publishes SSH, Jupyter, HTTP and GRPC endpoints cleanly", func() {
-		exposed := newExposedReconciler()
+	It("publishes SSH, Jupyter, HTTP and GRPC ports on the shared Service", func() {
 		box := newSSHDevBox("multi-access", namespace, testClientKey())
 		box.Spec.Access.SSH.Username = "ubuntu"
 		box.Spec.Access.Jupyter = &devpilotv1alpha1.JupyterAccess{Enabled: true, Port: 8888}
@@ -329,30 +327,29 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		key := client.ObjectKeyFromObject(box)
 
-		_, err := reconcileOnce(exposed, key)
+		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
-		_, err = reconcileOnce(exposed, key)
+		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		markPodReady(box.Name)
-		_, err = reconcileOnce(exposed, key)
+		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
-		By("exposing all ports on the shared Service and splitting HTTP and GRPC Ingresses")
+		By("exposing all ports on the shared Service with their appProtocol")
 		svc := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, svc)).To(Succeed())
 		Expect(svc.Spec.Ports).To(HaveLen(4))
+		Expect(svc.Spec.Ports).To(ContainElement(Satisfy(func(p corev1.ServicePort) bool {
+			return p.Name == "triton" && p.AppProtocol != nil && *p.AppProtocol == AppProtocolGRPC
+		})))
+		Expect(svc.Spec.Ports).To(ContainElement(Satisfy(func(p corev1.ServicePort) bool {
+			return p.Name == scenarioPortTensorBoard && p.AppProtocol != nil && *p.AppProtocol == AppProtocolHTTP
+		})))
 
-		grpcIngress := &networkingv1.Ingress{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + IngressGRPCSuffix}, grpcIngress)).To(Succeed())
-		Expect(grpcIngress.Annotations).To(HaveKeyWithValue("nginx.ingress.kubernetes.io/backend-protocol", ProtocolGRPC))
-
-		By("recording user-facing endpoints in status")
+		By("leaving northbound routing and endpoint synthesis to the gateway layer")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Endpoints.SSH).To(ContainSubstring("ubuntu@"))
-		Expect(box.Status.Endpoints.Jupyter).To(HavePrefix("https://jupyter-"))
-		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue(scenarioPortTensorBoard, HavePrefix("https://tensorboard-")))
-		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("triton", HavePrefix("grpcs://triton-")))
+		Expect(box.Status.ServiceName).To(Equal(box.Name))
 	})
 
 	It("serializes concurrent DevBoxCommits, warns on large model cache, and schedules rebase prewarm", func() {
@@ -439,7 +436,6 @@ var _ = Describe("User Perspective Scenarios", func() {
 	})
 
 	It("configures a multi-GPU fine-tuning DevBox with Guaranteed QoS, scaled /dev/shm, separated weights/workspace PVCs, and TensorBoard", func() {
-		exposed := newExposedReconciler()
 		box := newSSHDevBox("llm-finetune-4gpu", namespace, testClientKey())
 		box.Spec.Resources = devpilotv1alpha1.DevBoxResources{
 			GPUs:     4,
@@ -473,13 +469,13 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		key := client.ObjectKeyFromObject(box)
 
-		_, err := reconcileOnce(exposed, key)
+		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
-		_, err = reconcileOnce(exposed, key)
+		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		markPodReady(box.Name)
-		_, err = reconcileOnce(exposed, key)
+		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
 		pod := &corev1.Pod{}
@@ -523,10 +519,14 @@ var _ = Describe("User Perspective Scenarios", func() {
 			corev1.EnvVar{Name: "NCCL_DEBUG", Value: "WARN"},
 		))
 
-		By("publishing TensorBoard and SSH endpoints")
+		By("publishing TensorBoard and SSH on the shared Service")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
-		Expect(box.Status.Endpoints.SSH).NotTo(BeEmpty())
-		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue(scenarioPortTensorBoard, HavePrefix("https://tensorboard-")))
+		Expect(box.Status.ServiceName).To(Equal(box.Name))
+		svc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, svc)).To(Succeed())
+		Expect(svc.Spec.Ports).To(ContainElement(Satisfy(func(p corev1.ServicePort) bool {
+			return p.Name == scenarioPortTensorBoard && p.AppProtocol != nil && *p.AppProtocol == AppProtocolHTTP
+		})))
 	})
 })

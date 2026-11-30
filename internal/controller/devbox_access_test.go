@@ -23,7 +23,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,13 +32,6 @@ import (
 )
 
 const (
-	// testIngressClass and testIngressDomain are the values the dev cluster's
-	// controller is configured with.
-	testIngressClass  = "nginx"
-	testIngressDomain = "dev1.example.com"
-	// testIngressPort is the port the dev cluster terminates TLS on.
-	testIngressPort int32 = 7443
-
 	// testUserTokenSecret is the secret a spec brings its own token in.
 	testUserTokenSecret = "my-token"
 	// testPortAPI and testPortInference are the two application ports the specs
@@ -48,16 +40,6 @@ const (
 	testPortInference = "inference"
 )
 
-// newExposedReconciler is a reconciler that publishes HTTP endpoints. Every
-// other spec runs with an unconfigured operator, so this is opt-in.
-func newExposedReconciler() *DevBoxReconciler {
-	r := newTestReconciler(newTestResolver())
-	r.Config.IngressClass = testIngressClass
-	r.Config.IngressDomain = testIngressDomain
-	r.Config.IngressPort = testIngressPort
-	return r
-}
-
 // newJupyterDevBox is a startable DevBox that hosts JupyterLab.
 func newJupyterDevBox(name, namespace string) *devpilotv1alpha1.DevBox {
 	box := newTestDevBox(name, namespace)
@@ -65,17 +47,7 @@ func newJupyterDevBox(name, namespace string) *devpilotv1alpha1.DevBox {
 	return box
 }
 
-// httpConditionReason returns the reason of the HTTPAccessReady condition.
-func httpConditionReason(box *devpilotv1alpha1.DevBox) string {
-	for _, cond := range box.Status.Conditions {
-		if cond.Type == ConditionHTTPAccessReady {
-			return cond.Reason
-		}
-	}
-	return ""
-}
-
-var _ = Describe("DevBox HTTP exposure", func() {
+var _ = Describe("DevBox access hosting", func() {
 	var (
 		namespace string
 		r         *DevBoxReconciler
@@ -83,11 +55,11 @@ var _ = Describe("DevBox HTTP exposure", func() {
 
 	BeforeEach(func() {
 		specCounter++
-		namespace = fmt.Sprintf("http-%d-%d", GinkgoRandomSeed(), specCounter)
+		namespace = fmt.Sprintf("access-%d-%d", GinkgoRandomSeed(), specCounter)
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{Name: namespace},
 		})).To(Succeed())
-		r = newExposedReconciler()
+		r = newTestReconciler(newTestResolver())
 	})
 
 	AfterEach(func() {
@@ -106,18 +78,6 @@ var _ = Describe("DevBox HTTP exposure", func() {
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		return key
-	}
-
-	// markRunning simulates a kubelet that pulled the image and started the
-	// container; the scheduled node name is set by the bz1-dev1 run.
-	markRunning := func(box *devpilotv1alpha1.DevBox) {
-		pod := &corev1.Pod{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{
-			Namespace: box.Namespace, Name: box.Name + PodSuffix,
-		}, pod)).To(Succeed())
-		pod.Status.Phase = corev1.PodRunning
-		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 	}
 
 	It("generates the token before the pod and mounts it read-only", func() {
@@ -253,190 +213,68 @@ var _ = Describe("DevBox HTTP exposure", func() {
 		Expect(err).To(MatchError(ContainSubstring(`has no key "token"`)))
 	})
 
-	// One Service fronts every access path, so a gateway route and an Ingress
-	// backend resolve the same name and the ports never drift apart.
+	// One Service fronts every access path, so every northbound route (SSH,
+	// HTTP or gRPC) resolves the same name and the ports never drift apart.
 	It("carries SSH, JupyterLab and the extra ports on one Service", func() {
-		box := newSSHDevBox("http-ports", namespace, testClientKey())
+		box := newSSHDevBox("access-ports", namespace, testClientKey())
 		box.Spec.Access.Jupyter = &devpilotv1alpha1.JupyterAccess{Enabled: true}
 		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 			{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
-			{Name: "tensorboard", Port: 6006, Protocol: ProtocolHTTP},
+			{Name: testPortInference, Port: 50051, Protocol: ProtocolGRPC},
 		}
-		createBound(box)
+		key := createBound(box)
 
 		svc := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, svc)).To(Succeed())
+		Expect(svc.Labels).To(HaveKeyWithValue(LabelManagedBy, ValueManagedBy))
 		Expect(svc.Spec.Selector).To(Equal(map[string]string{LabelDevBoxName: box.Name}))
+
+		By("advertising the wire protocol of every port")
 		names := make([]string, 0, len(svc.Spec.Ports))
+		appProtocols := map[string]string{}
 		for _, port := range svc.Spec.Ports {
 			names = append(names, port.Name)
 			Expect(port.TargetPort.IntVal).To(Equal(port.Port))
 			Expect(port.Protocol).To(Equal(corev1.ProtocolTCP))
+			Expect(port.AppProtocol).NotTo(BeNil())
+			appProtocols[port.Name] = *port.AppProtocol
 		}
-		Expect(names).To(Equal([]string{SSHServicePortName, JupyterServicePortName, "api", "tensorboard"}))
-	})
-
-	It("publishes each HTTP port on its own host", func() {
-		box := newJupyterDevBox("http-hosts", namespace)
-		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP}}
-		createBound(box)
-
-		ingress := &networkingv1.Ingress{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, ingress)).To(Succeed())
-		Expect(ingress.Labels).To(HaveKeyWithValue(LabelManagedBy, ValueManagedBy))
-		Expect(ingress.Spec.IngressClassName).NotTo(BeNil())
-		Expect(*ingress.Spec.IngressClassName).To(Equal(testIngressClass))
-
-		By("naming the hosts in the TLS entry without pinning a certificate")
-		Expect(ingress.Spec.TLS).To(HaveLen(1))
-		Expect(ingress.Spec.TLS[0].SecretName).To(BeEmpty())
-		Expect(ingress.Spec.TLS[0].Hosts).To(HaveLen(2))
-
-		By("forwarding each host to its named Service port")
-		Expect(ingress.Spec.Rules).To(HaveLen(2))
-		want := map[string]string{
-			"jupyter-" + box.Name + "-" + namespace:        JupyterServicePortName,
-			testPortAPI + "-" + box.Name + "-" + namespace: "api",
-		}
-		for _, rule := range ingress.Spec.Rules {
-			label, ok := strings.CutSuffix(rule.Host, "."+testIngressDomain)
-			Expect(ok).To(BeTrue(), "host %q is not under %q", rule.Host, testIngressDomain)
-			portName, known := want[label]
-			Expect(known).To(BeTrue(), "unexpected host %q", rule.Host)
-			Expect(rule.HTTP.Paths).To(HaveLen(1))
-			Expect(rule.HTTP.Paths[0].Path).To(Equal("/"))
-			Expect(*rule.HTTP.Paths[0].PathType).To(Equal(networkingv1.PathTypePrefix))
-			Expect(rule.HTTP.Paths[0].Backend.Service.Name).To(Equal(box.Name))
-			Expect(rule.HTTP.Paths[0].Backend.Service.Port.Name).To(Equal(portName))
-		}
-
-		By("raising the proxy limits a notebook needs")
-		Expect(ingress.Annotations).To(HaveKeyWithValue("nginx.ingress.kubernetes.io/proxy-body-size", "0"))
-		Expect(ingress.Annotations).To(HaveKeyWithValue("nginx.ingress.kubernetes.io/proxy-read-timeout", "3600"))
-		Expect(ingress.Annotations).To(HaveKeyWithValue("nginx.ingress.kubernetes.io/proxy-buffering", "off"))
-		Expect(ingress.Annotations).NotTo(HaveKey("nginx.ingress.kubernetes.io/backend-protocol"))
-	})
-
-	// The backend protocol is per Ingress, so a gRPC port cannot share the one
-	// that carries HTTP.
-	It("splits gRPC ports into their own Ingress", func() {
-		box := newTestDevBox("http-grpc", namespace)
-		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
-			{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
-			{Name: testPortInference, Port: 50051, Protocol: ProtocolGRPC},
-		}
-		createBound(box)
-
-		grpc := &networkingv1.Ingress{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{
-			Namespace: namespace, Name: box.Name + IngressGRPCSuffix,
-		}, grpc)).To(Succeed())
-		Expect(grpc.Annotations).To(HaveKeyWithValue("nginx.ingress.kubernetes.io/backend-protocol", "GRPC"))
-		Expect(grpc.Spec.Rules).To(HaveLen(1))
-		Expect(grpc.Spec.Rules[0].Host).
-			To(Equal(testPortInference + "-" + box.Name + "-" + namespace + "." + testIngressDomain))
-		Expect(grpc.Spec.TLS[0].Hosts).To(ConsistOf(grpc.Spec.Rules[0].Host))
-
-		httpIngress := &networkingv1.Ingress{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, httpIngress)).To(Succeed())
-		Expect(httpIngress.Spec.Rules).To(HaveLen(1))
-		Expect(httpIngress.Spec.Rules[0].Host).
-			To(Equal(testPortAPI + "-" + box.Name + "-" + namespace + "." + testIngressDomain))
-	})
-
-	It("reports the public URLs while the devbox runs", func() {
-		box := newJupyterDevBox("http-endpoints", namespace)
-		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
-			{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
-			{Name: testPortInference, Port: 50051, Protocol: ProtocolGRPC},
-		}
-		key := createBound(box)
-		markRunning(box)
-
-		_, err := reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-
-		stored := &devpilotv1alpha1.DevBox{}
-		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
-		Expect(stored.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
-		prefix := func(port string) string {
-			return fmt.Sprintf("https://%s-%s-%s.%s:%d/", port, box.Name, namespace, testIngressDomain, testIngressPort)
-		}
-		Expect(stored.Status.Endpoints.Jupyter).To(Equal(prefix(JupyterServicePortName)))
-		Expect(stored.Status.Endpoints.Ports).To(Equal(map[string]string{
-			testPortAPI:       prefix(testPortAPI),
-			testPortInference: strings.Replace(prefix(testPortInference), "https://", "grpcs://", 1),
+		Expect(names).To(Equal([]string{SSHServicePortName, JupyterServicePortName, testPortAPI, testPortInference}))
+		Expect(appProtocols).To(Equal(map[string]string{
+			SSHServicePortName:     AppProtocolSSH,
+			JupyterServicePortName: AppProtocolHTTP,
+			testPortAPI:            AppProtocolHTTP,
+			testPortInference:      AppProtocolGRPC,
 		}))
-		Expect(metaConditionStatus(stored, ConditionHTTPAccessReady)).To(Equal(metav1.ConditionTrue))
-		Expect(httpConditionReason(stored)).To(Equal("IngressReady"))
+
+		By("reporting the backend Service name for the northbound layer")
+		stored := &devpilotv1alpha1.DevBox{}
+		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
+		Expect(stored.Status.ServiceName).To(Equal(box.Name))
 	})
 
-	It("omits the port when the controller serves 443", func() {
-		r.Config.IngressPort = DefaultIngressPort
-		box := newJupyterDevBox("http-443", namespace)
+	It("withdraws the Service and clears serviceName when no port is left", func() {
+		box := newJupyterDevBox("access-withdraw", namespace)
 		key := createBound(box)
-		markRunning(box)
 
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		box.Spec.Access.Jupyter = nil
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
-		stored := &devpilotv1alpha1.DevBox{}
-		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
-		Expect(stored.Status.Endpoints.Jupyter).
-			To(Equal("https://jupyter-" + box.Name + "-" + namespace + "." + testIngressDomain + "/"))
-	})
-
-	// Without a domain and a class there is no host to hand out; publishing a
-	// URL nothing serves would be worse than saying so.
-	It("says why it cannot publish when the operator is unconfigured", func() {
-		r = newTestReconciler(newTestResolver())
-		box := newJupyterDevBox("http-unconfigured", namespace)
-		key := createBound(box)
-
-		err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, &networkingv1.Ingress{})
-		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		err = k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, &corev1.Service{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the Service should be gone, got %v", err)
 
 		stored := &devpilotv1alpha1.DevBox{}
 		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
-		Expect(metaConditionStatus(stored, ConditionHTTPAccessReady)).To(Equal(metav1.ConditionFalse))
-		Expect(httpConditionReason(stored)).To(Equal("NoIngressDomain"))
-	})
-
-	It("withdraws the Ingress when the ports are removed", func() {
-		box := newJupyterDevBox("http-withdraw", namespace)
-		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP}}
-		key := createBound(box)
-
-		stored := &devpilotv1alpha1.DevBox{}
-		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
-		stored.Spec.Access.Ports = nil
-		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
-		_, err := reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-
-		// The devbox still hosts JupyterLab, so its host must survive.
-		ingress := &networkingv1.Ingress{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, ingress)).To(Succeed())
-		Expect(ingress.Spec.Rules).To(HaveLen(1))
-		Expect(ingress.Spec.Rules[0].Host).To(Equal("jupyter-" + box.Name + "-" + namespace + "." + testIngressDomain))
-
-		By("dropping the whole Ingress once nothing HTTP is left")
-		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
-		stored.Spec.Access.Jupyter = nil
-		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
-		_, err = reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-
-		err = k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, &networkingv1.Ingress{})
-		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the Ingress should be gone, got %v", err)
-		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
-		Expect(httpConditionReason(stored)).To(BeEmpty(), "a spec with no HTTP left must not keep the verdict")
+		Expect(stored.Status.ServiceName).To(BeEmpty())
 	})
 
 	// The port is a flag devbox-init reads once, so it replaces the pod; the
 	// token is read from the mounted secret, so a new one must not.
 	It("replaces the pod when the Jupyter port changes only", func() {
-		box := newJupyterDevBox("http-replace", namespace)
+		box := newJupyterDevBox("access-replace", namespace)
 		key := createBound(box)
 
 		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
@@ -461,7 +299,7 @@ var _ = Describe("DevBox HTTP exposure", func() {
 	})
 
 	It("leaves the pod alone when only the token changes", func() {
-		box := newJupyterDevBox("http-token-change", namespace)
+		box := newJupyterDevBox("access-token-change", namespace)
 		key := createBound(box)
 
 		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
@@ -486,25 +324,5 @@ var _ = Describe("DevBox HTTP exposure", func() {
 		after := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, podKey, after)).To(Succeed())
 		Expect(podHash(after)).To(Equal(hash), "a rotated token must not replace the pod")
-	})
-})
-
-var _ = Describe("HTTP hostnames", func() {
-	It("folds a name into a DNS label", func() {
-		Expect(dnsLabel("Jupyter-Dev_Box.Proj")).To(Equal("jupyter-dev-box-proj"))
-		Expect(dnsLabel("--dev--")).To(Equal("dev"))
-		Expect(dnsLabel("")).To(Equal("devbox"))
-		Expect(dnsLabel("123")).To(Equal("123"))
-	})
-
-	// A host label is capped at 63 characters, and two long names sharing a
-	// prefix must not land on one host.
-	It("hash-suffixes a label that does not fit", func() {
-		long := strings.Repeat("x", 80)
-		label := dnsLabel(long)
-		Expect(len(label)).To(BeNumerically("<=", 63))
-		Expect(label).To(MatchRegexp(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`))
-		Expect(dnsLabel(long + "y")).NotTo(Equal(label))
-		Expect(dnsLabel(long)).To(Equal(label), "the host must be stable")
 	})
 })

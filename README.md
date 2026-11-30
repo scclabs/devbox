@@ -38,7 +38,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 | GPU 驱动兼容 | `pivot_root` 前自动枚举 `/proc/self/mountinfo` 迁移 `nvidia-container-toolkit` 注入的驱动与设备挂载 | `RuntimeClass: nvidia`、HAMi vGPU、RDMA |
 | 开关机与抢占 | 关机删 Pod 释放 GPU/CPU/内存；抢占驱逐转入 `Interrupted` 保留系统盘与共享盘；连续关机/中断超期（默认 15 天）自动回收 | 对齐抢占式中断语义与运行段计量台账 |
 | 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `devbox-loop-snapclass`、Harbor `project-registry` |
-| 开发环境接入 | 容器内同命名空间 `sshd`（VS Code / Cursor Remote-SSH 直通完整 rootfs 与 GPU）+ JupyterLab / WebIDE 路由 | `sshgw` (`SSHRoute`)、Gateway API / Ingress (`:7443`) |
+| 开发环境接入 | 容器内同命名空间 `sshd`（VS Code / Cursor Remote-SSH 直通完整 rootfs 与 GPU）+ JupyterLab；共享 ClusterIP `Service` 声明 `appProtocol`，北向路由由外部组装 | `core/v1` Service / Secret 南向契约；`kubeport` 组装 `SSHRoute`、Gateway API / Ingress (`:7443`) |
 
 ## 文档目录
 
@@ -48,8 +48,9 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 - [超大基础镜像加速与预热规划](docs/image-acceleration-and-prewarm.md) — 30–100 GB 镜像冷启动瓶颈拆解、节点缓存亲和、`ImagePrewarm`、Spegel P2P 与 `zstd:chunked`/Nydus 懒加载分阶段设计
 - [共享存储可选 `disk.img` 根盘架构设计与实现说明](docs/shared-storage-disk-img.md) — 基于 `loop.devbox.scclabs.dev` 在 GPFS / VAST Data / CephFS 承载稀疏 `ext4` 根盘的锁围栏、`LO_FLAGS_DIRECT_IO` 与用户态 `ext4` 热固化实现（实验性，Chart 默认关闭）
 - [Operator 与 CRD 规范](docs/operator-and-crd.md) — `DevBox` 与 `DevBoxCommit` 完整字段定义、状态机、计量段与生命周期 GC
-- [接入体系与安全边界](docs/access-and-security.md) — SSH 直连、Jupyter/Web 路由（端口 `7443`）、最小权限 `SecurityContext` 与凭证隔离
-- [演进路线图](docs/roadmap.md) — M0–M6 阶段划分与验证状态
+- [接入体系与安全边界](docs/access-and-security.md) — SSH 直连、共享 `Service` 南向契约（端口 `7443` 的外部路由由 `kubeport` 组装）、最小权限 `SecurityContext` 与凭证隔离
+- [北向网关解耦与 `kubeport` 组装落地方案](docs/gateway-decoupling-plan.md) — 移除内置 `Ingress`/`SSHRoute` 耦合、收敛纯 `core/v1` 南向后端契约并由 `kubeport` SSA 动态组装的双仓改造方案
+- [演进路线图](docs/roadmap.md) — M0–M7 阶段划分与验证状态
 
 ## 发布与安装
 

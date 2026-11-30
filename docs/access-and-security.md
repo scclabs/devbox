@@ -18,42 +18,41 @@
 
 ### 1.2 持久化 HostKey 与登录凭据
 
-1. **HostKey 跨重启不变**：Operator 在创建 `DevBox` 时生成一对 `ed25519` 主机密钥存入 `<devbox>-hostkey` Secret（键 `ssh_host_ed25519_key` 与 `ssh_host_ed25519_key.pub`，命名契约与 `sshgw` 100% 一致）。开发机无论开关机多少次、跨多少台 GPU 节点重新调度，客户端 `known_hosts` 永不报警。
+1. **HostKey 跨重启不变**：Operator 在创建 `DevBox` 时生成一对 `ed25519` 主机密钥存入 `<devbox>-hostkey` Secret（键 `ssh_host_ed25519_key` 与 `ssh_host_ed25519_key.pub`）。北向网关按 `<backend-service>-hostkey` 契约读取该 Secret 做严格主机密钥校验。开发机无论开关机多少次、跨多少台 GPU 节点重新调度，客户端 `known_hosts` 永不报警。
 2. **双认证模式**：
-   - 公钥登录：将用户 `authorizedKeys` 及（当启用 `sshgw` 时）网关 `sshgw-identity` 公钥写入受管公钥源；
+   - 公钥登录：`spec.access.ssh.authorizedKeys`（`+listType=set`）是受管公钥集合。`devbox` 只写入用户声明的公钥；当集群安装了 `sshgw` 时，由 `kubeport` 的投射层以独立 SSA `fieldManager` 把网关身份公钥并入同一集合，关闭网关暴露时仅需移除该 `fieldManager` 的 ownership，用户公钥毫发无损。
    - 可选密码登录：当配置 `passwordSecretRef` 时同步设置目标用户密码哈希，兼容传统控制台展示掩码密码与一键复制 SSH 命令的交互习惯。
 
-### 1.3 网关暴露与 `sshgw` 协同
+### 1.3 南向后端契约与北向网关协同
 
-支持两种对外暴露拓扑：
+`devbox` 只负责南向契约，不在集群内投射任何路由：
 
-1. **统一网关路由模式（推荐，对接 `sshgw.scclabs.dev`）**：
-   - Operator 自动在开发机命名空间创建 ClusterIP Service `<devbox>`（端口 22）及 `SSHRoute`，将用户名 `<namespace>-<devbox>`（或自定义路由用户名）映射至后端 Service。
-   - **VS Code Remote-SSH 转发要求说明**：当前 `sshgw` 默认开启了 `--disable-local-forwarding`，适合纯终端交互；而 VS Code / Cursor Remote-SSH 依赖 SSH `direct-tcpip` 本地端口转发与远端 `.vscode-server` 通信。因此对接开发机流量时，建议在 `SSHGateway` 侧为开发机网关实例开启本地转发（允许转发回环地址 `127.0.0.1`），或使用独立 Gateway Listener 承载开发机路由。
-2. **LoadBalancer / NodePort 直通模式**：
-   - 在未安装 `sshgw` 的集群中，支持按需分配端口或通过 Envoy Gateway / Cilium L4 路由暴露 TCP 22。
+1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）、`jupyter`（默认 8888）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped` / `Interrupted` 时该 Service 保留，上层路由的后端引用始终有效。
+2. **北向路由由 `kubeport` 动态组装**：`kp-apiserver-projection` 依据 `status.serviceName` 与 Service 的 `appProtocol` 投射伴生 `SSHRoute`、`HTTPRoute` / `GRPCRoute`（无 Gateway API 时回退 `Ingress`），并携带指向 `DevBox` 的 `ownerReferences`；开发机删除时由 Kubernetes GC 级联清理。
+3. **独立部署拓扑**：纯净 K8s 集群不安装 `sshgw`、Ingress Controller 或 Gateway API 时，`devbox` 仍可零报错运行，通过 `kubectl port-forward svc/<devbox> 2222:22 8888:8888` 直接访问；也可以自行将 ClusterIP Service 挂到 `LoadBalancer`、`TCPRoute` 或跳板机上。
+4. **VS Code Remote-SSH 转发说明**：VS Code / Cursor Remote-SSH 依赖 SSH `direct-tcpip` 本地端口转发与远端 `.vscode-server` 通信。若经 `sshgw` 暴露，建议在开发机使用的 `SSHGateway` 实例上允许回环地址本地转发，或使用独立 Gateway Listener 承载开发机路由。
 
 ---
 
 ## 2. Web 服务接入（JupyterLab / TensorBoard / 自定义端口）
 
-结合开发环境集群约定（如 `bz1-dev1` 集群对外访问 Ingress 统一使用端口 **`7443`**）：
+`devbox` 只把端口发布到共享 ClusterIP Service 并声明 `appProtocol`；子域名与外部 URL 由北向组装层根据集群能力实时合成（例如 `kubeport` 在开发环境集群使用端口 **`7443`** 的 Ingress / Gateway API）：
 
 ```text
 浏览器 HTTPS https://jupyter-<devbox>-<ns>.<domain>:7443
    │
    ▼
-Gateway API (HTTPRoute) / Ingress Controller (TLS 终止, 监听 7443)
+北向组装层：kubeport（HTTPRoute / GRPCRoute，或回退 Ingress；TLS 终止）
    │
    ▼
-ClusterIP Service <devbox> (8888 / 6006 / <custom-port>)
+ClusterIP Service <devbox> (8888 / 6006 / <custom-port>，带 appProtocol)
    │
    ▼
 DevBox Pod 内 JupyterLab / TensorBoard / Web 服务
 ```
 
-1. **JupyterLab 零配置启动**：当 `spec.access.jupyter.enabled: true` 且容器内存在 `jupyter-lab` / `jupyter` 时，`devbox-init` 自动以 `--ServerApp.token=<secret-token> --ServerApp.ip=0.0.0.0 --ServerApp.allow_origin=*` 在后台托管运行，并将完整带 Token 或免密跳转地址写入 `status.endpoints.jupyter`。
-2. **多端口按需预览**：`spec.access.ports[]` 声明的每个 HTTP 端口都会自动生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped` 或 `Interrupted` 时，路由保留或返回友好的停机状态提示页，避免悬挂连接。
+1. **JupyterLab 零配置启动**：当 `spec.access.jupyter.enabled: true` 且容器内存在 `jupyter-lab` / `jupyter` 时，`devbox-init` 自动以 `--ServerApp.token=<secret-token> --ServerApp.ip=0.0.0.0 --ServerApp.allow_origin=*` 在后台托管运行，Token 持久化在 `<devbox>-jupyter` Secret 中；访问 URL 由北向组装层实时合成，不再写入 `DevBox.status`。
+2. **多端口按需预览**：`spec.access.ports[]` 声明的每个端口都会出现在共享 Service 上，北向组装层据此为每个端口生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped` 或 `Interrupted` 时，Service 与伴生路由保留，避免主机名或连接串漂移。
 3. **WebSSH 终端**：平台控制台或内置看板可通过 K8s `pods/exec` WebSocket（或连接容器内 SSH）提供浏览器一键 WebSSH，同时定期刷新活跃心跳注解 `devbox.scclabs.dev/last-active` 防止触发闲置关机。
 
 ---
@@ -86,4 +85,5 @@ DevBox Pod 内 JupyterLab / TensorBoard / Web 服务
 
 当集群安装了 `workspace.scclabs.dev`（`project` Operator）时：
 - DevBox 提供带标签 `workspace.scclabs.dev/aggregate-to-member: "true"` 的聚合 `ClusterRole`（`devbox-member-edit` 与 `devbox-member-view`），使项目成员天然具备自身命名空间下 `DevBox` 与 `DevBoxCommit` 的管理权限；
-- 遵循项目命名空间默认 `NetworkPolicy`：不同项目的开发机之间东西向网络默认隔离，仅放行来自 `sshgw-system`（端口 22）与 Ingress Gateway（HTTP 暴露端口）的入站流量。
+- 遵循项目命名空间默认 `NetworkPolicy`：不同项目的开发机之间东西向网络默认隔离，仅放行来自北向网关命名空间（如 `sshgw-system` 端口 22）与 Ingress Gateway（HTTP 暴露端口）的入站流量。
+- `devbox` 控制器不再申请集群级 `ingresses` / `sshroutes` / `sshgateways` 权限：北向路由的创建与外部地址合成属于 `kubeport`，工作负载控制器只维护 `pods`、`services`、`secrets` 等 `core/v1` 南向资源。
