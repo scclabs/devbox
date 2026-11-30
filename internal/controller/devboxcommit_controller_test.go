@@ -93,7 +93,7 @@ func newOfflineCommitWith(namespace, devboxName string, mutate func(*devpilotv1a
 				Author:  "alice",
 				Comment: testCommitTag,
 				Env:     []devpilotv1alpha1.NameValue{{Name: "EIN", Value: "1"}},
-				Cmd:     []string{"python", "train.py"},
+				Cmd:     []string{testPython, testTrainScript},
 			},
 		},
 	}

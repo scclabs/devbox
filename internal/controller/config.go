@@ -65,6 +65,21 @@ type Config struct {
 	// frozen while it waits for the CSI driver to cut the snapshot. Zero means
 	// DefaultCommitFreezeTimeout.
 	CommitFreezeTimeout time.Duration
+
+	// AccessDomain is the public DNS suffix used to publish HTTP/gRPC
+	// endpoints in status.endpoints, for example "dev.example.com". Empty
+	// leaves port URLs unpublished.
+	AccessDomain string
+	// AccessScheme is the URL scheme for published HTTP endpoints: https
+	// (default) or http, which also switches gRPC endpoints to grpc.
+	AccessScheme string
+	// AccessPublicPort is the external port used in published URLs. Zero omits
+	// the port for the scheme default.
+	AccessPublicPort int
+	// AccessSSHHost is the public SSH target host (and optional port) used to
+	// publish status.endpoints.ssh, for example "gw.example.com:2222". Empty
+	// leaves the SSH endpoint unpublished.
+	AccessSSHHost string
 }
 
 // DefaultCommitFreezeTimeout is the freeze window when the operator does not
@@ -197,6 +212,20 @@ func (c Config) Validate() error {
 	}
 	if c.CommitFreezeTimeout < 0 {
 		errs = append(errs, fmt.Errorf("commit freeze timeout %s must not be negative", c.CommitFreezeTimeout))
+	}
+	switch strings.ToLower(strings.TrimSpace(c.AccessScheme)) {
+	case "", accessSchemeHTTP, DefaultAccessScheme:
+	default:
+		errs = append(errs, fmt.Errorf("access scheme %q must be http or https", c.AccessScheme))
+	}
+	if c.AccessPublicPort < 0 || c.AccessPublicPort > 65535 {
+		errs = append(errs, fmt.Errorf("access public port %d must be between 0 and 65535", c.AccessPublicPort))
+	}
+	if domain := strings.TrimSpace(c.AccessDomain); domain != "" && strings.ContainsAny(domain, "/: ") {
+		errs = append(errs, fmt.Errorf("access domain %q must be a bare DNS suffix", c.AccessDomain))
+	}
+	if host := strings.TrimSpace(c.AccessSSHHost); host != "" && strings.Contains(host, "://") {
+		errs = append(errs, fmt.Errorf("access SSH host %q must not carry a URL scheme", c.AccessSSHHost))
 	}
 	return errors.Join(errs...)
 }

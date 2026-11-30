@@ -77,6 +77,10 @@ func main() {
 	var prewarmNamespace string
 	var prepullThreshold string
 	var commitFreezeTimeout time.Duration
+	var accessDomain string
+	var accessScheme string
+	var accessPublicPort int
+	var accessSSHHost string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -121,6 +125,16 @@ func main() {
 		"Longest time an online commit keeps a running DevBox's root disk frozen while the CSI driver cuts "+
 			"the snapshot (consistency Freeze, and Sync on loop-backed root disks). A snapshot not cut in "+
 			"time is discarded and the commit fails.")
+	flag.StringVar(&accessDomain, "access-domain", "",
+		"Public DNS suffix used to publish HTTP/gRPC URLs in status.endpoints "+
+			"(for example dev.example.com). Empty leaves port URLs unpublished.")
+	flag.StringVar(&accessScheme, "access-scheme", controller.DefaultAccessScheme,
+		"URL scheme for published HTTP endpoints: https or http (which also switches gRPC to grpc).")
+	flag.IntVar(&accessPublicPort, "access-public-port", 0,
+		"External port used in published endpoint URLs. 0 omits the port for the scheme default.")
+	flag.StringVar(&accessSSHHost, "access-ssh-host", "",
+		"Public SSH gateway address, optionally with port (for example gw.example.com:2222), "+
+			"published as status.endpoints.ssh. Empty leaves the SSH endpoint unpublished.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -149,6 +163,10 @@ func main() {
 		PrewarmNamespace:       prewarmNamespace,
 		PrepullThresholdBytes:  prepullThresholdBytes,
 		CommitFreezeTimeout:    commitFreezeTimeout,
+		AccessDomain:           accessDomain,
+		AccessScheme:           accessScheme,
+		AccessPublicPort:       accessPublicPort,
+		AccessSSHHost:          accessSSHHost,
 	}
 	if err := operatorConfig.Validate(); err != nil {
 		setupLog.Error(err, "Invalid operator configuration")
@@ -160,7 +178,10 @@ func main() {
 		"prewarmNamespace", operatorConfig.PrewarmNamespaceOrDefault(),
 		"prepullThresholdBytes", operatorConfig.PrepullThresholdBytes,
 		"defaultSnapshotClasses", operatorConfig.SnapshotClassMapping(),
-		"commitFreezeTimeout", operatorConfig.CommitFreezeWindow().String())
+		"commitFreezeTimeout", operatorConfig.CommitFreezeWindow().String(),
+		"accessDomain", operatorConfig.AccessDomain,
+		"accessScheme", operatorConfig.AccessScheme,
+		"accessPublicPort", operatorConfig.AccessPublicPort)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will

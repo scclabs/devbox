@@ -108,6 +108,31 @@ var _ = Describe("DevBox access hosting", func() {
 		Expect(stored.Status.ServiceName).To(Equal(box.Name))
 	})
 
+	// D3: the northbound addresses live on the DevBox itself so a platform can
+	// watch one resource. Publishing is opt-in through the operator's
+	// --access-* flags.
+	It("publishes status.endpoints when public access is configured", func() {
+		r.Config.AccessDomain = testAccessDomain
+		r.Config.AccessPublicPort = 7443
+		r.Config.AccessSSHHost = "gw.example.com:2222"
+
+		box := newSSHDevBox("access-endpoints", namespace, testClientKey())
+		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
+			{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
+			{Name: testPortInference, Port: 50051, Protocol: ProtocolGRPC},
+		}
+		key := createBound(box)
+
+		stored := &devpilotv1alpha1.DevBox{}
+		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
+		Expect(stored.Status.Endpoints).NotTo(BeNil())
+		Expect(stored.Status.Endpoints.SSH).To(Equal(publishedSSHUsername(box) + "@gw.example.com:2222"))
+		Expect(stored.Status.Endpoints.Ports).To(Equal(map[string]string{
+			testPortAPI:       "https://" + publishedHost(box, testPortAPI, testAccessDomain) + ":7443/",
+			testPortInference: "grpcs://" + publishedHost(box, testPortInference, testAccessDomain) + ":7443/",
+		}))
+	})
+
 	It("withdraws the Service and clears serviceName when no port is left", func() {
 		box := newSSHDevBox("access-withdraw", namespace, testClientKey())
 		key := createBound(box)

@@ -50,6 +50,21 @@ prepull:
   # GPU-free pre-pulling before allocating a GPU node. Set to "0" to disable.
   threshold: "20Gi"
 
+# Public addresses published on DevBox status.endpoints (D3). Every field is
+# opt-in: leave them empty and the field stays unset, so a northbound gateway
+# can keep synthesizing addresses itself.
+access:
+  # Public DNS suffix for HTTP/gRPC endpoints, e.g. dev.example.com.
+  domain: ""
+  # https (default) or http; http also switches gRPC endpoints to grpc.
+  scheme: https
+  # External port used in published URLs; 0 omits the port for the scheme
+  # default (443/80).
+  publicPort: 0
+  # Public SSH gateway address, optionally with port, e.g.
+  # gw.example.com:2222. Published as status.endpoints.ssh.
+  sshHost: ""
+
 imagePullSecrets: []
 
 nameOverride: ""

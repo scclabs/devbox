@@ -66,7 +66,7 @@ func newTestResolver() *fakeResolver {
 	return &fakeResolver{info: ImageInfo{
 		Digest:     testDigest,
 		Entrypoint: []string{"/opt/nvidia/nvidia_entrypoint.sh"},
-		Cmd:        []string{"python", "-m", "torch.distributed.run"},
+		Cmd:        []string{testPython, "-m", "torch.distributed.run"},
 	}}
 }
 

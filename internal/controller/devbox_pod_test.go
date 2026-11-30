@@ -34,11 +34,12 @@ import (
 )
 
 const (
-	testShell    = "/bin/bash"
-	testSleep    = "sleep"
-	testInfinity = "infinity"
-	testPython   = "python"
-	testNvidiaEP = "/opt/nvidia/nvidia_entrypoint.sh"
+	testShell       = "/bin/bash"
+	testSleep       = "sleep"
+	testInfinity    = "infinity"
+	testPython      = "python"
+	testTrainScript = "train.py"
+	testNvidiaEP    = "/opt/nvidia/nvidia_entrypoint.sh"
 )
 
 // A shell as the image command is the common case for dev images, and it exits
@@ -81,8 +82,8 @@ func TestStartCommand(t *testing.T) {
 		},
 		{
 			name:     "a long running image command is inherited",
-			info:     ImageInfo{Entrypoint: []string{"/entry.sh"}, Cmd: []string{"python", "train.py"}},
-			expected: []string{"/entry.sh", "python", "train.py"},
+			info:     ImageInfo{Entrypoint: []string{"/entry.sh"}, Cmd: []string{testPython, testTrainScript}},
+			expected: []string{"/entry.sh", testPython, "train.py"},
 		},
 		{
 			name:     "an explicit spec command wins over the image",
