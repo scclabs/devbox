@@ -33,7 +33,7 @@ const (
 	// ConditionPreempted records that the platform took the devbox back. It is
 	// separate from Ready so a console can show the cause without parsing the
 	// message, and it stays True until the devbox runs again.
-	ConditionPreempted = "Preempted"
+	ConditionPreempted = devpilotv1alpha1.ConditionPreempted
 
 	// outOfServiceTaint is what a cluster administrator or a cloud controller puts
 	// on a node before evicting everything from it, which is how a reclaim

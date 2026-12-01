@@ -180,6 +180,15 @@ var _ = Describe("User Perspective Scenarios", func() {
 			Operator: corev1.TolerationOpExists,
 			Effect:   corev1.TaintEffectNoSchedule,
 		}}
+		By("rejecting reserved operator volume names at admission")
+		badBox := box.DeepCopy()
+		badBox.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+			Name:                  SSHVolumeName,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ignored-pvc"},
+			MountPath:             "/should-not-mount",
+		}}
+		Expect(k8sClient.Create(ctx, badBox)).NotTo(Succeed())
+
 		box.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
 			{
 				Name:                  scenarioVolSharedData,
@@ -192,12 +201,6 @@ var _ = Describe("User Perspective Scenarios", func() {
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: scenarioPVCSharedModels},
 				MountPath:             scenarioModelsMountPath,
 				ReadOnly:              true,
-			},
-			{
-				// Reserved operator volume names must not override internal mounts.
-				Name:                  RootDiskVolumeName,
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ignored-pvc"},
-				MountPath:             "/should-not-mount",
 			},
 		}
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())

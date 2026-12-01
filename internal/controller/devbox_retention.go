@@ -35,13 +35,13 @@ const (
 	// while somebody works on the devbox. It is an RFC 3339 timestamp; a
 	// devbox whose heartbeat is older than spec.lifecycle.idleShutdownMinutes
 	// is shut down.
-	AnnotationLastActive = "devbox.scclabs.dev/last-active"
+	AnnotationLastActive = devpilotv1alpha1.AnnotationLastActive
 
 	// LabelExpireAt marks a root disk that has left its devbox for the
 	// voltrash recycler, which deletes the volume once the buffer expires.
 	// The value is the instant the disk became eligible in the compact RFC 3339
 	// layout: a label value cannot carry the colons of the usual one.
-	LabelExpireAt = "voltrash.scclabs.dev/expire-at"
+	LabelExpireAt = devpilotv1alpha1.LabelExpireAt
 
 	// expireAtLayout is the label-safe form of a timestamp: 20260131T235959Z.
 	expireAtLayout = "20060102T150405Z"
@@ -50,7 +50,7 @@ const (
 	// status.scheduledReleaseTime. Its reason is the last threshold that was
 	// announced, which is also what keeps each warning Event to one per
 	// threshold.
-	ConditionRetentionExpiring = "RetentionExpiring"
+	ConditionRetentionExpiring = devpilotv1alpha1.ConditionRetentionExpiring
 
 	// reasonExpiring72h and reasonExpiring24h are the two warning marks before
 	// an automatic release.

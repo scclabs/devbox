@@ -222,4 +222,24 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(badGot.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
 		Expect(badGot.Status.Message).To(ContainSubstring("desiredState=Running"))
 	})
+
+	It("deletes finished operations once ttlSecondsAfterFinished expires", func() {
+		ttl := int32(0)
+		op := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "expired-op", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName:              "missing-box",
+				Type:                    devpilotv1alpha1.OperationTypeRestart,
+				TTLSecondsAfterFinished: &ttl,
+			},
+		}
+		Expect(k8sClient.Create(ctx, op)).To(Succeed())
+		opKey := client.ObjectKeyFromObject(op)
+
+		_, err := opRec.Reconcile(ctx, reconcile.Request{NamespacedName: opKey})
+		Expect(err).NotTo(HaveOccurred())
+
+		err = k8sClient.Get(ctx, opKey, &devpilotv1alpha1.DevBoxOperation{})
+		Expect(err).To(HaveOccurred())
+	})
 })

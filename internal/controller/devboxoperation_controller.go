@@ -35,7 +35,7 @@ import (
 
 const (
 	// OperationConditionReady summarizes whether a DevBoxOperation completed.
-	OperationConditionReady = "Ready"
+	OperationConditionReady = devpilotv1alpha1.ConditionReady
 
 	requeueWhileOperationBusy = 5 * time.Second
 )
@@ -80,7 +80,7 @@ func (r *DevBoxOperationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	if op.Status.Phase == devpilotv1alpha1.OperationPhaseSucceeded ||
 		op.Status.Phase == devpilotv1alpha1.OperationPhaseFailed {
-		return ctrl.Result{}, nil
+		return r.reconcileOperationTTL(ctx, op)
 	}
 
 	original := op.DeepCopy()
@@ -95,7 +95,35 @@ func (r *DevBoxOperationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if statusErr := r.patchOperationStatus(ctx, original, op); statusErr != nil {
 		return res, statusErr
 	}
+	if op.Status.Phase == devpilotv1alpha1.OperationPhaseSucceeded ||
+		op.Status.Phase == devpilotv1alpha1.OperationPhaseFailed {
+		ttlRes, ttlErr := r.reconcileOperationTTL(ctx, op)
+		if ttlErr != nil {
+			return res, ttlErr
+		}
+		if ttlRes.RequeueAfter > 0 && (res.RequeueAfter == 0 || ttlRes.RequeueAfter < res.RequeueAfter) {
+			res.RequeueAfter = ttlRes.RequeueAfter
+		}
+	}
 	return res, err
+}
+
+func (r *DevBoxOperationReconciler) reconcileOperationTTL(
+	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation,
+) (ctrl.Result, error) {
+	if op.Spec.TTLSecondsAfterFinished == nil || op.Status.CompletionTime == nil {
+		return ctrl.Result{}, nil
+	}
+	ttl := time.Duration(*op.Spec.TTLSecondsAfterFinished) * time.Second
+	remaining := op.Status.CompletionTime.Add(ttl).Sub(timeNow())
+	if remaining <= 0 {
+		logf.FromContext(ctx).Info("Deleting expired DevBoxOperation", "operation", op.Name, "phase", op.Status.Phase)
+		if err := r.Delete(ctx, op); err != nil && !isNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("delete expired devboxoperation %s: %w", op.Name, err)
+		}
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: remaining}, nil
 }
 
 func (r *DevBoxOperationReconciler) execute(ctx context.Context, op *devpilotv1alpha1.DevBoxOperation) (ctrl.Result, error) {

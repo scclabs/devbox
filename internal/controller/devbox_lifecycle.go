@@ -39,28 +39,28 @@ const (
 	PodSuffix = "-pod"
 
 	// LabelManagedBy marks every object the operator owns.
-	LabelManagedBy = "app.kubernetes.io/managed-by"
+	LabelManagedBy = devpilotv1alpha1.LabelManagedBy
 	// LabelDevBoxName points back at the owning DevBox.
-	LabelDevBoxName = "devbox.scclabs.dev/devbox"
+	LabelDevBoxName = devpilotv1alpha1.LabelDevBoxName
 	// ValueManagedBy is the LabelManagedBy value.
-	ValueManagedBy = "devbox"
+	ValueManagedBy = devpilotv1alpha1.ValueManagedBy
 
 	// LabelInstanceType is the annotation/label key consumed by a Pod-level
 	// mutating webhook (e.g. workspace) to inject flavor resources, nodeSelector,
 	// tolerations, and RuntimeClass. devbox passes it through to the Pod and
 	// hashes it into specHash without reading any workspace CRD.
-	LabelInstanceType = "workspace.scclabs.dev/instance-type"
+	LabelInstanceType = devpilotv1alpha1.LabelInstanceType
 
 	// LabelWorkloadRole classifies operator-owned Pods so admission/queueing
 	// systems such as Kueue can exempt auxiliary pods via a single podSelector.
-	LabelWorkloadRole = "devbox.scclabs.dev/workload-role"
+	LabelWorkloadRole = devpilotv1alpha1.LabelWorkloadRole
 	// WorkloadRoleHelper marks non-workload auxiliary Pods (prepull, prewarm,
 	// commit build Jobs) that must not be queued against GPU quotas.
-	WorkloadRoleHelper = "helper"
+	WorkloadRoleHelper = devpilotv1alpha1.WorkloadRoleHelper
 
 	// AnnotationSpecHash fingerprints the pod template so an in-place
 	// incompatible spec change triggers a pod replacement.
-	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
+	AnnotationSpecHash = devpilotv1alpha1.AnnotationSpecHash
 
 	// lifecycleFieldManager owns spec.desiredState transitions initiated by
 	// platform automation (idle shutdown and preemption) under server-side apply.
@@ -96,9 +96,9 @@ const (
 	RDMAResourceName corev1.ResourceName = "rdma/hca"
 
 	// ConditionReady summarises whether the DevBox is usable.
-	ConditionReady = "Ready"
+	ConditionReady = devpilotv1alpha1.ConditionReady
 	// ConditionRootDiskReady tracks the root disk claim.
-	ConditionRootDiskReady = "RootDiskReady"
+	ConditionRootDiskReady = devpilotv1alpha1.ConditionRootDiskReady
 
 	requeueWhileStarting = 5 * time.Second
 
@@ -322,20 +322,24 @@ func podHasRebaseFlag(pod *corev1.Pod) bool {
 // Pod-level mutating webhook can inject the new flavor.
 func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (string, error) {
 	payload := struct {
-		Image        string
-		Digest       string
-		Entrypoint   []string
-		Cmd          []string
-		Command      []string
-		Args         []string
-		Env          []corev1.EnvVar
-		PullSecrets  []corev1.LocalObjectReference
-		Resources    corev1.ResourceRequirements
+		Image       string
+		Digest      string
+		Entrypoint  []string
+		Cmd         []string
+		Command     []string
+		Args        []string
+		Env         []corev1.EnvVar
+		PullSecrets []corev1.LocalObjectReference
+		Resources   corev1.ResourceRequirements
+		// ShmSize and Affinity are omitted when unset so adding them does not
+		// change the hash of, and therefore restart, every existing DevBox pod.
+		ShmSize      *apiresource.Quantity `json:",omitempty"`
 		InstanceType string
 		Volumes      []devpilotv1alpha1.DevBoxVolume
 		NodeSelect   map[string]string
 		Zone         string
 		Tolerations  []corev1.Toleration
+		Affinity     *corev1.Affinity `json:",omitempty"`
 		InitImage    string
 		PVC          string
 		// SSH only records whether the server runs, never the keys themselves:
@@ -354,11 +358,13 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Env:          box.Spec.Env,
 		PullSecrets:  box.Spec.ImagePullSecrets,
 		Resources:    box.Spec.Resources,
+		ShmSize:      box.Spec.ShmSize,
 		InstanceType: instanceTypeHint(box),
 		Volumes:      box.Spec.Volumes,
 		NodeSelect:   box.Spec.NodeSelector,
 		Zone:         box.Spec.Zone,
 		Tolerations:  box.Spec.Tolerations,
+		Affinity:     box.Spec.Scheduling.Affinity,
 		InitImage:    "",
 		PVC:          pvcName,
 		SSH:          sshEnabled(box),

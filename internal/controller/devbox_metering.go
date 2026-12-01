@@ -19,6 +19,7 @@ package controller
 import (
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -59,11 +60,11 @@ func (r *DevBoxReconciler) settleMetering(box *devpilotv1alpha1.DevBox, now time
 	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
 }
 
-// totalUsageSeconds sums the closed segments. It is derived from the ledger
-// rather than accumulated, so a trimmed or replayed segment can never make the
-// total drift.
+// totalUsageSeconds sums archivedUsageSeconds plus closed segments in the
+// active ledger window, keeping totalUsageSeconds strictly monotonic even after
+// older segments are trimmed past maxUsageSegments.
 func totalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
-	var total int64
+	total := box.Status.ArchivedUsageSeconds
 	for _, segment := range box.Status.Segments {
 		if segment.EndTime == nil || segment.DurationSeconds <= 0 {
 			continue
@@ -71,6 +72,19 @@ func totalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
 		total += segment.DurationSeconds
 	}
 	return total
+}
+
+// effectiveSegmentResources returns a snapshot of the container resource limits
+// (falling back to requests) active when a metering segment opens.
+func effectiveSegmentResources(box *devpilotv1alpha1.DevBox) corev1.ResourceList {
+	res := containerResources(box)
+	if len(res.Limits) > 0 {
+		return res.Limits.DeepCopy()
+	}
+	if len(res.Requests) > 0 {
+		return res.Requests.DeepCopy()
+	}
+	return nil
 }
 
 // openSegment starts a metering interval unless one is already open. A segment
@@ -84,6 +98,7 @@ func openSegment(box *devpilotv1alpha1.DevBox, now time.Time) {
 		ID:        nextSegmentID(box),
 		NodeName:  box.Status.NodeName,
 		StartTime: metav1.NewTime(now.UTC()),
+		Resources: effectiveSegmentResources(box),
 	}
 	box.Status.Segments = append(box.Status.Segments, segment)
 	trimSegments(box)
@@ -131,12 +146,17 @@ func nextSegmentID(box *devpilotv1alpha1.DevBox) int64 {
 }
 
 // trimSegments drops the oldest closed segments once the ledger is over its
-// cap. An open segment is never dropped: it is the one the next close needs.
+// cap, folding their durations into status.archivedUsageSeconds so
+// status.totalUsageSeconds never decreases. An open segment is never dropped:
+// it is the one the next close needs.
 func trimSegments(box *devpilotv1alpha1.DevBox) {
 	over := len(box.Status.Segments) - maxUsageSegments
 	for ; over > 0; over-- {
 		if box.Status.Segments[0].EndTime == nil {
 			return
+		}
+		if box.Status.Segments[0].DurationSeconds > 0 {
+			box.Status.ArchivedUsageSeconds += box.Status.Segments[0].DurationSeconds
 		}
 		box.Status.Segments = box.Status.Segments[1:]
 	}
