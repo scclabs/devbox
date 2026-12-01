@@ -344,6 +344,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 		box.Status.StartingStep = devpilotv1alpha1.StartingStepPullingImage
 		box.Status.ImageCacheState = classifyImageCacheState(box, nil, summary)
 		box.Status.Message = "Pulling the base image"
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, string(box.Status.StartingStep), box.Status.Message)
 		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 	}
 
@@ -355,6 +356,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	if podHash(pod) != desired.Annotations[AnnotationSpecHash] || (rebase && !podHasRebaseFlag(pod)) {
 		box.Status.Phase = devpilotv1alpha1.PhaseStarting
 		box.Status.Message = "Restarting the pod to apply the new spec"
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Restarting", box.Status.Message)
 		if pod.DeletionTimestamp.IsZero() {
 			log.Info("Replacing outdated DevBox pod", "pod", pod.Name)
 			if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1DeleteBackground)); err != nil && !isNotFound(err) {
@@ -391,6 +393,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 			box.Status.Phase = devpilotv1alpha1.PhaseStarting
 			box.Status.StartingStep = devpilotv1alpha1.StartingStepStartingContainers
 			box.Status.Message = "Starting the devbox-init supervisor"
+			r.setCondition(box, ConditionReady, metav1ConditionFalse, string(box.Status.StartingStep), box.Status.Message)
 			return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 		}
 		box.Status.Phase = devpilotv1alpha1.PhaseRunning
@@ -434,6 +437,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		box.Status.ImageCacheState = classifyImageCacheState(box, pod, summary)
 	}
 	box.Status.Message = message
+	r.setCondition(box, ConditionReady, metav1ConditionFalse, string(step), message)
 	return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 }
 
