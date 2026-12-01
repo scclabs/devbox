@@ -95,9 +95,14 @@ status:
   podName: kcs-mclsrexo-pod
   nodeName: gn-10-243-145-105
   # 稳定 ClusterIP Service 名称（端口带 appProtocol: ssh/http/grpc）。
-  # 北向网关（如 kubeport）据此组装 SSHRoute / HTTPRoute / GRPCRoute 并合成外部 URL；
-  # DevBox 本身不再创建 Ingress / SSHRoute，也不回填公网地址。
   serviceName: kcs-mclsrexo
+  # 北向地址：仅在配置了 --access-http-gateway / --access-ssh-gateway 时由
+  # Operator 单写，且每项都来自它实际 apply 的 HTTPRoute / GRPCRoute / SSHRoute。
+  # 未配置网关时 Operator 不碰此字段。
+  endpoints:
+    ssh: team-a-kcs-mclsrexo@10.243.147.247:2222
+    ports:
+      tensorboard: https://tensorboard-kcs-mclsrexo-team-a.dev1.bz1.paratera.com:7443/
 
   # 停机/中断与保留期倒计时
   stoppedAt: null
@@ -123,6 +128,10 @@ status:
       status: "True"
       reason: PodReady
       lastTransitionTime: "2026-11-11T08:00:00Z"
+    - type: AccessReady                    # 仅在 Operator 拥有北向路由时出现
+      status: "True"
+      reason: RoutesAccepted               # 汇总各路由在网关上的 Accepted / ResolvedRefs
+      lastTransitionTime: "2026-11-11T08:00:02Z"
 ```
 
 ### 1.2 状态机与流转规则

@@ -61,6 +61,10 @@ type DevBoxReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes;grpcroutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
 
 // Reconcile drives one DevBox toward its desired state: spec.desiredState
 // selects between the running and stopped halves of the state machine, and
@@ -185,13 +189,13 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 		box.Status.ServiceName = ""
 	}
 
-	// status.endpoints is the D3 read contract: publish the public addresses
-	// here so a platform only has to watch the DevBox. With no --access-*
-	// configuration accessEndpointsFor returns nil, and the field is left
-	// untouched so a northbound gateway can own it; overwriting it with null
-	// would erase routes the gateway published.
-	if endpoints := accessEndpointsFor(box, r.Config); endpoints != nil {
-		box.Status.Endpoints = endpoints
+	// status.endpoints is the read contract for platforms: the operator owns
+	// the routes and publishes the addresses they serve, so a platform only has
+	// to watch the DevBox. A route failure is reported on AccessReady and
+	// retried; it never holds the workload back.
+	routeErr := r.reconcileRoutes(ctx, box)
+	if routeErr != nil {
+		logf.FromContext(ctx).Error(routeErr, "Failed to reconcile northbound routes")
 	}
 
 	pod, err := r.currentPod(ctx, box)
@@ -199,10 +203,16 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 		return ctrl.Result{}, err
 	}
 
+	var result ctrl.Result
 	if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
-		return r.reconcileStopped(ctx, box, pod)
+		result, err = r.reconcileStopped(ctx, box, pod)
+	} else {
+		result, err = r.reconcileRunning(ctx, box, pvc, pod)
 	}
-	return r.reconcileRunning(ctx, box, pvc, pod)
+	if routeErr != nil && (result.RequeueAfter == 0 || result.RequeueAfter > requeueAfterRouteError) {
+		result.RequeueAfter = requeueAfterRouteError
+	}
+	return result, err
 }
 
 // reconcileStopped deletes the pod and lands in Stopped once it is gone.
@@ -539,6 +549,14 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		flavor := &unstructured.Unstructured{}
 		flavor.SetGroupVersionKind(instanceTypeGVK)
 		builder = builder.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.devBoxesForInstanceType))
+	}
+	// Routes are watched only for the gateways the operator is configured to
+	// use and only when their API is served, for the same reason: a route's
+	// status turning Accepted is what moves AccessReady.
+	for _, gvk := range r.ownedRouteKinds(mgr.GetRESTMapper()) {
+		route := &unstructured.Unstructured{}
+		route.SetGroupVersionKind(gvk)
+		builder = builder.Owns(route)
 	}
 	return builder.Named("devbox").Complete(r)
 }

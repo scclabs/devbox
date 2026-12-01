@@ -462,11 +462,11 @@ type DevBoxStatus struct {
 	ServiceName string `json:"serviceName,omitempty"`
 
 	// endpoints publishes the northbound access addresses of this DevBox so a
-	// platform can watch one resource instead of re-deriving routes. A
-	// northbound gateway fills it while the operator has no public address
-	// configuration; setting the operator's --access-* flags makes the
-	// operator the writer instead. Missing keys mean the address is not
-	// published yet.
+	// platform can watch one resource instead of re-deriving routes. When the
+	// operator is configured with an access gateway it owns the routes and is
+	// the only writer, deriving each address from a route it applied; without
+	// one the field is left to whichever component owns routing. Missing keys
+	// mean the address is not published yet.
 	// +optional
 	Endpoints *DevBoxEndpoints `json:"endpoints,omitempty"`
 	// instanceType is the flavor whose compute shape and scheduling

@@ -55,6 +55,18 @@ spec:
             - --prewarm-namespace={{ . }}
             {{- end }}
             - --prepull-threshold={{ .Values.prepull.threshold }}
+            {{- with .Values.access.httpGateway }}
+            - --access-http-gateway={{ . }}
+            {{- end }}
+            {{- with .Values.access.httpSection }}
+            - --access-http-section={{ . }}
+            {{- end }}
+            {{- with .Values.access.sshGateway }}
+            - --access-ssh-gateway={{ . }}
+            {{- end }}
+            {{- with .Values.access.sshTrustedKeys }}
+            - --ssh-gateway-trusted-keys={{ . }}
+            {{- end }}
             {{- with .Values.access.domain }}
             - --access-domain={{ . }}
             {{- end }}

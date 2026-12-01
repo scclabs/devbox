@@ -30,7 +30,7 @@ func instanceTypeObject(spec map[string]any) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": instanceTypeGroup + "/" + instanceTypeVersion,
 		"kind":       instanceTypeKind,
-		"metadata":   map[string]any{"name": "h100-1x"},
+		"metadata":   map[string]any{fieldName: "h100-1x"},
 		"spec":       spec,
 	}}
 	return obj

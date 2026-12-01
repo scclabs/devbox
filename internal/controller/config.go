@@ -25,6 +25,7 @@ import (
 	"time"
 
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Config carries the operator-wide knobs that are not derived from a DevBox.
@@ -66,20 +67,57 @@ type Config struct {
 	// DefaultCommitFreezeTimeout.
 	CommitFreezeTimeout time.Duration
 
-	// AccessDomain is the public DNS suffix used to publish HTTP/gRPC
-	// endpoints in status.endpoints, for example "dev.example.com". Empty
-	// leaves port URLs unpublished.
+	// AccessHTTPGateway is the Gateway API Gateway that HTTP and gRPC access
+	// ports attach to. When set, the operator owns one HTTPRoute (or
+	// GRPCRoute) per access port. Empty leaves HTTP routing to someone else.
+	AccessHTTPGateway types.NamespacedName
+	// AccessHTTPSection is the listener on AccessHTTPGateway the routes bind
+	// to. Empty attaches to every listener that admits them.
+	AccessHTTPSection string
+	// AccessDomain is the public DNS suffix of the route hostnames,
+	// <port>-<devbox>-<namespace>.<domain>. Required with AccessHTTPGateway.
 	AccessDomain string
 	// AccessScheme is the URL scheme for published HTTP endpoints: https
 	// (default) or http, which also switches gRPC endpoints to grpc.
 	AccessScheme string
-	// AccessPublicPort is the external port used in published URLs. Zero omits
-	// the port for the scheme default.
+	// AccessPublicPort is the external port used in published URLs. It is
+	// configured rather than read from the Gateway because a load balancer or
+	// NAT in front of the listener usually changes it. Zero omits the port for
+	// the scheme default.
 	AccessPublicPort int
-	// AccessSSHHost is the public SSH target host (and optional port) used to
-	// publish status.endpoints.ssh, for example "gw.example.com:2222". Empty
-	// leaves the SSH endpoint unpublished.
+
+	// AccessSSHGateway is the sshgw.scclabs.dev SSHGateway that SSH access
+	// attaches to. When set, the operator owns one SSHRoute per DevBox with
+	// SSH enabled. Empty leaves SSH routing to someone else.
+	AccessSSHGateway types.NamespacedName
+	// AccessSSHHost overrides the published SSH address, host[:port]. Empty
+	// uses the first address the SSHGateway reports in its status.
 	AccessSSHHost string
+	// SSHGatewayTrustedKeys names a ConfigMap whose authorized_keys entry holds
+	// the public keys the SSH gateway logs in to backends with. They are
+	// rendered into every DevBox's authorized_keys file next to the user's
+	// keys, and never written into the user's spec.
+	SSHGatewayTrustedKeys types.NamespacedName
+}
+
+// NorthboundEnabled reports whether the operator owns any northbound route.
+// When it does not, status.endpoints is left alone for whoever does.
+func (c Config) NorthboundEnabled() bool {
+	return c.AccessHTTPGateway.Name != "" || c.AccessSSHGateway.Name != ""
+}
+
+// ParseObjectRef parses a "<namespace>/<name>" reference. An empty string is
+// the zero value, which disables whatever the reference configures.
+func ParseObjectRef(raw string) (types.NamespacedName, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return types.NamespacedName{}, nil
+	}
+	namespace, name, ok := strings.Cut(raw, "/")
+	if !ok || namespace == "" || name == "" || strings.Contains(name, "/") {
+		return types.NamespacedName{}, fmt.Errorf("%q is not a <namespace>/<name> reference", raw)
+	}
+	return types.NamespacedName{Namespace: namespace, Name: name}, nil
 }
 
 // DefaultCommitFreezeTimeout is the freeze window when the operator does not
@@ -226,6 +264,11 @@ func (c Config) Validate() error {
 	}
 	if host := strings.TrimSpace(c.AccessSSHHost); host != "" && strings.Contains(host, "://") {
 		errs = append(errs, fmt.Errorf("access SSH host %q must not carry a URL scheme", c.AccessSSHHost))
+	}
+	if c.AccessHTTPGateway.Name != "" && strings.Trim(strings.TrimSpace(c.AccessDomain), ".") == "" {
+		// Route hostnames are <port>-<devbox>-<namespace>.<domain>; without a
+		// domain every route would claim the bare label and collide.
+		errs = append(errs, errors.New("an access HTTP gateway requires an access domain for route hostnames"))
 	}
 	return errors.Join(errs...)
 }

@@ -212,7 +212,7 @@
 
 ---
 
-## M7 北向网关解耦与 `kubeport` 动态组装（`devbox` 侧已落地，`kubeport` 侧待实施）
+## M7 北向网关解耦与 `kubeport` 动态组装（已被 M8 取代）
 
 目标：移除内置 `Ingress` 与 `SSHRoute` 路由投射耦合，收敛为纯 `core/v1` 南向后端契约（共享 `Service` 与凭据 `Secret`），由 `kubeport` 按集群能力通过 SSA 动态组装伴生路由与外部访问地址（详见 [gateway-decoupling-plan.md](gateway-decoupling-plan.md)）。
 
@@ -221,3 +221,14 @@
 - [ ] 对接 `kubeport` 组装层：由 `kp-apiserver-projection` 通过独立 SSA `fieldManager` 合并网关公钥并投射伴生 `SSHRoute`、`HTTPRoute` / `GRPCRoute`（或兼容 `Ingress`），在查询端基于动态缓存实时合成 `endpoints`
 - [ ] 完成纯净集群独立部署拓扑与 `kubeport` 完整组装拓扑的端到端回归验证
 
+---
+
+## M8 北向接入回归 devbox，`kubeport` 收敛为瘦网关（`devbox` 侧已落地）
+
+目标：`kubeport` 只做认证、鉴权与转发；北向路由与 `status.endpoints` 由 `devbox` Operator 依集群级配置单写，消除双写与网关公钥污染用户 spec（详见 [access-and-security.md](access-and-security.md) 1.3）。
+
+- [x] 新增路由子调谐器：按 `--access-http-gateway` / `--access-ssh-gateway` 以 SSA 组装 `HTTPRoute` / `GRPCRoute` / `SSHRoute`，默认关闭；按标签清理自有过期路由，强制接管 `kubeport` 同名存量路由
+- [x] `status.endpoints` 仅由已 apply 的路由派生；新增 `AccessReady` Condition 汇总网关 `Accepted` / `ResolvedRefs`
+- [x] 网关身份公钥经 `--ssh-gateway-trusted-keys` ConfigMap 渲染进 `<devbox>-hostkey` 的 `authorized_keys`，不再写入用户 spec；`SSHRoute` 只携带用户公钥
+- [x] `devbox-init` 内置 SSH 支持仅限回环地址的 `direct-tcpip` 本地端口转发
+- [ ] `kubeport` 侧关闭 `kp-apiserver-projection` 路由投射与 endpoints 合成，改为只读 `status.endpoints`

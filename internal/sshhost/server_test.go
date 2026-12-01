@@ -22,6 +22,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -300,5 +302,79 @@ func TestParseDims(t *testing.T) {
 	}
 	if parseDims(nil) != nil {
 		t.Error("a truncated payload must be rejected")
+	}
+}
+
+// dialTestServer logs in to a server that admits client.
+func dialTestServer(t *testing.T, host, client ssh.Signer) *ssh.Client {
+	t.Helper()
+	addr := serve(t, Config{HostKey: host, AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey())})
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// `ssh -L` is how editors and notebooks reach a port inside the devbox, so a
+// loopback target has to be forwarded end to end.
+func TestServeForwardsALoopbackPort(t *testing.T) {
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = echo.Close() }()
+	go func() {
+		c, acceptErr := echo.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _ = io.Copy(c, c)
+	}()
+
+	conn := dialTestServer(t, newSigner(t), newSigner(t))
+	tunnel, err := conn.Dial("tcp", echo.Addr().String())
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	defer func() { _ = tunnel.Close() }()
+	if _, err := tunnel.Write([]byte(testHello)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, len(testHello))
+	if _, err := io.ReadFull(tunnel, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(buf) != testHello {
+		t.Errorf("echo = %q, want %q", buf, testHello)
+	}
+}
+
+// A forward to anything but loopback would turn the devbox into a hop into the
+// cluster network, carrying the devbox's network identity.
+func TestServeRefusesAForwardOffTheDevBox(t *testing.T) {
+	conn := dialTestServer(t, newSigner(t), newSigner(t))
+	if _, err := conn.Dial("tcp", "10.0.0.1:80"); err == nil {
+		t.Fatal("a forward to a non-loopback address was accepted")
+	} else if !strings.Contains(err.Error(), "loopback") {
+		t.Errorf("forward error = %v, want a loopback refusal", err)
+	}
+}
+
+func TestLoopbackHost(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost": true, "LOCALHOST": true, "127.0.0.1": true, "127.0.0.53": true, "::1": true,
+		"10.0.0.1": false, "example.com": false, "": false, "0.0.0.0": false,
+	} {
+		if got := loopbackHost(host); got != want {
+			t.Errorf("loopbackHost(%q) = %v, want %v", host, got, want)
+		}
 	}
 }

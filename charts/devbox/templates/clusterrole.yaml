@@ -154,4 +154,40 @@ rules:
       - get
       - list
       - watch
+  # Northbound access: the operator owns the routes that attach DevBox access
+  # Services to the configured Gateway API Gateway and sshgw SSHGateway, and
+  # reads the SSHGateway's address to publish it.
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - httproutes
+      - grpcroutes
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - sshgw.scclabs.dev
+    resources:
+      - sshroutes
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - sshgw.scclabs.dev
+    resources:
+      - sshgateways
+    verbs:
+      - get
+      - list
+      - watch
 {{- end }}
