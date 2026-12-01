@@ -65,8 +65,8 @@ const (
 	retentionWarn72h = 72 * time.Hour
 	retentionWarn24h = 24 * time.Hour
 
-	// DefaultRetentionDays mirrors the CRD default for
-	// spec.rootDisk.retentionDaysAfterStop.
+	// DefaultRetentionDays is the default number of days a stopped DevBox is
+	// retained before automatic release when --retention-days-after-stop is not set.
 	DefaultRetentionDays int32 = 15
 
 	// automationRequeue caps how far ahead the controller plans a wake-up for
@@ -76,39 +76,44 @@ const (
 	automationRequeue = time.Hour
 )
 
-// shutdownIfIdle suspends a running devbox nobody has used for
-// spec.lifecycle.idleShutdownMinutes. It records status.suspendedReason=IdleTimeout
-// without mutating spec.desiredState, keeping the controller status-only.
-func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) bool {
+// shutdownIfIdle stops a running devbox nobody has used for
+// spec.lifecycle.idleShutdownMinutes. It sets spec.desiredState=Stopped via
+// server-side apply under a dedicated fieldManager so spec and status stay
+// aligned, and records status.stopReason=IdleTimeout.
+func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) (bool, error) {
 	if box.Status.Phase != devpilotv1alpha1.PhaseRunning {
-		return false
+		return false, nil
 	}
 	minutes := box.Spec.Lifecycle.IdleShutdownMinutes
 	if minutes <= 0 {
-		return false
+		return false, nil
 	}
 	last, ok := lastActivity(box)
 	if !ok || now.Before(last.Add(time.Duration(minutes)*time.Minute)) {
-		return false
+		return false, nil
+	}
+
+	if err := r.setDesiredStateStopped(ctx, box); err != nil {
+		return false, err
 	}
 
 	// The segment closes here, while the reconcile still knows why the devbox
 	// is going down: once the pod is gone the phase is Stopped, and settling
-	// the ledger there would record the run as a user stop.
+	// the ledger there would record the run as a user stop unless stopReason
+	// is preserved.
 	closeSegment(box, now, devpilotv1alpha1.EndReasonIdleTimeout)
 	// settleMetering already ran for this reconcile, so derive the updated total
 	// here rather than waiting for the next pass.
 	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
 	message := fmt.Sprintf("No activity for %d minutes; shutting the devbox down", minutes)
-	box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonIdleTimeout
-	box.Status.SuspendedRestartAt = box.Spec.RestartAt
+	box.Status.StopReason = devpilotv1alpha1.StopReasonIdleTimeout
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
 	box.Status.Message = message
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reasonIdleTimeout, message)
 	r.eventf(box, corev1.EventTypeNormal, "IdleShutdown", message)
 
 	logf.FromContext(ctx).Info("DevBox idle shutdown", "devbox", box.Name, "idleMinutes", minutes)
-	return true
+	return true, nil
 }
 
 // lastActivity is the latest instant the devbox is known to have been used: the
@@ -138,12 +143,10 @@ func lastActivity(box *devpilotv1alpha1.DevBox) (time.Time, bool) {
 // release that fails part way is visible as an expired devbox rather than a
 // devbox that quietly disappeared.
 //
-// Only Stopped and Interrupted count: a devbox that is starting, stopping or
-// failing is not idle, it is busy doing something the user asked for.
+// Only Stopped counts: a devbox that is starting, stopping or failing is not
+// idle, it is busy doing something the user asked for or awaiting inspection.
 func (r *DevBoxReconciler) settleRetention(box *devpilotv1alpha1.DevBox, now time.Time) bool {
-	switch box.Status.Phase {
-	case devpilotv1alpha1.PhaseStopped, devpilotv1alpha1.PhaseInterrupted:
-	default:
+	if box.Status.Phase != devpilotv1alpha1.PhaseStopped {
 		return false
 	}
 	if box.Status.NonRunningSince == nil {
@@ -151,7 +154,7 @@ func (r *DevBoxReconciler) settleRetention(box *devpilotv1alpha1.DevBox, now tim
 		// metav1.Time would dangle as soon as settleRetention returns.
 		box.Status.NonRunningSince = new(metav1.NewTime(now.UTC()))
 	}
-	days := retentionDays(box)
+	days := r.Config.RetentionDays()
 	if days <= 0 {
 		box.Status.ScheduledReleaseTime = nil
 		r.clearCondition(box, ConditionRetentionExpiring)
@@ -261,7 +264,7 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 // automationWake is when the controller must look at the devbox again for idle
 // shutdown or retention, or zero when nothing is scheduled. Waking at the
 // threshold rather than polling keeps a cluster of idle devboxes quiet.
-func automationWake(box *devpilotv1alpha1.DevBox, now time.Time) time.Duration {
+func automationWake(box *devpilotv1alpha1.DevBox, now time.Time, retentionDays int32) time.Duration {
 	var wake time.Duration
 	switch box.Status.Phase {
 	case devpilotv1alpha1.PhaseRunning:
@@ -273,8 +276,8 @@ func automationWake(box *devpilotv1alpha1.DevBox, now time.Time) time.Duration {
 			return 0
 		}
 		wake = last.Add(time.Duration(box.Spec.Lifecycle.IdleShutdownMinutes) * time.Minute).Sub(now)
-	case devpilotv1alpha1.PhaseStopped, devpilotv1alpha1.PhaseInterrupted:
-		releaseAt, ok := releaseDeadline(box)
+	case devpilotv1alpha1.PhaseStopped:
+		releaseAt, ok := releaseDeadline(box, retentionDays)
 		if !ok {
 			return 0
 		}
@@ -294,21 +297,11 @@ func automationWake(box *devpilotv1alpha1.DevBox, now time.Time) time.Duration {
 	return min(wake, automationRequeue)
 }
 
-// releaseDeadline is when a non-running devbox is released, or false when the
-// spec disables it.
-func releaseDeadline(box *devpilotv1alpha1.DevBox) (time.Time, bool) {
-	days := retentionDays(box)
+// releaseDeadline is when a stopped devbox is released, or false when retention
+// is disabled.
+func releaseDeadline(box *devpilotv1alpha1.DevBox, days int32) (time.Time, bool) {
 	if days <= 0 || box.Status.NonRunningSince == nil {
 		return time.Time{}, false
 	}
 	return box.Status.NonRunningSince.Add(time.Duration(days) * 24 * time.Hour), true
-}
-
-// retentionDays reads the retention window, applying the 15 day default the
-// CRD declares for clients that bypass schema defaulting.
-func retentionDays(box *devpilotv1alpha1.DevBox) int32 {
-	if box.Spec.RootDisk.RetentionDaysAfterStop == nil {
-		return DefaultRetentionDays
-	}
-	return *box.Spec.RootDisk.RetentionDaysAfterStop
 }

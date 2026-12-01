@@ -34,7 +34,7 @@ func endpointTestBox(namespace, name string) *devpilotv1alpha1.DevBox {
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
 		Spec: devpilotv1alpha1.DevBoxSpec{
 			Access: devpilotv1alpha1.DevBoxAccess{
-				SSH: &devpilotv1alpha1.SSHAccess{Enabled: new(true)},
+				SSH: &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}},
 				Ports: []devpilotv1alpha1.DevBoxPort{
 					{Name: "api", Port: 3000, Protocol: ProtocolHTTP},
 					{Name: "infer", Port: 50051, Protocol: ProtocolGRPC},
@@ -104,7 +104,9 @@ func TestGatewayKeysAreBackendOnly(t *testing.T) {
 	if len(lines) != 2 || lines[0] != testUserKey || !strings.HasPrefix(lines[1], testGatewayKey) {
 		t.Fatalf("authorized_keys = %q, want the user key then the gateway key once", rendered)
 	}
-	if authorizedKeysData(endpointTestBox("team-a", "empty"), nil) != nil {
+	emptyBox := endpointTestBox("team-a", "empty")
+	emptyBox.Spec.Access.SSH = nil
+	if authorizedKeysData(emptyBox, nil) != nil {
 		t.Fatal("authorized_keys rendered without any key")
 	}
 }

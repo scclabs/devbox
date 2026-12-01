@@ -28,7 +28,6 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -61,7 +60,6 @@ type DevBoxReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes;grpcroutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
@@ -91,28 +89,13 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	original := box.DeepCopy()
 
-	// The flavor seeds resources and scheduling constraints in memory only, so
-	// a missing or broken reference fails the DevBox before any workload is
-	// created instead of scheduling a pod with the wrong shape. The expanded
-	// spec lives on a working copy: the user's spec is never rewritten.
-	shape, err := r.resolveInstanceType(ctx, box)
-	if err != nil {
-		r.setFailed(ctx, box, "InstanceTypeUnavailable", err)
-		r.settleMetering(box, timeNow())
-		return ctrl.Result{}, r.patchStatus(ctx, original, box)
-	}
-
-	work := workloadBox(box, shape)
-	result, err := r.reconcileLifecycle(ctx, work)
-	// The workload path writes status on its copy; carry it back so the status
-	// patch below persists phases, conditions and release countdowns.
-	box.Status = work.Status
+	result, err := r.reconcileLifecycle(ctx, box)
 	log.V(1).Info("Reconciled DevBox", "phase", box.Status.Phase, "desiredState", box.Spec.DesiredState)
 
 	// The ledger is settled first, after the lifecycle wrote the phase: a segment
 	// opens as soon as the devbox is Running, so the idle check below judges the
 	// current run rather than an empty ledger, and a segment closes in the same
-	// status patch that moves the devbox to Stopped or Interrupted.
+	// status patch that moves the devbox to Stopped or Failed.
 	now := timeNow()
 	released := false
 	r.settleMetering(box, now)
@@ -121,12 +104,15 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// that is actually running. The segment it just opened is closed here as
 	// IdleTimeout, which is why the settle above must not be skipped when the
 	// devbox is shut down on this pass.
-	if r.shutdownIfIdle(ctx, box, now) {
+	idleStopped, idleErr := r.shutdownIfIdle(ctx, box, now)
+	if idleErr != nil {
+		err = errors.Join(err, idleErr)
+	} else if idleStopped {
 		result = ctrl.Result{RequeueAfter: requeueWhileStarting}
 	} else {
 		released = r.settleRetention(box, now)
 	}
-	if wake := automationWake(box, now); wake > 0 && (result.RequeueAfter == 0 || wake < result.RequeueAfter) {
+	if wake := automationWake(box, now, r.Config.RetentionDays()); wake > 0 && (result.RequeueAfter == 0 || wake < result.RequeueAfter) {
 		result.RequeueAfter = wake
 	}
 	if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
@@ -190,21 +176,9 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	}
 
 	var result ctrl.Result
-	switch {
-	case box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped:
-		box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
-		box.Status.SuspendedRestartAt = ""
-		r.clearCondition(box, ConditionPreempted)
+	if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
 		result, err = r.reconcileStopped(ctx, box, pod)
-	case box.Status.SuspendedReason != devpilotv1alpha1.SuspendedReasonNone:
-		if box.Spec.RestartAt != box.Status.SuspendedRestartAt {
-			box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
-			box.Status.SuspendedRestartAt = ""
-			result, err = r.reconcileRunning(ctx, box, pvc, pod)
-		} else {
-			result, err = r.reconcileStopped(ctx, box, pod)
-		}
-	default:
+	} else {
 		result, err = r.reconcileRunning(ctx, box, pvc, pod)
 	}
 	if routeErr != nil && (result.RequeueAfter == 0 || result.RequeueAfter > requeueAfterRouteError) {
@@ -222,6 +196,13 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 	}
 	box.Status.PrepulledNode = ""
 
+	if box.Status.StopReason == devpilotv1alpha1.StopReasonNone {
+		box.Status.StopReason = devpilotv1alpha1.StopReasonUserStopped
+	}
+	if box.Status.StopReason != devpilotv1alpha1.StopReasonPreempted {
+		r.clearCondition(box, ConditionPreempted)
+	}
+
 	if pod == nil {
 		if box.Status.Phase != devpilotv1alpha1.PhaseStopped {
 			now := nowUTC()
@@ -235,12 +216,18 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 				box.Status.NonRunningSince = &now
 			}
 			readyReason := "Stopped"
-			if box.Status.SuspendedReason == devpilotv1alpha1.SuspendedReasonIdleTimeout {
+			switch box.Status.StopReason {
+			case devpilotv1alpha1.StopReasonIdleTimeout:
 				readyReason = reasonIdleTimeout
 				if box.Status.Message == "" {
-					box.Status.Message = "Suspended after idle timeout; update spec.restartAt or cycle spec.desiredState to resume"
+					box.Status.Message = "Stopped after idle timeout; set spec.desiredState=Running to resume"
 				}
-			} else {
+			case devpilotv1alpha1.StopReasonPreempted:
+				readyReason = "Preempted"
+				if box.Status.Message == "" {
+					box.Status.Message = "Stopped after preemption; the root disk is retained"
+				}
+			default:
 				box.Status.Message = "Stopped; the GPU is released and the root disk is retained"
 			}
 			r.setCondition(box, ConditionReady, metav1ConditionFalse, readyReason, box.Status.Message)
@@ -250,7 +237,7 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 	}
 
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
-	if box.Status.SuspendedReason != devpilotv1alpha1.SuspendedReasonIdleTimeout {
+	if box.Status.StopReason == devpilotv1alpha1.StopReasonUserStopped {
 		box.Status.Message = "Waiting for the pod to terminate"
 	}
 	if !pod.DeletionTimestamp.IsZero() {
@@ -267,40 +254,33 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, pod *corev1.Pod) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	// An interruption is a resting state, not a retry: relaunching in place
-	// would fight the scheduler for the capacity that just went away. Bumping
-	// spec.restartAt or cycling spec.desiredState leaves it.
+	// Preemption is a resting state, not a blind retry: relaunching in place
+	// would fight the scheduler for the capacity that just went away. Transition
+	// spec.desiredState to Stopped via SSA and mark stopReason=Preempted so the
+	// user explicitly decides when to start it again.
 	if message, reclaimed := r.reclaim(ctx, box, pod); reclaimed {
+		if err := r.setDesiredStateStopped(ctx, box); err != nil {
+			return ctrl.Result{}, err
+		}
 		podName := box.Status.PodName
 		if pod != nil {
 			podName = pod.Name
 		}
 		nodeName := box.Status.NodeName
-		r.markInterrupted(box, "Preempted", message)
+		r.markPreempted(box, "Preempted", message)
 		if err := r.deletePod(ctx, podName, box.Namespace); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.deletePrepullPod(ctx, box); err != nil {
 			return ctrl.Result{}, err
 		}
-		log.Info("DevBox interrupted", "pod", podName, "node", nodeName, "reason", message)
+		log.Info("DevBox preempted", "pod", podName, "node", nodeName, "reason", message)
 		return ctrl.Result{}, nil
 	}
-	if box.Status.Phase == devpilotv1alpha1.PhaseInterrupted {
-		if box.Spec.RestartAt != box.Status.SuspendedRestartAt {
-			r.resumeInterrupted(box)
-		} else {
-			// A pod left behind by the interruption would otherwise be adopted on
-			// the next start and metered as if it had never stopped.
-			if pod != nil {
-				if err := r.deletePod(ctx, pod.Name, box.Namespace); err != nil {
-					return ctrl.Result{}, err
-				}
-				return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
-			}
-			return ctrl.Result{}, nil
-		}
-	}
+	// Starting (or resuming) clears any previous stop reason and preemption
+	// condition so a later manual stop is recorded as UserStopped.
+	box.Status.StopReason = devpilotv1alpha1.StopReasonNone
+	r.clearCondition(box, ConditionPreempted)
 
 	if pvc.Status.Phase != corev1.ClaimBound {
 		box.Status.Phase = devpilotv1alpha1.PhasePending
@@ -427,11 +407,9 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		}
 		box.Status.Message = ""
 		box.Status.StoppedAt = nil
+		box.Status.StopReason = devpilotv1alpha1.StopReasonNone
 		box.Status.NonRunningSince = nil
 		box.Status.ScheduledReleaseTime = nil
-		box.Status.InterruptedAt = nil
-		box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
-		box.Status.SuspendedRestartAt = ""
 		r.clearCondition(box, ConditionPreempted)
 		// Running is the one thing that resets the retention countdown, so the
 		// warnings it produced no longer apply.
@@ -556,13 +534,6 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Pod{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Owns(&corev1.Service{})
-	// spec.instanceTypeRef is optional: watch flavors only when the workspace
-	// API is installed, because an informer for an absent CRD never syncs.
-	if _, err := mgr.GetRESTMapper().RESTMapping(instanceTypeGVK.GroupKind()); err == nil {
-		flavor := &unstructured.Unstructured{}
-		flavor.SetGroupVersionKind(instanceTypeGVK)
-		builder = builder.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.devBoxesForInstanceType))
-	}
 	// Routes are watched only for the gateways the operator is configured to
 	// use and only when their API is served, for the same reason: a route's
 	// status turning Accepted is what moves AccessReady.

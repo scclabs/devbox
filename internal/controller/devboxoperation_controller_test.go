@@ -170,4 +170,52 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(missingGot.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
 		Expect(missingGot.Status.Message).To(ContainSubstring("does not exist"))
 	})
+
+	It("restarts a running or failed DevBox pod and rejects Restart on a stopped DevBox", func() {
+		box := newTestDevBox("restart-target", namespace)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		boxKey := client.ObjectKeyFromObject(box)
+		_, err := reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
+		_, err = reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
+		Expect(k8sClient.Get(ctx, podKey, &corev1.Pod{})).To(Succeed())
+
+		By("executing Restart on a running DevBox and deleting the pod")
+		restartOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "restart-live", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeRestart,
+			},
+		}
+		Expect(k8sClient.Create(ctx, restartOp)).To(Succeed())
+		got := reconcileOp(client.ObjectKeyFromObject(restartOp))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
+
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhasePending))
+		Expect(box.Status.PodName).To(BeEmpty())
+
+		By("rejecting Restart on a Stopped DevBox without modifying the DevBox")
+		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+		_, err = reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		badRestart := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "restart-stopped", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeRestart,
+			},
+		}
+		Expect(k8sClient.Create(ctx, badRestart)).To(Succeed())
+		badGot := reconcileOp(client.ObjectKeyFromObject(badRestart))
+		Expect(badGot.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
+		Expect(badGot.Status.Message).To(ContainSubstring("desiredState=Running"))
+	})
 })

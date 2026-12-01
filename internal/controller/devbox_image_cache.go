@@ -265,7 +265,7 @@ func classifyImageCacheState(
 func (r *DevBoxReconciler) shouldTwoPhasePrepull(
 	box *devpilotv1alpha1.DevBox, info ImageInfo, summary imageCacheSummary,
 ) bool {
-	if box.Spec.Resources.GPUs <= 0 {
+	if !hasGPURequest(box.Spec.Resources) {
 		return false
 	}
 	if box.Status.PrepulledNode != "" {

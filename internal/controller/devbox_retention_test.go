@@ -145,8 +145,8 @@ var _ = Describe("DevBox automation", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-			Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning), "idle shutdown never mutates spec.desiredState")
-			Expect(box.Status.SuspendedReason).To(Equal(devpilotv1alpha1.SuspendedReasonIdleTimeout))
+			Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped), "idle shutdown transitions desiredState=Stopped via SSA")
+			Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonIdleTimeout))
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopping))
 			Expect(box.Status.Message).To(ContainSubstring("No activity for 10 minutes"))
 
@@ -163,7 +163,7 @@ var _ = Describe("DevBox automation", func() {
 			Expect(ready.Reason).To(Equal(reasonIdleTimeout))
 			Eventually(recorder.Events).Should(Receive(ContainSubstring("IdleShutdown")))
 
-			By("settling into Stopped while staying suspended")
+			By("settling into Stopped with stopReason=IdleTimeout")
 			_, err = reconcileOnce(r, key)
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(func() bool {
@@ -173,16 +173,16 @@ var _ = Describe("DevBox automation", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
-			Expect(box.Status.SuspendedReason).To(Equal(devpilotv1alpha1.SuspendedReasonIdleTimeout))
+			Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonIdleTimeout))
 			Expect(box.Status.Segments).To(HaveLen(1), "the stop does not close the segment twice")
 
-			By("resuming when the user bumps spec.restartAt")
-			box.Spec.RestartAt = timeNow().UTC().Format(time.RFC3339)
+			By("resuming when the user sets spec.desiredState=Running")
+			box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 			Expect(k8sClient.Update(ctx, box)).To(Succeed())
 			_, err = reconcileOnce(r, key)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-			Expect(box.Status.SuspendedReason).To(Equal(devpilotv1alpha1.SuspendedReasonNone))
+			Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonNone))
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
 			Expect(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{})).To(Succeed())
 		})
@@ -262,29 +262,24 @@ var _ = Describe("DevBox automation", func() {
 			Expect(box.Status.ScheduledReleaseTime.Time).To(
 				BeTemporally("==", box.Status.NonRunningSince.Add(15*24*time.Hour)))
 
-			By("keeping the first instant across an interruption")
+			By("keeping the first instant across a preempted stop")
 			// metav1.Time goes through the API as whole seconds, so the value the
 			// status is compared against is truncated the same way.
 			since := metav1.NewTime(timeNow().Add(-48 * time.Hour).Truncate(time.Second))
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-			// The start action below needs a running spec to leave behind.
-			box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
-			Expect(k8sClient.Update(ctx, box)).To(Succeed())
-			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			box.Status.NonRunningSince = &since
-			box.Status.Phase = devpilotv1alpha1.PhaseInterrupted
-			interrupted := metav1.NewTime(timeNow())
-			box.Status.InterruptedAt = &interrupted
+			box.Status.Phase = devpilotv1alpha1.PhaseStopped
+			box.Status.StopReason = devpilotv1alpha1.StopReasonPreempted
 			Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
 			_, err := reconcileOnce(r, key)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-			Expect(box.Status.NonRunningSince.Equal(&since)).To(BeTrue(), "switching to interrupted keeps the streak")
+			Expect(box.Status.NonRunningSince.Equal(&since)).To(BeTrue(), "keeping Stopped with Preempted preserves the streak")
 			Expect(box.Status.ScheduledReleaseTime.Time).To(BeTemporally("==", since.Add(15*24*time.Hour)))
 
-			By("clearing the countdown once it runs again via spec.restartAt")
-			box.Spec.RestartAt = timeNow().UTC().Format(time.RFC3339)
+			By("clearing the countdown once it runs again via spec.desiredState=Running")
+			box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 			Expect(k8sClient.Update(ctx, box)).To(Succeed())
 			_, err = reconcileOnce(r, key)
 			Expect(err).NotTo(HaveOccurred())
@@ -394,33 +389,32 @@ var _ = Describe("DevBox automation", func() {
 var _ = Describe("Retention arithmetic", func() {
 	It("keeps a devbox forever when retention is disabled", func() {
 		box := &devpilotv1alpha1.DevBox{ObjectMeta: metav1.ObjectMeta{Name: "forever"}}
-		box.Spec.RootDisk.RetentionDaysAfterStop = new(int32(0))
 		since := metav1.NewTime(timeNow().Add(-400 * 24 * time.Hour))
 		box.Status.Phase = devpilotv1alpha1.PhaseStopped
 		box.Status.NonRunningSince = &since
 
-		r := &DevBoxReconciler{}
+		zero := int32(0)
+		r := &DevBoxReconciler{Config: Config{RetentionDaysAfterStop: &zero}}
 		Expect(r.settleRetention(box, timeNow())).To(BeFalse())
 		Expect(box.Status.ScheduledReleaseTime).To(BeNil())
-		Expect(automationWake(box, timeNow())).To(BeZero())
+		Expect(automationWake(box, timeNow(), r.Config.RetentionDays())).To(BeZero())
 	})
 
 	It("wakes at the next threshold rather than polling", func() {
 		box := &devpilotv1alpha1.DevBox{ObjectMeta: metav1.ObjectMeta{Name: "wake"}}
-		box.Spec.RootDisk.RetentionDaysAfterStop = new(int32(15))
 		now := timeNow()
 		// Ten days in, the next thing to do is warn at 72 hours before release,
 		// which is three days away: the hourly cap wins.
 		since := metav1.NewTime(now.Add(-10 * 24 * time.Hour))
 		box.Status.Phase = devpilotv1alpha1.PhaseStopped
 		box.Status.NonRunningSince = &since
-		Expect(automationWake(box, now)).To(Equal(automationRequeue))
+		Expect(automationWake(box, now, DefaultRetentionDays)).To(Equal(automationRequeue))
 
 		// Forty minutes before release the next wake is the release itself, which
 		// is under the hourly cap.
 		since = metav1.NewTime(now.Add(-15*24*time.Hour + 40*time.Minute))
 		box.Status.NonRunningSince = &since
-		Expect(automationWake(box, now)).To(Equal(40 * time.Minute))
+		Expect(automationWake(box, now, DefaultRetentionDays)).To(Equal(40 * time.Minute))
 	})
 
 	It("wakes for idle shutdown only while the devbox runs", func() {
@@ -430,10 +424,10 @@ var _ = Describe("Retention arithmetic", func() {
 		start := metav1.NewTime(now.Add(-10 * time.Minute))
 		box.Status.Phase = devpilotv1alpha1.PhaseRunning
 		box.Status.Segments = []devpilotv1alpha1.UsageSegment{{ID: 1, StartTime: start}}
-		Expect(automationWake(box, now)).To(Equal(20 * time.Minute))
+		Expect(automationWake(box, now, DefaultRetentionDays)).To(Equal(20 * time.Minute))
 
 		box.Status.Phase = devpilotv1alpha1.PhaseStopped
 		box.Status.NonRunningSince = nil
-		Expect(automationWake(box, now)).To(BeZero())
+		Expect(automationWake(box, now, DefaultRetentionDays)).To(BeZero())
 	})
 })

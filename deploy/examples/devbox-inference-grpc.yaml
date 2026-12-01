@@ -18,16 +18,15 @@ spec:
     - name: HF_HOME
       value: /models/huggingface
   resources:
-    gpus: 1
-    gpuModel: rtx-5090
-    cpu: "12"
-    memory: 48Gi
-    shmRatio: "0.5"
+    limits:
+      cpu: "12"
+      memory: 48Gi
+      nvidia.com/gpu: "1"
+  nodeSelector:
+    nvidia.com/gpu.product: rtx-5090
   rootDisk:
     size: 100Gi
     storageClassName: block-nvme
-    volumeSnapshotClassName: csi-rbdplugin-snapclass
-    retentionDaysAfterStop: 7
   volumes:
     - name: model-weights
       persistentVolumeClaim:
@@ -36,7 +35,6 @@ spec:
       readOnly: true
   access:
     ssh:
-      enabled: true
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
     ports:

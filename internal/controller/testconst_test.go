@@ -26,33 +26,10 @@ const (
 	testCommitRepository  = "registry.example.com/team/my-devbox"
 	testVolumeSize        = "50Gi"
 	testBoolTrue          = "true"
-
-	// InstanceType flavor fixture values shared by the unit and envtest specs.
-	testFlavorCPU          = int64(32)
-	testFlavorMemory       = "256Gi"
-	testFlavorGPUType      = "h100"
-	testFlavorSharedMemory = "64Gi"
-	testFlavorPoolKey      = "scclabs.dev/pool"
-	testFlavorPool         = "bare-metal"
-	testMaintenanceTaint   = "maintenance"
-	testFlavorTaintKey     = "gpu"
-	testShmQuarter         = "0.25"
-
-	// instanceTypeSpecKey* are the InstanceType spec map keys under test.
-	instanceTypeSpecKeyCPU              = "cpu"
-	instanceTypeSpecKeyMemory           = "memory"
-	instanceTypeSpecKeyGPU              = "gpu"
-	instanceTypeSpecKeyRDMA             = "rdma"
-	instanceTypeSpecKeyEphemeralStorage = "ephemeralStorage"
-	instanceTypeSpecKeyEffect           = "effect"
-	instanceTypeSpecKeyKey              = "key"
-	instanceTypeSpecKeyOperator         = "operator"
-	testFlavorEphemeralStorage          = "200Gi"
-
-	// Shared profile, token, and placeholder names used across controller tests.
-	testProfileInternal = "internal"
-	testProfilePublic   = "public"
-	testProfileMain     = "main"
-	testRestartToken    = "2026-12-01T18:00:00Z"
-	testMissingName     = "does-not-exist"
+	testGPUNodeLabel      = "nvidia.com/gpu.product"
+	testFlavorGPUType     = "h100"
+	testInstanceTypeA100  = "gpu-a100-1x"
+	testRuntimeNvidia     = "nvidia"
+	testProfileMain       = "main"
+	testMissingName       = "does-not-exist"
 )

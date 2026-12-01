@@ -59,9 +59,6 @@ func (f *fakeFlusher) Flush(_ context.Context, _ *corev1.Pod) error {
 func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCommitSpec)) types.NamespacedName {
 	devboxName := testDevBoxRunning
 	box := newTestDevBox(devboxName, namespace)
-	// The per-storageclass mapping is the default path; the override is covered
-	// separately.
-	box.Spec.RootDisk.VolumeSnapshotClassName = ""
 	Expect(k8sClient.Create(ctx, box)).To(Succeed())
 
 	pvcName := devboxName + RootDiskPVCSuffix
@@ -353,21 +350,16 @@ var _ = Describe("DevBoxCommit online snapshots", func() {
 		Expect(snapshotGone(namespace)).To(BeTrue())
 	})
 
-	It("uses the DevBox snapshot class override", func() {
+	It("waits instead of snapshotting when no snapshot class is configured for the storage class", func() {
 		key := newOnlineCommit(namespace)
-		box := &devpilotv1alpha1.DevBox{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{
-			Namespace: namespace, Name: testDevBoxRunning,
-		}, box)).To(Succeed())
-		box.Spec.RootDisk.VolumeSnapshotClassName = "override-class"
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 
-		// No mapping is configured: the override alone must be enough.
 		reconciler := newCommitReconciler("")
 		reconciler.Flusher = flusher
-		reconcileCommit(reconciler, key)
-
-		Expect(getSnapshot(namespace).Spec.VolumeSnapshotClassName).To(HaveValue(Equal("override-class")))
+		commit := reconcileCommit(reconciler, key)
+		Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhasePending))
+		Expect(commit.Status.Message).To(ContainSubstring("VolumeSnapshotClass"))
+		Expect(flusher.calls).To(BeZero())
+		Expect(snapshotGone(namespace)).To(BeTrue())
 	})
 
 	It("rejects rebasing a running DevBox", func() {

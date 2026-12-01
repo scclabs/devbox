@@ -174,11 +174,11 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(cond.Reason).To(Equal(reasonRoutesAccepted))
 	})
 
-	It("withdraws the routes of removed ports and of SSH once it is off", func() {
+	It("withdraws the routes of removed ports and of SSH once authorizedKeys are cleared", func() {
 		box := reconcileBox(newRoutedBox("prune", testClientKey()))
 
 		box.Spec.Access.Ports = box.Spec.Access.Ports[:1]
-		box.Spec.Access.SSH.Enabled = new(false)
+		box.Spec.Access.SSH = nil
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 		box = reconcileBox(box)
 
@@ -192,10 +192,17 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(box.Status.Endpoints.Ports).To(HaveLen(1))
 	})
 
-	// An SSHRoute needs at least one key; without one the gateway has nobody
-	// to admit, and the condition has to say so rather than the apply failing.
-	It("publishes no SSH route without a user key", func() {
-		box := reconcileBox(newRoutedBox("keyless"))
+	// When authorizedKeys only contains gateway keys (no user keys), the gateway
+	// has nobody to admit and AccessReady reports NoAuthorizedKeys.
+	It("publishes no SSH route when only gateway keys are present", func() {
+		gatewayKey := testClientKey()
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "sshgw-only-keys"},
+			Data:       map[string]string{GatewayTrustedKeysKey: gatewayKey + "\n"},
+		})).To(Succeed())
+		r.Config.SSHGatewayTrustedKeys = types.NamespacedName{Namespace: namespace, Name: "sshgw-only-keys"}
+
+		box := reconcileBox(newRoutedBox("keyless", gatewayKey))
 
 		_, err := getRoute(sshRouteGVK, namespace, "keyless")
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
@@ -278,85 +285,5 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(box.Status.Endpoints).NotTo(BeNil())
 		Expect(box.Status.Endpoints.SSH).To(Equal("someone@else"))
 		Expect(meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady)).To(BeNil())
-	})
-
-	It("selects named gateway profiles, enforces namespace allowlists, and honors access.http.enabled=false", func() {
-		r.Config.AccessHTTPGateway = types.NamespacedName{}
-		r.Config.AccessSSHGateway = types.NamespacedName{}
-		r.Config.DefaultHTTPGatewayProfile = testProfileInternal
-		r.Config.HTTPGatewayProfiles = map[string]HTTPGatewayProfile{
-			testProfileInternal: {
-				Gateway:    types.NamespacedName{Namespace: testGatewayNamespace, Name: "gw-internal"},
-				Section:    AppProtocolHTTP,
-				Domain:     "int.example.com",
-				Scheme:     AppProtocolHTTP,
-				PublicPort: 18443,
-			},
-			testProfilePublic: {
-				Gateway:           types.NamespacedName{Namespace: testGatewayNamespace, Name: "gw-public"},
-				Section:           DefaultAccessScheme,
-				Domain:            "pub.example.com",
-				Scheme:            DefaultAccessScheme,
-				PublicPort:        7443,
-				AllowedNamespaces: []string{namespace},
-			},
-			"restricted": {
-				Gateway:           types.NamespacedName{Namespace: testGatewayNamespace, Name: "gw-restricted"},
-				Domain:            "sec.example.com",
-				AllowedNamespaces: []string{"other-ns"},
-			},
-		}
-		r.Config.DefaultSSHGatewayProfile = testProfileMain
-		r.Config.SSHGatewayProfiles = map[string]SSHGatewayProfile{
-			testProfileMain: {
-				Gateway: types.NamespacedName{Namespace: testGatewayNamespace, Name: "ssh-main"},
-				Host:    "ssh-main.example.com:2222",
-			},
-			testProfilePublic: {
-				Gateway: types.NamespacedName{Namespace: testGatewayNamespace, Name: "ssh-public"},
-				Host:    "ssh-pub.example.com:2222",
-			},
-		}
-
-		userKey := testClientKey()
-		box := newRoutedBox("profiled", userKey)
-
-		By("using the default HTTP and SSH profiles when omitted")
-		box = reconcileBox(box)
-		Expect(box.Status.Endpoints.Ports["api"]).To(Equal("http://api-profiled-" + namespace + ".int.example.com:18443/"))
-		Expect(box.Status.Endpoints.SSH).To(Equal(namespace + "-profiled@ssh-main.example.com:2222"))
-
-		By("switching to the public HTTP and SSH profiles")
-		box.Spec.Access.HTTP = &devpilotv1alpha1.HTTPAccess{Profile: testProfilePublic}
-		box.Spec.Access.SSH.Profile = testProfilePublic
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-		box = reconcileBox(box)
-		Expect(box.Status.Endpoints.Ports["api"]).To(Equal("https://api-profiled-" + namespace + ".pub.example.com:7443/"))
-		Expect(box.Status.Endpoints.SSH).To(Equal(namespace + "-profiled@ssh-pub.example.com:2222"))
-
-		By("reporting GatewayProfileNotAllowed when namespace is not permitted")
-		box.Spec.Access.HTTP = &devpilotv1alpha1.HTTPAccess{Profile: "restricted"}
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-		box = reconcileBox(box)
-		cond := meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady)
-		Expect(cond).NotTo(BeNil())
-		Expect(cond.Reason).To(Equal(reasonGatewayProfileNotAllowed))
-		_, err := getRoute(httpRouteGVK, namespace, "profiled-api")
-		Expect(apierrors.IsNotFound(err)).To(BeTrue())
-
-		By("reporting GatewayProfileNotFound when selecting an unregistered profile")
-		box.Spec.Access.HTTP = &devpilotv1alpha1.HTTPAccess{Profile: testMissingName}
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-		box = reconcileBox(box)
-		cond = meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady)
-		Expect(cond).NotTo(BeNil())
-		Expect(cond.Reason).To(Equal(reasonGatewayProfileNotFound))
-
-		By("withdrawing HTTP routes when access.http.enabled=false")
-		box.Spec.Access.HTTP = &devpilotv1alpha1.HTTPAccess{Enabled: new(false)}
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-		box = reconcileBox(box)
-		Expect(box.Status.Endpoints.Ports).To(BeEmpty())
-		Expect(box.Status.Endpoints.SSH).To(Equal(namespace + "-profiled@ssh-pub.example.com:2222"))
 	})
 })

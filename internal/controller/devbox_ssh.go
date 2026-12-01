@@ -57,11 +57,10 @@ const (
 	SSHAuthorizedKeyID = "authorized_keys"
 )
 
-// sshEnabled reports whether the pod should serve SSH. The field is optional
-// and defaults to true, so only an explicit false turns the server off.
+// sshEnabled reports whether the pod should serve SSH. Presence of at least
+// one authorized key enables the built-in sshd; empty disables it.
 func sshEnabled(box *devpilotv1alpha1.DevBox) bool {
-	ssh := box.Spec.Access.SSH
-	return ssh != nil && (ssh.Enabled == nil || *ssh.Enabled)
+	return box != nil && box.Spec.Access.SSH != nil && len(box.Spec.Access.SSH.AuthorizedKeys) > 0
 }
 
 // ensureSSHSecret creates the host key on first use and keeps authorized_keys
@@ -74,15 +73,14 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 	log := logf.FromContext(ctx)
 	name := box.Name + SSHSecretSuffix
 
-	keysRef := r.gatewayTrustedKeysRefForBox(box)
-	gatewayKeys, err := r.gatewayTrustedKeysForRef(ctx, keysRef)
+	gatewayKeys, err := r.gatewayTrustedKeys(ctx)
 	if client.IgnoreNotFound(err) != nil {
 		return nil, err
 	}
 	if err != nil {
 		// A missing ConfigMap only costs gateway logins; holding the pod back
 		// for it would cost the user's direct logins too.
-		log.Info("SSH gateway keys not found; rendering user keys only", "configMap", keysRef)
+		log.Info("SSH gateway keys not found; rendering user keys only", "configMap", r.Config.SSHGatewayTrustedKeys)
 	}
 	wanted := authorizedKeysData(box, gatewayKeys)
 

@@ -121,7 +121,7 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		nodeName := namespace + "-gpu-1"
 		createTestNode(nodeName, true, map[string]string{
 			corev1.LabelHostname: nodeName,
-			DefaultGPUNodeLabel:  testGPUModelA100,
+			testGPUNodeLabel:     testGPUModelA100,
 		}, nil, nil)
 
 		box := newTestDevBox("sticky-box", namespace)
@@ -194,16 +194,16 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		nodeB := namespace + "-node-b"
 		createTestNode(nodeA, true, map[string]string{
 			corev1.LabelHostname: nodeA,
-			DefaultGPUNodeLabel:  testGPUModelA100,
+			testGPUNodeLabel:     testGPUModelA100,
 		}, nil, []string{testDevBoxImage})
 		createTestNode(nodeB, true, map[string]string{
 			corev1.LabelHostname: nodeB,
-			DefaultGPUNodeLabel:  testFlavorGPUType,
+			testGPUNodeLabel:     testFlavorGPUType,
 		}, nil, nil)
 
 		By("observing P2PPulling when another cluster node caches the image but the scheduled node does not")
 		box := newTestDevBox("p2p-box", namespace)
-		box.Spec.Resources.GPUModel = "h100"
+		box.Spec.NodeSelector = map[string]string{testGPUNodeLabel: testFlavorGPUType}
 		key := client.ObjectKeyFromObject(box)
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		_, err := reconcileOnce(r, key)
@@ -229,7 +229,7 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		nodeName := namespace + "-gpu-prepull"
 		createTestNode(nodeName, true, map[string]string{
 			corev1.LabelHostname: nodeName,
-			DefaultGPUNodeLabel:  testGPUModelA100,
+			testGPUNodeLabel:     testGPUModelA100,
 		}, nil, nil)
 
 		resolver.info.TotalSizeBytes = 25 << 30 // 25 GiB > 20 GiB threshold

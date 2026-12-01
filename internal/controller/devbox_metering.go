@@ -33,10 +33,10 @@ const (
 )
 
 // settleMetering keeps status.segments in step with the phase: a running devbox
-// has exactly one open segment, and a devbox that stops, is interrupted or
-// fails closes it. Pending, Starting and Stopping leave the segment alone: a
-// pod replaced to apply a new spec is a restart of the same allocation, not the
-// end of it, and closing it would split one continuous run.
+// has exactly one open segment, and a devbox that stops or fails closes it.
+// Pending, Starting and Stopping leave the segment alone: a pod replaced to
+// apply a new spec is a restart of the same allocation, not the end of it, and
+// closing it would split one continuous run.
 // It runs on every reconcile, the failing ones included, so an eviction is
 // still metered.
 func (r *DevBoxReconciler) settleMetering(box *devpilotv1alpha1.DevBox, now time.Time) {
@@ -44,9 +44,14 @@ func (r *DevBoxReconciler) settleMetering(box *devpilotv1alpha1.DevBox, now time
 	case devpilotv1alpha1.PhaseRunning:
 		openSegment(box, now)
 	case devpilotv1alpha1.PhaseStopped:
-		closeSegment(box, now, devpilotv1alpha1.EndReasonUserStopped)
-	case devpilotv1alpha1.PhaseInterrupted:
-		closeSegment(box, now, devpilotv1alpha1.EndReasonPreempted)
+		reason := devpilotv1alpha1.EndReasonUserStopped
+		switch box.Status.StopReason {
+		case devpilotv1alpha1.StopReasonPreempted:
+			reason = devpilotv1alpha1.EndReasonPreempted
+		case devpilotv1alpha1.StopReasonIdleTimeout:
+			reason = devpilotv1alpha1.EndReasonIdleTimeout
+		}
+		closeSegment(box, now, reason)
 	case devpilotv1alpha1.PhaseFailed:
 		closeSegment(box, now, devpilotv1alpha1.EndReasonNodeFailure)
 	case devpilotv1alpha1.PhasePending, devpilotv1alpha1.PhaseStarting, devpilotv1alpha1.PhaseStopping:

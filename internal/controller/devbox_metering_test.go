@@ -256,7 +256,7 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Status.TotalUsageSeconds).To(Equal(box.Status.Segments[0].DurationSeconds))
 	})
 
-	It("interrupts a preemptible devbox the platform evicted and closes the segment as preempted", func() {
+	It("stops a preemptible devbox the platform evicted, sets desiredState=Stopped, and closes the segment as preempted", func() {
 		box := preemptibleBox("preempted")
 		key := runUntilRunning(box)
 
@@ -269,11 +269,13 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
-		Expect(box.Status.InterruptedAt).NotTo(BeNil())
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
+		Expect(box.Status.StoppedAt).NotTo(BeNil())
 		Expect(box.Status.NonRunningSince).NotTo(BeNil())
 		Expect(box.Status.Message).To(ContainSubstring("preempted or evicted"))
-		Expect(box.Status.NodeName).To(BeEmpty(), "an interrupted devbox is on no node")
+		Expect(box.Status.NodeName).To(BeEmpty(), "a preempted devbox is on no node")
 
 		By("reporting the cause without a running verdict")
 		ready := metaCondition(box, ConditionReady)
@@ -291,7 +293,7 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Status.TotalUsageSeconds).To(Equal(box.Status.Segments[0].DurationSeconds))
 
 		By("publishing an Event")
-		Eventually(recorder.Events).Should(Receive(ContainSubstring("Warning Interrupted")))
+		Eventually(recorder.Events).Should(Receive(ContainSubstring("Warning Preempted")))
 
 		By("leaving the pod deleted")
 		Eventually(func() bool {
@@ -299,7 +301,7 @@ var _ = Describe("DevBox metering ledger", func() {
 		}, "10s").Should(BeTrue())
 	})
 
-	It("interrupts a preemptible devbox whose node was taken out of service", func() {
+	It("stops a preemptible devbox whose node was taken out of service", func() {
 		box := preemptibleBox("drained")
 		key := createBound(box)
 
@@ -322,19 +324,22 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
 		Expect(box.Status.Message).To(ContainSubstring("out of service"))
 
-		By("not interrupting again once the node is cleared")
+		By("staying stopped on subsequent reconciles once the node is cleared")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.NodeName).To(BeEmpty())
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
 	})
 
-	It("interrupts cleanly even if the pod vanished before the out-of-service node check", func() {
+	It("stops cleanly even if the pod vanished before the out-of-service node check", func() {
 		box := preemptibleBox("vanished-pod")
 		key := runUntilRunning(box)
 
@@ -362,12 +367,14 @@ var _ = Describe("DevBox metering ledger", func() {
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
 		Expect(box.Status.Segments).To(HaveLen(1))
 		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
 	})
 
-	It("restarts an interrupted devbox only when the user asks", func() {
+	It("resumes a preempted devbox only when the user sets desiredState=Running", func() {
 		box := preemptibleBox("resume")
 		key := runUntilRunning(box)
 
@@ -381,23 +388,26 @@ var _ = Describe("DevBox metering ledger", func() {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{}))
 		}, "10s").Should(BeTrue())
 
-		By("staying put while nothing asks it to start")
+		By("staying stopped while nothing asks it to start")
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
 		Expect(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{})).NotTo(Succeed())
 
-		By("starting on request via spec.restartAt")
+		By("starting on request via spec.desiredState=Running")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Spec.RestartAt = time.Now().UTC().Format(time.RFC3339)
+		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
-		Expect(metaCondition(box, ConditionPreempted)).To(BeNil(), "a restart clears the verdict")
+		Expect(box.Status.StopReason).To(BeEmpty())
+		Expect(metaCondition(box, ConditionPreempted)).To(BeNil(), "a start clears the verdict")
 		Expect(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{})).To(Succeed())
 
 		By("running again and opening a second segment")
@@ -406,12 +416,12 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
-		Expect(box.Status.InterruptedAt).To(BeNil())
+		Expect(box.Status.StoppedAt).To(BeNil())
 		Expect(box.Status.Segments).To(HaveLen(2))
 		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
 	})
 
-	It("does not relaunch an interrupted devbox from a stale cached status", func() {
+	It("does not relaunch a preempted devbox from a stale cached status", func() {
 		box := preemptibleBox("stale")
 		key := runUntilRunning(box)
 
@@ -430,20 +440,22 @@ var _ = Describe("DevBox metering ledger", func() {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{}))
 		}, "10s").Should(BeTrue())
 
-		By("reconciling against a cache that has not seen the interruption")
+		By("reconciling against a cache that has not seen the preemption")
 		r.APIReader = k8sClient
 		r.Client = cachedClient{Client: k8sClient, box: stale}
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
 		Expect(box.Status.Segments).To(HaveLen(1))
 		Expect(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{})).NotTo(Succeed(),
-			"an interrupted devbox is not relaunched from a stale phase")
+			"a preempted devbox is not relaunched from a stale cache")
 	})
 
-	It("interrupts any devbox when Kueue or the scheduler marks DisruptionTarget=True", func() {
+	It("stops any devbox when Kueue or the scheduler marks DisruptionTarget=True", func() {
 		box := newTestDevBox("kueue-disrupted", namespace)
 		key := runUntilRunning(box)
 
@@ -461,10 +473,11 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
-		Expect(box.Status.InterruptedAt).NotTo(BeNil())
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
+		Expect(box.Status.StoppedAt).NotTo(BeNil())
 		Expect(box.Status.Segments).To(HaveLen(1))
 		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
-		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
 	})
 })

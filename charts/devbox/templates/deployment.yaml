@@ -53,6 +53,7 @@ spec:
             {{- end }}
             - {{ printf "--registry-default-snapshot-class=%s" (include "devbox.defaultSnapshotClasses" .) | quote }}
             - --retention-reclaim={{ .Values.retention.reclaim }}
+            - --retention-days-after-stop={{ .Values.retention.daysAfterStop }}
             - {{ printf "--build-namespace-suffix=%s" .Values.build.namespaceSuffix | quote }}
             {{- with .Values.prewarm.namespace }}
             - --prewarm-namespace={{ . }}
@@ -81,18 +82,6 @@ spec:
             {{- end }}
             {{- with .Values.access.sshHost }}
             - --access-ssh-host={{ . }}
-            {{- end }}
-            {{- with .Values.access.defaultHTTPGateway }}
-            - --access-default-http-gateway={{ . }}
-            {{- end }}
-            {{- with .Values.access.httpGateways }}
-            - {{ printf "--access-http-gateways=%s" (toJson .) | quote }}
-            {{- end }}
-            {{- with .Values.access.defaultSSHGateway }}
-            - --access-default-ssh-gateway={{ . }}
-            {{- end }}
-            {{- with .Values.access.sshGateways }}
-            - {{ printf "--access-ssh-gateways=%s" (toJson .) | quote }}
             {{- end }}
             {{- if .Values.webhook.enabled }}
             - --webhook-port={{ .Values.webhook.port }}

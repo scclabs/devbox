@@ -150,7 +150,9 @@ var _ = Describe("DevBox Webhook", func() {
 		})
 
 		It("admits a distinct set of access ports", func() {
-			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{Enabled: new(true)}
+			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
+				AuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey test@host"},
+			}
 			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 				{Name: testPortName, Port: 3000, Protocol: "HTTP"},
 				{Name: "inference", Port: 50051, Protocol: "GRPC"},
@@ -208,7 +210,9 @@ var _ = Describe("DevBox Webhook", func() {
 
 		It("allows unrelated edits while the image stays put", func() {
 			oldObj.Status.ActiveImageDigest = testPinnedDigest
-			obj.Spec.Resources.GPUs = 1
+			obj.Spec.Resources.Limits = corev1.ResourceList{
+				"nvidia.com/gpu": apiresource.MustParse("1"),
+			}
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})

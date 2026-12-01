@@ -197,11 +197,7 @@ func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *d
 }
 
 func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, info ImageInfo, rebase bool) (*corev1.Pod, error) {
-	limits, requests := containerResources(box.Spec.Resources)
-	shm, err := shmSize(box.Spec.Resources)
-	if err != nil {
-		return nil, err
-	}
+	resources := containerResources(box)
 	hash, err := specHash(box, pvc.Name, info)
 	if err != nil {
 		return nil, err
@@ -217,9 +213,6 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	labels := filterPrefixedMetadata(box.Labels, LabelManagedBy, LabelDevBoxName)
 	labels[LabelManagedBy] = ValueManagedBy
 	labels[LabelDevBoxName] = box.Name
-	if key, value, ok := instanceTypePodLabel(box); ok {
-		labels[key] = value
-	}
 
 	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash)
 	annotations[AnnotationSpecHash] = hash
@@ -246,14 +239,14 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			},
 			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
 			InitContainers:   []corev1.Container{initContainer(r.Config.InitImage)},
-			Containers:       []corev1.Container{mainContainer(box, info, rebase, env, limits, requests, shm)},
-			Volumes:          volumes(box, pvc, shm),
+			Containers:       []corev1.Container{mainContainer(box, info, rebase, env, resources)},
+			Volumes:          volumes(box, pvc),
 			NodeSelector:     nodeSelectors(box),
 			Tolerations:      box.Spec.Tolerations,
 			Affinity:         nodeAffinityForBox(box),
 		},
 	}
-	if box.Spec.Resources.GPUs > 0 {
+	if hasGPURequest(resources) {
 		pod.Spec.RuntimeClassName = new("nvidia")
 	}
 	if err := ctrlSetOwner(pod, box, r.Scheme); err != nil {
@@ -287,18 +280,14 @@ func initContainer(image string) corev1.Container {
 
 // mainContainer runs devbox-init as PID 1, which assembles the overlay and
 // supervises the image's own entrypoint.
-func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, env []corev1.EnvVar, limits, requests corev1.ResourceList, shm *apiresource.Quantity) corev1.Container {
-	_ = shm // reserved for a future explicit tmpfs mount flag
+func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, env []corev1.EnvVar, resources corev1.ResourceRequirements) corev1.Container {
 	return corev1.Container{
 		Name:            MainContainerName,
 		Image:           info.ImageRef,
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info, rebase)...),
 		Env:             env,
-		Resources: corev1.ResourceRequirements{
-			Limits:   limits,
-			Requests: requests,
-		},
+		Resources:       resources,
 		SecurityContext: &corev1.SecurityContext{
 			RunAsUser:                new(int64(0)),
 			AllowPrivilegeEscalation: new(false),
@@ -423,9 +412,10 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []
 }
 
 // volumes lists the pod volumes: the helper binary, the root disk and shared
-// memory. /dev/shm becomes a memory backed emptyDir so the default 64Mi limit
-// does not break DataLoader workers.
-func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, shm *apiresource.Quantity) []corev1.Volume {
+// memory. /dev/shm becomes a memory backed emptyDir with no fixed sizeLimit so
+// Linux defaults it to 50% of the container's memory limit (whether set on
+// spec.resources or injected by a Pod-level mutating webhook).
+func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim) []corev1.Volume {
 	vols := []corev1.Volume{
 		{
 			Name:         InitVolumeName,
@@ -441,8 +431,7 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, sh
 			Name: ShmVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				EmptyDir: &corev1.EmptyDirVolumeSource{
-					Medium:    corev1.StorageMediumMemory,
-					SizeLimit: shm,
+					Medium: corev1.StorageMediumMemory,
 				},
 			},
 		},

@@ -40,6 +40,7 @@ const (
 	testPython      = "python"
 	testTrainScript = "train.py"
 	testNvidiaEP    = "/opt/nvidia/nvidia_entrypoint.sh"
+	testUbuntuImage = "ubuntu:24.04"
 )
 
 // A shell as the image command is the common case for dev images, and it exits
@@ -153,7 +154,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 				},
 			},
 			Spec: devpilotv1alpha1.DevBoxSpec{
-				Image: "ubuntu:24.04",
+				Image: testUbuntuImage,
 				RootDisk: devpilotv1alpha1.RootDiskSpec{
 					Size:             apiresource.MustParse("20Gi"),
 					StorageClassName: "block-nvme",
@@ -163,7 +164,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	}
 
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-meta-rootdisk"}}
-	info := ImageInfo{ImageRef: "ubuntu:24.04", Digest: "sha256:abc"}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: "sha256:abc"}
 
 	// Default persistWorkspace=nil -> mounts /workspace subPath="workspace".
 	b1 := baseBox()
@@ -193,18 +194,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		t.Fatalf("annotation %q should not propagate to pod: %+v", podTestIgnoredKey, pod1.Annotations)
 	}
 
-	// Mutating spec.restartAt alters specHash so running pods are replaced cleanly.
-	bRestart := baseBox()
-	bRestart.Spec.RestartAt = testRestartToken
-	podRestart, err := r.buildPod(t.Context(), bRestart, pvc, info, false)
-	if err != nil {
-		t.Fatalf("buildPod restartAt: %v", err)
-	}
-	if podRestart.Annotations[AnnotationSpecHash] == pod1.Annotations[AnnotationSpecHash] {
-		t.Fatalf("expected specHash to change when spec.restartAt changes")
-	}
-
-	// Mutating dynamic labels/annotations does not alter specHash.
+	// Mutating unrelated dynamic labels/annotations does not alter specHash.
 	bMetaMutated := baseBox()
 	bMetaMutated.Labels["kueue.x-k8s.io/queue-name"] = "spot"
 	bMetaMutated.Annotations["workspace.scclabs.dev/quota"] = "q2"
@@ -214,23 +204,6 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	}
 	if podMutated.Annotations[AnnotationSpecHash] != pod1.Annotations[AnnotationSpecHash] {
 		t.Fatalf("specHash drifted on metadata mutation: %s vs %s", podMutated.Annotations[AnnotationSpecHash], pod1.Annotations[AnnotationSpecHash])
-	}
-
-	// Explicit persistWorkspace=false skips /workspace mount and changes specHash.
-	f := false
-	bOff := baseBox()
-	bOff.Spec.RootDisk.PersistWorkspace = &f
-	podOff, err := r.buildPod(t.Context(), bOff, pvc, info, false)
-	if err != nil {
-		t.Fatalf("buildPod persistWorkspace=false: %v", err)
-	}
-	for _, m := range podOff.Spec.Containers[0].VolumeMounts {
-		if m.MountPath == WorkspaceMountPath {
-			t.Fatalf("unexpected /workspace mount when persistWorkspace=false: %+v", m)
-		}
-	}
-	if podOff.Annotations[AnnotationSpecHash] == pod1.Annotations[AnnotationSpecHash] {
-		t.Fatal("specHash must change when persistWorkspace toggles")
 	}
 
 	// User volume targeting /workspace overrides automatic subPath mount.
@@ -248,6 +221,87 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		if m.Name == RootDiskVolumeName && m.SubPath == WorkspaceSubPath {
 			t.Fatalf("unexpected rootdisk /workspace subPath mount when user volume targets /workspace: %+v", m)
 		}
+	}
+}
+
+func TestContainerResourcesAndInstanceTypePropagation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add devpilot scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+	r := &DevBoxReconciler{Scheme: scheme}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-res-rootdisk"}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: "sha256:abc"}
+
+	newBox := func() *devpilotv1alpha1.DevBox {
+		return &devpilotv1alpha1.DevBox{
+			ObjectMeta: metav1.ObjectMeta{Name: "box-res", Namespace: "team-a"},
+			Spec: devpilotv1alpha1.DevBoxSpec{
+				Image: testUbuntuImage,
+				RootDisk: devpilotv1alpha1.RootDiskSpec{
+					Size:             apiresource.MustParse("20Gi"),
+					StorageClassName: testStorageClassNVMe,
+				},
+			},
+		}
+	}
+
+	// Empty spec.resources without instance-type annotation uses 4 CPU / 8Gi default.
+	podDefault, err := r.buildPod(t.Context(), newBox(), pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod default: %v", err)
+	}
+	defRes := podDefault.Spec.Containers[0].Resources
+	if defRes.Limits.Cpu().Cmp(apiresource.MustParse("4")) != 0 ||
+		defRes.Limits.Memory().Cmp(apiresource.MustParse("8Gi")) != 0 ||
+		defRes.Requests.Cpu().Cmp(apiresource.MustParse("4")) != 0 {
+		t.Fatalf("unexpected default resources: %+v", defRes)
+	}
+
+	// Empty spec.resources with workspace.scclabs.dev/instance-type leaves container
+	// resources empty for a Pod-level mutating webhook and changes specHash.
+	bFlavor := newBox()
+	bFlavor.Annotations = map[string]string{LabelInstanceType: testInstanceTypeA100}
+	podFlavor, err := r.buildPod(t.Context(), bFlavor, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod instance-type annotation: %v", err)
+	}
+	if podFlavor.Annotations[AnnotationSpecHash] == podDefault.Annotations[AnnotationSpecHash] {
+		t.Fatalf("expected specHash to change when %s changes", LabelInstanceType)
+	}
+	if len(podFlavor.Spec.Containers[0].Resources.Limits) != 0 || len(podFlavor.Spec.Containers[0].Resources.Requests) != 0 {
+		t.Fatalf("expected empty container resources when %s is set and spec.resources is empty, got %+v",
+			LabelInstanceType, podFlavor.Spec.Containers[0].Resources)
+	}
+	if podFlavor.Annotations[LabelInstanceType] != testInstanceTypeA100 {
+		t.Fatalf("expected %s to propagate to pod annotations, got %+v", LabelInstanceType, podFlavor.Annotations)
+	}
+
+	// Standard resources.limits mirror to requests (Guaranteed QoS) and set RuntimeClass for GPU.
+	bGPU := newBox()
+	bGPU.Spec.Resources = corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    apiresource.MustParse("8"),
+			corev1.ResourceMemory: apiresource.MustParse("32Gi"),
+			GPUResourceName:       apiresource.MustParse("1"),
+		},
+	}
+	podGPU, err := r.buildPod(t.Context(), bGPU, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod GPU limits: %v", err)
+	}
+	gpuRes := podGPU.Spec.Containers[0].Resources
+	gpuQty := gpuRes.Requests[GPUResourceName]
+	if gpuRes.Requests.Cpu().Cmp(apiresource.MustParse("8")) != 0 ||
+		gpuRes.Requests.Memory().Cmp(apiresource.MustParse("32Gi")) != 0 ||
+		gpuQty.Cmp(apiresource.MustParse("1")) != 0 {
+		t.Fatalf("expected limits mirrored to requests, got %+v", gpuRes)
+	}
+	if podGPU.Spec.RuntimeClassName == nil || *podGPU.Spec.RuntimeClassName != testRuntimeNvidia {
+		t.Fatalf("expected RuntimeClassName=%s for GPU pod, got %v", testRuntimeNvidia, podGPU.Spec.RuntimeClassName)
 	}
 }
 
