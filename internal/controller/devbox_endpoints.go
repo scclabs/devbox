@@ -30,55 +30,12 @@ const (
 	DefaultAccessScheme = "https"
 	// accessSchemeHTTP switches published endpoints to the plaintext variants.
 	accessSchemeHTTP = "http"
-	// maxPublishedSSHUsernameLen mirrors the SSH gateway's route username
-	// limit. Longer names are truncated with a stable hash suffix.
+	// maxPublishedSSHUsernameLen is the SSHRoute username limit. Longer
+	// names are truncated with a stable hash suffix.
 	maxPublishedSSHUsernameLen = 32
 	// maxPublishedDNSLabelLen is the DNS label limit for published hosts.
 	maxPublishedDNSLabelLen = 63
 )
-
-// accessEndpointsFor computes status.endpoints from the operator's public
-// access configuration. Every field is opt-in: an empty config publishes
-// nothing, leaving northbound address synthesis to whichever component owns
-// it. This keeps older clusters byte-identical after an upgrade.
-func accessEndpointsFor(box *devpilotv1alpha1.DevBox, cfg Config) *devpilotv1alpha1.DevBoxEndpoints {
-	if box == nil {
-		return nil
-	}
-	endpoints := &devpilotv1alpha1.DevBoxEndpoints{}
-	if sshEnabled(box) {
-		if host := strings.TrimSpace(cfg.AccessSSHHost); host != "" {
-			endpoints.SSH = publishedSSHUsername(box) + "@" + host
-		}
-	}
-	if ports := publishedPorts(box, cfg); len(ports) > 0 {
-		endpoints.Ports = ports
-	}
-	if endpoints.SSH == "" && len(endpoints.Ports) == 0 {
-		return nil
-	}
-	return endpoints
-}
-
-// publishedPorts renders one URL per extra access port. The host format
-// matches the northbound gateway convention
-// <port>-<devbox>-<namespace>.<domain>.
-func publishedPorts(box *devpilotv1alpha1.DevBox, cfg Config) map[string]string {
-	domain := strings.Trim(strings.TrimSpace(cfg.AccessDomain), ".")
-	if domain == "" || len(box.Spec.Access.Ports) == 0 {
-		return nil
-	}
-	httpScheme, grpcScheme := publishedSchemes(cfg.AccessScheme)
-	out := make(map[string]string, len(box.Spec.Access.Ports))
-	for _, port := range box.Spec.Access.Ports {
-		scheme := httpScheme
-		if port.Protocol == ProtocolGRPC {
-			scheme = grpcScheme
-		}
-		out[port.Name] = publishedURL(publishedHost(box, port.Name, domain), cfg.AccessPublicPort, scheme)
-	}
-	return out
-}
 
 func publishedSchemes(raw string) (httpScheme, grpcScheme string) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -101,8 +58,9 @@ func publishedURL(host string, publicPort int, scheme string) string {
 	return fmt.Sprintf("%s://%s:%d/", scheme, host, publicPort)
 }
 
-// publishedSSHUsername mirrors the SSH gateway route username derived by the
-// northbound layer: <namespace>-<devbox>, sanitized and bounded.
+// publishedSSHUsername is the gateway login name the operator puts on the
+// DevBox's SSHRoute: <namespace>-<devbox>, sanitized and bounded. It keeps the
+// format kubeport used, so connection strings survive the hand-over.
 func publishedSSHUsername(box *devpilotv1alpha1.DevBox) string {
 	base := publishedSSHBase(box.Namespace + "-" + box.Name)
 	if len(base) <= maxPublishedSSHUsernameLen {
@@ -133,7 +91,7 @@ func publishedSSHBase(raw string) string {
 	return out
 }
 
-// publishedDNSLabel mirrors the northbound host label rules: lowercase
+// publishedDNSLabel renders a route hostname label: lowercase
 // alphanumerics, invalid runs collapsed to one dash, bounded to 63 characters
 // with a stable hash suffix.
 func publishedDNSLabel(raw string) string {

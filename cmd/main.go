@@ -28,6 +28,7 @@ import (
 
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -81,6 +82,10 @@ func main() {
 	var accessScheme string
 	var accessPublicPort int
 	var accessSSHHost string
+	var accessHTTPGateway string
+	var accessHTTPSection string
+	var accessSSHGateway string
+	var sshGatewayTrustedKeys string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -125,16 +130,28 @@ func main() {
 		"Longest time an online commit keeps a running DevBox's root disk frozen while the CSI driver cuts "+
 			"the snapshot (consistency Freeze, and Sync on loop-backed root disks). A snapshot not cut in "+
 			"time is discarded and the commit fails.")
+	flag.StringVar(&accessHTTPGateway, "access-http-gateway", "",
+		"Gateway API Gateway, as <namespace>/<name>, that DevBox HTTP and gRPC access ports attach to. "+
+			"When set the operator owns one HTTPRoute or GRPCRoute per port and publishes its URL in "+
+			"status.endpoints. Empty leaves HTTP routing to another component.")
+	flag.StringVar(&accessHTTPSection, "access-http-section", "",
+		"Listener (sectionName) on --access-http-gateway the routes bind to. Empty binds to every listener.")
+	flag.StringVar(&accessSSHGateway, "access-ssh-gateway", "",
+		"sshgw SSHGateway, as <namespace>/<name>, that DevBox SSH attaches to. When set the operator "+
+			"owns one SSHRoute per DevBox with SSH enabled. Empty leaves SSH routing to another component.")
+	flag.StringVar(&sshGatewayTrustedKeys, "ssh-gateway-trusted-keys", "",
+		"ConfigMap, as <namespace>/<name>, whose authorized_keys entry holds the public keys the SSH "+
+			"gateway logs in to DevBoxes with. They are added to every DevBox's authorized_keys file.")
 	flag.StringVar(&accessDomain, "access-domain", "",
-		"Public DNS suffix used to publish HTTP/gRPC URLs in status.endpoints "+
-			"(for example dev.example.com). Empty leaves port URLs unpublished.")
+		"Public DNS suffix of route hostnames, <port>-<devbox>-<namespace>.<domain> "+
+			"(for example dev.example.com). Required with --access-http-gateway.")
 	flag.StringVar(&accessScheme, "access-scheme", controller.DefaultAccessScheme,
 		"URL scheme for published HTTP endpoints: https or http (which also switches gRPC to grpc).")
 	flag.IntVar(&accessPublicPort, "access-public-port", 0,
 		"External port used in published endpoint URLs. 0 omits the port for the scheme default.")
 	flag.StringVar(&accessSSHHost, "access-ssh-host", "",
 		"Public SSH gateway address, optionally with port (for example gw.example.com:2222), "+
-			"published as status.endpoints.ssh. Empty leaves the SSH endpoint unpublished.")
+			"published in status.endpoints.ssh. Empty uses the first address the SSHGateway reports.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -153,6 +170,19 @@ func main() {
 		setupLog.Error(err, "Failed to parse --prepull-threshold")
 		os.Exit(1)
 	}
+	var gatewayRefs [3]types.NamespacedName
+	for i, ref := range []struct{ flag, value string }{
+		{"--access-http-gateway", accessHTTPGateway},
+		{"--access-ssh-gateway", accessSSHGateway},
+		{"--ssh-gateway-trusted-keys", sshGatewayTrustedKeys},
+	} {
+		parsed, parseErr := controller.ParseObjectRef(ref.value)
+		if parseErr != nil {
+			setupLog.Error(parseErr, "Failed to parse "+ref.flag)
+			os.Exit(1)
+		}
+		gatewayRefs[i] = parsed
+	}
 	operatorConfig := controller.Config{
 		InitImage:              initImage,
 		CommitImage:            commitImage,
@@ -167,6 +197,10 @@ func main() {
 		AccessScheme:           accessScheme,
 		AccessPublicPort:       accessPublicPort,
 		AccessSSHHost:          accessSSHHost,
+		AccessHTTPGateway:      gatewayRefs[0],
+		AccessHTTPSection:      accessHTTPSection,
+		AccessSSHGateway:       gatewayRefs[1],
+		SSHGatewayTrustedKeys:  gatewayRefs[2],
 	}
 	if err := operatorConfig.Validate(); err != nil {
 		setupLog.Error(err, "Invalid operator configuration")
@@ -181,7 +215,10 @@ func main() {
 		"commitFreezeTimeout", operatorConfig.CommitFreezeWindow().String(),
 		"accessDomain", operatorConfig.AccessDomain,
 		"accessScheme", operatorConfig.AccessScheme,
-		"accessPublicPort", operatorConfig.AccessPublicPort)
+		"accessPublicPort", operatorConfig.AccessPublicPort,
+		"accessHTTPGateway", operatorConfig.AccessHTTPGateway.String(),
+		"accessSSHGateway", operatorConfig.AccessSSHGateway.String(),
+		"sshGatewayTrustedKeys", operatorConfig.SSHGatewayTrustedKeys.String())
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will

@@ -74,10 +74,19 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 	log := logf.FromContext(ctx)
 	name := box.Name + SSHSecretSuffix
 
-	wanted := authorizedKeysData(box)
+	gatewayKeys, err := r.gatewayTrustedKeys(ctx)
+	if client.IgnoreNotFound(err) != nil {
+		return nil, err
+	}
+	if err != nil {
+		// A missing ConfigMap only costs gateway logins; holding the pod back
+		// for it would cost the user's direct logins too.
+		log.Info("SSH gateway keys not found; rendering user keys only", "configMap", r.Config.SSHGatewayTrustedKeys)
+	}
+	wanted := authorizedKeysData(box, gatewayKeys)
 
 	secret := &corev1.Secret{}
-	err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, secret)
+	err = r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, secret)
 	if isNotFound(err) {
 		private, public, genErr := sshhost.GenerateHostKey("devpilot:" + box.Name)
 		if genErr != nil {
@@ -131,18 +140,35 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 	return secret, nil
 }
 
-// authorizedKeysData renders the spec keys as an authorized_keys file: one key
-// per line, newline terminated. A CRD list cannot carry a trailing blank line,
-// and sshd rejects a final line without one.
-func authorizedKeysData(box *devpilotv1alpha1.DevBox) []byte {
+// authorizedKeysData renders the spec keys, then the SSH gateway's keys, as an
+// authorized_keys file: one key per line, newline terminated. A CRD list
+// cannot carry a trailing blank line, and sshd rejects a final line without
+// one. A key listed twice, say a gateway key an earlier integration copied
+// into the spec, is written once.
+func authorizedKeysData(box *devpilotv1alpha1.DevBox, gatewayKeys []string) []byte {
 	var lines []string
 	if box.Spec.Access.SSH != nil {
 		lines = append(lines, box.Spec.Access.SSH.AuthorizedKeys...)
 	}
-	if len(lines) == 0 {
+	lines = append(lines, gatewayKeys...)
+	var out []string
+	seen := map[string]struct{}{}
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		id := keyIdentity(line)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, line)
+	}
+	if len(out) == 0 {
 		return nil
 	}
-	return []byte(strings.Join(lines, "\n") + "\n")
+	return []byte(strings.Join(out, "\n") + "\n")
 }
 
 // sshVolume exposes the host key secret to the main container, read-only.

@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -42,67 +44,131 @@ func endpointTestBox(namespace, name string) *devpilotv1alpha1.DevBox {
 	}
 }
 
-func TestAccessEndpointsRequirePublicConfiguration(t *testing.T) {
-	box := endpointTestBox("team-a", "demo")
-	if got := accessEndpointsFor(box, Config{InitImage: testInit}); got != nil {
-		t.Fatalf("empty access config published %+v, want nil", got)
+func TestPublishedURLs(t *testing.T) {
+	httpScheme, grpcScheme := publishedSchemes("")
+	if httpScheme != "https" || grpcScheme != "grpcs" {
+		t.Fatalf("default schemes = %s/%s, want https/grpcs", httpScheme, grpcScheme)
 	}
-	if got := accessEndpointsFor(box, Config{AccessDomain: testAccessDomain}); got == nil || got.SSH != "" || len(got.Ports) != 2 {
-		t.Fatalf("domain-only config = %+v, want ports without ssh", got)
+	httpScheme, grpcScheme = publishedSchemes("http")
+	if httpScheme != "http" || grpcScheme != "grpc" {
+		t.Fatalf("http schemes = %s/%s, want http/grpc", httpScheme, grpcScheme)
+	}
+	box := endpointTestBox("team-a", "demo")
+	host := publishedHost(box, "api", testAccessDomain)
+	if want := "api-demo-team-a.dev.example.com"; host != want {
+		t.Fatalf("host = %q, want %q", host, want)
+	}
+	if got := publishedURL(host, 7443, "https"); got != "https://api-demo-team-a.dev.example.com:7443/" {
+		t.Fatalf("url = %q", got)
+	}
+	if got := publishedURL(host, 443, "https"); got != "https://api-demo-team-a.dev.example.com/" {
+		t.Fatalf("default https port not omitted: %q", got)
+	}
+	if got := publishedURL(host, 443, "http"); got != "http://api-demo-team-a.dev.example.com:443/" {
+		t.Fatalf("non-default port omitted: %q", got)
 	}
 }
 
-func TestAccessEndpointsPublishSSHAndPorts(t *testing.T) {
-	box := endpointTestBox("team-a", "demo")
-	got := accessEndpointsFor(box, Config{
-		AccessDomain:     testAccessDomain,
-		AccessScheme:     "https",
-		AccessPublicPort: 7443,
-		AccessSSHHost:    "gw.example.com:2222",
-	})
-	if got == nil {
-		t.Fatal("accessEndpointsFor returned nil")
-	}
-	if want := "team-a-demo@gw.example.com:2222"; got.SSH != want {
-		t.Fatalf("ssh = %q, want %q", got.SSH, want)
-	}
-	if want := "https://api-demo-team-a.dev.example.com:7443/"; got.Ports["api"] != want {
-		t.Fatalf("api = %q, want %q", got.Ports["api"], want)
-	}
-	if want := "grpcs://infer-demo-team-a.dev.example.com:7443/"; got.Ports["infer"] != want {
-		t.Fatalf("infer = %q, want %q", got.Ports["infer"], want)
-	}
-}
-
-func TestAccessEndpointsHTTPAndDefaultPorts(t *testing.T) {
-	box := endpointTestBox("team-a", "demo")
-	got := accessEndpointsFor(box, Config{AccessDomain: testAccessDomain, AccessScheme: "http", AccessPublicPort: 443})
-	if got.Ports["api"] != "http://api-demo-team-a.dev.example.com:443/" {
-		t.Fatalf("api = %q", got.Ports["api"])
-	}
-	got = accessEndpointsFor(box, Config{AccessDomain: testAccessDomain, AccessPublicPort: 443})
-	if got.Ports["api"] != "https://api-demo-team-a.dev.example.com/" {
-		t.Fatalf("default https port not omitted: %q", got.Ports["api"])
-	}
-}
-
-func TestAccessEndpointsAreBoundedAndStable(t *testing.T) {
+func TestPublishedNamesAreBoundedAndStable(t *testing.T) {
 	box := endpointTestBox(strings.Repeat("n", 40), strings.Repeat("d", 40))
-	got := accessEndpointsFor(box, Config{
-		AccessDomain:  testAccessDomain,
-		AccessSSHHost: "gw.example.com",
-	})
-	if len(got.SSH) > maxPublishedSSHUsernameLen+len("@gw.example.com") {
-		t.Fatalf("ssh endpoint %q exceeds the username bound", got.SSH)
+	user := publishedSSHUsername(box)
+	if len(user) > maxPublishedSSHUsernameLen {
+		t.Fatalf("ssh username %q exceeds %d characters", user, maxPublishedSSHUsernameLen)
 	}
-	if again := accessEndpointsFor(box, Config{AccessDomain: testAccessDomain, AccessSSHHost: "gw.example.com"}); again.SSH != got.SSH {
-		t.Fatalf("ssh endpoint is not deterministic: %q vs %q", got.SSH, again.SSH)
+	if again := publishedSSHUsername(box); again != user {
+		t.Fatalf("ssh username is not deterministic: %q vs %q", user, again)
 	}
-	for _, url := range got.Ports {
-		host, _, _ := strings.Cut(strings.TrimPrefix(url, DefaultAccessScheme+"://"), ":")
-		label, _, _ := strings.Cut(host, ".")
-		if len(label) > maxPublishedDNSLabelLen {
-			t.Fatalf("dns label %q exceeds %d characters", label, maxPublishedDNSLabelLen)
+	label, _, _ := strings.Cut(publishedHost(box, "api", testAccessDomain), ".")
+	if len(label) > maxPublishedDNSLabelLen {
+		t.Fatalf("dns label %q exceeds %d characters", label, maxPublishedDNSLabelLen)
+	}
+}
+
+const (
+	testUserKey    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUserKey user@laptop"
+	testGatewayKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGatewayKey sshgw"
+)
+
+// The gateway's key logs in to the backend, so it belongs in the devbox's
+// authorized_keys; it must never become a client key on the SSHRoute, and a
+// copy an earlier integration wrote into the spec must not be listed twice.
+func TestGatewayKeysAreBackendOnly(t *testing.T) {
+	box := endpointTestBox("team-a", "demo")
+	box.Spec.Access.SSH.AuthorizedKeys = []string{testUserKey, testGatewayKey + " projected", testUserKey + " again"}
+
+	if got := userAuthorizedKeys(box, []string{testGatewayKey}); len(got) != 1 || got[0] != testUserKey {
+		t.Fatalf("user keys = %q, want only the user's key", got)
+	}
+	rendered := string(authorizedKeysData(box, []string{testGatewayKey}))
+	lines := strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
+	if len(lines) != 2 || lines[0] != testUserKey || !strings.HasPrefix(lines[1], testGatewayKey) {
+		t.Fatalf("authorized_keys = %q, want the user key then the gateway key once", rendered)
+	}
+	if authorizedKeysData(endpointTestBox("team-a", "empty"), nil) != nil {
+		t.Fatal("authorized_keys rendered without any key")
+	}
+}
+
+func TestAuthorizedKeyLinesSkipsCommentsAndBlanks(t *testing.T) {
+	got := authorizedKeyLines("# gateway\n\n  " + testGatewayKey + "  \n")
+	if len(got) != 1 || got[0] != testGatewayKey {
+		t.Fatalf("lines = %q", got)
+	}
+}
+
+func routeWithStatus(parents ...any) *unstructured.Unstructured {
+	route := &unstructured.Unstructured{Object: map[string]any{}}
+	route.SetGroupVersionKind(httpRouteGVK)
+	route.SetNamespace("team-a")
+	route.SetName("demo-api")
+	if len(parents) > 0 {
+		route.Object["status"] = map[string]any{"parents": parents}
+	}
+	return route
+}
+
+func routeParent(name string, conditions ...any) map[string]any {
+	return map[string]any{
+		"parentRef":  map[string]any{fieldName: name, fieldNamespace: "gw"},
+		"conditions": conditions,
+	}
+}
+
+func routeCond(condType, status string) map[string]any {
+	return map[string]any{"type": condType, "status": status, "reason": "Because", "message": "said so"}
+}
+
+func TestRouteAcceptance(t *testing.T) {
+	gw := types.NamespacedName{Namespace: "gw", Name: "main"}
+	for name, tc := range map[string]struct {
+		route  *unstructured.Unstructured
+		ready  bool
+		reason string
+	}{
+		"no status":     {routeWithStatus(), false, reasonRoutePending},
+		"other gateway": {routeWithStatus(routeParent("other", routeCond("Accepted", "True"), routeCond("ResolvedRefs", "True"))), false, reasonRoutePending},
+		"accepted only": {routeWithStatus(routeParent("main", routeCond("Accepted", "True"))), false, reasonRoutePending},
+		"rejected":      {routeWithStatus(routeParent("main", routeCond("Accepted", "False"))), false, reasonRouteRejected},
+		"refs broken":   {routeWithStatus(routeParent("main", routeCond("Accepted", "True"), routeCond("ResolvedRefs", "False"))), false, reasonRouteRejected},
+		"ready":         {routeWithStatus(routeParent("main", routeCond("Accepted", "True"), routeCond("ResolvedRefs", "True"))), true, ""},
+	} {
+		got := routeAcceptance(tc.route, gw)
+		if got.ready != tc.ready || got.reason != tc.reason {
+			t.Errorf("%s: outcome = %+v, want ready=%v reason=%q", name, got, tc.ready, tc.reason)
+		}
+	}
+}
+
+func TestParseObjectRef(t *testing.T) {
+	if ref, err := ParseObjectRef(""); err != nil || ref.Name != "" {
+		t.Fatalf("empty ref = %v, %v", ref, err)
+	}
+	if ref, err := ParseObjectRef(" kubeport-system/devbox "); err != nil || ref.Namespace != "kubeport-system" || ref.Name != "devbox" {
+		t.Fatalf("ref = %v, %v", ref, err)
+	}
+	for _, bad := range []string{"devbox", "/devbox", "ns/", "a/b/c"} {
+		if _, err := ParseObjectRef(bad); err == nil {
+			t.Errorf("%q accepted", bad)
 		}
 	}
 }
@@ -123,5 +189,13 @@ func TestConfigValidatesAccessFlags(t *testing.T) {
 	base = Config{InitImage: testInit, AccessSSHHost: "ssh://gw.example.com"}
 	if err := base.Validate(); err == nil {
 		t.Fatal("access SSH host with scheme accepted")
+	}
+	base = Config{InitImage: testInit, AccessHTTPGateway: types.NamespacedName{Namespace: "gw", Name: "main"}}
+	if err := base.Validate(); err == nil {
+		t.Fatal("HTTP gateway without a domain accepted")
+	}
+	base.AccessDomain = testAccessDomain
+	if err := base.Validate(); err != nil {
+		t.Fatalf("HTTP gateway with a domain rejected: %v", err)
 	}
 }

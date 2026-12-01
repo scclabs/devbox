@@ -20,29 +20,43 @@
 
 1. **HostKey 跨重启不变**：Operator 在创建 `DevBox` 时生成一对 `ed25519` 主机密钥存入 `<devbox>-hostkey` Secret（键 `ssh_host_ed25519_key` 与 `ssh_host_ed25519_key.pub`）。北向网关按 `<backend-service>-hostkey` 契约读取该 Secret 做严格主机密钥校验。开发机无论开关机多少次、跨多少台 GPU 节点重新调度，客户端 `known_hosts` 永不报警。
 2. **公钥认证**：
-   - `spec.access.ssh.authorizedKeys`（`+listType=set`）是受管公钥集合。`devbox` 只写入用户声明的公钥；当集群安装了 `sshgw` 时，由 `kubeport` 的投射层以独立 SSA `fieldManager` 把网关身份公钥并入同一集合，关闭网关暴露时仅需移除该 `fieldManager` 的 ownership，用户公钥毫发无损。
+   - `spec.access.ssh.authorizedKeys`（`+listType=set`）只存放用户公钥。启用 SSH 网关时，网关登录后端所用的身份公钥由 `--ssh-gateway-trusted-keys` 指向的 ConfigMap（键 `authorized_keys`）提供，Operator 只把它渲染进 `<devbox>-hostkey` Secret 的 `authorized_keys`，**从不写入用户 spec**；网关轮换公钥只需更新该 ConfigMap，下次调谐即热生效（Secret 卷传播后无需重建 Pod）。
    - 内置服务只接受公钥认证，不提供密码登录。
 
-### 1.3 南向后端契约与北向网关协同
+### 1.3 北向接入：devbox 自持路由，kubeport 瘦网关
 
-`devbox` 只负责南向契约，不在集群内投射任何路由：
+北向路由由 `devbox` Operator 按集群级配置自行组装，`kubeport` 只做认证、鉴权与转发，不再投射路由、不写 `status.endpoints`：
 
-1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped` / `Interrupted` 时该 Service 保留，上层路由的后端引用始终有效。
-2. **北向路由由 `kubeport` 动态组装**：`kp-apiserver-projection` 依据 `status.serviceName` 与 Service 的 `appProtocol` 投射伴生 `SSHRoute`、`HTTPRoute` / `GRPCRoute`，并携带指向 `DevBox` 的 `ownerReferences`；开发机删除时由 Kubernetes GC 级联清理。
-3. **独立部署拓扑**：纯净 K8s 集群不安装 `sshgw`、Ingress Controller 或 Gateway API 时，`devbox` 仍可零报错运行，通过 `kubectl port-forward svc/<devbox> 2222:22` 直接访问；也可以自行将 ClusterIP Service 挂到 `LoadBalancer`、`TCPRoute` 或跳板机上。
-4. **VS Code Remote-SSH 能力边界**：内置 SSH 服务不实现 `direct-tcpip` 本地端口转发与 SFTP，因此 VS Code / Cursor Remote-SSH 无法直连内置服务；请通过 `spec.access.ports[]` 暴露的 Web 端口接入（如 code-server），或由北向网关提供转发层。
+1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped` / `Interrupted` 时该 Service 与路由保留，地址不漂移。
+2. **路由由 Operator 拥有（默认关闭）**：网关选择是集群策略而非用户意图，因此通过 Manager 参数 / Chart values 配置，不进入 `DevBox` spec：
+
+   | 参数 | Chart values | 作用 |
+   | --- | --- | --- |
+   | `--access-http-gateway=<ns>/<name>` | `access.httpGateway` | 每个 HTTP / gRPC 端口生成一条 `HTTPRoute` / `GRPCRoute`，主机名 `<port>-<devbox>-<ns>.<domain>` |
+   | `--access-http-section` | `access.httpSection` | 绑定的 Gateway listener（`sectionName`） |
+   | `--access-domain` | `access.domain` | 路由主机名后缀；配置 HTTP 网关时必填 |
+   | `--access-scheme` / `--access-public-port` | `access.scheme` / `access.publicPort` | 发布 URL 的协议与外部端口（如 `bz1-dev1` 的 `7443`） |
+   | `--access-ssh-gateway=<ns>/<name>` | `access.sshGateway` | 每个启用 SSH 的开发机生成一条 `sshgw` `SSHRoute`，用户名 `<ns>-<devbox>`，后端 `Service/<devbox>:22` 的 `root` |
+   | `--access-ssh-host` | `access.sshHost` | 覆盖发布的 SSH 地址；为空时取 `SSHGateway.status.addresses[0]` |
+   | `--ssh-gateway-trusted-keys=<ns>/<name>` | `access.sshTrustedKeys` | 网关身份公钥 ConfigMap，见 1.2 |
+
+   路由以 Server-Side Apply（`fieldManager: devbox`，强制接管）写入，带指向 `DevBox` 的 controller `ownerReference` 与 `app.kubernetes.io/managed-by=devbox`、`devbox.scclabs.dev/devbox=<name>` 标签；端口移除或关闭 SSH 时只清理带这两个标签的自有路由，删除开发机时由 GC 级联回收。命名与 `kubeport` 旧投射一致（`<devbox>-<port>`、`<devbox>`），可原地接管存量路由，连接串不变。
+3. **`status.endpoints` 单写者**：配置了任一网关时，Operator 是 `status.endpoints` 的唯一写者，且每个地址都来自它实际 apply 成功的路由；未配置网关时 Operator 完全不碰路由与该字段，留给其他组件。`SSHRoute` 要求至少一个客户端公钥，用户未配置公钥时不创建 SSHRoute、不发布 SSH 地址。
+4. **`AccessReady` Condition**：汇总所有自有路由在对应网关上的 `Accepted` 与 `ResolvedRefs`。原因依次为 `RoutesAccepted`、`RoutePending`（网关尚未回写状态）、`RouteRejected`、`RouteAPIUnavailable`（集群未安装 Gateway API / sshgw CRD）、`RouteApplyFailed`、`NoAuthorizedKeys`；需要人工处理的原因优先于 `RoutePending` 展示。路由失败只影响该 Condition 并 30 秒后重试，不阻塞工作负载。
+5. **独立部署拓扑**：纯净 K8s 集群不安装 `sshgw` 或 Gateway API 时，保持默认关闭即可零报错运行，通过 `kubectl port-forward svc/<devbox> 2222:22` 直接访问。
+6. **SSH 本地端口转发**：内置 SSH 服务支持 `direct-tcpip`（`ssh -L`），但**只允许转发到回环地址**（`localhost` / `127.0.0.0/8` / `::1`），避免开发机成为以其网络身份进入集群网络的跳板。VS Code / Cursor Remote-SSH 的端口转发据此可用；SFTP 仍未实现。
 
 ---
 
 ## 2. Web 服务接入（TensorBoard / 自定义端口）
 
-`devbox` 只把端口发布到共享 ClusterIP Service 并声明 `appProtocol`；子域名与外部 URL 由北向组装层根据集群能力实时合成（例如 `kubeport` 在开发环境集群通过 Gateway API 使用端口 **`7443`**）：
+`devbox` 把端口发布到共享 ClusterIP Service 并声明 `appProtocol`；配置了 `--access-http-gateway` 时，Operator 为每个端口创建 `HTTPRoute` / `GRPCRoute` 并在 `status.endpoints.ports` 发布外部 URL（例如开发环境集群通过 Gateway API 使用端口 **`7443`**）：
 
 ```text
 浏览器 HTTPS https://tensorboard-<devbox>-<ns>.<domain>:7443
    │
    ▼
-北向组装层：kubeport（HTTPRoute / GRPCRoute；TLS 终止）
+Gateway API Gateway（devbox 自有 HTTPRoute / GRPCRoute；TLS 终止）
    │
    ▼
 ClusterIP Service <devbox> (6006 / <custom-port>，带 appProtocol)
@@ -51,8 +65,8 @@ ClusterIP Service <devbox> (6006 / <custom-port>，带 appProtocol)
 DevBox Pod 内 TensorBoard / Web 服务
 ```
 
-1. **用户自行托管的 Web 服务**：DevBox 不再内置 JupyterLab 等交互式 Web 服务。镜像或启动命令自行启动的服务（JupyterLab、TensorBoard、Gradio、Code-Server 等）只要监听 `0.0.0.0` 并通过 `spec.access.ports[]` 暴露，即可由北向组装层合成访问 URL；Token / 密码由镜像或用户进程自行管理。
-2. **多端口按需预览**：`spec.access.ports[]` 声明的每个端口都会出现在共享 Service 上，北向组装层据此为每个端口生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped` 或 `Interrupted` 时，Service 与伴生路由保留，避免主机名或连接串漂移。
+1. **用户自行托管的 Web 服务**：DevBox 不再内置 JupyterLab 等交互式 Web 服务。镜像或启动命令自行启动的服务（JupyterLab、TensorBoard、Gradio、Code-Server 等）只要监听 `0.0.0.0` 并通过 `spec.access.ports[]` 暴露，即可获得发布的访问 URL；Token / 密码由镜像或用户进程自行管理。
+2. **多端口按需预览**：`spec.access.ports[]` 声明的每个端口都会出现在共享 Service 上，Operator 据此为每个端口生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped` 或 `Interrupted` 时，Service 与伴生路由保留，避免主机名或连接串漂移。
 3. **WebSSH 终端**：平台控制台或内置看板可通过 K8s `pods/exec` WebSocket（或连接容器内 SSH）提供浏览器一键 WebSSH，同时定期刷新活跃心跳注解 `devbox.scclabs.dev/last-active` 防止触发闲置关机。
 
 ---

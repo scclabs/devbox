@@ -39,7 +39,7 @@ func flavorFixture(name string, cpu, gpu int64) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": instanceTypeGroup + "/" + instanceTypeVersion,
 		"kind":       instanceTypeKind,
-		"metadata":   map[string]any{"name": name},
+		"metadata":   map[string]any{fieldName: name},
 		"spec": map[string]any{
 			"cpu":                     cpu,
 			instanceTypeSpecKeyMemory: testFlavorMemory,

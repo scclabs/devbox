@@ -53,16 +53,33 @@ prepull:
 # Public addresses published on DevBox status.endpoints (D3). Every field is
 # opt-in: leave them empty and the field stays unset, so a northbound gateway
 # can keep synthesizing addresses itself.
+# Northbound access. With a gateway set, the operator owns the routes for
+# every DevBox and is the only writer of status.endpoints; with none set,
+# routing and status.endpoints are left to another component. Off by default.
 access:
-  # Public DNS suffix for HTTP/gRPC endpoints, e.g. dev.example.com.
+  # Gateway API Gateway for HTTP/gRPC access ports, <namespace>/<name>. The
+  # operator creates one HTTPRoute (GRPCRoute for gRPC ports) per port.
+  httpGateway: ""
+  # Listener (sectionName) on httpGateway to bind to; empty binds to all.
+  httpSection: ""
+  # sshgw SSHGateway for SSH, <namespace>/<name>. The operator creates one
+  # SSHRoute per DevBox with SSH enabled and at least one authorized key.
+  sshGateway: ""
+  # ConfigMap, <namespace>/<name>, whose authorized_keys entry holds the
+  # public keys the SSH gateway logs in to DevBoxes with. Rendered into every
+  # DevBox's authorized_keys file, never into its spec.
+  sshTrustedKeys: ""
+  # Public DNS suffix of route hostnames, <port>-<devbox>-<namespace>.<domain>,
+  # e.g. dev.example.com. Required with httpGateway.
   domain: ""
   # https (default) or http; http also switches gRPC endpoints to grpc.
   scheme: https
   # External port used in published URLs; 0 omits the port for the scheme
   # default (443/80).
   publicPort: 0
-  # Public SSH gateway address, optionally with port, e.g.
-  # gw.example.com:2222. Published as status.endpoints.ssh.
+  # Public SSH address, optionally with port, e.g. gw.example.com:2222,
+  # published in status.endpoints.ssh. Empty uses the address the SSHGateway
+  # reports in its status.
   sshHost: ""
 
 imagePullSecrets: []

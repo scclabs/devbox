@@ -26,8 +26,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/creack/pty"
 	"golang.org/x/crypto/ssh"
@@ -209,8 +211,13 @@ func handle(ctx context.Context, conn net.Conn, server *ssh.ServerConfig, cfg Co
 	go ssh.DiscardRequests(reqs)
 
 	for newChannel := range chans {
-		if newChannel.ChannelType() != "session" {
-			_ = newChannel.Reject(ssh.UnknownChannelType, "only interactive sessions are supported")
+		switch newChannel.ChannelType() {
+		case "session":
+		case "direct-tcpip":
+			go forward(ctx, newChannel, cfg)
+			continue
+		default:
+			_ = newChannel.Reject(ssh.UnknownChannelType, "only sessions and local port forwarding are supported")
 			continue
 		}
 		channel, requests, acceptErr := newChannel.Accept()
@@ -497,4 +504,70 @@ func parseStringWithRest(payload []byte) (string, []byte) {
 		return "", nil
 	}
 	return string(payload[4 : 4+length]), payload[4+length:]
+}
+
+// directTCPIP is the payload of a direct-tcpip channel open (RFC 4254 7.2).
+type directTCPIP struct {
+	Host     string
+	Port     uint32
+	OrigHost string
+	OrigPort uint32
+}
+
+// forwardDialTimeout bounds how long a forward waits for its target to answer.
+const forwardDialTimeout = 10 * time.Second
+
+// forward serves `ssh -L`: VS Code Remote, a Jupyter tunnel and the like reach a
+// port inside the devbox through the session the user already authenticated.
+// Only loopback targets are dialled, so the devbox's SSH port is not a hop into
+// the cluster network with the devbox's network identity.
+func forward(ctx context.Context, newChannel ssh.NewChannel, cfg Config) {
+	logf := logger(cfg)
+	var req directTCPIP
+	if err := ssh.Unmarshal(newChannel.ExtraData(), &req); err != nil {
+		_ = newChannel.Reject(ssh.ConnectionFailed, "malformed direct-tcpip request")
+		return
+	}
+	if !loopbackHost(req.Host) {
+		_ = newChannel.Reject(ssh.Prohibited, "only loopback destinations may be forwarded")
+		return
+	}
+	target := net.JoinHostPort(req.Host, strconv.FormatUint(uint64(req.Port), 10))
+	dialer := net.Dialer{Timeout: forwardDialTimeout}
+	upstream, err := dialer.DialContext(ctx, "tcp", target)
+	if err != nil {
+		_ = newChannel.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	channel, requests, err := newChannel.Accept()
+	if err != nil {
+		_ = upstream.Close()
+		logf("Could not accept SSH channel", "err", err.Error())
+		return
+	}
+	go ssh.DiscardRequests(requests)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = io.Copy(upstream, channel)
+		if tcp, ok := upstream.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+	})
+	wg.Go(func() {
+		_, _ = io.Copy(channel, upstream)
+		_ = channel.CloseWrite()
+	})
+	wg.Wait()
+	_ = channel.Close()
+	_ = upstream.Close()
+}
+
+// loopbackHost reports whether a forward target names this devbox itself.
+func loopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
