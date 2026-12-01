@@ -70,12 +70,6 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# CRDs are shipped in the chart's crds/ directory and are installed once, on
-# first install, by Helm itself. Keep this enabled unless the CRDs are managed
-# separately (e.g. by a platform add-on).
-crds:
-  create: true
-
 serviceAccount:
   create: true
   # Defaults to the fullname plus "-controller-manager".
@@ -99,11 +93,6 @@ metrics:
   enabled: true
   service:
     port: 8443
-  serviceMonitor:
-    enabled: false
-    interval: 30s
-    additionalLabels: {}
-
 webhook:
   # Admission webhook for spec validation and defaults. When enabled the
   # manager serves it on port with the certificate from secretName, which must
@@ -135,10 +124,6 @@ resources:
 
 # Defaults applied to generated DevBox pods.
 defaults:
-  # RuntimeClass used for GPU devboxes.
-  runtimeClassName: nvidia
-  # Label carrying the GPU model on GPU nodes.
-  gpuModelLabel: scclabs.dev/gpu
   # Storage class assumed to support CSI snapshots for online commits.
   snapshotClassByStorageClass:
     block-nvme: csi-rbdplugin-snapclass

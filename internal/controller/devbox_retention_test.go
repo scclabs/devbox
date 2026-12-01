@@ -389,7 +389,7 @@ var _ = Describe("DevBox automation", func() {
 var _ = Describe("Retention arithmetic", func() {
 	It("keeps a devbox forever when retention is disabled", func() {
 		box := &devpilotv1alpha1.DevBox{ObjectMeta: metav1.ObjectMeta{Name: "forever"}}
-		box.Spec.RootDisk.RetentionDaysAfterStop = 0
+		box.Spec.RootDisk.RetentionDaysAfterStop = new(int32(0))
 		since := metav1.NewTime(timeNow().Add(-400 * 24 * time.Hour))
 		box.Status.Phase = devpilotv1alpha1.PhaseStopped
 		box.Status.NonRunningSince = &since
@@ -402,7 +402,7 @@ var _ = Describe("Retention arithmetic", func() {
 
 	It("wakes at the next threshold rather than polling", func() {
 		box := &devpilotv1alpha1.DevBox{ObjectMeta: metav1.ObjectMeta{Name: "wake"}}
-		box.Spec.RootDisk.RetentionDaysAfterStop = 15
+		box.Spec.RootDisk.RetentionDaysAfterStop = new(int32(15))
 		now := timeNow()
 		// Ten days in, the next thing to do is warn at 72 hours before release,
 		// which is three days away: the hourly cap wins.

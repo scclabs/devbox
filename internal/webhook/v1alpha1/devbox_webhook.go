@@ -64,9 +64,6 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 	if obj.Spec.DesiredState == "" {
 		obj.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 	}
-	if obj.Spec.Access.SSH != nil && obj.Spec.Access.SSH.Username == "" {
-		obj.Spec.Access.SSH.Username = "root"
-	}
 	if obj.Spec.Scheduling.Prepull == "" {
 		obj.Spec.Scheduling.Prepull = devpilotv1alpha1.PrepullPolicyAuto
 	}

@@ -44,7 +44,6 @@ spec:
   access:
     ssh:
       enabled: true
-      username: root
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
     ports:
@@ -56,4 +55,3 @@ spec:
     prepull: Auto
   lifecycle:
     idleShutdownMinutes: 0
-    maxRuntimeHours: 0

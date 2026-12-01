@@ -42,26 +42,24 @@ const (
 )
 
 // CommitPhase is the lifecycle phase of a DevBoxCommit.
-// +kubebuilder:validation:Enum=Pending;Snapshotting;Building;Pushing;Succeeded;Failed
+// +kubebuilder:validation:Enum=Pending;Snapshotting;Building;Succeeded;Failed
 type CommitPhase string
 
 const (
 	CommitPhasePending      CommitPhase = "Pending"
 	CommitPhaseSnapshotting CommitPhase = "Snapshotting"
 	CommitPhaseBuilding     CommitPhase = "Building"
-	CommitPhasePushing      CommitPhase = "Pushing"
 	CommitPhaseSucceeded    CommitPhase = "Succeeded"
 	CommitPhaseFailed       CommitPhase = "Failed"
 )
 
 // CommitMode records which source path the commit used.
-// +kubebuilder:validation:Enum="";OfflinePVC;OnlineSnapshot;OnlineSameNode
+// +kubebuilder:validation:Enum=OfflinePVC;OnlineSnapshot
 type CommitMode string
 
 const (
 	CommitModeOfflinePVC     CommitMode = "OfflinePVC"
 	CommitModeOnlineSnapshot CommitMode = "OnlineSnapshot"
-	CommitModeOnlineSameNode CommitMode = "OnlineSameNode"
 )
 
 // DevBoxCommitSpec defines the desired state of DevBoxCommit. The whole spec is
@@ -85,19 +83,22 @@ type DevBoxCommitSpec struct {
 	// +kubebuilder:default=zstd
 	Compression CommitCompression `json:"compression,omitempty"`
 
-	// cleanPackageCache strips apt archives and pip http caches.
+	// cleanPackageCache strips apt archives and pip http caches. A pointer so
+	// an explicit false survives the omitempty round trip against the default.
 	// +optional
 	// +kubebuilder:default=true
-	CleanPackageCache bool `json:"cleanPackageCache,omitempty"`
+	CleanPackageCache *bool `json:"cleanPackageCache,omitempty"`
 
 	// excludePaths are extra upper-relative globs to skip.
 	// +optional
 	// +kubebuilder:validation:MaxItems=128
 	ExcludePaths []string `json:"excludePaths,omitempty"`
 
-	// changes are config overlays applied on top of the base image config.
+	// changes are config overlays applied on top of the base image config. A
+	// pointer so an omitted block stays omitted instead of serializing as
+	// "changes": {}, which the immutable-spec rule would reject as a change.
 	// +optional
-	Changes CommitChanges `json:"changes,omitempty"`
+	Changes *CommitChanges `json:"changes,omitempty"`
 
 	// rebaseDevBox switches the devbox base to the new image and clears upper/
 	// on the next start. Only allowed for offline commits.
@@ -118,12 +119,14 @@ type CommitDestination struct {
 	// +kubebuilder:validation:MinLength=1
 	Repository string `json:"repository"`
 
-	// tags are pushed for the resulting manifest.
-	// +optional
+	// tags are pushed for the resulting manifest. At least one tag is required:
+	// a repository-only destination cannot be pushed and would only fail once
+	// the build job starts.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="self.all(t, t.size() > 0)",message="tags must not be empty"
 	// +listType=set
-	Tags []string `json:"tags,omitempty"`
+	Tags []string `json:"tags"`
 }
 
 // CommitChanges overlays OCI config values.
@@ -219,6 +222,7 @@ type DevBoxCommitStatus struct {
 // DevBoxCommit is the Schema for the devboxcommits API.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=dcommit
 // +kubebuilder:printcolumn:name="DevBox",type=string,JSONPath=`.spec.devBoxName`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.status.mode`
@@ -259,7 +263,7 @@ func init() {
 // Active reports whether the commit still holds the per-DevBox commit lock.
 func (c *DevBoxCommit) Active() bool {
 	switch c.Status.Phase {
-	case CommitPhaseSnapshotting, CommitPhaseBuilding, CommitPhasePushing:
+	case CommitPhaseSnapshotting, CommitPhaseBuilding:
 		return true
 	}
 	return false

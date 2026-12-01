@@ -62,23 +62,36 @@ type instanceTypeShape struct {
 	Toleration   *corev1.Toleration
 }
 
-// resolveInstanceType seeds the DevBox shape from spec.instanceTypeRef. The
-// spec is mutated in memory only: the flavor stays authoritative for
-// resources, the DevBox keeps its rendered spec byte-identical, and status
-// records which flavor was applied.
-func (r *DevBoxReconciler) resolveInstanceType(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+// resolveInstanceType reads the flavor named by spec.instanceTypeRef and
+// records it in status. The returned shape is applied to a working copy of the
+// DevBox by the caller, never to the object that is written back: the flavor is
+// a read-only input, so a reconcile that changes spec.desiredState (an action
+// annotation or an idle shutdown) must not persist the expansion into the
+// user's spec.
+func (r *DevBoxReconciler) resolveInstanceType(ctx context.Context, box *devpilotv1alpha1.DevBox) (*instanceTypeShape, error) {
 	ref := strings.TrimSpace(box.Spec.InstanceTypeRef)
 	if ref == "" {
 		box.Status.InstanceType = ""
-		return nil
+		return nil, nil
 	}
 	shape, err := r.readInstanceType(ctx, ref)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	applyInstanceTypeShape(box, shape)
 	box.Status.InstanceType = ref
-	return nil
+	return shape, nil
+}
+
+// workloadBox returns the DevBox the workload path builds from: the input
+// object itself when no flavor is referenced, otherwise a copy with the flavor
+// applied. Status mutations on the copy are carried back by Reconcile.
+func workloadBox(box *devpilotv1alpha1.DevBox, shape *instanceTypeShape) *devpilotv1alpha1.DevBox {
+	if shape == nil {
+		return box
+	}
+	work := box.DeepCopy()
+	applyInstanceTypeShape(work, shape)
+	return work
 }
 
 // readInstanceType fetches and parses one cluster-scoped flavor.

@@ -150,7 +150,6 @@ spec:
 access:
   ssh:
     enabled: true
-    username: root
     authorizedKeys:
       - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
     # 外部 SSH 网关路由不在 DevBox 中声明：部署了 kubeport 时由其投射 SSHRoute，
@@ -159,7 +158,7 @@ access:
 
 2. **HostKey 持久化**：DevBox 会在同命名空间自动生成 `<name>-hostkey` Secret 并跨关机/迁移节点永久复用，因此再次开机不会出现客户端 `REMOTE HOST IDENTIFICATION HAS CHANGED` 告警。如需主动轮换，直接删除该 Secret 再重调谐即可。
 3. **动态增删公钥不中断连接**：向 `authorizedKeys` 追加或删减公钥不会重建 Pod，下一次 SSH 登录即刻生效。
-4. **注意**：`devbox-init` 内置轻量 SSH 服务**仅支持公钥认证（`authorizedKeys`）**；`passwordSecretRef` 字段仅用于自行运行传统 `sshd` 的自定义镜像。
+4. **注意**：`devbox-init` 内置的 Go SSH 服务只接受公钥认证（`authorizedKeys`），不提供用户名与密码登录；它也不实现 SFTP 与 `direct-tcpip` 端口转发，VS Code / Cursor Remote-SSH 请改用 `spec.access.ports[]` 暴露的 Web 端口（如 code-server）。
 
 **在本地 `~/.ssh/config` 中配置（结合 SSHGateway 时）**：
 

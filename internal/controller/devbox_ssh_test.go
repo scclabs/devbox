@@ -50,8 +50,7 @@ func testClientKey() string {
 func newSSHDevBox(name, namespace string, keys ...string) *devpilotv1alpha1.DevBox {
 	box := newTestDevBox(name, namespace)
 	box.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
-		Enabled:        true,
-		Username:       "root",
+		Enabled:        new(true),
 		AuthorizedKeys: keys,
 	}
 	return box

@@ -2,9 +2,10 @@
 
 API Group：`devbox.scclabs.dev/v1alpha1`（遵循 `*.scclabs.dev` 家族统一约定，由 Kubebuilder v4 脚手架生成）。
 
-本组件仅引入两个 Namespaced CRD：
-1. **`DevBox`**（简称 `dbox`）：声明一台持久化交互式开发机的计算规格、根盘持久化存储、接入方式、生命周期期望与计量状态。
-2. **`DevBoxCommit`**（简称 `dcommit`）：声明一次将指定 `DevBox` 当前根盘修改固化并推送至镜像仓库的不可变构建任务（模型对齐 `imgbuild.scclabs.dev/v1alpha1` `ImageBuild`）。
+本组件引入三个 CRD：
+1. **`DevBox`**（Namespaced，简称 `dbox`）：声明一台持久化交互式开发机的计算规格、根盘持久化存储、接入方式、生命周期期望与计量状态。
+2. **`DevBoxCommit`**（Namespaced，简称 `dcommit`）：声明一次将指定 `DevBox` 当前根盘修改固化并推送至镜像仓库的不可变构建任务（模型对齐 `imgbuild.scclabs.dev/v1alpha1` `ImageBuild`）。
+3. **`ImagePrewarm`**（Cluster-scoped，简称 `ipw`）：声明集群级 0-GPU 分批镜像预热任务。
 
 ---
 
@@ -66,12 +67,8 @@ spec:
   access:
     ssh:
       enabled: true
-      username: root                     # 登录系统用户名，默认 root
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
-      passwordSecretRef:                 # 可选密码登录（如兼容传统控制台掩码密码）
-        name: kcs-mclsrexo-ssh-pass
-        key: password
     ports:                               # 自定义 Web 端口暴露（TensorBoard / Gradio / Code-Server）
       - name: tensorboard
         port: 6006
@@ -80,7 +77,6 @@ spec:
   # 生命周期自动化策略
   lifecycle:
     idleShutdownMinutes: 0               # 0 关闭；>0 时无活跃 SSH/HTTP 连接且 GPU 利用率低则自动关机
-    maxRuntimeHours: 0                   # 0 不限时
 
 status:
   observedGeneration: 3
@@ -221,7 +217,7 @@ spec:
   rebaseDevBox: false
 
 status:
-  phase: Succeeded                       # Pending | Snapshotting | Building | Pushing | Succeeded | Failed
+  phase: Succeeded                       # Pending | Snapshotting | Building | Succeeded | Failed
   mode: OnlineSnapshot                   # OfflinePVC | OnlineSnapshot | OnlineSameNode
   message: ""
   baseImageDigest: sha256:8f4e2c9a71b3...
@@ -236,16 +232,16 @@ status:
   startTime: "2026-11-11T09:30:00Z"
   completionTime: "2026-11-11T09:31:12Z"
   conditions:
-    - type: Succeeded
+    - type: Ready
       status: "True"
-      reason: ImagePushed
+      reason: Pushed
       lastTransitionTime: "2026-11-11T09:31:12Z"
 ```
 
 ### 2.2 并发互斥与垃圾回收（GC）
 
-1. **同一 `DevBox` 提交串行化**：若同一 `devBoxName` 已有处于 `Snapshotting` / `Building` / `Pushing` 阶段的 `DevBoxCommit`，新提交保持在 `Pending`（`reason: WaitingForActiveCommit`），避免并发生成冗余快照。
-2. **快照期间防误删锁**：`DevBoxCommit` 添加 Finalizer `devbox.scclabs.dev/commit-cleanup`。无论构建成功、失败还是中途被用户删除 CR，Operator 都确保构建命名空间中的临时 PVC、跨命名空间或同命名空间的 `VolumeSnapshot` 以及临时凭据被彻底清理，不留存储泄漏。
+1. **同一 `DevBox` 提交串行化**：若同一 `devBoxName` 已有处于 `Snapshotting` / `Building` 阶段的 `DevBoxCommit`，新提交保持在 `Pending`（`reason: WaitingForActiveCommit`），避免并发生成冗余快照。
+2. **快照期间防误删锁**：`DevBoxCommit` 添加 Finalizer `devbox.scclabs.dev/commit`。无论构建成功、失败还是中途被用户删除 CR，Operator 都确保构建命名空间中的临时 PVC、跨命名空间或同命名空间的 `VolumeSnapshot` 以及临时凭据被彻底清理，不留存储泄漏。
 3. **停机期间提交锁**：当离线提交正在读取 `Stopped` 开发机的 rootdisk PVC 时，若用户此刻点击开机（`desiredState: Running`），`DevBoxReconciler` 检测到存在活跃离线 Commit Job，会在 `Starting`（`MountingStorage`）短暂等待 Commit 读取完毕释放 RWO 卷后再挂载启动，避免 RWO Multi-Attach 错误。
 
 ---

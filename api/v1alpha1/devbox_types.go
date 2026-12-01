@@ -47,7 +47,7 @@ const (
 )
 
 // StartingStep reports granular progress while phase is Starting.
-// +kubebuilder:validation:Enum="";AllocatingResources;MountingStorage;PrepullingImage;PullingImage;StartingContainers
+// +kubebuilder:validation:Enum=AllocatingResources;MountingStorage;PrepullingImage;PullingImage;StartingContainers
 type StartingStep string
 
 const (
@@ -60,7 +60,7 @@ const (
 )
 
 // ImageCacheState classifies how the DevBox obtains its base image on start.
-// +kubebuilder:validation:Enum="";CacheHit;P2PPulling;Prepulling;ColdPulling
+// +kubebuilder:validation:Enum=CacheHit;P2PPulling;Prepulling;ColdPulling
 type ImageCacheState string
 
 const (
@@ -143,6 +143,7 @@ type DevBoxSpec struct {
 
 	// resources describes the compute shape of the DevBox.
 	// +optional
+	// +kubebuilder:default={}
 	Resources DevBoxResources `json:"resources,omitempty"`
 
 	// instanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
@@ -185,6 +186,7 @@ type DevBoxSpec struct {
 
 	// scheduling configures sticky node cache affinity and GPU-free pre-pulling.
 	// +optional
+	// +kubebuilder:default={}
 	Scheduling DevBoxScheduling `json:"scheduling,omitempty"`
 }
 
@@ -204,7 +206,11 @@ type DevBoxScheduling struct {
 	Prepull PrepullPolicy `json:"prepull,omitempty"`
 }
 
-// DevBoxResources describes the compute shape of a DevBox.
+// DevBoxResources describes the compute shape of a DevBox. A zero cpu or
+// memory means "unset" (a typed client cannot omit a non-pointer Quantity), so
+// the operator applies the documented defaults; negative values are rejected.
+// +kubebuilder:validation:XValidation:rule="!has(self.cpu) || quantity(self.cpu).compareTo(quantity('0')) >= 0",message="resources.cpu must not be negative"
+// +kubebuilder:validation:XValidation:rule="!has(self.memory) || quantity(self.memory).compareTo(quantity('0')) >= 0",message="resources.memory must not be negative"
 type DevBoxResources struct {
 	// gpus is the number of GPUs; 0 means a CPU only devbox.
 	// +optional
@@ -234,6 +240,7 @@ type DevBoxResources struct {
 }
 
 // RootDiskSpec configures the overlay root disk.
+// +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity('0')) > 0",message="rootDisk.size must be greater than zero"
 // +kubebuilder:validation:XValidation:rule="self.storageClassName == oldSelf.storageClassName",message="rootDisk.storageClassName is immutable"
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="rootDisk.size may only grow"
 type RootDiskSpec struct {
@@ -255,7 +262,7 @@ type RootDiskSpec struct {
 	// +optional
 	// +kubebuilder:default=15
 	// +kubebuilder:validation:Minimum=0
-	RetentionDaysAfterStop int32 `json:"retentionDaysAfterStop,omitempty"`
+	RetentionDaysAfterStop *int32 `json:"retentionDaysAfterStop,omitempty"`
 
 	// persistWorkspace mounts the persistent root disk subPath "workspace" at
 	// /workspace outside the OverlayFS upper/ directory so user code survives
@@ -266,6 +273,9 @@ type RootDiskSpec struct {
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
+// +kubebuilder:validation:XValidation:rule="has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0",message="volumes[].persistentVolumeClaim.claimName is required"
+// +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/')",message="volumes[].mountPath must be an absolute path"
+// +kubebuilder:validation:XValidation:rule="!self.mountPath.startsWith('/mnt/.devbox-rootdisk') && !self.mountPath.startsWith('/run/devbox') && !self.mountPath.startsWith('/dev/shm')",message="volumes[].mountPath must not shadow a path the operator owns (/mnt/.devbox-rootdisk, /run/devbox, /dev/shm)"
 type DevBoxVolume struct {
 	// name identifies the volume.
 	// +kubebuilder:validation:MinLength=1
@@ -275,7 +285,8 @@ type DevBoxVolume struct {
 	// +optional
 	PersistentVolumeClaim *corev1.PersistentVolumeClaimVolumeSource `json:"persistentVolumeClaim,omitempty"`
 
-	// mountPath is where the volume is mounted inside the devbox root.
+	// mountPath is where the volume is mounted inside the devbox root. It must
+	// be absolute and outside the paths the operator owns.
 	// +kubebuilder:validation:MinLength=1
 	MountPath string `json:"mountPath"`
 
@@ -285,6 +296,7 @@ type DevBoxVolume struct {
 }
 
 // DevBoxAccess configures the interactive access surface.
+// +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.enabled) || !self.ssh.enabled || !has(self.ports) || self.ports.all(p, p.port != 22)",message="port 22 is reserved by the built-in SSH server"
 type DevBoxAccess struct {
 	// ssh configures the in-container SSH server.
 	// +optional
@@ -303,15 +315,11 @@ type DevBoxAccess struct {
 
 // SSHAccess configures SSH.
 type SSHAccess struct {
-	// enabled turns the in-container sshd on.
+	// enabled turns the in-container sshd on. A pointer so an explicit false
+	// survives the omitempty/serialization round trip against the true default.
 	// +optional
 	// +kubebuilder:default=true
-	Enabled bool `json:"enabled,omitempty"`
-
-	// username is the login user, root by default.
-	// +optional
-	// +kubebuilder:default=root
-	Username string `json:"username,omitempty"`
+	Enabled *bool `json:"enabled,omitempty"`
 
 	// authorizedKeys is the managed login key set. It is a set so a northbound
 	// gateway can SSA-merge its own identity key under a separate field manager
@@ -319,10 +327,6 @@ type SSHAccess struct {
 	// +optional
 	// +listType=set
 	AuthorizedKeys []string `json:"authorizedKeys,omitempty"`
-
-	// passwordSecretRef enables password login from an existing secret.
-	// +optional
-	PasswordSecretRef *corev1.SecretKeySelector `json:"passwordSecretRef,omitempty"`
 }
 
 // DevBoxPort is an extra HTTP port.
@@ -352,11 +356,6 @@ type DevBoxLifecycle struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	IdleShutdownMinutes int32 `json:"idleShutdownMinutes,omitempty"`
-
-	// maxRuntimeHours stops the devbox after this many hours; 0 means unlimited.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	MaxRuntimeHours int32 `json:"maxRuntimeHours,omitempty"`
 }
 
 // UsageSegment is one running interval recorded for resource metering.
@@ -524,8 +523,10 @@ type DevBoxEndpoints struct {
 // DevBox is the Schema for the devboxes API.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=dbox
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.desiredState`
+// +kubebuilder:printcolumn:name="Type",type=string,JSONPath=`.status.instanceType`,priority=1
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.activeImage`,priority=1
 // +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

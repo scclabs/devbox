@@ -11,6 +11,8 @@ spec:
     kind: DevBox
     listKind: DevBoxList
     plural: devboxes
+    shortNames:
+    - dbox
     singular: devbox
   scope: Namespaced
   versions:
@@ -20,6 +22,10 @@ spec:
       type: string
     - jsonPath: .spec.desiredState
       name: State
+      type: string
+    - jsonPath: .status.instanceType
+      name: Type
+      priority: 1
       type: string
     - jsonPath: .status.activeImage
       name: Image
@@ -118,39 +124,16 @@ spec:
                         x-kubernetes-list-type: set
                       enabled:
                         default: true
-                        description: enabled turns the in-container sshd on.
+                        description: |-
+                          enabled turns the in-container sshd on. A pointer so an explicit false
+                          survives the omitempty/serialization round trip against the true default.
                         type: boolean
-                      passwordSecretRef:
-                        description: passwordSecretRef enables password login from
-                          an existing secret.
-                        properties:
-                          key:
-                            description: The key of the secret to select from.  Must
-                              be a valid secret key.
-                            type: string
-                          name:
-                            default: ""
-                            description: |-
-                              Name of the referent.
-                              This field is effectively required, but due to backwards compatibility is
-                              allowed to be empty. Instances of this type with an empty value here are
-                              almost certainly wrong.
-                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-                            type: string
-                          optional:
-                            description: Specify whether the Secret or its key must
-                              be defined
-                            type: boolean
-                        required:
-                        - key
-                        type: object
-                        x-kubernetes-map-type: atomic
-                      username:
-                        default: root
-                        description: username is the login user, root by default.
-                        type: string
                     type: object
                 type: object
+                x-kubernetes-validations:
+                - message: port 22 is reserved by the built-in SSH server
+                  rule: '!has(self.ssh) || !has(self.ssh.enabled) || !self.ssh.enabled
+                    || !has(self.ports) || self.ports.all(p, p.port != 22)'
               args:
                 description: args overrides the image CMD when command is set.
                 items:
@@ -387,12 +370,6 @@ spec:
                     format: int32
                     minimum: 0
                     type: integer
-                  maxRuntimeHours:
-                    description: maxRuntimeHours stops the devbox after this many
-                      hours; 0 means unlimited.
-                    format: int32
-                    minimum: 0
-                    type: integer
                 type: object
               nodeSelector:
                 additionalProperties:
@@ -410,6 +387,7 @@ spec:
                 - message: preemptible is immutable after creation
                   rule: self == oldSelf
               resources:
+                default: {}
                 description: resources describes the compute shape of the DevBox.
                 properties:
                   cpu:
@@ -446,6 +424,13 @@ spec:
                     pattern: ^(0(\.[0-9]+)?|1(\.0+)?)$
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: resources.cpu must not be negative
+                  rule: '!has(self.cpu) || quantity(self.cpu).compareTo(quantity(''0''))
+                    >= 0'
+                - message: resources.memory must not be negative
+                  rule: '!has(self.memory) || quantity(self.memory).compareTo(quantity(''0''))
+                    >= 0'
               rootDisk:
                 description: rootDisk configures the persistent overlay upperdir block
                   volume.
@@ -488,11 +473,14 @@ spec:
                 - storageClassName
                 type: object
                 x-kubernetes-validations:
+                - message: rootDisk.size must be greater than zero
+                  rule: quantity(self.size).compareTo(quantity('0')) > 0
                 - message: rootDisk.storageClassName is immutable
                   rule: self.storageClassName == oldSelf.storageClassName
                 - message: rootDisk.size may only grow
                   rule: quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0
               scheduling:
+                default: {}
                 description: scheduling configures sticky node cache affinity and
                   GPU-free pre-pulling.
                 properties:
@@ -562,8 +550,9 @@ spec:
                     devbox.
                   properties:
                     mountPath:
-                      description: mountPath is where the volume is mounted inside
-                        the devbox root.
+                      description: |-
+                        mountPath is where the volume is mounted inside the devbox root. It must
+                        be absolute and outside the paths the operator owns.
                       minLength: 1
                       type: string
                     name:
@@ -594,6 +583,16 @@ spec:
                   - mountPath
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - message: volumes[].persistentVolumeClaim.claimName is required
+                    rule: has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName)
+                      && self.persistentVolumeClaim.claimName.size() > 0
+                  - message: volumes[].mountPath must be an absolute path
+                    rule: self.mountPath.startsWith('/')
+                  - message: volumes[].mountPath must not shadow a path the operator
+                      owns (/mnt/.devbox-rootdisk, /run/devbox, /dev/shm)
+                    rule: '!self.mountPath.startsWith(''/mnt/.devbox-rootdisk'') &&
+                      !self.mountPath.startsWith(''/run/devbox'') && !self.mountPath.startsWith(''/dev/shm'')'
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -702,7 +701,6 @@ spec:
                 description: imageCacheState classifies how the node obtains the base
                   image on start.
                 enum:
-                - ""
                 - CacheHit
                 - P2PPulling
                 - Prepulling
@@ -837,7 +835,6 @@ spec:
                 description: startingStep reports granular progress while phase is
                   Starting.
                 enum:
-                - ""
                 - AllocatingResources
                 - MountingStorage
                 - PrepullingImage

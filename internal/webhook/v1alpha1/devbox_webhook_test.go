@@ -152,7 +152,7 @@ var _ = Describe("DevBox Webhook", func() {
 		})
 
 		It("admits a distinct set of access ports", func() {
-			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{Enabled: true}
+			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{Enabled: new(true)}
 			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 				{Name: testPortName, Port: 3000, Protocol: "HTTP"},
 				{Name: "inference", Port: 50051, Protocol: "GRPC"},

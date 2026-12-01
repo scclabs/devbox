@@ -32,7 +32,7 @@ func endpointTestBox(namespace, name string) *devpilotv1alpha1.DevBox {
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
 		Spec: devpilotv1alpha1.DevBoxSpec{
 			Access: devpilotv1alpha1.DevBoxAccess{
-				SSH: &devpilotv1alpha1.SSHAccess{Enabled: true, Username: "root"},
+				SSH: &devpilotv1alpha1.SSHAccess{Enabled: new(true)},
 				Ports: []devpilotv1alpha1.DevBoxPort{
 					{Name: "api", Port: 3000, Protocol: ProtocolHTTP},
 					{Name: "infer", Port: 50051, Protocol: ProtocolGRPC},

@@ -57,9 +57,11 @@ const (
 	SSHAuthorizedKeyID = "authorized_keys"
 )
 
-// sshEnabled reports whether the pod should serve SSH.
+// sshEnabled reports whether the pod should serve SSH. The field is optional
+// and defaults to true, so only an explicit false turns the server off.
 func sshEnabled(box *devpilotv1alpha1.DevBox) bool {
-	return box.Spec.Access.SSH != nil && box.Spec.Access.SSH.Enabled
+	ssh := box.Spec.Access.SSH
+	return ssh != nil && (ssh.Enabled == nil || *ssh.Enabled)
 }
 
 // ensureSSHSecret creates the host key on first use and keeps authorized_keys

@@ -69,15 +69,10 @@
 ```go
 // SSHAccess 配置容器内 SSH 服务（不再感知外部 SSHGateway）
 type SSHAccess struct {
-	// enabled 控制是否启动容器内 sshd，默认 true。
+	// enabled 控制是否启动容器内 SSH 服务，默认 true。
 	// +optional
 	// +kubebuilder:default=true
-	Enabled bool `json:"enabled,omitempty"`
-
-	// username 为登录用户名，默认 root。
-	// +optional
-	// +kubebuilder:default=root
-	Username string `json:"username,omitempty"`
+	Enabled *bool `json:"enabled,omitempty"`
 
 	// authorizedKeys 为受管登录公钥集合。
 	// 采用 +listType=set，支持用户侧 (kp-apiserver-core) 与网关投射侧 (kp-apiserver-projection)
@@ -85,10 +80,6 @@ type SSHAccess struct {
 	// +optional
 	// +listType=set
 	AuthorizedKeys []string `json:"authorizedKeys,omitempty"`
-
-	// passwordSecretRef 引用同命名空间密码 Secret（需镜像自带 sshd 支持）。
-	// +optional
-	PasswordSecretRef *corev1.SecretKeySelector `json:"passwordSecretRef,omitempty"`
 }
 
 // DevBoxStatus 移除拼装公网域名的 Endpoints，改为暴露集群内确定性后端 Service 契约
