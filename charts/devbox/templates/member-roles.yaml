@@ -18,6 +18,7 @@ rules:
     resources:
       - devboxes
       - devboxcommits
+      - devboxoperations
     verbs:
       - create
       - delete
@@ -31,6 +32,7 @@ rules:
     resources:
       - devboxes/status
       - devboxcommits/status
+      - devboxoperations/status
     verbs:
       - get
 ---
@@ -47,6 +49,7 @@ rules:
     resources:
       - devboxes
       - devboxcommits
+      - devboxoperations
       - imageprewarms
     verbs:
       - get
@@ -57,6 +60,7 @@ rules:
     resources:
       - devboxes/status
       - devboxcommits/status
+      - devboxoperations/status
       - imageprewarms/status
     verbs:
       - get

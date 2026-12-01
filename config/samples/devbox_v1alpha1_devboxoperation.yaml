@@ -1,0 +1,10 @@
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxOperation
+metadata:
+  labels:
+    app.kubernetes.io/name: devbox
+    app.kubernetes.io/managed-by: kustomize
+  name: devboxoperation-sample
+spec:
+  devBoxName: devbox-sample
+  type: ResetRootDisk

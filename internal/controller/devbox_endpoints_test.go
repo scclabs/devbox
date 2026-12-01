@@ -46,11 +46,11 @@ func endpointTestBox(namespace, name string) *devpilotv1alpha1.DevBox {
 
 func TestPublishedURLs(t *testing.T) {
 	httpScheme, grpcScheme := publishedSchemes("")
-	if httpScheme != "https" || grpcScheme != "grpcs" {
+	if httpScheme != DefaultAccessScheme || grpcScheme != "grpcs" {
 		t.Fatalf("default schemes = %s/%s, want https/grpcs", httpScheme, grpcScheme)
 	}
-	httpScheme, grpcScheme = publishedSchemes("http")
-	if httpScheme != "http" || grpcScheme != "grpc" {
+	httpScheme, grpcScheme = publishedSchemes(AppProtocolHTTP)
+	if httpScheme != AppProtocolHTTP || grpcScheme != "grpc" {
 		t.Fatalf("http schemes = %s/%s, want http/grpc", httpScheme, grpcScheme)
 	}
 	box := endpointTestBox("team-a", "demo")
@@ -58,10 +58,10 @@ func TestPublishedURLs(t *testing.T) {
 	if want := "api-demo-team-a.dev.example.com"; host != want {
 		t.Fatalf("host = %q, want %q", host, want)
 	}
-	if got := publishedURL(host, 7443, "https"); got != "https://api-demo-team-a.dev.example.com:7443/" {
+	if got := publishedURL(host, 7443, DefaultAccessScheme); got != "https://api-demo-team-a.dev.example.com:7443/" {
 		t.Fatalf("url = %q", got)
 	}
-	if got := publishedURL(host, 443, "https"); got != "https://api-demo-team-a.dev.example.com/" {
+	if got := publishedURL(host, 443, DefaultAccessScheme); got != "https://api-demo-team-a.dev.example.com/" {
 		t.Fatalf("default https port not omitted: %q", got)
 	}
 	if got := publishedURL(host, 443, "http"); got != "http://api-demo-team-a.dev.example.com:443/" {
@@ -139,7 +139,7 @@ func routeCond(condType, status string) map[string]any {
 }
 
 func TestRouteAcceptance(t *testing.T) {
-	gw := types.NamespacedName{Namespace: "gw", Name: "main"}
+	gw := types.NamespacedName{Namespace: "gw", Name: testProfileMain}
 	for name, tc := range map[string]struct {
 		route  *unstructured.Unstructured
 		ready  bool

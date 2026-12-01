@@ -1,9 +1,9 @@
-# Source: workspace/templates/crd/instancetypes.workspace.scclabs.dev.yaml
+# Synced from github.com/scclabs/workspace@v0.9.1 — do not edit by hand; run "make sync-workspace-crd".
+---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    "helm.sh/resource-policy": keep
     controller-gen.kubebuilder.io/version: v0.22.0
   name: instancetypes.workspace.scclabs.dev
 spec:
@@ -25,18 +25,15 @@ spec:
       type: string
     - jsonPath: .spec.cpu
       name: CPU
-      type: integer
+      type: string
     - jsonPath: .spec.memory
       name: Memory
       type: string
     - jsonPath: .spec.gpu
       name: GPU
       type: integer
-    - jsonPath: .spec.gpuType
-      name: GPUType
-      type: string
-    - jsonPath: .status.phase
-      name: Phase
+    - jsonPath: .spec.gpuModel
+      name: GPUModel
       type: string
     name: v1alpha1
     schema:
@@ -65,37 +62,42 @@ spec:
             description: spec defines the desired state of InstanceType.
             properties:
               cpu:
-                description: cpu is the requested CPU cores.
-                format: int32
-                minimum: 1
-                type: integer
+                anyOf:
+                - type: integer
+                - type: string
+                description: cpu is the requested CPU amount; fractional values such
+                  as "500m" are supported.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
               displayName:
                 description: displayName is the human-readable console label, e.g.
                   "8×H800 (112C / 960Gi)".
                 type: string
               ephemeralStorage:
+                anyOf:
+                - type: integer
+                - type: string
                 description: ephemeralStorage is the local scratch disk size, e.g.
                   "2Ti".
-                type: string
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
               gpu:
-                description: gpu is the number of GPUs in this flavor.
+                description: gpu is the number of GPUs in this flavor (0 means a pure
+                  CPU flavor).
                 format: int32
                 minimum: 0
                 type: integer
-              gpuMemoryGiB:
-                description: gpuMemoryGiB is the per-card memory in GiB.
-                format: int32
-                minimum: 0
-                type: integer
-              gpuType:
-                description: gpuType is the accelerator model, e.g. H800 | A100 |
-                  RTX-5090.
+              gpuModel:
+                description: gpuModel is the accelerator model slug, e.g. h800 | a100
+                  | rtx-5090.
                 type: string
               memory:
-                description: memory is the requested memory, either a plain byte count
-                  or a Kubernetes quantity such as "64Gi".
-                minLength: 1
-                type: string
+                anyOf:
+                - type: integer
+                - type: string
+                description: memory is the requested memory, such as "64Gi".
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
               nodeSelector:
                 additionalProperties:
                   type: string
@@ -106,114 +108,73 @@ spec:
                   resource.
                 type: boolean
               sharedMemory:
+                anyOf:
+                - type: integer
+                - type: string
                 description: sharedMemory is the recommended /dev/shm size for workloads
                   using this instance type.
-                type: string
-              systemDiskGiB:
-                description: systemDiskGiB is the persistent system disk size for
-                  interactive sandboxes/devboxes.
-                format: int32
-                minimum: 0
-                type: integer
-              toleration:
-                description: toleration carries the pool/bare-metal toleration this
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              tolerations:
+                description: tolerations carry the pool/bare-metal tolerations this
                   flavor requires.
-                properties:
-                  effect:
-                    enum:
-                    - NoSchedule
-                    - PreferNoSchedule
-                    - NoExecute
-                    type: string
-                  key:
-                    type: string
-                  operator:
-                    enum:
-                    - Equal
-                    - Exists
-                    type: string
-                  value:
-                    type: string
-                type: object
+                items:
+                  description: |-
+                    The pod this Toleration is attached to tolerates any taint that matches
+                    the triple <key,value,effect> using the matching operator <operator>.
+                  properties:
+                    effect:
+                      description: |-
+                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      type: string
+                    key:
+                      description: |-
+                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                      type: string
+                    operator:
+                      description: |-
+                        Operator represents a key's relationship to the value.
+                        Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                        Exists is equivalent to wildcard for value, so that a pod can
+                        tolerate all taints of a particular category.
+                        Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      type: string
+                    tolerationSeconds:
+                      description: |-
+                        TolerationSeconds represents the period of time the toleration (which must be
+                        of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                        it is not set, which means tolerate the taint forever (do not evict). Zero and
+                        negative values will be treated as 0 (evict immediately) by the system.
+                      format: int64
+                      type: integer
+                    value:
+                      description: |-
+                        Value is the taint value the toleration matches to.
+                        If the operator is Exists, the value should be empty, otherwise just a regular string.
+                      type: string
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
             required:
             - cpu
             - memory
             type: object
-          status:
-            description: status defines the observed state of InstanceType.
-            properties:
-              conditions:
-                items:
-                  description: Condition contains details for one aspect of the current
-                    state of this API Resource.
-                  properties:
-                    lastTransitionTime:
-                      description: |-
-                        lastTransitionTime is the last time the condition transitioned from one status to another.
-                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
-                      format: date-time
-                      type: string
-                    message:
-                      description: |-
-                        message is a human readable message indicating details about the transition.
-                        This may be an empty string.
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      description: |-
-                        observedGeneration represents the .metadata.generation that the condition was set based upon.
-                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
-                        with respect to the current state of the instance.
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      description: |-
-                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
-                        Producers of specific condition types may define expected values and meanings for this field,
-                        and whether the values are considered a guaranteed API.
-                        The value should be a CamelCase string.
-                        This field may not be empty.
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      description: status of the condition, one of True, False, Unknown.
-                      enum:
-                      - "True"
-                      - "False"
-                      - Unknown
-                      type: string
-                    type:
-                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-              observedGeneration:
-                description: observedGeneration is the last validated generation.
-                format: int64
-                type: integer
-              phase:
-                description: phase is Ready | Invalid.
-                type: string
-            type: object
+            x-kubernetes-validations:
+            - message: spec.cpu must be greater than zero
+              rule: quantity(string(self.cpu)).isGreaterThan(quantity('0'))
+            - message: spec.memory must be greater than zero
+              rule: quantity(string(self.memory)).isGreaterThan(quantity('0'))
+            - message: spec.gpuModel requires spec.gpu to be greater than zero
+              rule: '!has(self.gpuModel) || size(self.gpuModel) == 0 || (has(self.gpu)
+                && self.gpu > 0)'
+            - message: spec.gpuModel is required when spec.gpu is greater than zero
+              rule: '!has(self.gpu) || self.gpu == 0 || (has(self.gpuModel) && size(self.gpuModel)
+                != 0)'
         required:
         - spec
         type: object
     served: true
     storage: true
-    subresources:
-      status: {}
-
+    subresources: {}

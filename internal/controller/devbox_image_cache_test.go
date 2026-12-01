@@ -23,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -164,7 +165,7 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		Expect(prefs[0].Preference.MatchExpressions[0].Key).To(Equal(corev1.LabelHostname))
 		Expect(prefs[0].Preference.MatchExpressions[0].Values).To(Equal([]string{nodeName}))
 
-		By("resetting the root disk and verifying lastNodeName is cleared")
+		By("resetting the root disk via DevBoxOperation and verifying lastNodeName is cleared")
 		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, restartedPod, client.GracePeriodSeconds(0)))).To(Succeed())
 		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
 		updated.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
@@ -172,10 +173,16 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
-		updated.Annotations = map[string]string{AnnotationAction: actionResetRootDisk + "=1"}
-		Expect(k8sClient.Update(ctx, updated)).To(Succeed())
-		_, err = reconcileOnce(r, key)
+		op := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "reset-sticky", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: updated.Name,
+				Type:       devpilotv1alpha1.OperationTypeResetRootDisk,
+			},
+		}
+		Expect(k8sClient.Create(ctx, op)).To(Succeed())
+		opReconciler := &DevBoxOperationReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())

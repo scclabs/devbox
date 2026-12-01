@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,6 +28,26 @@ import (
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+// HTTPGatewayProfile bundles one Gateway API Gateway with all cluster-level
+// attributes needed to publish consistent HTTPRoute/GRPCRoute endpoints.
+type HTTPGatewayProfile struct {
+	Gateway           types.NamespacedName
+	Section           string
+	Domain            string
+	Scheme            string
+	PublicPort        int
+	AllowedNamespaces []string
+}
+
+// SSHGatewayProfile bundles one sshgw SSHGateway with its backend trust anchor
+// ConfigMap and optional public host override.
+type SSHGatewayProfile struct {
+	Gateway           types.NamespacedName
+	TrustedKeys       types.NamespacedName
+	Host              string
+	AllowedNamespaces []string
+}
 
 // Config carries the operator-wide knobs that are not derived from a DevBox.
 // It is populated from manager flags so the same binary can serve clusters
@@ -41,6 +62,10 @@ type Config struct {
 	// RegistrySecret names a docker config secret in the commit namespace. When
 	// set, a build Job mounts it and pushes with those credentials.
 	RegistrySecret string
+	// DefaultRootDiskStorageClass is applied to newly created root disk claims
+	// when DevBox.spec.rootDisk.storageClassName is omitted. Existing claims
+	// always retain the storage class they were bound with.
+	DefaultRootDiskStorageClass string
 	// DefaultSnapshotClasses maps a root disk StorageClass to the
 	// VolumeSnapshotClass used for online commits.
 	DefaultSnapshotClasses map[string]string
@@ -67,43 +92,208 @@ type Config struct {
 	// DefaultCommitFreezeTimeout.
 	CommitFreezeTimeout time.Duration
 
-	// AccessHTTPGateway is the Gateway API Gateway that HTTP and gRPC access
-	// ports attach to. When set, the operator owns one HTTPRoute (or
-	// GRPCRoute) per access port. Empty leaves HTTP routing to someone else.
-	AccessHTTPGateway types.NamespacedName
-	// AccessHTTPSection is the listener on AccessHTTPGateway the routes bind
-	// to. Empty attaches to every listener that admits them.
-	AccessHTTPSection string
-	// AccessDomain is the public DNS suffix of the route hostnames,
-	// <port>-<devbox>-<namespace>.<domain>. Required with AccessHTTPGateway.
-	AccessDomain string
-	// AccessScheme is the URL scheme for published HTTP endpoints: https
-	// (default) or http, which also switches gRPC endpoints to grpc.
-	AccessScheme string
-	// AccessPublicPort is the external port used in published URLs. It is
-	// configured rather than read from the Gateway because a load balancer or
-	// NAT in front of the listener usually changes it. Zero omits the port for
-	// the scheme default.
-	AccessPublicPort int
+	// DefaultHTTPGatewayProfile names the profile in HTTPGatewayProfiles used
+	// when a DevBox omits spec.access.http.profile.
+	DefaultHTTPGatewayProfile string
+	// HTTPGatewayProfiles maps logical profile names to cluster HTTP gateways.
+	HTTPGatewayProfiles map[string]HTTPGatewayProfile
+	// DefaultSSHGatewayProfile names the profile in SSHGatewayProfiles used
+	// when a DevBox omits spec.access.ssh.profile.
+	DefaultSSHGatewayProfile string
+	// SSHGatewayProfiles maps logical profile names to cluster SSH gateways.
+	SSHGatewayProfiles map[string]SSHGatewayProfile
 
-	// AccessSSHGateway is the sshgw.scclabs.dev SSHGateway that SSH access
-	// attaches to. When set, the operator owns one SSHRoute per DevBox with
-	// SSH enabled. Empty leaves SSH routing to someone else.
-	AccessSSHGateway types.NamespacedName
-	// AccessSSHHost overrides the published SSH address, host[:port]. Empty
-	// uses the first address the SSHGateway reports in its status.
-	AccessSSHHost string
-	// SSHGatewayTrustedKeys names a ConfigMap whose authorized_keys entry holds
-	// the public keys the SSH gateway logs in to backends with. They are
-	// rendered into every DevBox's authorized_keys file next to the user's
-	// keys, and never written into the user's spec.
+	// Flat single-gateway fields kept for simple deployments and backwards
+	// compatibility with single-gateway flags. When the profile maps above are
+	// empty, these act as the implicit default profile.
+	AccessHTTPGateway     types.NamespacedName
+	AccessHTTPSection     string
+	AccessDomain          string
+	AccessScheme          string
+	AccessPublicPort      int
+	AccessSSHGateway      types.NamespacedName
+	AccessSSHHost         string
 	SSHGatewayTrustedKeys types.NamespacedName
+}
+
+// HasHTTPGateways reports whether at least one HTTP gateway (profile or flat)
+// is configured.
+func (c Config) HasHTTPGateways() bool {
+	return len(c.HTTPGatewayProfiles) > 0 || c.AccessHTTPGateway.Name != ""
+}
+
+// HasSSHGateways reports whether at least one SSH gateway (profile or flat)
+// is configured.
+func (c Config) HasSSHGateways() bool {
+	return len(c.SSHGatewayProfiles) > 0 || c.AccessSSHGateway.Name != ""
 }
 
 // NorthboundEnabled reports whether the operator owns any northbound route.
 // When it does not, status.endpoints is left alone for whoever does.
 func (c Config) NorthboundEnabled() bool {
-	return c.AccessHTTPGateway.Name != "" || c.AccessSSHGateway.Name != ""
+	return c.HasHTTPGateways() || c.HasSSHGateways()
+}
+
+// ResolveHTTPGatewayProfile selects the effective HTTP gateway profile for a
+// DevBox. configured=false means northbound HTTP routing is disabled for this
+// DevBox (not an error); errReason!="" means the requested profile is invalid
+// or forbidden for the namespace.
+func (c Config) ResolveHTTPGatewayProfile(profileName, namespace string) (profile HTTPGatewayProfile, configured bool, errReason, errMsg string) {
+	name := strings.TrimSpace(profileName)
+	if len(c.HTTPGatewayProfiles) > 0 {
+		if name == "" {
+			name = strings.TrimSpace(c.DefaultHTTPGatewayProfile)
+		}
+		if name == "" {
+			return HTTPGatewayProfile{}, false, "", ""
+		}
+		p, ok := c.HTTPGatewayProfiles[name]
+		if !ok {
+			return HTTPGatewayProfile{}, true, reasonGatewayProfileNotFound,
+				fmt.Sprintf("HTTP gateway profile %q is not registered in the operator configuration", name)
+		}
+		if len(p.AllowedNamespaces) > 0 && !slices.Contains(p.AllowedNamespaces, namespace) {
+			return HTTPGatewayProfile{}, true, reasonGatewayProfileNotAllowed,
+				fmt.Sprintf("HTTP gateway profile %q is not allowed in namespace %q", name, namespace)
+		}
+		return p, true, "", ""
+	}
+	if name != "" {
+		return HTTPGatewayProfile{}, true, reasonGatewayProfileNotFound,
+			fmt.Sprintf("HTTP gateway profile %q is not registered in the operator configuration", name)
+	}
+	if c.AccessHTTPGateway.Name == "" {
+		return HTTPGatewayProfile{}, false, "", ""
+	}
+	return HTTPGatewayProfile{
+		Gateway:    c.AccessHTTPGateway,
+		Section:    c.AccessHTTPSection,
+		Domain:     c.AccessDomain,
+		Scheme:     c.AccessScheme,
+		PublicPort: c.AccessPublicPort,
+	}, true, "", ""
+}
+
+// ResolveSSHGatewayProfile selects the effective SSH gateway profile for a
+// DevBox.
+func (c Config) ResolveSSHGatewayProfile(profileName, namespace string) (profile SSHGatewayProfile, configured bool, errReason, errMsg string) {
+	name := strings.TrimSpace(profileName)
+	if len(c.SSHGatewayProfiles) > 0 {
+		if name == "" {
+			name = strings.TrimSpace(c.DefaultSSHGatewayProfile)
+		}
+		if name == "" {
+			return SSHGatewayProfile{}, false, "", ""
+		}
+		p, ok := c.SSHGatewayProfiles[name]
+		if !ok {
+			return SSHGatewayProfile{}, true, reasonGatewayProfileNotFound,
+				fmt.Sprintf("SSH gateway profile %q is not registered in the operator configuration", name)
+		}
+		if len(p.AllowedNamespaces) > 0 && !slices.Contains(p.AllowedNamespaces, namespace) {
+			return SSHGatewayProfile{}, true, reasonGatewayProfileNotAllowed,
+				fmt.Sprintf("SSH gateway profile %q is not allowed in namespace %q", name, namespace)
+		}
+		return p, true, "", ""
+	}
+	if name != "" {
+		return SSHGatewayProfile{}, true, reasonGatewayProfileNotFound,
+			fmt.Sprintf("SSH gateway profile %q is not registered in the operator configuration", name)
+	}
+	if c.AccessSSHGateway.Name == "" {
+		return SSHGatewayProfile{}, false, "", ""
+	}
+	return SSHGatewayProfile{
+		Gateway:     c.AccessSSHGateway,
+		TrustedKeys: c.SSHGatewayTrustedKeys,
+		Host:        c.AccessSSHHost,
+	}, true, "", ""
+}
+
+// ParseHTTPGatewayProfiles parses a JSON object mapping profile names to HTTP
+// gateway profile definitions.
+func ParseHTTPGatewayProfiles(raw string) (map[string]HTTPGatewayProfile, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" {
+		return nil, nil
+	}
+	var decoded map[string]struct {
+		Gateway           string   `json:"gateway"`
+		Section           string   `json:"section"`
+		Domain            string   `json:"domain"`
+		Scheme            string   `json:"scheme"`
+		PublicPort        int      `json:"publicPort"`
+		AllowedNamespaces []string `json:"allowedNamespaces"`
+	}
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return nil, fmt.Errorf("parse HTTP gateway profiles JSON: %w", err)
+	}
+	out := make(map[string]HTTPGatewayProfile, len(decoded))
+	for name, entry := range decoded {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, errors.New("HTTP gateway profile name must not be empty")
+		}
+		gw, err := ParseObjectRef(entry.Gateway)
+		if err != nil {
+			return nil, fmt.Errorf("HTTP gateway profile %q: %w", name, err)
+		}
+		if gw.Name == "" {
+			return nil, fmt.Errorf("HTTP gateway profile %q requires a gateway reference", name)
+		}
+		out[name] = HTTPGatewayProfile{
+			Gateway:           gw,
+			Section:           strings.TrimSpace(entry.Section),
+			Domain:            strings.TrimSpace(entry.Domain),
+			Scheme:            strings.TrimSpace(entry.Scheme),
+			PublicPort:        entry.PublicPort,
+			AllowedNamespaces: entry.AllowedNamespaces,
+		}
+	}
+	return out, nil
+}
+
+// ParseSSHGatewayProfiles parses a JSON object mapping profile names to SSH
+// gateway profile definitions.
+func ParseSSHGatewayProfiles(raw string) (map[string]SSHGatewayProfile, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" {
+		return nil, nil
+	}
+	var decoded map[string]struct {
+		Gateway           string   `json:"gateway"`
+		TrustedKeys       string   `json:"trustedKeys"`
+		Host              string   `json:"host"`
+		AllowedNamespaces []string `json:"allowedNamespaces"`
+	}
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return nil, fmt.Errorf("parse SSH gateway profiles JSON: %w", err)
+	}
+	out := make(map[string]SSHGatewayProfile, len(decoded))
+	for name, entry := range decoded {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, errors.New("SSH gateway profile name must not be empty")
+		}
+		gw, err := ParseObjectRef(entry.Gateway)
+		if err != nil {
+			return nil, fmt.Errorf("SSH gateway profile %q gateway: %w", name, err)
+		}
+		if gw.Name == "" {
+			return nil, fmt.Errorf("SSH gateway profile %q requires a gateway reference", name)
+		}
+		keysRef, err := ParseObjectRef(entry.TrustedKeys)
+		if err != nil {
+			return nil, fmt.Errorf("SSH gateway profile %q trustedKeys: %w", name, err)
+		}
+		out[name] = SSHGatewayProfile{
+			Gateway:           gw,
+			TrustedKeys:       keysRef,
+			Host:              strings.TrimSpace(entry.Host),
+			AllowedNamespaces: entry.AllowedNamespaces,
+		}
+	}
+	return out, nil
 }
 
 // ParseObjectRef parses a "<namespace>/<name>" reference. An empty string is
@@ -251,26 +441,56 @@ func (c Config) Validate() error {
 	if c.CommitFreezeTimeout < 0 {
 		errs = append(errs, fmt.Errorf("commit freeze timeout %s must not be negative", c.CommitFreezeTimeout))
 	}
-	switch strings.ToLower(strings.TrimSpace(c.AccessScheme)) {
-	case "", accessSchemeHTTP, DefaultAccessScheme:
-	default:
-		errs = append(errs, fmt.Errorf("access scheme %q must be http or https", c.AccessScheme))
-	}
-	if c.AccessPublicPort < 0 || c.AccessPublicPort > 65535 {
-		errs = append(errs, fmt.Errorf("access public port %d must be between 0 and 65535", c.AccessPublicPort))
-	}
-	if domain := strings.TrimSpace(c.AccessDomain); domain != "" && strings.ContainsAny(domain, "/: ") {
-		errs = append(errs, fmt.Errorf("access domain %q must be a bare DNS suffix", c.AccessDomain))
-	}
+	errs = append(errs, validateHTTPGatewayParams("access", c.AccessHTTPGateway, c.AccessDomain, c.AccessScheme, c.AccessPublicPort)...)
 	if host := strings.TrimSpace(c.AccessSSHHost); host != "" && strings.Contains(host, "://") {
 		errs = append(errs, fmt.Errorf("access SSH host %q must not carry a URL scheme", c.AccessSSHHost))
 	}
-	if c.AccessHTTPGateway.Name != "" && strings.Trim(strings.TrimSpace(c.AccessDomain), ".") == "" {
-		// Route hostnames are <port>-<devbox>-<namespace>.<domain>; without a
-		// domain every route would claim the bare label and collide.
-		errs = append(errs, errors.New("an access HTTP gateway requires an access domain for route hostnames"))
+	if def := strings.TrimSpace(c.DefaultHTTPGatewayProfile); def != "" {
+		if _, ok := c.HTTPGatewayProfiles[def]; !ok {
+			errs = append(errs, fmt.Errorf("default HTTP gateway profile %q is not defined in HTTP gateway profiles", def))
+		}
+	}
+	for name, p := range c.HTTPGatewayProfiles {
+		if p.Gateway.Name == "" || p.Gateway.Namespace == "" {
+			errs = append(errs, fmt.Errorf("HTTP gateway profile %q requires a <namespace>/<name> gateway", name))
+		}
+		errs = append(errs, validateHTTPGatewayParams("HTTP gateway profile "+name, p.Gateway, p.Domain, p.Scheme, p.PublicPort)...)
+	}
+	if def := strings.TrimSpace(c.DefaultSSHGatewayProfile); def != "" {
+		if _, ok := c.SSHGatewayProfiles[def]; !ok {
+			errs = append(errs, fmt.Errorf("default SSH gateway profile %q is not defined in SSH gateway profiles", def))
+		}
+	}
+	for name, p := range c.SSHGatewayProfiles {
+		if p.Gateway.Name == "" || p.Gateway.Namespace == "" {
+			errs = append(errs, fmt.Errorf("SSH gateway profile %q requires a <namespace>/<name> gateway", name))
+		}
+		if host := strings.TrimSpace(p.Host); host != "" && strings.Contains(host, "://") {
+			errs = append(errs, fmt.Errorf("SSH gateway profile %q host %q must not carry a URL scheme", name, p.Host))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+func validateHTTPGatewayParams(label string, gateway types.NamespacedName, domain, scheme string, publicPort int) []error {
+	var errs []error
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "", accessSchemeHTTP, DefaultAccessScheme:
+	default:
+		errs = append(errs, fmt.Errorf("%s scheme %q must be http or https", label, scheme))
+	}
+	if publicPort < 0 || publicPort > 65535 {
+		errs = append(errs, fmt.Errorf("%s public port %d must be between 0 and 65535", label, publicPort))
+	}
+	if d := strings.TrimSpace(domain); d != "" && strings.ContainsAny(d, "/: ") {
+		errs = append(errs, fmt.Errorf("%s domain %q must be a bare DNS suffix", label, domain))
+	}
+	if gateway.Name != "" && strings.Trim(strings.TrimSpace(domain), ".") == "" {
+		// Route hostnames are <port>-<devbox>-<namespace>.<domain>; without a
+		// domain every route would claim the bare label and collide.
+		errs = append(errs, fmt.Errorf("%s HTTP gateway requires a domain for route hostnames", label))
+	}
+	return errs
 }
 
 // ParsePrepullThreshold parses a Kubernetes byte quantity string (e.g. "20Gi"

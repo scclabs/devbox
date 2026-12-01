@@ -34,8 +34,8 @@ const (
 	ConditionPreempted = "Preempted"
 
 	// outOfServiceTaint is what a cluster administrator or a cloud controller puts
-	// on a node before evicting everything from it, which is how a preemptible
-	// reclaim announces itself before the pods are actually deleted.
+	// on a node before evicting everything from it, which is how a reclaim
+	// announces itself before the pods are actually deleted.
 	outOfServiceTaint = "node.kubernetes.io/out-of-service"
 )
 
@@ -48,15 +48,19 @@ func (r *DevBoxReconciler) eventf(obj runtime.Object, eventType, reason, message
 	r.Recorder.Eventf(obj, nil, eventType, reason, reason, message)
 }
 
-// preempted reports whether the pod itself says the platform took its node
-// back. A node drained for maintenance shows up as an out-of-service condition
-// on the pod, and a reclaim usually shows up as an eviction.
+// preempted reports whether the pod itself says the platform, scheduler, or
+// Kueue reclaimed its capacity.
 func preempted(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
 	}
 	if pod.Status.Reason == "Evicted" || pod.Status.Reason == "Preempted" {
 		return true
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.DisruptionTarget && cond.Status == corev1.ConditionTrue {
+			return true
+		}
 	}
 	return pod.Status.Phase == corev1.PodFailed &&
 		strings.Contains(strings.ToLower(pod.Status.Message), "out of service")
@@ -74,23 +78,18 @@ func nodeOutOfService(node *corev1.Node) bool {
 	return false
 }
 
-// reclaim reports whether the platform took the node back from this
-// preemptible devbox, and the message to record when it did. Only a devbox
-// that believes it is on a node is a candidate: once it is interrupted its
-// node is cleared, which is what keeps a later start from being interrupted by
-// the node it already left. A non-preemptible devbox is never interrupted; a
-// lost pod fails instead.
+// reclaim reports whether the platform, scheduler, or Kueue took capacity back
+// from this devbox, and the message to record when it did. Preemption is
+// controlled by the workload's queue/priority class rather than a boolean on
+// DevBox, so every queue gets the same graceful transition to Interrupted.
 func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (string, bool) {
-	if !box.Spec.Preemptible {
-		return "", false
-	}
 	switch box.Status.Phase {
 	case devpilotv1alpha1.PhaseRunning, devpilotv1alpha1.PhaseStarting:
 	default:
 		return "", false
 	}
 	if preempted(pod) {
-		return "The preemptible node was reclaimed; the root disk is retained", true
+		return "The devbox pod was preempted or evicted; the root disk is retained", true
 	}
 	// The pod can vanish before the controller sees why, so the node in status
 	// is the remaining evidence. A missing node reads as nothing to do: the
@@ -109,14 +108,15 @@ func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.De
 	return "", false
 }
 
-// markInterrupted moves the devbox to Interrupted and records why. The root
-// disk is untouched: an interrupted devbox is one the platform took, not one
-// the user released, so it restarts on the same overlay.
+// markInterrupted moves the devbox to Interrupted and records why without
+// mutating spec. The root disk is untouched: an interrupted devbox is one the
+// platform took, not one the user released, so it restarts on the same overlay.
 func (r *DevBoxReconciler) markInterrupted(box *devpilotv1alpha1.DevBox, reason, message string) {
 	now := nowUTC()
 	box.Status.Phase = devpilotv1alpha1.PhaseInterrupted
 	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 	box.Status.InterruptedAt = &now
+	box.Status.SuspendedRestartAt = box.Spec.RestartAt
 	if box.Status.NonRunningSince == nil {
 		box.Status.NonRunningSince = &now
 	}
@@ -132,16 +132,15 @@ func (r *DevBoxReconciler) markInterrupted(box *devpilotv1alpha1.DevBox, reason,
 	r.eventf(box, corev1.EventTypeWarning, "Interrupted", message)
 }
 
-// resumeInterrupted lets the start and restart actions take a devbox out of the
-// interrupted resting state. The phase becomes Pending and the next reconcile
-// schedules a pod on whatever node the scheduler finds; if the preemptible pool
-// has no capacity the devbox stays in Starting and reports why, rather than
-// silently falling back to a node that was taken away.
+// resumeInterrupted leaves the interrupted resting state when the user bumps
+// spec.restartAt. The phase becomes Pending and the next reconcile schedules a
+// fresh pod.
 func (r *DevBoxReconciler) resumeInterrupted(box *devpilotv1alpha1.DevBox) {
 	if box.Status.Phase != devpilotv1alpha1.PhaseInterrupted {
 		return
 	}
 	box.Status.Phase = devpilotv1alpha1.PhasePending
+	box.Status.SuspendedRestartAt = ""
 	box.Status.Message = "Restarting after an interruption"
 	r.clearCondition(box, ConditionPreempted)
 }

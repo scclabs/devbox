@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
@@ -76,13 +77,31 @@ type FreezeSession interface {
 	Thaw(ctx context.Context) error
 }
 
+// effectiveRootDiskStorageClass resolves the storage class actually backing
+// the DevBox's root disk: bound PVC first, then status, then spec, then the
+// operator default.
+func (r *DevBoxCommitReconciler) effectiveRootDiskStorageClass(ctx context.Context, box *devpilotv1alpha1.DevBox) string {
+	if r.Client != nil {
+		if pvc, err := r.rootDiskClaim(ctx, box); err == nil && pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+			return *pvc.Spec.StorageClassName
+		}
+	}
+	if box.Status.RootDisk != nil && box.Status.RootDisk.StorageClassName != "" {
+		return box.Status.RootDisk.StorageClassName
+	}
+	if sc := strings.TrimSpace(box.Spec.RootDisk.StorageClassName); sc != "" {
+		return sc
+	}
+	return strings.TrimSpace(r.Config.DefaultRootDiskStorageClass)
+}
+
 // snapshotClass resolves the volume snapshot class for the root disk: the
 // DevBox override wins, otherwise the operator-wide per-storageclass mapping.
-func (r *DevBoxCommitReconciler) snapshotClass(box *devpilotv1alpha1.DevBox) (string, error) {
+func (r *DevBoxCommitReconciler) snapshotClass(ctx context.Context, box *devpilotv1alpha1.DevBox) (string, error) {
 	if class := box.Spec.RootDisk.VolumeSnapshotClassName; class != "" {
 		return class, nil
 	}
-	return r.Config.SnapshotClass(box.Spec.RootDisk.StorageClassName)
+	return r.Config.SnapshotClass(r.effectiveRootDiskStorageClass(ctx, box))
 }
 
 // resolveSource decides where the build Job reads the root disk from. The
@@ -134,7 +153,7 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		return commitSource{}, true, nil
 	}
 
-	class, err := r.snapshotClass(box)
+	class, err := r.snapshotClass(ctx, box)
 	if err != nil {
 		// Stopping the DevBox is a valid answer too, so this waits rather than
 		// failing: the offline path picks up as soon as the pod is gone.
@@ -366,7 +385,12 @@ func (r *DevBoxCommitReconciler) clonePVC(
 	apiGroup := snapshotv1.GroupName
 	storageClass := source.Spec.StorageClassName
 	if storageClass == nil {
-		storageClass = &box.Spec.RootDisk.StorageClassName
+		if sc := strings.TrimSpace(box.Spec.RootDisk.StorageClassName); sc != "" {
+			storageClass = &sc
+		} else if box.Status.RootDisk != nil && box.Status.RootDisk.StorageClassName != "" {
+			sc := box.Status.RootDisk.StorageClassName
+			storageClass = &sc
+		}
 	}
 	clone := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{

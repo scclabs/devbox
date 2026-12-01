@@ -36,6 +36,8 @@ import (
 
 const (
 	crdTestStorageNVMe = "block-nvme"
+	crdTestStorageVast = "block-vast-cs"
+	crdTestBoxName     = "some-box"
 	crdTestImage       = "nvcr.io/nvidia/pytorch:25.08-py3"
 	crdTestRepo        = "registry.example.com/team/devbox"
 )
@@ -154,13 +156,28 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			got := &devpilotv1alpha1.DevBox{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "defaults-box"}, got)).To(Succeed())
 			Expect(got.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
-			Expect(got.Spec.Preemptible).To(BeFalse())
 			Expect(got.Spec.Resources.CPU).To(Equal(apiresource.MustParse("4")))
 			Expect(got.Spec.Resources.Memory).To(Equal(apiresource.MustParse("8Gi")))
 			Expect(got.Spec.Resources.ShmRatio).To(Equal("0.5"))
 			Expect(got.Spec.RootDisk.RetentionDaysAfterStop).NotTo(BeNil())
 			Expect(*got.Spec.RootDisk.RetentionDaysAfterStop).To(Equal(int32(15)))
 			Expect(got.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyAuto))
+		})
+
+		It("admits a DevBox with omitted rootDisk.storageClassName and enforces immutability", func() {
+			box := newMinimalDevBox("default-sc-box", namespace)
+			box.Spec.RootDisk.StorageClassName = ""
+			Expect(k8sClient.Create(ctx, box)).To(Succeed())
+
+			key := client.ObjectKeyFromObject(box)
+			updated := &devpilotv1alpha1.DevBox{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			updated.Spec.RootDisk.StorageClassName = crdTestStorageVast
+			Expect(k8sClient.Update(ctx, updated)).NotTo(Succeed())
+
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			updated.Spec.RootDisk.Size = apiresource.MustParse("80Gi")
+			Expect(k8sClient.Update(ctx, updated)).To(Succeed())
 		})
 
 		It("rejects invalid user inputs via OpenAPI and CEL rules", func() {
@@ -197,15 +214,10 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			Expect(k8sClient.Create(ctx, box)).To(Succeed())
 			key := client.ObjectKeyFromObject(box)
 
-			By("rejecting preemptible mutation")
+			By("rejecting storageClassName mutation")
 			updated := &devpilotv1alpha1.DevBox{}
 			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
-			updated.Spec.Preemptible = true
-			Expect(k8sClient.Update(ctx, updated)).NotTo(Succeed())
-
-			By("rejecting storageClassName mutation")
-			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
-			updated.Spec.RootDisk.StorageClassName = "block-vast-cs"
+			updated.Spec.RootDisk.StorageClassName = crdTestStorageVast
 			Expect(k8sClient.Update(ctx, updated)).NotTo(Succeed())
 
 			By("rejecting rootDisk shrinking")
@@ -228,13 +240,53 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			updated.Spec.Image = testOtherImage
 			err := k8sClient.Update(ctx, updated)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("commit the devbox or reset the root disk"))
+			Expect(err.Error()).To(ContainSubstring("DevBoxOperation"))
+		})
+	})
+
+	Context("DevBoxOperation CRD validation", func() {
+		It("enforces immutability and targetImage rules", func() {
+			op := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "reset-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName: crdTestBoxName,
+					Type:       devpilotv1alpha1.OperationTypeResetRootDisk,
+				},
+			}
+			Expect(k8sClient.Create(ctx, op)).To(Succeed())
+
+			got := &devpilotv1alpha1.DevBoxOperation{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(op), got)).To(Succeed())
+			got.Spec.Type = devpilotv1alpha1.OperationTypeRebase
+			err := k8sClient.Update(ctx, got)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("DevBoxOperation spec is immutable"))
+
+			badReset := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-reset-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName:  crdTestBoxName,
+					Type:        devpilotv1alpha1.OperationTypeResetRootDisk,
+					TargetImage: crdTestImage,
+				},
+			}
+			Expect(k8sClient.Create(ctx, badReset)).NotTo(Succeed())
+
+			rebaseOp := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "rebase-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName:  crdTestBoxName,
+					Type:        devpilotv1alpha1.OperationTypeRebase,
+					TargetImage: crdTestImage,
+				},
+			}
+			Expect(k8sClient.Create(ctx, rebaseOp)).To(Succeed())
 		})
 	})
 
 	Context("DevBoxCommit and ImagePrewarm CRD validation", func() {
 		It("applies defaults and rejects post-create DevBoxCommit spec edits", func() {
-			commit := newMinimalCommit("commit-immutable", namespace, "some-box")
+			commit := newMinimalCommit("commit-immutable", namespace, crdTestBoxName)
 			Expect(k8sClient.Create(ctx, commit)).To(Succeed())
 
 			got := &devpilotv1alpha1.DevBoxCommit{}
@@ -251,11 +303,11 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 		})
 
 		It("validates DevBoxCommit required fields and enums", func() {
-			badCommit := newMinimalCommit("commit-bad-enum", namespace, "some-box")
+			badCommit := newMinimalCommit("commit-bad-enum", namespace, crdTestBoxName)
 			badCommit.Spec.Compression = "lz4"
 			Expect(k8sClient.Create(ctx, badCommit)).NotTo(Succeed())
 
-			emptyRepo := newMinimalCommit("commit-no-repo", namespace, "some-box")
+			emptyRepo := newMinimalCommit("commit-no-repo", namespace, crdTestBoxName)
 			emptyRepo.Spec.Destination.Repository = ""
 			Expect(k8sClient.Create(ctx, emptyRepo)).NotTo(Succeed())
 		})

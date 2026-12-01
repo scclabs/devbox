@@ -330,9 +330,10 @@ func (r *DevBoxCommitReconciler) buildJob(
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
-						LabelManagedBy:  ValueManagedBy,
-						LabelDevBoxName: commit.Spec.DevBoxName,
-						CommitJobLabel:  commit.Name,
+						LabelManagedBy:    ValueManagedBy,
+						LabelDevBoxName:   commit.Spec.DevBoxName,
+						CommitJobLabel:    commit.Name,
+						LabelWorkloadRole: WorkloadRoleHelper,
 					},
 				},
 				Spec: corev1.PodSpec{

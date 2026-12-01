@@ -1,0 +1,133 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// OperationType selects the one-shot administrative operation executed on a DevBox.
+// +kubebuilder:validation:Enum=ResetRootDisk;Rebase
+type OperationType string
+
+const (
+	OperationTypeResetRootDisk OperationType = "ResetRootDisk"
+	OperationTypeRebase        OperationType = "Rebase"
+)
+
+// OperationPhase is the lifecycle phase of a DevBoxOperation.
+// +kubebuilder:validation:Enum=Pending;Running;Succeeded;Failed
+type OperationPhase string
+
+const (
+	OperationPhasePending   OperationPhase = "Pending"
+	OperationPhaseRunning   OperationPhase = "Running"
+	OperationPhaseSucceeded OperationPhase = "Succeeded"
+	OperationPhaseFailed    OperationPhase = "Failed"
+)
+
+// DevBoxOperationSpec defines one immutable, auditable operation against a
+// DevBox. Splitting destructive and base-image operations into their own
+// resource keeps the DevBox spec declarative and lets clusters gate
+// permissions separately from routine editing.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="DevBoxOperation spec is immutable"
+// +kubebuilder:validation:XValidation:rule="self.type == 'Rebase' || !has(self.targetImage) || size(self.targetImage) == 0",message="targetImage is only allowed when type is Rebase"
+type DevBoxOperationSpec struct {
+	// devBoxName is the target DevBox in this namespace.
+	// +kubebuilder:validation:MinLength=1
+	DevBoxName string `json:"devBoxName"`
+
+	// type selects the operation: ResetRootDisk wipes the persistent root disk
+	// claim of a non-running DevBox; Rebase clears upper/ onto targetImage on
+	// the next start while preserving /workspace.
+	Type OperationType `json:"type"`
+
+	// targetImage is the base image reference for a Rebase operation. When
+	// omitted on Rebase, the target DevBox's current spec.image is re-resolved.
+	// +optional
+	TargetImage string `json:"targetImage,omitempty"`
+}
+
+// DevBoxOperationStatus defines the observed state of DevBoxOperation.
+type DevBoxOperationStatus struct {
+	// observedGeneration is the last spec generation the controller reconciled.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// phase is the lifecycle phase of the operation.
+	// +optional
+	Phase OperationPhase `json:"phase,omitempty"`
+
+	// message explains the current phase or failure.
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// startTime is when the controller began executing the operation.
+	// +optional
+	StartTime *metav1.Time `json:"startTime,omitempty"`
+
+	// completionTime is when the operation reached a terminal phase.
+	// +optional
+	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
+
+	// conditions represent the current state of the DevBoxOperation resource.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// DevBoxOperation is the Schema for the devboxoperations API.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=dboxop
+// +kubebuilder:printcolumn:name="DevBox",type=string,JSONPath=`.spec.devBoxName`
+// +kubebuilder:printcolumn:name="Type",type=string,JSONPath=`.spec.type`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+type DevBoxOperation struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec defines the desired state of DevBoxOperation
+	// +required
+	Spec DevBoxOperationSpec `json:"spec"`
+
+	// status defines the observed state of DevBoxOperation
+	// +optional
+	Status DevBoxOperationStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// DevBoxOperationList contains a list of DevBoxOperation
+type DevBoxOperationList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []DevBoxOperation `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(SchemeGroupVersion, &DevBoxOperation{}, &DevBoxOperationList{})
+		return nil
+	})
+}

@@ -393,6 +393,7 @@ func (r *ImagePrewarmReconciler) buildPrewarmPod(
 				LabelManagedBy:    ValueManagedBy,
 				LabelImagePrewarm: ipw.Name,
 				LabelPodRole:      PodRolePrewarm,
+				LabelWorkloadRole: WorkloadRoleHelper,
 			},
 			Annotations: map[string]string{
 				AnnotationPrewarmNode: nodeName,

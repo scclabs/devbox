@@ -39,7 +39,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
-
 	"github.com/scclabs/devbox/internal/controller"
 	webhookv1alpha1 "github.com/scclabs/devbox/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
@@ -72,6 +71,7 @@ func main() {
 	var initImage string
 	var commitImage string
 	var registrySecret string
+	var defaultRootDiskStorageClass string
 	var snapshotClassMapping string
 	var retentionReclaim string
 	var buildNamespaceSuffix string
@@ -86,6 +86,10 @@ func main() {
 	var accessHTTPSection string
 	var accessSSHGateway string
 	var sshGatewayTrustedKeys string
+	var accessDefaultHTTPGateway string
+	var accessHTTPGatewaysJSON string
+	var accessDefaultSSHGateway string
+	var accessSSHGatewaysJSON string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -108,6 +112,9 @@ func main() {
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.StringVar(&initImage, "devbox-init-image", "",
 		"Fully qualified reference of the devbox-init helper image injected into DevBox pods.")
+	flag.StringVar(&defaultRootDiskStorageClass, "default-root-disk-storage-class", "",
+		"Default RWO block StorageClass applied to newly created DevBox root disk claims "+
+			"when spec.rootDisk.storageClassName is omitted.")
 	flag.StringVar(&snapshotClassMapping, "registry-default-snapshot-class", "",
 		"Default VolumeSnapshotClass per root disk StorageClass, formatted as "+
 			"storageClass=snapshotClass[,storageClass=snapshotClass...].")
@@ -152,6 +159,14 @@ func main() {
 	flag.StringVar(&accessSSHHost, "access-ssh-host", "",
 		"Public SSH gateway address, optionally with port (for example gw.example.com:2222), "+
 			"published in status.endpoints.ssh. Empty uses the first address the SSHGateway reports.")
+	flag.StringVar(&accessDefaultHTTPGateway, "access-default-http-gateway", "",
+		"Name of the default HTTP gateway profile from --access-http-gateways.")
+	flag.StringVar(&accessHTTPGatewaysJSON, "access-http-gateways", "",
+		"JSON map of named HTTP gateway profiles: {name: {gateway, section, domain, scheme, publicPort, allowedNamespaces}}.")
+	flag.StringVar(&accessDefaultSSHGateway, "access-default-ssh-gateway", "",
+		"Name of the default SSH gateway profile from --access-ssh-gateways.")
+	flag.StringVar(&accessSSHGatewaysJSON, "access-ssh-gateways", "",
+		"JSON map of named SSH gateway profiles: {name: {gateway, trustedKeys, host, allowedNamespaces}}.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -183,24 +198,39 @@ func main() {
 		}
 		gatewayRefs[i] = parsed
 	}
+	httpGatewayProfiles, err := controller.ParseHTTPGatewayProfiles(accessHTTPGatewaysJSON)
+	if err != nil {
+		setupLog.Error(err, "Failed to parse --access-http-gateways")
+		os.Exit(1)
+	}
+	sshGatewayProfiles, err := controller.ParseSSHGatewayProfiles(accessSSHGatewaysJSON)
+	if err != nil {
+		setupLog.Error(err, "Failed to parse --access-ssh-gateways")
+		os.Exit(1)
+	}
 	operatorConfig := controller.Config{
-		InitImage:              initImage,
-		CommitImage:            commitImage,
-		RegistrySecret:         registrySecret,
-		DefaultSnapshotClasses: snapshotClasses,
-		RetentionReclaim:       retentionReclaim,
-		BuildNamespaceSuffix:   buildNamespaceSuffix,
-		PrewarmNamespace:       prewarmNamespace,
-		PrepullThresholdBytes:  prepullThresholdBytes,
-		CommitFreezeTimeout:    commitFreezeTimeout,
-		AccessDomain:           accessDomain,
-		AccessScheme:           accessScheme,
-		AccessPublicPort:       accessPublicPort,
-		AccessSSHHost:          accessSSHHost,
-		AccessHTTPGateway:      gatewayRefs[0],
-		AccessHTTPSection:      accessHTTPSection,
-		AccessSSHGateway:       gatewayRefs[1],
-		SSHGatewayTrustedKeys:  gatewayRefs[2],
+		InitImage:                   initImage,
+		CommitImage:                 commitImage,
+		RegistrySecret:              registrySecret,
+		DefaultRootDiskStorageClass: defaultRootDiskStorageClass,
+		DefaultSnapshotClasses:      snapshotClasses,
+		RetentionReclaim:            retentionReclaim,
+		BuildNamespaceSuffix:        buildNamespaceSuffix,
+		PrewarmNamespace:            prewarmNamespace,
+		PrepullThresholdBytes:       prepullThresholdBytes,
+		CommitFreezeTimeout:         commitFreezeTimeout,
+		DefaultHTTPGatewayProfile:   accessDefaultHTTPGateway,
+		HTTPGatewayProfiles:         httpGatewayProfiles,
+		DefaultSSHGatewayProfile:    accessDefaultSSHGateway,
+		SSHGatewayProfiles:          sshGatewayProfiles,
+		AccessDomain:                accessDomain,
+		AccessScheme:                accessScheme,
+		AccessPublicPort:            accessPublicPort,
+		AccessSSHHost:               accessSSHHost,
+		AccessHTTPGateway:           gatewayRefs[0],
+		AccessHTTPSection:           accessHTTPSection,
+		AccessSSHGateway:            gatewayRefs[1],
+		SSHGatewayTrustedKeys:       gatewayRefs[2],
 	}
 	if err := operatorConfig.Validate(); err != nil {
 		setupLog.Error(err, "Invalid operator configuration")
@@ -209,10 +239,15 @@ func main() {
 	setupLog.Info("Loaded operator configuration",
 		"initImage", operatorConfig.InitImage,
 		"commitImage", operatorConfig.CommitImage,
+		"defaultRootDiskStorageClass", operatorConfig.DefaultRootDiskStorageClass,
 		"prewarmNamespace", operatorConfig.PrewarmNamespaceOrDefault(),
 		"prepullThresholdBytes", operatorConfig.PrepullThresholdBytes,
 		"defaultSnapshotClasses", operatorConfig.SnapshotClassMapping(),
 		"commitFreezeTimeout", operatorConfig.CommitFreezeWindow().String(),
+		"defaultHTTPGatewayProfile", operatorConfig.DefaultHTTPGatewayProfile,
+		"httpGatewayProfiles", len(operatorConfig.HTTPGatewayProfiles),
+		"defaultSSHGatewayProfile", operatorConfig.DefaultSSHGatewayProfile,
+		"sshGatewayProfiles", len(operatorConfig.SSHGatewayProfiles),
 		"accessDomain", operatorConfig.AccessDomain,
 		"accessScheme", operatorConfig.AccessScheme,
 		"accessPublicPort", operatorConfig.AccessPublicPort,
@@ -348,6 +383,14 @@ func main() {
 		Config: operatorConfig,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imageprewarm")
+		os.Exit(1)
+	}
+	if err := (&controller.DevBoxOperationReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "devboxoperation")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

@@ -66,6 +66,25 @@ spec:
               access:
                 description: access configures SSH and custom web ports.
                 properties:
+                  http:
+                    description: http configures northbound HTTP/gRPC gateway routing
+                      for spec.access.ports.
+                    properties:
+                      enabled:
+                        default: true
+                        description: |-
+                          enabled turns operator-managed HTTPRoute/GRPCRoute publication on. A
+                          pointer so an explicit false survives serialization against the true
+                          default, leaving only the cluster-internal Service for custom gateways.
+                        type: boolean
+                      profile:
+                        description: |-
+                          profile selects a named HTTP gateway profile registered in the operator
+                          configuration. Empty uses the operator's default HTTP gateway profile.
+                        maxLength: 63
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$
+                        type: string
+                    type: object
                   ports:
                     description: |-
                       ports exposes extra web ports on the shared access Service. A northbound
@@ -128,6 +147,13 @@ spec:
                           enabled turns the in-container sshd on. A pointer so an explicit false
                           survives the omitempty/serialization round trip against the true default.
                         type: boolean
+                      profile:
+                        description: |-
+                          profile selects a named SSH gateway profile registered in the operator
+                          configuration. Empty uses the operator's default SSH gateway profile.
+                        maxLength: 63
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$
+                        type: string
                     type: object
                 type: object
                 x-kubernetes-validations:
@@ -376,16 +402,6 @@ spec:
                   type: string
                 description: nodeSelector is merged into the pod scheduling requirements.
                 type: object
-              preemptible:
-                default: false
-                description: |-
-                  preemptible marks the DevBox as running on reclaimable capacity. When
-                  true, a platform preemption or node out-of-service drain moves the
-                  DevBox to Interrupted rather than Failed. Immutable after creation.
-                type: boolean
-                x-kubernetes-validations:
-                - message: preemptible is immutable after creation
-                  rule: self == oldSelf
               resources:
                 default: {}
                 description: resources describes the compute shape of the DevBox.
@@ -396,6 +412,14 @@ spec:
                     - type: string
                     default: "4"
                     description: cpu is the CPU request/limit quantity, e.g. "8".
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  ephemeralStorage:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: ephemeralStorage is the optional local scratch disk
+                      request/limit, e.g. "200Gi".
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                   gpuModel:
@@ -417,6 +441,10 @@ spec:
                       "32Gi".
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                  rdma:
+                    description: rdma requests one RDMA device via the rdma/hca extended
+                      resource.
+                    type: boolean
                   shmRatio:
                     default: "0.5"
                     description: shmRatio is the fraction of memory given to /dev/shm,
@@ -431,6 +459,17 @@ spec:
                 - message: resources.memory must not be negative
                   rule: '!has(self.memory) || quantity(self.memory).compareTo(quantity(''0''))
                     >= 0'
+                - message: resources.ephemeralStorage must not be negative
+                  rule: '!has(self.ephemeralStorage) || quantity(self.ephemeralStorage).compareTo(quantity(''0''))
+                    >= 0'
+              restartAt:
+                description: |-
+                  restartAt is an opaque token (typically an RFC 3339 timestamp) that
+                  triggers a pod restart—or resumes an idle-suspended or interrupted
+                  DevBox—whenever its value changes. It participates in the pod spec hash
+                  so the controller never rewrites spec or metadata.
+                maxLength: 64
+                type: string
               rootDisk:
                 description: rootDisk configures the persistent overlay upperdir block
                   volume.
@@ -459,9 +498,10 @@ spec:
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                   storageClassName:
-                    description: storageClassName must be an RWO block storage class
-                      such as block-nvme.
-                    minLength: 1
+                    description: |-
+                      storageClassName must be an RWO block storage class such as block-nvme.
+                      When omitted, the operator applies its configured default root disk
+                      storage class to newly created claims.
                     type: string
                   volumeSnapshotClassName:
                     description: |-
@@ -470,13 +510,14 @@ spec:
                     type: string
                 required:
                 - size
-                - storageClassName
                 type: object
                 x-kubernetes-validations:
                 - message: rootDisk.size must be greater than zero
                   rule: quantity(self.size).compareTo(quantity('0')) > 0
                 - message: rootDisk.storageClassName is immutable
-                  rule: self.storageClassName == oldSelf.storageClassName
+                  rule: (!has(oldSelf.storageClassName) && !has(self.storageClassName))
+                    || (has(oldSelf.storageClassName) && has(self.storageClassName)
+                    && self.storageClassName == oldSelf.storageClassName)
                 - message: rootDisk.size may only grow
                   rule: quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0
               scheduling:
@@ -775,6 +816,16 @@ spec:
                 description: rebaseCount counts completed rebases.
                 format: int32
                 type: integer
+              rootDisk:
+                description: |-
+                  rootDisk reports observed details of the bound root disk claim, such as
+                  the effective storageClassName applied at creation time.
+                properties:
+                  storageClassName:
+                    description: storageClassName is the storage class actually bound
+                      on the root disk PVC.
+                    type: string
+                type: object
               rootDiskPVC:
                 description: rootDiskPVC is the generated root disk claim name.
                 type: string
@@ -844,6 +895,19 @@ spec:
               stoppedAt:
                 description: stoppedAt records when the devbox last entered Stopped.
                 format: date-time
+                type: string
+              suspendedReason:
+                description: |-
+                  suspendedReason records why the controller stopped a DevBox whose
+                  spec.desiredState is still Running (for example IdleTimeout).
+                enum:
+                - IdleTimeout
+                type: string
+              suspendedRestartAt:
+                description: |-
+                  suspendedRestartAt snapshots spec.restartAt at the moment the DevBox
+                  entered an idle suspension or interruption so updating spec.restartAt to
+                  a new value resumes it without the controller ever rewriting spec.
                 type: string
               totalUsageSeconds:
                 description: totalUsageSeconds aggregates closed usage segments.

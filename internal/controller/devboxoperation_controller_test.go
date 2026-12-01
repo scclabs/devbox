@@ -1,0 +1,173 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"fmt"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+)
+
+var opTestCounter int
+
+var _ = Describe("DevBoxOperation Controller", func() {
+	var (
+		namespace string
+		boxRec    *DevBoxReconciler
+		opRec     *DevBoxOperationReconciler
+	)
+
+	BeforeEach(func() {
+		opTestCounter++
+		namespace = fmt.Sprintf("devboxop-%d-%d", GinkgoRandomSeed(), opTestCounter)
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: namespace},
+		})).To(Succeed())
+		boxRec = newTestReconciler(newTestResolver())
+		opRec = &DevBoxOperationReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+		}
+	})
+
+	AfterEach(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: namespace},
+		}))
+	})
+
+	reconcileOp := func(key types.NamespacedName) *devpilotv1alpha1.DevBoxOperation {
+		_, err := opRec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		out := &devpilotv1alpha1.DevBoxOperation{}
+		ExpectWithOffset(1, k8sClient.Get(ctx, key, out)).To(Succeed())
+		return out
+	}
+
+	It("fails ResetRootDisk while the DevBox is running without failing the DevBox", func() {
+		box := newTestDevBox("running-box", namespace)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		boxKey := client.ObjectKeyFromObject(box)
+		_, err := reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		box.Status.Phase = devpilotv1alpha1.PhaseRunning
+		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
+
+		op := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "reset-running", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeResetRootDisk,
+			},
+		}
+		Expect(k8sClient.Create(ctx, op)).To(Succeed())
+		got := reconcileOp(client.ObjectKeyFromObject(op))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
+		Expect(got.Status.CompletionTime).NotTo(BeNil())
+		Expect(got.Status.Message).To(ContainSubstring("requires a stopped"))
+
+		By("leaving the healthy DevBox untouched")
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
+	})
+
+	It("resets the root disk of a stopped DevBox and stays terminal on re-reconcile", func() {
+		box := newTestDevBox("stopped-box", namespace)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		boxKey := client.ObjectKeyFromObject(box)
+		_, err := reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		pvcKey := types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix}
+		Expect(k8sClient.Get(ctx, pvcKey, &corev1.PersistentVolumeClaim{})).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		box.Status.Phase = devpilotv1alpha1.PhaseStopped
+		box.Status.ActiveImageDigest = testDigest
+		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
+
+		op := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "reset-stopped", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeResetRootDisk,
+			},
+		}
+		Expect(k8sClient.Create(ctx, op)).To(Succeed())
+		got := reconcileOp(client.ObjectKeyFromObject(op))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
+		Expect(got.Status.CompletionTime).NotTo(BeNil())
+
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		Expect(box.Status.ActiveImageDigest).To(BeEmpty())
+		Expect(box.Status.RootDiskPVC).To(BeEmpty())
+		Expect(box.Status.RootDisk).To(BeNil())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhasePending))
+
+		// Re-reconciling a terminal operation is a no-op.
+		gotAgain := reconcileOp(client.ObjectKeyFromObject(op))
+		Expect(gotAgain.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
+	})
+
+	It("schedules a Rebase onto an explicit targetImage and fails cleanly when target DevBox is absent", func() {
+		box := newTestDevBox("rebase-target", namespace)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		boxKey := client.ObjectKeyFromObject(box)
+		_, err := reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		const newImage = "nvcr.io/nvidia/pytorch:25.10-py3"
+		op := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "rebase-explicit", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName:  box.Name,
+				Type:        devpilotv1alpha1.OperationTypeRebase,
+				TargetImage: newImage,
+			},
+		}
+		Expect(k8sClient.Create(ctx, op)).To(Succeed())
+		got := reconcileOp(client.ObjectKeyFromObject(op))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
+
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		Expect(box.Status.PendingRebaseImage).To(Equal(newImage))
+
+		missingOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "missing-box-op", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: testMissingName,
+				Type:       devpilotv1alpha1.OperationTypeResetRootDisk,
+			},
+		}
+		Expect(k8sClient.Create(ctx, missingOp)).To(Succeed())
+		missingGot := reconcileOp(client.ObjectKeyFromObject(missingOp))
+		Expect(missingGot.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
+		Expect(missingGot.Status.Message).To(ContainSubstring("does not exist"))
+	})
+})

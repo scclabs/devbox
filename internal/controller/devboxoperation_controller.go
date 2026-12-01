@@ -1,0 +1,327 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+)
+
+const (
+	// OperationConditionReady summarizes whether a DevBoxOperation completed.
+	OperationConditionReady = "Ready"
+
+	requeueWhileOperationBusy = 5 * time.Second
+)
+
+// DevBoxOperationReconciler reconciles immutable one-shot DevBoxOperation
+// records (ResetRootDisk, Rebase). Each record runs once to a terminal phase
+// and never re-opens, keeping failures isolated from the DevBox's own status.
+type DevBoxOperationReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+	// APIReader bypasses the informer cache when reading the target DevBox so
+	// an operation never acts on a stale phase. Nil falls back to Client.
+	APIReader client.Reader
+}
+
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations/finalizers,verbs=update
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;delete
+
+func (r *DevBoxOperationReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// Reconcile drives one DevBoxOperation to a terminal phase.
+func (r *DevBoxOperationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	op := &devpilotv1alpha1.DevBoxOperation{}
+	if err := r.reader().Get(ctx, req.NamespacedName, op); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !op.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	if op.Status.Phase == devpilotv1alpha1.OperationPhaseSucceeded ||
+		op.Status.Phase == devpilotv1alpha1.OperationPhaseFailed {
+		return ctrl.Result{}, nil
+	}
+
+	original := op.DeepCopy()
+	if op.Status.StartTime == nil {
+		now := nowUTC()
+		op.Status.StartTime = &now
+	}
+	op.Status.ObservedGeneration = op.Generation
+
+	res, err := r.execute(ctx, op)
+	log.V(1).Info("Reconciled DevBoxOperation", "name", op.Name, "type", op.Spec.Type, "phase", op.Status.Phase)
+	if statusErr := r.patchOperationStatus(ctx, original, op); statusErr != nil {
+		return res, statusErr
+	}
+	return res, err
+}
+
+func (r *DevBoxOperationReconciler) execute(ctx context.Context, op *devpilotv1alpha1.DevBoxOperation) (ctrl.Result, error) {
+	box := &devpilotv1alpha1.DevBox{}
+	key := types.NamespacedName{Namespace: op.Namespace, Name: op.Spec.DevBoxName}
+	if err := r.reader().Get(ctx, key, box); err != nil {
+		if isNotFound(err) {
+			r.failOperation(op, "DevBoxNotFound",
+				fmt.Sprintf("devbox %s does not exist in namespace %s", op.Spec.DevBoxName, op.Namespace))
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("get devbox %s: %w", op.Spec.DevBoxName, err)
+	}
+
+	if busy, err := r.operationInProgress(ctx, op); err != nil {
+		return ctrl.Result{}, err
+	} else if busy {
+		op.Status.Phase = devpilotv1alpha1.OperationPhasePending
+		op.Status.Message = fmt.Sprintf("Waiting for an earlier operation on %s to finish", box.Name)
+		r.setOperationCondition(op, metav1.ConditionFalse, "Waiting", op.Status.Message)
+		return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
+	}
+
+	switch op.Spec.Type {
+	case devpilotv1alpha1.OperationTypeResetRootDisk:
+		return r.executeResetRootDisk(ctx, op, box)
+	case devpilotv1alpha1.OperationTypeRebase:
+		return r.executeRebase(ctx, op, box)
+	default:
+		r.failOperation(op, "UnsupportedOperation", fmt.Sprintf("unsupported operation type %q", op.Spec.Type))
+		return ctrl.Result{}, nil
+	}
+}
+
+func (r *DevBoxOperationReconciler) executeResetRootDisk(
+	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+) (ctrl.Result, error) {
+	if !canReset(box.Status.Phase) {
+		r.failOperation(op, "DevBoxNotStopped",
+			fmt.Sprintf("ResetRootDisk requires a stopped, interrupted, or failed devbox, current phase is %q", box.Status.Phase))
+		return ctrl.Result{}, nil
+	}
+
+	if err := r.deletePod(ctx, box.Namespace, box.Status.PodName); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.deletePod(ctx, box.Namespace, box.Name+PodSuffix); err != nil {
+		return ctrl.Result{}, err
+	}
+	prepullName := box.Status.PrepullPodName
+	if prepullName == "" {
+		prepullName = box.Name + PrepullPodSuffix
+	}
+	if err := r.deletePod(ctx, box.Namespace, prepullName); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	pvcName := box.Status.RootDiskPVC
+	if pvcName == "" {
+		pvcName = box.Name + RootDiskPVCSuffix
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: box.Namespace}}
+	if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
+		return ctrl.Result{}, fmt.Errorf("delete root disk %s: %w", pvcName, err)
+	}
+
+	before := box.DeepCopy()
+	box.Status.ActiveImage = ""
+	box.Status.ActiveImageDigest = ""
+	box.Status.PendingRebaseImage = ""
+	box.Status.RootDiskPVC = ""
+	box.Status.RootDisk = nil
+	box.Status.PodName = ""
+	box.Status.NodeName = ""
+	box.Status.LastNodeName = ""
+	box.Status.PrepulledNode = ""
+	box.Status.PrepullPodName = ""
+	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
+	box.Status.ImageSizeBytes = 0
+	box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
+	box.Status.SuspendedRestartAt = ""
+	box.Status.Phase = devpilotv1alpha1.PhasePending
+	box.Status.Message = "Root disk deleted; it is recreated on the next start"
+	removeDevBoxCondition(box, ConditionPreempted)
+	removeDevBoxCondition(box, ConditionRootDiskReady)
+	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after root disk reset: %w", box.Name, err)
+	}
+
+	r.succeedOperation(op, fmt.Sprintf("Deleted root disk %s of devbox %s", pvcName, box.Name))
+	logf.FromContext(ctx).Info("Reset DevBox root disk", "operation", op.Name, "devbox", box.Name, "pvc", pvcName)
+	return ctrl.Result{}, nil
+}
+
+func (r *DevBoxOperationReconciler) executeRebase(
+	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+) (ctrl.Result, error) {
+	targetImage := strings.TrimSpace(op.Spec.TargetImage)
+	if targetImage == "" {
+		targetImage = box.Spec.Image
+	}
+
+	if err := r.deletePod(ctx, box.Namespace, box.Name+PodSuffix); err != nil {
+		return ctrl.Result{}, err
+	}
+	prepullName := box.Status.PrepullPodName
+	if prepullName == "" {
+		prepullName = box.Name + PrepullPodSuffix
+	}
+	if err := r.deletePod(ctx, box.Namespace, prepullName); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	before := box.DeepCopy()
+	box.Status.PendingRebaseImage = targetImage
+	box.Status.PrepulledNode = ""
+	box.Status.PrepullPodName = ""
+	box.Status.Message = "Rebasing the root disk onto " + targetImage
+	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("patch devbox %s status for rebase: %w", box.Name, err)
+	}
+
+	r.succeedOperation(op, fmt.Sprintf("Scheduled root disk rebase of devbox %s onto %s", box.Name, targetImage))
+	logf.FromContext(ctx).Info("Scheduled DevBox rebase", "operation", op.Name, "devbox", box.Name, "image", targetImage)
+	return ctrl.Result{}, nil
+}
+
+func (r *DevBoxOperationReconciler) operationInProgress(ctx context.Context, current *devpilotv1alpha1.DevBoxOperation) (bool, error) {
+	list := &devpilotv1alpha1.DevBoxOperationList{}
+	if err := r.List(ctx, list, client.InNamespace(current.Namespace)); err != nil {
+		return false, fmt.Errorf("list operations in %s: %w", current.Namespace, err)
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.Name == current.Name || other.Spec.DevBoxName != current.Spec.DevBoxName {
+			continue
+		}
+		if other.Status.Phase == devpilotv1alpha1.OperationPhaseRunning {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (r *DevBoxOperationReconciler) deletePod(ctx context.Context, namespace, name string) error {
+	if name == "" {
+		return nil
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !isNotFound(err) {
+		return fmt.Errorf("delete pod %s: %w", name, err)
+	}
+	return nil
+}
+
+func (r *DevBoxOperationReconciler) succeedOperation(op *devpilotv1alpha1.DevBoxOperation, message string) {
+	now := nowUTC()
+	op.Status.Phase = devpilotv1alpha1.OperationPhaseSucceeded
+	op.Status.Message = message
+	op.Status.CompletionTime = &now
+	r.setOperationCondition(op, metav1.ConditionTrue, "Succeeded", message)
+}
+
+func (r *DevBoxOperationReconciler) failOperation(op *devpilotv1alpha1.DevBoxOperation, reason, message string) {
+	now := nowUTC()
+	op.Status.Phase = devpilotv1alpha1.OperationPhaseFailed
+	op.Status.Message = message
+	op.Status.CompletionTime = &now
+	r.setOperationCondition(op, metav1.ConditionFalse, reason, message)
+}
+
+func (r *DevBoxOperationReconciler) setOperationCondition(
+	op *devpilotv1alpha1.DevBoxOperation, status metav1.ConditionStatus, reason, message string,
+) {
+	now := metav1.NewTime(timeNow())
+	for i := range op.Status.Conditions {
+		cond := &op.Status.Conditions[i]
+		if cond.Type != OperationConditionReady {
+			continue
+		}
+		if cond.Status != status {
+			cond.LastTransitionTime = now
+		}
+		cond.Status = status
+		cond.Reason = reason
+		cond.Message = message
+		cond.ObservedGeneration = op.Generation
+		return
+	}
+	op.Status.Conditions = append(op.Status.Conditions, metav1.Condition{
+		Type:               OperationConditionReady,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: op.Generation,
+		LastTransitionTime: now,
+	})
+}
+
+func (r *DevBoxOperationReconciler) patchOperationStatus(
+	ctx context.Context, before, after *devpilotv1alpha1.DevBoxOperation,
+) error {
+	base := after.DeepCopy()
+	base.Status = before.Status
+	if err := r.Status().Patch(ctx, after, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("patch DevBoxOperation status: %w", err)
+	}
+	return nil
+}
+
+func removeDevBoxCondition(box *devpilotv1alpha1.DevBox, condType string) {
+	kept := box.Status.Conditions[:0]
+	for _, cond := range box.Status.Conditions {
+		if cond.Type != condType {
+			kept = append(kept, cond)
+		}
+	}
+	box.Status.Conditions = kept
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *DevBoxOperationReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&devpilotv1alpha1.DevBoxOperation{}).
+		Named("devboxoperation").
+		Complete(r)
+}

@@ -245,3 +245,49 @@ func TestConfigCommitFreezeWindow(t *testing.T) {
 		t.Error("Validate() accepted a negative freeze timeout")
 	}
 }
+
+func TestParseAndValidateGatewayProfiles(t *testing.T) {
+	t.Parallel()
+
+	httpProfiles, err := ParseHTTPGatewayProfiles(`{
+		"internal": {"gateway": "kubeport-system/devbox", "section": "http", "domain": "dev.example.com", "scheme": "http", "publicPort": 18443},
+		"public": {"gateway": "kubeport-system/devbox-pub", "domain": "pub.example.com", "allowedNamespaces": ["team-a"]}
+	}`)
+	if err != nil {
+		t.Fatalf("ParseHTTPGatewayProfiles: %v", err)
+	}
+	sshProfiles, err := ParseSSHGatewayProfiles(`{
+		"main": {"gateway": "kubeport-system/main", "trustedKeys": "kubeport-system/sshgw-trusted-keys", "host": "ssh.example.com:2222"}
+	}`)
+	if err != nil {
+		t.Fatalf("ParseSSHGatewayProfiles: %v", err)
+	}
+
+	cfg := Config{
+		InitImage:                 testInitImage,
+		DefaultHTTPGatewayProfile: testProfileInternal,
+		HTTPGatewayProfiles:       httpProfiles,
+		DefaultSSHGatewayProfile:  testProfileMain,
+		SSHGatewayProfiles:        sshProfiles,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() valid profiles failed: %v", err)
+	}
+
+	badDefault := cfg
+	badDefault.DefaultHTTPGatewayProfile = "missing"
+	if err := badDefault.Validate(); err == nil {
+		t.Fatal("Validate() accepted unknown default HTTP gateway profile")
+	}
+	badSSHDefault := cfg
+	badSSHDefault.DefaultSSHGatewayProfile = "missing"
+	if err := badSSHDefault.Validate(); err == nil {
+		t.Fatal("Validate() accepted unknown default SSH gateway profile")
+	}
+	if _, err := ParseHTTPGatewayProfiles(`{"broken": {"gateway": "no-namespace"}}`); err == nil {
+		t.Fatal("ParseHTTPGatewayProfiles accepted invalid gateway ref")
+	}
+	if _, err := ParseSSHGatewayProfiles(`{"broken": {"gateway": "ns/gw", "trustedKeys": "badref"}}`); err == nil {
+		t.Fatal("ParseSSHGatewayProfiles accepted invalid trustedKeys ref")
+	}
+}
