@@ -88,8 +88,8 @@ func newOfflineCommitWith(namespace, devboxName string, mutate func(*devpilotv1a
 			},
 			Compression:       devpilotv1alpha1.CompressionZstd,
 			ExcludePaths:      []string{"tmp/scratch"},
-			CleanPackageCache: true,
-			Changes: devpilotv1alpha1.CommitChanges{
+			CleanPackageCache: new(true),
+			Changes: &devpilotv1alpha1.CommitChanges{
 				Author:  "alice",
 				Comment: testCommitTag,
 				Env:     []devpilotv1alpha1.NameValue{{Name: "EIN", Value: "1"}},

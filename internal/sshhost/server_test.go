@@ -288,8 +288,9 @@ func TestServeWithoutKeysFails(t *testing.T) {
 }
 
 func TestParseDims(t *testing.T) {
-	// columns=120, rows=40, then the pixel fields a terminal leaves at zero.
-	payload := []byte{0, 120, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	// columns=120, rows=40 as big-endian uint32, then the pixel fields a
+	// terminal leaves at zero.
+	payload := []byte{0, 0, 0, 120, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0}
 	dims := parseDims(payload)
 	if dims == nil || dims.Cols != 120 || dims.Rows != 40 {
 		t.Fatalf("dims = %+v, want 120x40", dims)

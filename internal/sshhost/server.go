@@ -19,6 +19,7 @@ package sshhost
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -462,15 +463,16 @@ func parseWindowChange(payload []byte) *pty.Winsize {
 }
 
 // parseDims decodes the four big-endian uint32 fields that follow the terminal
-// name in both pty-req and window-change.
+// name in both pty-req and window-change: columns, rows, then the pixel
+// dimensions terminals normally leave at zero.
 func parseDims(b []byte) *pty.Winsize {
 	if len(b) < 16 {
 		return nil
 	}
 	read := func(i int) uint16 {
-		return uint16(b[i])<<8 | uint16(b[i+1])
+		return uint16(binary.BigEndian.Uint32(b[i:]))
 	}
-	dims := &pty.Winsize{Cols: read(0), Rows: read(2), X: read(4), Y: read(6)}
+	dims := &pty.Winsize{Cols: read(0), Rows: read(4), X: read(8), Y: read(12)}
 	if dims.Cols == 0 || dims.Rows == 0 {
 		// A zero size makes the shell's line editor unusable; the PTY default is
 		// better than nothing.

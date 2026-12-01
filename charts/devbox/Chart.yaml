@@ -19,6 +19,5 @@ sources:
 maintainers:
   - name: scclabs
 annotations:
-  # Surfaced by `helm install --set crds.create=...` consumers.
   devbox.scclabs.dev/api-group: devbox.scclabs.dev
   org.opencontainers.image.source: https://github.com/scclabs/devbox

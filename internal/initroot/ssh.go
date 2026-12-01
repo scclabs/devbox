@@ -82,10 +82,11 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 	}
 
 	cfg := sshhost.Config{
-		Addr:  o.Listen,
-		Shell: o.Shell,
-		Env:   o.Env,
-		Logf:  logf,
+		Addr:               o.Listen,
+		Shell:              o.Shell,
+		Env:                o.Env,
+		Logf:               logf,
+		AuthorizedKeysPath: o.AuthorizedKeysPath,
 	}
 	if err := cfg.Load(o.HostKeyPath, o.AuthorizedKeysPath); err != nil {
 		logf("Could not load SSH key material; the built-in server stays off", "err", err.Error())

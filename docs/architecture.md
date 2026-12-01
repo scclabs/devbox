@@ -74,7 +74,7 @@
 
 | 二进制 / 镜像 | 构建来源 | 职责 |
 | --- | --- | --- |
-| `devbox-manager` | `cmd/manager` | Operator 控制器与 Webhook，发布为 `ghcr.io/scclabs/devbox:<ver>` |
+| `devbox-manager` | `cmd/main.go` | Operator 控制器与 Webhook，发布为 `ghcr.io/scclabs/devbox:<ver>` |
 | `devbox-init` | `cmd/devbox-init`（`CGO_ENABLED=0` 静态编译） | 注入到用户开发机 Pod 内执行 OverlayFS 挂载、NVIDIA/PVC 子挂载迁移、`pivot_root` 及进程托管，零动态库依赖（兼容 Ubuntu/CentOS/Alpine 任意基础镜像） |
 | `devbox-commit` | `cmd/devbox-commit` | 在非特权 Commit Job 中读取 `upper/`、转换 whiteout/opaque、通过 `go-containerregistry` 远端追加层推送到镜像仓库 |
 

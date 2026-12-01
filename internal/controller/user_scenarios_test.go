@@ -318,7 +318,6 @@ var _ = Describe("User Perspective Scenarios", func() {
 
 	It("publishes SSH, HTTP and GRPC ports on the shared Service", func() {
 		box := newSSHDevBox("multi-access", namespace, testClientKey())
-		box.Spec.Access.SSH.Username = "ubuntu"
 		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 			{Name: scenarioPortTensorBoard, Port: 6006, Protocol: ProtocolHTTP},
 			{Name: "triton", Port: 8001, Protocol: ProtocolGRPC},

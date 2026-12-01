@@ -112,14 +112,20 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// The flavor seeds resources and scheduling constraints in memory only, so
 	// a missing or broken reference fails the DevBox before any workload is
-	// created instead of scheduling a pod with the wrong shape.
-	if err := r.resolveInstanceType(ctx, box); err != nil {
+	// created instead of scheduling a pod with the wrong shape. The expanded
+	// spec lives on a working copy: the user's spec is never rewritten.
+	shape, err := r.resolveInstanceType(ctx, box)
+	if err != nil {
 		r.setFailed(ctx, box, "InstanceTypeUnavailable", err)
 		r.settleMetering(box, timeNow())
 		return ctrl.Result{}, r.patchStatus(ctx, original, box)
 	}
 
-	result, err := r.reconcileLifecycle(ctx, box)
+	work := workloadBox(box, shape)
+	result, err := r.reconcileLifecycle(ctx, work)
+	// The workload path writes status on its copy; carry it back so the status
+	// patch below persists phases, conditions and release countdowns.
+	box.Status = work.Status
 	log.V(1).Info("Reconciled DevBox", "phase", box.Status.Phase, "desiredState", box.Spec.DesiredState)
 
 	// The ledger is settled first, after the lifecycle wrote the phase: a segment
@@ -180,10 +186,13 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	}
 
 	// status.endpoints is the D3 read contract: publish the public addresses
-	// here so a platform only has to watch the DevBox. Empty access
-	// configuration keeps the field unset, and the northbound layer (when
-	// present) remains the synthesizer.
-	box.Status.Endpoints = accessEndpointsFor(box, r.Config)
+	// here so a platform only has to watch the DevBox. With no --access-*
+	// configuration accessEndpointsFor returns nil, and the field is left
+	// untouched so a northbound gateway can own it; overwriting it with null
+	// would erase routes the gateway published.
+	if endpoints := accessEndpointsFor(box, r.Config); endpoints != nil {
+		box.Status.Endpoints = endpoints
+	}
 
 	pod, err := r.currentPod(ctx, box)
 	if err != nil {

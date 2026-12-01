@@ -158,7 +158,8 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			Expect(got.Spec.Resources.CPU).To(Equal(apiresource.MustParse("4")))
 			Expect(got.Spec.Resources.Memory).To(Equal(apiresource.MustParse("8Gi")))
 			Expect(got.Spec.Resources.ShmRatio).To(Equal("0.5"))
-			Expect(got.Spec.RootDisk.RetentionDaysAfterStop).To(Equal(int32(15)))
+			Expect(got.Spec.RootDisk.RetentionDaysAfterStop).NotTo(BeNil())
+			Expect(*got.Spec.RootDisk.RetentionDaysAfterStop).To(Equal(int32(15)))
 			Expect(got.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyAuto))
 		})
 
@@ -240,7 +241,8 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(commit), got)).To(Succeed())
 			Expect(got.Spec.Consistency).To(Equal(devpilotv1alpha1.ConsistencySync))
 			Expect(got.Spec.Compression).To(Equal(devpilotv1alpha1.CompressionZstd))
-			Expect(got.Spec.CleanPackageCache).To(BeTrue())
+			Expect(got.Spec.CleanPackageCache).NotTo(BeNil())
+			Expect(*got.Spec.CleanPackageCache).To(BeTrue())
 
 			got.Spec.Destination.Tags = []string{"v2"}
 			err := k8sClient.Update(ctx, got)

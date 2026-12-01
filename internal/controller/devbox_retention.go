@@ -65,6 +65,10 @@ const (
 	retentionWarn72h = 72 * time.Hour
 	retentionWarn24h = 24 * time.Hour
 
+	// DefaultRetentionDays mirrors the CRD default for
+	// spec.rootDisk.retentionDaysAfterStop.
+	DefaultRetentionDays int32 = 15
+
 	// automationRequeue caps how far ahead the controller plans a wake-up for
 	// idle shutdown or retention. Every wake is one read of one devbox, so an
 	// hourly cap bounds that cost while still re-deriving a two week window
@@ -153,7 +157,7 @@ func (r *DevBoxReconciler) settleRetention(box *devpilotv1alpha1.DevBox, now tim
 		// metav1.Time would dangle as soon as settleRetention returns.
 		box.Status.NonRunningSince = new(metav1.NewTime(now.UTC()))
 	}
-	days := box.Spec.RootDisk.RetentionDaysAfterStop
+	days := retentionDays(box)
 	if days <= 0 {
 		box.Status.ScheduledReleaseTime = nil
 		r.clearCondition(box, ConditionRetentionExpiring)
@@ -299,9 +303,18 @@ func automationWake(box *devpilotv1alpha1.DevBox, now time.Time) time.Duration {
 // releaseDeadline is when a non-running devbox is released, or false when the
 // spec disables it.
 func releaseDeadline(box *devpilotv1alpha1.DevBox) (time.Time, bool) {
-	days := box.Spec.RootDisk.RetentionDaysAfterStop
+	days := retentionDays(box)
 	if days <= 0 || box.Status.NonRunningSince == nil {
 		return time.Time{}, false
 	}
 	return box.Status.NonRunningSince.Add(time.Duration(days) * 24 * time.Hour), true
+}
+
+// retentionDays reads the retention window, applying the 15 day default the
+// CRD declares for clients that bypass schema defaulting.
+func retentionDays(box *devpilotv1alpha1.DevBox) int32 {
+	if box.Spec.RootDisk.RetentionDaysAfterStop == nil {
+		return DefaultRetentionDays
+	}
+	return *box.Spec.RootDisk.RetentionDaysAfterStop
 }

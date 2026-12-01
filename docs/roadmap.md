@@ -71,7 +71,7 @@
 
 目标：补齐生产级用户体验与智算云商业化运营闭环。
 
-- [x] 容器内 SSH 服务托管（兼容自带 `sshd` 与内置 Go SSH Server 兜底），持久化 `<devbox>-hostkey` Secret
+- [x] 容器内 SSH 服务托管（内置 Go SSH Server，仅公钥认证），持久化 `<devbox>-hostkey` Secret
 - [x] 对接 `sshgw.scclabs.dev` 自动生成 `SSHRoute`（验证 VS Code / Cursor Remote-SSH 端到端连接与端口转发）
 - [x] 自定义 HTTP 端口暴露（北向 Gateway API `HTTPRoute` / `GRPCRoute`，适配 `bz1-dev1` `:7443` 端口）；JupyterLab 托管已于 0.5.0 移除，改由用户自行在容器内运行
 - [x] 抢占式（`Spot`）驱逐检测与 `Interrupted` 状态流转、运行段计费账本（`status.segments[]`）

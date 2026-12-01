@@ -12,16 +12,16 @@
 1. SSH 会话进入的是 Sidecar 镜像，**看不到主容器内安装的 Conda/Python 环境、CUDA 工具链以及持久化 `upper/` 系统盘**；
 2. 无法直接查看、调试或 `gdb`/`py-spy` attach 主容器正在跑的训练进程。
 
-在 DevBox 中，`sshd` 直接由 `devbox-init` 在 `pivot_root` **之后的同一容器根文件系统与进程/GPU 命名空间**中拉起：
-- 若用户基础镜像已安装 OpenSSH Server（`/usr/sbin/sshd`），`devbox-init` 生成独立配置 `/run/devbox/sshd_config` 启动它，不污染 `/etc/ssh/sshd_config`；
-- 若用户基础镜像是未装 `openssh-server` 的极简镜像，`devbox-init` 内置基于 Go `golang.org/x/crypto/ssh` + SFTP + 本地端口转发的内嵌 SSH 服务兜底（确保任意镜像开箱即连，且支持 VS Code Remote Server 下载与连接）。
+在 DevBox 中，SSH 服务直接由 `devbox-init` 在 `pivot_root` **之后的同一容器根文件系统与进程/GPU 命名空间**中拉起：
+- `devbox-init` 始终运行内置的 Go SSH 服务（`golang.org/x/crypto/ssh`），不探测也不复用镜像自带的 `/usr/sbin/sshd`，因此任意基础镜像（含未装 `openssh-server` 的极简镜像）开箱即连，且无需污染 `/etc/ssh/sshd_config`；
+- 内置服务当前提供交互式 Shell 与 `exec` 通道，**不支持 SFTP 子系统、`direct-tcpip` 本地端口转发与 agent/X11 转发**。VS Code / Cursor 的 Remote-SSH 需要这些能力，请改用 `spec.access.ports[]` 暴露 Web 端口、或经北向网关提供转发能力。
 
 ### 1.2 持久化 HostKey 与登录凭据
 
 1. **HostKey 跨重启不变**：Operator 在创建 `DevBox` 时生成一对 `ed25519` 主机密钥存入 `<devbox>-hostkey` Secret（键 `ssh_host_ed25519_key` 与 `ssh_host_ed25519_key.pub`）。北向网关按 `<backend-service>-hostkey` 契约读取该 Secret 做严格主机密钥校验。开发机无论开关机多少次、跨多少台 GPU 节点重新调度，客户端 `known_hosts` 永不报警。
-2. **双认证模式**：
-   - 公钥登录：`spec.access.ssh.authorizedKeys`（`+listType=set`）是受管公钥集合。`devbox` 只写入用户声明的公钥；当集群安装了 `sshgw` 时，由 `kubeport` 的投射层以独立 SSA `fieldManager` 把网关身份公钥并入同一集合，关闭网关暴露时仅需移除该 `fieldManager` 的 ownership，用户公钥毫发无损。
-   - 可选密码登录：当配置 `passwordSecretRef` 时同步设置目标用户密码哈希，兼容传统控制台展示掩码密码与一键复制 SSH 命令的交互习惯。
+2. **公钥认证**：
+   - `spec.access.ssh.authorizedKeys`（`+listType=set`）是受管公钥集合。`devbox` 只写入用户声明的公钥；当集群安装了 `sshgw` 时，由 `kubeport` 的投射层以独立 SSA `fieldManager` 把网关身份公钥并入同一集合，关闭网关暴露时仅需移除该 `fieldManager` 的 ownership，用户公钥毫发无损。
+   - 内置服务只接受公钥认证，不提供密码登录。
 
 ### 1.3 南向后端契约与北向网关协同
 
@@ -30,7 +30,7 @@
 1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped` / `Interrupted` 时该 Service 保留，上层路由的后端引用始终有效。
 2. **北向路由由 `kubeport` 动态组装**：`kp-apiserver-projection` 依据 `status.serviceName` 与 Service 的 `appProtocol` 投射伴生 `SSHRoute`、`HTTPRoute` / `GRPCRoute`，并携带指向 `DevBox` 的 `ownerReferences`；开发机删除时由 Kubernetes GC 级联清理。
 3. **独立部署拓扑**：纯净 K8s 集群不安装 `sshgw`、Ingress Controller 或 Gateway API 时，`devbox` 仍可零报错运行，通过 `kubectl port-forward svc/<devbox> 2222:22` 直接访问；也可以自行将 ClusterIP Service 挂到 `LoadBalancer`、`TCPRoute` 或跳板机上。
-4. **VS Code Remote-SSH 转发说明**：VS Code / Cursor Remote-SSH 依赖 SSH `direct-tcpip` 本地端口转发与远端 `.vscode-server` 通信。若经 `sshgw` 暴露，建议在开发机使用的 `SSHGateway` 实例上允许回环地址本地转发，或使用独立 Gateway Listener 承载开发机路由。
+4. **VS Code Remote-SSH 能力边界**：内置 SSH 服务不实现 `direct-tcpip` 本地端口转发与 SFTP，因此 VS Code / Cursor Remote-SSH 无法直连内置服务；请通过 `spec.access.ports[]` 暴露的 Web 端口接入（如 code-server），或由北向网关提供转发层。
 
 ---
 

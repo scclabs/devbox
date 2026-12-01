@@ -413,7 +413,7 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		"--repository=" + spec.Destination.Repository,
 		"--tags=" + strings.Join(spec.Destination.Tags, ","),
 		"--compression=" + string(spec.Compression),
-		fmt.Sprintf("--clean-package-cache=%t", spec.CleanPackageCache),
+		fmt.Sprintf("--clean-package-cache=%t", cleanPackageCache(spec)),
 		"--scratch-dir=" + CommitScratchMount,
 		"--result-file=" + CommitResultPath,
 	}
@@ -433,21 +433,25 @@ func (r *DevBoxCommitReconciler) commitContainer(
 	if len(excludes) > 0 {
 		args = append(args, "--exclude="+strings.Join(excludes, ","))
 	}
-	if spec.Changes.Author != "" {
-		args = append(args, "--author="+spec.Changes.Author)
+	changes := spec.Changes
+	if changes == nil {
+		changes = &devpilotv1alpha1.CommitChanges{}
 	}
-	if spec.Changes.Comment != "" {
-		args = append(args, "--comment="+spec.Changes.Comment)
+	if changes.Author != "" {
+		args = append(args, "--author="+changes.Author)
 	}
-	if spec.Changes.WorkingDir != "" {
-		args = append(args, "--working-dir="+spec.Changes.WorkingDir)
+	if changes.Comment != "" {
+		args = append(args, "--comment="+changes.Comment)
 	}
-	if env := envPairs(spec.Changes.Env); env != "" {
+	if changes.WorkingDir != "" {
+		args = append(args, "--working-dir="+changes.WorkingDir)
+	}
+	if env := envPairs(changes.Env); env != "" {
 		args = append(args, "--env="+env)
 	}
-	if len(spec.Changes.Cmd) > 0 {
+	if len(changes.Cmd) > 0 {
 		// The CMD is passed as JSON so a shell-quoted rewrite cannot corrupt it.
-		if data, err := json.Marshal(spec.Changes.Cmd); err == nil {
+		if data, err := json.Marshal(changes.Cmd); err == nil {
 			args = append(args, "--cmd="+string(data))
 		}
 	}
@@ -847,6 +851,12 @@ func (r *DevBoxCommitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // namespace, so a commit never adopts another commit's build.
 func buildJobName(commit *devpilotv1alpha1.DevBoxCommit) string {
 	return commit.Name + CommitJobSuffix
+}
+
+// cleanPackageCache applies the true default the CRD declares when the field is
+// omitted by a client that bypassed schema defaulting.
+func cleanPackageCache(spec devpilotv1alpha1.DevBoxCommitSpec) bool {
+	return spec.CleanPackageCache == nil || *spec.CleanPackageCache
 }
 
 // envPairs renders the config env overlay as the CLI's NAME=VALUE list.

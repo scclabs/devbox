@@ -38,7 +38,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 | GPU 驱动兼容 | `pivot_root` 前自动枚举 `/proc/self/mountinfo` 迁移 `nvidia-container-toolkit` 注入的驱动与设备挂载 | `RuntimeClass: nvidia`、HAMi vGPU、RDMA |
 | 开关机与抢占 | 关机删 Pod 释放 GPU/CPU/内存；抢占驱逐转入 `Interrupted` 保留系统盘与共享盘；连续关机/中断超期（默认 15 天）自动回收 | 对齐抢占式中断语义与运行段计量台账 |
 | 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `devbox-loop-snapclass`、Harbor `project-registry` |
-| 开发环境接入 | 容器内同命名空间 `sshd`（VS Code / Cursor Remote-SSH 直通完整 rootfs 与 GPU）；共享 ClusterIP `Service` 声明 `appProtocol`，北向路由由外部组装 | `core/v1` Service / Secret 南向契约；`kubeport` 组装 `SSHRoute`、Gateway API (`:7443`) |
+| 开发环境接入 | `devbox-init` 在切根后的主容器内拉起内置 Go SSH 服务（直通完整 rootfs 与 GPU，仅公钥认证）；共享 ClusterIP `Service` 声明 `appProtocol`，北向路由由外部组装 | `core/v1` Service / Secret 南向契约；`kubeport` 组装 `SSHRoute`、Gateway API (`:7443`) |
 
 ## 文档目录
 
@@ -54,11 +54,12 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 
 ## 发布与安装
 
-打上 `v*` 标签即触发发布流水线，产出三个多架构镜像（`linux/amd64`、`linux/arm64`）和一个 OCI Helm Chart：
+打上 `v*` 标签即触发发布流水线，产出四个多架构镜像（`linux/amd64`、`linux/arm64`）和一个 OCI Helm Chart：
 
 - `ghcr.io/scclabs/devbox` — 控制器管理器
 - `ghcr.io/scclabs/devbox-init` — 注入 DevBox 的切根 / PID 1 辅助镜像
 - `ghcr.io/scclabs/devbox-commit` — `DevBoxCommit` 构建 Job 运行的流式镜像构建器
+- `ghcr.io/scclabs/devbox-loop-csi` — 可选 `loop.devbox.scclabs.dev` CSI 驱动（共享存储 `disk.img` 根盘）
 - `oci://ghcr.io/scclabs/charts/devbox` — 部署 Chart（镜像 tag 默认跟随 Chart 的 `appVersion`）
 
 ```bash

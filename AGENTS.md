@@ -112,8 +112,8 @@ make helm-lint         # 校验并渲染 charts/devbox
 
 仓库根目录包含 4 个镜像 Dockerfile（`Dockerfile`、`Dockerfile.init`、`Dockerfile.commit`、`Dockerfile.loop-csi`）及 `charts/devbox/`：
 ```bash
-make helm-deploy IMG=<registry>/<project>:<tag>
-make helm-status
+make helm-install IMG=<registry>/<project>:<tag>
+make helm-lint
 make helm-uninstall
 ```
 
