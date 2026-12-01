@@ -46,16 +46,16 @@ const (
 	// ValueManagedBy is the LabelManagedBy value.
 	ValueManagedBy = "devbox"
 
+	// LabelWorkloadRole classifies operator-owned Pods so admission/queueing
+	// systems such as Kueue can exempt auxiliary pods via a single podSelector.
+	LabelWorkloadRole = "devbox.scclabs.dev/workload-role"
+	// WorkloadRoleHelper marks non-workload auxiliary Pods (prepull, prewarm,
+	// commit build Jobs) that must not be queued against GPU quotas.
+	WorkloadRoleHelper = "helper"
+
 	// AnnotationSpecHash fingerprints the pod template so an in-place
 	// incompatible spec change triggers a pod replacement.
 	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
-	// AnnotationAction carries a one-shot stop/start/restart/reset-rootdisk.
-	// The controller removes it once applied, so the same verb can be sent
-	// again later without being mistaken for a replay.
-	AnnotationAction = "devbox.scclabs.dev/action"
-	// AnnotationRebase triggers a one-shot root disk upper-layer rebase onto
-	// spec.image on the next start while keeping /workspace intact.
-	AnnotationRebase = "devbox.scclabs.dev/rebase"
 
 	// InitContainerName copies the devbox-init binary into the shared volume.
 	InitContainerName = "devbox-init-install"
@@ -85,6 +85,8 @@ const (
 	ZoneLabel = "topology.kubernetes.io/zone"
 	// GPUResourceName is the NVIDIA extended resource.
 	GPUResourceName corev1.ResourceName = "nvidia.com/gpu"
+	// RDMAResourceName is the RDMA extended resource requested when rdma=true.
+	RDMAResourceName corev1.ResourceName = "rdma/hca"
 
 	// ConditionReady summarises whether the DevBox is usable.
 	ConditionReady = "Ready"
@@ -99,33 +101,6 @@ const (
 	// without granting any write access to the files it unlocks.
 	capabilityDACReadSearch corev1.Capability = "DAC_READ_SEARCH"
 )
-
-// action is a parsed devbox.scclabs.dev/action value.
-type action struct {
-	verb string
-	// raw is the annotation value that was consumed.
-	raw string
-}
-
-const (
-	actionStop          = "stop"
-	actionStart         = "start"
-	actionRestart       = "restart"
-	actionResetRootDisk = "reset-rootdisk"
-)
-
-// parseAction splits "verb=<timestamp>" and validates the verb. The timestamp
-// is informational: the handled annotation is what prevents replays.
-func parseAction(raw string) (action, error) {
-	verb, _, _ := strings.Cut(strings.TrimSpace(raw), "=")
-	verb = strings.TrimSpace(verb)
-	switch verb {
-	case actionStop, actionStart, actionRestart, actionResetRootDisk:
-		return action{verb: verb, raw: raw}, nil
-	}
-	return action{}, fmt.Errorf("unsupported action %q: want one of %s, %s, %s, %s",
-		raw, actionStop, actionStart, actionRestart, actionResetRootDisk)
-}
 
 // canReset reports whether the lifecycle allows wiping the root disk.
 func canReset(phase devpilotv1alpha1.DevBoxPhase) bool {
@@ -234,9 +209,15 @@ func containerResources(spec devpilotv1alpha1.DevBoxResources) (corev1.ResourceL
 		corev1.ResourceCPU:    cpu,
 		corev1.ResourceMemory: memory,
 	}
+	if spec.EphemeralStorage != nil && !spec.EphemeralStorage.IsZero() {
+		limits[corev1.ResourceEphemeralStorage] = spec.EphemeralStorage.DeepCopy()
+	}
 	if spec.GPUs > 0 {
 		gpus := *apiresource.NewQuantity(int64(spec.GPUs), apiresource.DecimalSI)
 		limits[GPUResourceName] = gpus
+	}
+	if spec.RDMA {
+		limits[RDMAResourceName] = *apiresource.NewQuantity(1, apiresource.DecimalSI)
 	}
 	return limits, limits.DeepCopy()
 }
@@ -273,11 +254,6 @@ func persistWorkspaceEnabled(box *devpilotv1alpha1.DevBox) bool {
 		}
 	}
 	return true
-}
-
-func isTruthyAnnotation(raw string) bool {
-	v := strings.TrimSpace(strings.ToLower(raw))
-	return v == "true" || v == "1"
 }
 
 var propagatedMetadataPrefixes = []string{
@@ -353,6 +329,8 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Tolerations []corev1.Toleration
 		InitImage   string
 		PVC         string
+		// RestartAt forces a pod replacement whenever the user bumps the token.
+		RestartAt string
 		// PersistWorkspace alters pod mounts so changing it must recreate the pod.
 		PersistWorkspace bool
 		// SSH only records whether the server runs, never the keys themselves:
@@ -377,6 +355,7 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Tolerations:      box.Spec.Tolerations,
 		InitImage:        "",
 		PVC:              pvcName,
+		RestartAt:        box.Spec.RestartAt,
 		PersistWorkspace: persistWorkspaceEnabled(box),
 		SSH:              sshEnabled(box),
 	}
@@ -386,11 +365,6 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:8]), nil
-}
-
-// epochNow is the timestamp recorded in action annotations.
-func epochNow() string {
-	return strconv.FormatInt(time.Now().Unix(), 10)
 }
 
 // nowUTC is the single clock the controller reads, so tests can reason about

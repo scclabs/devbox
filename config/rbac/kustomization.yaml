@@ -22,6 +22,9 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the devbox itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
+- devboxoperation_admin_role.yaml
+- devboxoperation_editor_role.yaml
+- devboxoperation_viewer_role.yaml
 - imageprewarm_admin_role.yaml
 - imageprewarm_editor_role.yaml
 - imageprewarm_viewer_role.yaml

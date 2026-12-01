@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -126,7 +127,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
 	})
 
-	It("prepares storage and access for an initially Stopped DevBox, then boots on start action", func() {
+	It("prepares storage and access for an initially Stopped DevBox, then boots when desiredState becomes Running", func() {
 		box := newSSHDevBox("cold-stopped", namespace, testClientKey())
 		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
@@ -146,16 +147,10 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(box.Status.NonRunningSince).NotTo(BeNil())
 		Expect(box.Status.Segments).To(BeEmpty())
 
-		By("starting on demand via devbox.scclabs.dev/action: start")
+		By("starting on demand via spec.desiredState=Running")
 		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
-		box.Annotations = map[string]string{AnnotationAction: "start=" + epochNow()}
+		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-
-		_, err = reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
-		Expect(box.Annotations).NotTo(HaveKey(AnnotationAction))
 
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
@@ -263,19 +258,19 @@ var _ = Describe("User Perspective Scenarios", func() {
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
-		By("restarting the Pod via action: restart without losing the rootdisk claim")
+		By("restarting the Pod via spec.restartAt without losing the rootdisk claim")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Annotations = map[string]string{AnnotationAction: "restart=" + epochNow()}
+		box.Spec.RestartAt = testRestartToken
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Annotations).NotTo(HaveKey(AnnotationAction))
+		Expect(box.Spec.RestartAt).To(Equal(testRestartToken))
 		Expect(box.Status.Message).To(ContainSubstring("Restarting"))
 
-		By("stopping, resetting the root disk, switching base image, and booting cleanly")
-		box.Annotations = map[string]string{AnnotationAction: "stop=" + epochNow()}
+		By("stopping, resetting the root disk via DevBoxOperation, switching base image, and booting cleanly")
+		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
@@ -287,9 +282,16 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
 
-		box.Annotations = map[string]string{AnnotationAction: "reset-rootdisk=" + epochNow()}
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-		_, err = reconcileOnce(r, key)
+		resetOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "reset-scenario", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeResetRootDisk,
+			},
+		}
+		Expect(k8sClient.Create(ctx, resetOp)).To(Succeed())
+		opReconciler := &DevBoxOperationReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(resetOp)})
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())

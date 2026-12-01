@@ -458,101 +458,78 @@ var _ = Describe("DevBox Controller", func() {
 		}, &corev1.PersistentVolumeClaim{})).To(Succeed())
 	})
 
-	It("consumes the action annotation so the same verb works again", func() {
-		box := newTestDevBox("action-stop", namespace)
-		box.Annotations = map[string]string{AnnotationAction: "stop=" + epochNow()}
+	It("replaces the running pod when spec.restartAt changes without writing back to spec", func() {
+		box := newTestDevBox("restart-token", namespace)
 		key := create(box)
-
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
-
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
-		Expect(box.Annotations).NotTo(HaveKey(AnnotationAction))
-
-		By("applying no action when the annotation is gone")
-		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
+
+		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
+		before := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey, before)).To(Succeed())
+
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
-
-		// The marker this replaced compared annotation text, so the second
-		// "stop" looked like a replay of the first and was silently ignored.
-		By("honouring a second stop with the identical value")
-		box.Annotations = map[string]string{AnnotationAction: "stop=" + epochNow()}
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-		_, err = reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
-		Expect(box.Annotations).NotTo(HaveKey(AnnotationAction))
-	})
-
-	It("rejects an unknown action", func() {
-		box := newTestDevBox("action-bad", namespace)
-		box.Annotations = map[string]string{AnnotationAction: "explode"}
-		key := create(box)
-
-		// The error is permanent until the user fixes the annotation, so it is
-		// reported in status instead of being retried with backoff.
-		_, err := reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
-		Expect(box.Status.Message).To(ContainSubstring("unsupported action"))
-	})
-
-	It("refuses reset-rootdisk while the DevBox is running", func() {
-		box := newTestDevBox("action-reset-running", namespace)
-		box.Annotations = map[string]string{AnnotationAction: "reset-rootdisk"}
-		key := create(box)
-		_, err := reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-
-		// Force a running phase, then send the action again: the first pass
-		// consumed the annotation, so this is a fresh request, not a replay.
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Status.Phase = devpilotv1alpha1.PhaseRunning
-		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
-		box.Annotations = map[string]string{AnnotationAction: "reset-rootdisk=" + epochNow()}
+		box.Spec.RestartAt = testRestartToken
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
-		Expect(box.Status.Message).To(ContainSubstring("reset-rootdisk requires a stopped devbox"))
+		Expect(box.Spec.RestartAt).To(Equal(testRestartToken))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
+
+		after := &corev1.Pod{}
+		err = k8sClient.Get(ctx, podKey, after)
+		Expect(client.IgnoreNotFound(err)).NotTo(HaveOccurred())
+		if err == nil {
+			Expect(podHash(after)).NotTo(Equal(podHash(before)))
+		}
 	})
 
-	It("resets the root disk from a stopped DevBox", func() {
-		box := newTestDevBox("action-reset", namespace)
+	It("applies defaults.rootDiskStorageClass on new claims and preserves existing PVCs when default changes", func() {
+		r.Config.DefaultRootDiskStorageClass = testStorageClassNVMe
+		box := newTestDevBox("default-sc", namespace)
+		box.Spec.RootDisk.StorageClassName = ""
 		key := create(box)
+
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
 		pvcKey := types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix}
-		Expect(k8sClient.Get(ctx, pvcKey, &corev1.PersistentVolumeClaim{})).To(Succeed())
+		pvc := &corev1.PersistentVolumeClaim{}
+		Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+		Expect(pvc.Spec.StorageClassName).To(HaveValue(Equal(testStorageClassNVMe)))
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Status.Phase = devpilotv1alpha1.PhaseStopped
-		box.Status.ActiveImageDigest = testDigest
-		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
-		// A status update returns the object without the annotations that
-		// were only set locally, so they must be applied after it.
-		box.Annotations = map[string]string{AnnotationAction: "reset-rootdisk=" + epochNow()}
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+		Expect(box.Status.RootDisk).NotTo(BeNil())
+		Expect(box.Status.RootDisk.StorageClassName).To(Equal(testStorageClassNVMe))
 
+		By("keeping the existing PVC intact even when the operator default changes")
+		r.Config.DefaultRootDiskStorageClass = "block-vast-cs"
+		markClaimBound(pvcKey)
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
-
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.ActiveImageDigest).To(BeEmpty())
-		Expect(box.Status.RootDiskPVC).To(BeEmpty())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
+		Expect(box.Status.RootDisk.StorageClassName).To(Equal(testStorageClassNVMe))
+	})
 
-		err = k8sClient.Get(ctx, pvcKey, &corev1.PersistentVolumeClaim{})
-		Expect(client.IgnoreNotFound(err)).NotTo(HaveOccurred())
+	It("fails with RootDiskStorageClassRequired when neither spec nor operator default sets a storage class", func() {
+		r.Config.DefaultRootDiskStorageClass = ""
+		box := newTestDevBox("no-sc", namespace)
+		box.Spec.RootDisk.StorageClassName = ""
+		key := create(box)
+
+		_, err := reconcileOnce(r, key)
+		Expect(err).To(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
+		ready := conditionOf(box, ConditionReady)
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Reason).To(Equal("RootDiskStorageClassRequired"))
 	})
 
 	It("replaces the pod when the spec changes", func() {
@@ -630,8 +607,8 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.Message).To(ContainSubstring("digest mismatch"))
 	})
 
-	It("consumes the one-shot rebase annotation and relaunches the pod with --rebase", func() {
-		box := newTestDevBox("rebase-annot", namespace)
+	It("relaunches the pod with --rebase once PendingRebaseImage is scheduled by DevBoxOperation", func() {
+		box := newTestDevBox("rebase-op", namespace)
 		key := create(box)
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
@@ -639,19 +616,22 @@ var _ = Describe("DevBox Controller", func() {
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Annotations = map[string]string{AnnotationRebase: testBoolTrue}
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-
-		res, err := reconcileOnce(r, key)
+		op := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "rebase-op-1", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeRebase,
+			},
+		}
+		Expect(k8sClient.Create(ctx, op)).To(Succeed())
+		opReconciler := &DevBoxOperationReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Annotations).NotTo(HaveKey(AnnotationRebase))
 		Expect(box.Status.PendingRebaseImage).To(Equal(box.Spec.Image))
 
-		// Second reconcile starts the replacement pod with --rebase.
+		// Next reconcile starts the replacement pod with --rebase.
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		pod := &corev1.Pod{}

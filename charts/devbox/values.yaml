@@ -57,6 +57,29 @@ prepull:
 # every DevBox and is the only writer of status.endpoints; with none set,
 # routing and status.endpoints are left to another component. Off by default.
 access:
+  # Named gateway profiles (recommended when clusters expose multiple gateways,
+  # e.g. internal and public). DevBoxes pick a profile by logical name in
+  # spec.access.http.profile / spec.access.ssh.profile; omitted uses the
+  # default profile below.
+  defaultHTTPGateway: ""
+  httpGateways: {}
+  #   internal:
+  #     gateway: kubeport-system/devbox
+  #     section: http
+  #     domain: dev.example.com
+  #     scheme: https
+  #     publicPort: 7443
+  #     allowedNamespaces: []
+  defaultSSHGateway: ""
+  sshGateways: {}
+  #   main:
+  #     gateway: kubeport-system/main
+  #     trustedKeys: kubeport-system/sshgw-trusted-keys
+  #     host: ""
+  #     allowedNamespaces: []
+
+  # Single-gateway shortcuts (used as the implicit default profile when
+  # httpGateways / sshGateways above are empty).
   # Gateway API Gateway for HTTP/gRPC access ports, <namespace>/<name>. The
   # operator creates one HTTPRoute (GRPCRoute for gRPC ports) per port.
   httpGateway: ""
@@ -141,6 +164,10 @@ resources:
 
 # Defaults applied to generated DevBox pods.
 defaults:
+  # Default RWO block StorageClass applied to newly created DevBox root disk
+  # claims when spec.rootDisk.storageClassName is omitted. Never falls back to
+  # the cluster default StorageClass. Existing PVCs keep their bound class.
+  rootDiskStorageClass: ""
   # Storage class assumed to support CSI snapshots for online commits.
   snapshotClassByStorageClass:
     block-nvme: csi-rbdplugin-snapclass

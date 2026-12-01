@@ -76,45 +76,39 @@ const (
 	automationRequeue = time.Hour
 )
 
-// shutdownIfIdle stops a running devbox nobody has used for
-// spec.lifecycle.idleShutdownMinutes. It reports whether it changed the spec;
-// the caller patches status and returns.
-func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) (bool, error) {
+// shutdownIfIdle suspends a running devbox nobody has used for
+// spec.lifecycle.idleShutdownMinutes. It records status.suspendedReason=IdleTimeout
+// without mutating spec.desiredState, keeping the controller status-only.
+func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) bool {
 	if box.Status.Phase != devpilotv1alpha1.PhaseRunning {
-		return false, nil
+		return false
 	}
 	minutes := box.Spec.Lifecycle.IdleShutdownMinutes
 	if minutes <= 0 {
-		return false, nil
+		return false
 	}
 	last, ok := lastActivity(box)
 	if !ok || now.Before(last.Add(time.Duration(minutes)*time.Minute)) {
-		return false, nil
+		return false
 	}
 
 	// The segment closes here, while the reconcile still knows why the devbox
-	// is going down: once the pod is gone the phase is a plain Stopped, and
-	// settling the ledger there would record the run as a user stop.
+	// is going down: once the pod is gone the phase is Stopped, and settling
+	// the ledger there would record the run as a user stop.
 	closeSegment(box, now, devpilotv1alpha1.EndReasonIdleTimeout)
-	// settleMetering is skipped for this reconcile, so the total the closed
-	// segment contributes is derived here rather than a reconcile later.
+	// settleMetering already ran for this reconcile, so derive the updated total
+	// here rather than waiting for the next pass.
 	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
 	message := fmt.Sprintf("No activity for %d minutes; shutting the devbox down", minutes)
-	box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
+	box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonIdleTimeout
+	box.Status.SuspendedRestartAt = box.Spec.RestartAt
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
 	box.Status.Message = message
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reasonIdleTimeout, message)
 	r.eventf(box, corev1.EventTypeNormal, "IdleShutdown", message)
 
-	// The spec change and the status mutations travel separately: the update
-	// carries desiredState, and the caller's status patch carries the phase.
-	status := box.Status.DeepCopy()
-	if err := r.Update(ctx, box); err != nil {
-		return false, fmt.Errorf("shut down idle devbox: %w", err)
-	}
-	box.Status = *status
 	logf.FromContext(ctx).Info("DevBox idle shutdown", "devbox", box.Name, "idleMinutes", minutes)
-	return true, nil
+	return true
 }
 
 // lastActivity is the latest instant the devbox is known to have been used: the

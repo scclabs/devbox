@@ -145,7 +145,8 @@ var _ = Describe("DevBox automation", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-			Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+			Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning), "idle shutdown never mutates spec.desiredState")
+			Expect(box.Status.SuspendedReason).To(Equal(devpilotv1alpha1.SuspendedReasonIdleTimeout))
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopping))
 			Expect(box.Status.Message).To(ContainSubstring("No activity for 10 minutes"))
 
@@ -162,9 +163,7 @@ var _ = Describe("DevBox automation", func() {
 			Expect(ready.Reason).To(Equal(reasonIdleTimeout))
 			Eventually(recorder.Events).Should(Receive(ContainSubstring("IdleShutdown")))
 
-			By("settling into Stopped")
-			// The idle reconcile wrote desiredState; the next one is the one that
-			// acts on it and deletes the pod.
+			By("settling into Stopped while staying suspended")
 			_, err = reconcileOnce(r, key)
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(func() bool {
@@ -174,7 +173,18 @@ var _ = Describe("DevBox automation", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+			Expect(box.Status.SuspendedReason).To(Equal(devpilotv1alpha1.SuspendedReasonIdleTimeout))
 			Expect(box.Status.Segments).To(HaveLen(1), "the stop does not close the segment twice")
+
+			By("resuming when the user bumps spec.restartAt")
+			box.Spec.RestartAt = timeNow().UTC().Format(time.RFC3339)
+			Expect(k8sClient.Update(ctx, box)).To(Succeed())
+			_, err = reconcileOnce(r, key)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+			Expect(box.Status.SuspendedReason).To(Equal(devpilotv1alpha1.SuspendedReasonNone))
+			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
+			Expect(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{})).To(Succeed())
 		})
 
 		It("takes the heartbeat as the later activity and leaves a refreshed devbox alone", func() {
@@ -273,14 +283,9 @@ var _ = Describe("DevBox automation", func() {
 			Expect(box.Status.NonRunningSince.Equal(&since)).To(BeTrue(), "switching to interrupted keeps the streak")
 			Expect(box.Status.ScheduledReleaseTime.Time).To(BeTemporally("==", since.Add(15*24*time.Hour)))
 
-			By("clearing the countdown once it runs again")
-			if box.Annotations == nil {
-				box.Annotations = map[string]string{}
-			}
-			box.Annotations[AnnotationAction] = actionStart + "=" + epochNow()
+			By("clearing the countdown once it runs again via spec.restartAt")
+			box.Spec.RestartAt = timeNow().UTC().Format(time.RFC3339)
 			Expect(k8sClient.Update(ctx, box)).To(Succeed())
-			_, err = reconcileOnce(r, key)
-			Expect(err).NotTo(HaveOccurred())
 			_, err = reconcileOnce(r, key)
 			Expect(err).NotTo(HaveOccurred())
 

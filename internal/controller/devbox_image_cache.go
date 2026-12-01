@@ -397,9 +397,10 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 			Name:      box.Name + PrepullPodSuffix,
 			Namespace: box.Namespace,
 			Labels: map[string]string{
-				LabelManagedBy:  ValueManagedBy,
-				LabelDevBoxName: box.Name,
-				LabelPodRole:    PodRolePrepull,
+				LabelManagedBy:    ValueManagedBy,
+				LabelDevBoxName:   box.Name,
+				LabelPodRole:      PodRolePrepull,
+				LabelWorkloadRole: WorkloadRoleHelper,
 			},
 		},
 		Spec: corev1.PodSpec{

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,38 +38,78 @@ func instanceTypeObject(spec map[string]any) *unstructured.Unstructured {
 }
 
 func TestParseInstanceType(t *testing.T) {
+	secs := int64(300)
 	shape, err := parseInstanceType(instanceTypeObject(map[string]any{
-		"cpu":                     int64(32),
-		instanceTypeSpecKeyMemory: testFlavorMemory,
-		instanceTypeSpecKeyGPU:    int64(1),
-		"gpuType":                 testFlavorGPUType,
-		"sharedMemory":            testFlavorSharedMemory,
-		"nodeSelector":            map[string]any{DefaultGPUNodeLabel: testFlavorGPUType},
-		"toleration": map[string]any{
-			"key": string(GPUResourceName), "operator": "Exists", "effect": "NoSchedule",
+		"displayName":                       "1x H100 RDMA",
+		instanceTypeSpecKeyCPU:              int64(32),
+		instanceTypeSpecKeyMemory:           testFlavorMemory,
+		instanceTypeSpecKeyEphemeralStorage: testFlavorEphemeralStorage,
+		instanceTypeSpecKeyGPU:              int64(1),
+		"gpuModel":                          testFlavorGPUType,
+		"sharedMemory":                      testFlavorSharedMemory,
+		instanceTypeSpecKeyRDMA:             true,
+		"nodeSelector":                      map[string]any{DefaultGPUNodeLabel: testFlavorGPUType},
+		"tolerations": []any{
+			map[string]any{
+				instanceTypeSpecKeyKey: string(GPUResourceName), instanceTypeSpecKeyOperator: "Exists", instanceTypeSpecKeyEffect: "NoSchedule",
+			},
+			map[string]any{
+				instanceTypeSpecKeyKey: "pool", instanceTypeSpecKeyOperator: "Equal", "value": "rdma", instanceTypeSpecKeyEffect: "NoExecute", "tolerationSeconds": secs,
+			},
 		},
 	}))
 	if err != nil {
 		t.Fatalf("parseInstanceType: %v", err)
 	}
-	if shape.CPU != testFlavorCPU || shape.GPUs != 1 || shape.GPUModel != testFlavorGPUType {
+	if shape.CPU.String() != "32" || shape.GPUs != 1 || shape.GPUModel != testFlavorGPUType || !shape.RDMA {
 		t.Fatalf("shape = %+v", shape)
 	}
-	if shape.Memory.String() != testFlavorMemory || shape.SharedMemory.String() != testFlavorSharedMemory {
-		t.Fatalf("memory = %s shared = %s", shape.Memory.String(), shape.SharedMemory.String())
+	if shape.Memory.String() != testFlavorMemory || shape.SharedMemory.String() != testFlavorSharedMemory || shape.EphemeralStorage.String() != testFlavorEphemeralStorage {
+		t.Fatalf("memory=%s shared=%s ephemeral=%s", shape.Memory.String(), shape.SharedMemory.String(), shape.EphemeralStorage.String())
 	}
 	if shape.NodeSelector[DefaultGPUNodeLabel] != testFlavorGPUType {
 		t.Fatalf("nodeSelector = %v", shape.NodeSelector)
 	}
-	if shape.Toleration == nil || shape.Toleration.Key != string(GPUResourceName) ||
-		shape.Toleration.Operator != corev1.TolerationOpExists || shape.Toleration.Effect != corev1.TaintEffectNoSchedule {
-		t.Fatalf("toleration = %+v", shape.Toleration)
+	if len(shape.Tolerations) != 2 || shape.Tolerations[0].Key != string(GPUResourceName) ||
+		shape.Tolerations[1].TolerationSeconds == nil || *shape.Tolerations[1].TolerationSeconds != secs {
+		t.Fatalf("tolerations = %+v", shape.Tolerations)
+	}
+	if len(shape.UnknownFields) != 0 {
+		t.Fatalf("unexpected unknown fields: %v", shape.UnknownFields)
 	}
 }
 
-func TestParseInstanceTypeRejectsInvalidMemory(t *testing.T) {
+func TestParseInstanceTypeFractionalCPUAndUnknownFields(t *testing.T) {
+	shape, err := parseInstanceType(instanceTypeObject(map[string]any{
+		instanceTypeSpecKeyCPU:    "500m",
+		instanceTypeSpecKeyMemory: "2Gi",
+		"futureFieldB":            true,
+		"futureFieldA":            "x",
+	}))
+	if err != nil {
+		t.Fatalf("parseInstanceType fractional cpu: %v", err)
+	}
+	if shape.CPU.String() != "500m" {
+		t.Fatalf("cpu = %s, want 500m", shape.CPU.String())
+	}
+	wantUnknown := []string{"futureFieldA", "futureFieldB"}
+	if !slices.Equal(shape.UnknownFields, wantUnknown) {
+		t.Fatalf("unknownFields = %v, want %v", shape.UnknownFields, wantUnknown)
+	}
+}
+
+func TestParseInstanceTypeRejectsInvalidQuantities(t *testing.T) {
 	if _, err := parseInstanceType(instanceTypeObject(map[string]any{instanceTypeSpecKeyMemory: "lots"})); err == nil {
 		t.Fatal("invalid spec.memory accepted")
+	}
+	if _, err := parseInstanceType(instanceTypeObject(map[string]any{instanceTypeSpecKeyCPU: "not-a-cpu"})); err == nil {
+		t.Fatal("invalid spec.cpu accepted")
+	}
+	if _, err := parseInstanceType(instanceTypeObject(map[string]any{instanceTypeSpecKeyCPU: "-1"})); err == nil {
+		t.Fatal("negative spec.cpu accepted")
+	}
+	if _, err := parseInstanceType(instanceTypeObject(map[string]any{instanceTypeSpecKeyEphemeralStorage: "bogus"})); err == nil {
+		t.Fatal("invalid spec.ephemeralStorage accepted")
 	}
 }
 
@@ -85,13 +126,15 @@ func TestApplyInstanceTypeShape(t *testing.T) {
 		},
 	}
 	applyInstanceTypeShape(box, &instanceTypeShape{
-		CPU:          testFlavorCPU,
-		Memory:       apiresource.MustParse(testFlavorMemory),
-		GPUs:         1,
-		GPUModel:     testFlavorGPUType,
-		SharedMemory: apiresource.MustParse(testFlavorSharedMemory),
-		NodeSelector: map[string]string{DefaultGPUNodeLabel: testFlavorGPUType, "pool": testFlavorPool},
-		Toleration:   &corev1.Toleration{Key: testFlavorTaintKey, Operator: corev1.TolerationOpExists},
+		CPU:              apiresource.MustParse("32"),
+		Memory:           apiresource.MustParse(testFlavorMemory),
+		EphemeralStorage: apiresource.MustParse(testFlavorEphemeralStorage),
+		GPUs:             1,
+		GPUModel:         testFlavorGPUType,
+		SharedMemory:     apiresource.MustParse(testFlavorSharedMemory),
+		RDMA:             true,
+		NodeSelector:     map[string]string{DefaultGPUNodeLabel: testFlavorGPUType, "pool": testFlavorPool},
+		Tolerations:      []corev1.Toleration{{Key: testFlavorTaintKey, Operator: corev1.TolerationOpExists}},
 	})
 
 	if got := box.Spec.Resources.CPU.String(); got != "32" {
@@ -99,6 +142,12 @@ func TestApplyInstanceTypeShape(t *testing.T) {
 	}
 	if got := box.Spec.Resources.Memory.String(); got != testFlavorMemory {
 		t.Fatalf("memory = %s, want 256Gi", got)
+	}
+	if box.Spec.Resources.EphemeralStorage == nil || box.Spec.Resources.EphemeralStorage.String() != testFlavorEphemeralStorage {
+		t.Fatalf("ephemeralStorage = %v, want 200Gi", box.Spec.Resources.EphemeralStorage)
+	}
+	if !box.Spec.Resources.RDMA {
+		t.Fatalf("rdma = false, want true")
 	}
 	if box.Spec.Resources.GPUs != 1 || box.Spec.Resources.GPUModel != testFlavorGPUType {
 		t.Fatalf("gpu = %d/%s", box.Spec.Resources.GPUs, box.Spec.Resources.GPUModel)
@@ -120,7 +169,7 @@ func TestApplyInstanceTypeShapeDeduplicatesToleration(t *testing.T) {
 	box := &devpilotv1alpha1.DevBox{
 		Spec: devpilotv1alpha1.DevBoxSpec{Tolerations: []corev1.Toleration{tol}},
 	}
-	applyInstanceTypeShape(box, &instanceTypeShape{Toleration: tol.DeepCopy()})
+	applyInstanceTypeShape(box, &instanceTypeShape{Tolerations: []corev1.Toleration{tol}})
 	if len(box.Spec.Tolerations) != 1 {
 		t.Fatalf("tolerations = %+v, want the identical entry once", box.Spec.Tolerations)
 	}

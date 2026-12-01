@@ -93,6 +93,16 @@ const (
 	EndReasonReleased    SegmentEndReason = "Released"
 )
 
+// SuspendedReason explains why a DevBox with desiredState=Running is currently
+// held in a non-running state by platform automation.
+// +kubebuilder:validation:Enum=IdleTimeout
+type SuspendedReason string
+
+const (
+	SuspendedReasonNone        SuspendedReason = ""
+	SuspendedReasonIdleTimeout SuspendedReason = "IdleTimeout"
+)
+
 // DevBoxSpec defines the desired state of DevBox.
 type DevBoxSpec struct {
 	// displayName is a human readable name shown in consoles.
@@ -105,13 +115,13 @@ type DevBoxSpec struct {
 	// +kubebuilder:default=Running
 	DesiredState DesiredState `json:"desiredState,omitempty"`
 
-	// preemptible marks the DevBox as running on reclaimable capacity. When
-	// true, a platform preemption or node out-of-service drain moves the
-	// DevBox to Interrupted rather than Failed. Immutable after creation.
+	// restartAt is an opaque token (typically an RFC 3339 timestamp) that
+	// triggers a pod restart—or resumes an idle-suspended or interrupted
+	// DevBox—whenever its value changes. It participates in the pod spec hash
+	// so the controller never rewrites spec or metadata.
 	// +optional
-	// +kubebuilder:default=false
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="preemptible is immutable after creation"
-	Preemptible bool `json:"preemptible,omitempty"`
+	// +kubebuilder:validation:MaxLength=64
+	RestartAt string `json:"restartAt,omitempty"`
 
 	// image is the base image. The resolved immutable digest is pinned on first
 	// start into status.activeImageDigest.
@@ -211,6 +221,7 @@ type DevBoxScheduling struct {
 // the operator applies the documented defaults; negative values are rejected.
 // +kubebuilder:validation:XValidation:rule="!has(self.cpu) || quantity(self.cpu).compareTo(quantity('0')) >= 0",message="resources.cpu must not be negative"
 // +kubebuilder:validation:XValidation:rule="!has(self.memory) || quantity(self.memory).compareTo(quantity('0')) >= 0",message="resources.memory must not be negative"
+// +kubebuilder:validation:XValidation:rule="!has(self.ephemeralStorage) || quantity(self.ephemeralStorage).compareTo(quantity('0')) >= 0",message="resources.ephemeralStorage must not be negative"
 type DevBoxResources struct {
 	// gpus is the number of GPUs; 0 means a CPU only devbox.
 	// +optional
@@ -232,6 +243,14 @@ type DevBoxResources struct {
 	// +kubebuilder:default="8Gi"
 	Memory resource.Quantity `json:"memory,omitempty"`
 
+	// ephemeralStorage is the optional local scratch disk request/limit, e.g. "200Gi".
+	// +optional
+	EphemeralStorage *resource.Quantity `json:"ephemeralStorage,omitempty"`
+
+	// rdma requests one RDMA device via the rdma/hca extended resource.
+	// +optional
+	RDMA bool `json:"rdma,omitempty"`
+
 	// shmRatio is the fraction of memory given to /dev/shm, e.g. "0.5".
 	// +optional
 	// +kubebuilder:default="0.5"
@@ -241,7 +260,7 @@ type DevBoxResources struct {
 
 // RootDiskSpec configures the overlay root disk.
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity('0')) > 0",message="rootDisk.size must be greater than zero"
-// +kubebuilder:validation:XValidation:rule="self.storageClassName == oldSelf.storageClassName",message="rootDisk.storageClassName is immutable"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.storageClassName) && !has(self.storageClassName)) || (has(oldSelf.storageClassName) && has(self.storageClassName) && self.storageClassName == oldSelf.storageClassName)",message="rootDisk.storageClassName is immutable"
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="rootDisk.size may only grow"
 type RootDiskSpec struct {
 	// size is the volume size; online expansion is supported, shrinking is not.
@@ -249,8 +268,10 @@ type RootDiskSpec struct {
 	Size resource.Quantity `json:"size"`
 
 	// storageClassName must be an RWO block storage class such as block-nvme.
-	// +kubebuilder:validation:MinLength=1
-	StorageClassName string `json:"storageClassName"`
+	// When omitted, the operator applies its configured default root disk
+	// storage class to newly created claims.
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
 
 	// volumeSnapshotClassName overrides the per-storageclass snapshot class
 	// mapping used for online commits.
@@ -298,6 +319,10 @@ type DevBoxVolume struct {
 // DevBoxAccess configures the interactive access surface.
 // +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.enabled) || !self.ssh.enabled || !has(self.ports) || self.ports.all(p, p.port != 22)",message="port 22 is reserved by the built-in SSH server"
 type DevBoxAccess struct {
+	// http configures northbound HTTP/gRPC gateway routing for spec.access.ports.
+	// +optional
+	HTTP *HTTPAccess `json:"http,omitempty"`
+
 	// ssh configures the in-container SSH server.
 	// +optional
 	SSH *SSHAccess `json:"ssh,omitempty"`
@@ -313,6 +338,23 @@ type DevBoxAccess struct {
 	Ports []DevBoxPort `json:"ports,omitempty"`
 }
 
+// HTTPAccess configures northbound HTTP/gRPC route publication.
+type HTTPAccess struct {
+	// enabled turns operator-managed HTTPRoute/GRPCRoute publication on. A
+	// pointer so an explicit false survives serialization against the true
+	// default, leaving only the cluster-internal Service for custom gateways.
+	// +optional
+	// +kubebuilder:default=true
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// profile selects a named HTTP gateway profile registered in the operator
+	// configuration. Empty uses the operator's default HTTP gateway profile.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$`
+	Profile string `json:"profile,omitempty"`
+}
+
 // SSHAccess configures SSH.
 type SSHAccess struct {
 	// enabled turns the in-container sshd on. A pointer so an explicit false
@@ -320,6 +362,13 @@ type SSHAccess struct {
 	// +optional
 	// +kubebuilder:default=true
 	Enabled *bool `json:"enabled,omitempty"`
+
+	// profile selects a named SSH gateway profile registered in the operator
+	// configuration. Empty uses the operator's default SSH gateway profile.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$`
+	Profile string `json:"profile,omitempty"`
 
 	// authorizedKeys is the managed login key set. It is a set so a northbound
 	// gateway can SSA-merge its own identity key under a separate field manager
@@ -418,6 +467,22 @@ type DevBoxStatus struct {
 	// +optional
 	RootDiskPVC string `json:"rootDiskPVC,omitempty"`
 
+	// rootDisk reports observed details of the bound root disk claim, such as
+	// the effective storageClassName applied at creation time.
+	// +optional
+	RootDisk *RootDiskStatus `json:"rootDisk,omitempty"`
+
+	// suspendedReason records why the controller stopped a DevBox whose
+	// spec.desiredState is still Running (for example IdleTimeout).
+	// +optional
+	SuspendedReason SuspendedReason `json:"suspendedReason,omitempty"`
+
+	// suspendedRestartAt snapshots spec.restartAt at the moment the DevBox
+	// entered an idle suspension or interruption so updating spec.restartAt to
+	// a new value resumes it without the controller ever rewriting spec.
+	// +optional
+	SuspendedRestartAt string `json:"suspendedRestartAt,omitempty"`
+
 	// rebaseCount counts completed rebases.
 	// +optional
 	RebaseCount int32 `json:"rebaseCount,omitempty"`
@@ -505,6 +570,13 @@ type DevBoxStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// RootDiskStatus reports observed attributes of the root disk claim.
+type RootDiskStatus struct {
+	// storageClassName is the storage class actually bound on the root disk PVC.
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // DevBoxEndpoints is the northbound access surface of a DevBox.

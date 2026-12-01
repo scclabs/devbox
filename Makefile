@@ -62,6 +62,19 @@ crds-to-chart: ## Copy generated CRDs into the Helm chart's crds/ directory.
 		printf '\n# Installed once by Helm from crds/; not templated and never deleted by "helm uninstall".\n' >> "$(HELM_CHART)/crds/$$(basename $$f)"; \
 	done
 
+# Pinned release tag of github.com/scclabs/workspace whose InstanceType CRD is
+# mirrored into internal/controller/testdata/crds/ for contract tests.
+WORKSPACE_CRD_VERSION ?= v0.9.1
+WORKSPACE_CRD_URL ?= https://raw.githubusercontent.com/scclabs/workspace/$(WORKSPACE_CRD_VERSION)/config/crd/bases/workspace.scclabs.dev_instancetypes.yaml
+
+.PHONY: sync-workspace-crd
+sync-workspace-crd: ## Sync the pinned upstream workspace InstanceType CRD into testdata.
+	@tmp="$$(mktemp)"; \
+	curl -fsSL "$(WORKSPACE_CRD_URL)" -o "$$tmp"; \
+	printf '# Synced from github.com/scclabs/workspace@%s — do not edit by hand; run "make sync-workspace-crd".\n' "$(WORKSPACE_CRD_VERSION)" > internal/controller/testdata/crds/instancetypes.workspace.scclabs.dev.yaml; \
+	cat "$$tmp" >> internal/controller/testdata/crds/instancetypes.workspace.scclabs.dev.yaml; \
+	rm -f "$$tmp"
+
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	"$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt",year=$(YEAR) paths="./..."

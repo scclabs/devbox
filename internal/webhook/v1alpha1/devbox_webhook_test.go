@@ -71,7 +71,6 @@ var _ = Describe("DevBox Webhook", func() {
 			obj.Spec.Scheduling.Prepull = ""
 			Expect(defaulter.Default(ctx, obj)).To(Succeed())
 			Expect(obj.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
-			Expect(obj.Spec.Preemptible).To(BeFalse())
 			Expect(obj.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyAuto))
 		})
 
@@ -98,11 +97,10 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring(`spec.image: Required value`))
 		})
 
-		It("rejects a missing storage class", func() {
+		It("admits an omitted storage class so the operator default applies", func() {
 			obj.Spec.RootDisk.StorageClassName = ""
 			_, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("rootDisk.storageClassName"))
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("rejects a zero root disk size", func() {
@@ -182,7 +180,7 @@ var _ = Describe("DevBox Webhook", func() {
 
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("commit the devbox or reset the root disk"))
+			Expect(err.Error()).To(ContainSubstring("DevBoxOperation"))
 		})
 
 		It("admits the operator's rebase onto the pending image", func() {
@@ -205,17 +203,7 @@ var _ = Describe("DevBox Webhook", func() {
 
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("commit the devbox or reset the root disk"))
-		})
-
-		It("permits an explicit image rebase when the one-shot rebase annotation is set", func() {
-			oldObj.Status.ActiveImage = oldObj.Spec.Image
-			oldObj.Status.ActiveImageDigest = testPinnedDigest
-			obj.Spec.Image = testOtherImage
-			obj.Annotations = map[string]string{annotationRebase: "true"}
-
-			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
-			Expect(err).NotTo(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("DevBoxOperation"))
 		})
 
 		It("allows unrelated edits while the image stays put", func() {
@@ -225,15 +213,8 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("rejects preemptible changes", func() {
-			obj.Spec.Preemptible = true
-			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("preemptible is immutable"))
-		})
-
 		It("rejects storage class changes", func() {
-			obj.Spec.RootDisk.StorageClassName = "block-vast-cs"
+			obj.Spec.RootDisk.StorageClassName = crdTestStorageVast
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("storageClassName is immutable"))

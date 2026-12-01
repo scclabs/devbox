@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,6 +42,12 @@ const (
 	// metering can attribute the workload without reading the DevBox.
 	LabelInstanceType = "workspace.scclabs.dev/instance-type"
 
+	// ConditionInstanceTypeWarning surfaces schema drift when an InstanceType
+	// carries spec fields this version of devbox does not recognize.
+	ConditionInstanceTypeWarning = "InstanceTypeWarning"
+
+	reasonUnknownInstanceTypeFields = "UnknownInstanceTypeFields"
+
 	instanceTypeGroup   = "workspace.scclabs.dev"
 	instanceTypeVersion = "v1alpha1"
 	instanceTypeKind    = "InstanceType"
@@ -50,28 +58,46 @@ var instanceTypeGVK = schema.GroupVersionKind{
 	Group: instanceTypeGroup, Version: instanceTypeVersion, Kind: instanceTypeKind,
 }
 
+// knownInstanceTypeSpecFields enumerates every workspace.scclabs.dev/v1alpha1
+// InstanceType.spec field understood by this controller. Any extra key triggers
+// ConditionInstanceTypeWarning so cross-repo schema drift is never silent.
+var knownInstanceTypeSpecFields = map[string]struct{}{
+	"displayName":      {},
+	"cpu":              {},
+	"memory":           {},
+	"gpu":              {},
+	"gpuModel":         {},
+	"ephemeralStorage": {},
+	"sharedMemory":     {},
+	"rdma":             {},
+	"nodeSelector":     {},
+	"tolerations":      {},
+}
+
 // instanceTypeShape is the subset of a workspace InstanceType that a DevBox
 // inherits. A zero field means the flavor does not constrain it.
 type instanceTypeShape struct {
-	CPU          int64
-	Memory       apiresource.Quantity
-	GPUs         int32
-	GPUModel     string
-	SharedMemory apiresource.Quantity
-	NodeSelector map[string]string
-	Toleration   *corev1.Toleration
+	CPU              apiresource.Quantity
+	Memory           apiresource.Quantity
+	EphemeralStorage apiresource.Quantity
+	GPUs             int32
+	GPUModel         string
+	SharedMemory     apiresource.Quantity
+	RDMA             bool
+	NodeSelector     map[string]string
+	Tolerations      []corev1.Toleration
+	UnknownFields    []string
 }
 
 // resolveInstanceType reads the flavor named by spec.instanceTypeRef and
 // records it in status. The returned shape is applied to a working copy of the
 // DevBox by the caller, never to the object that is written back: the flavor is
-// a read-only input, so a reconcile that changes spec.desiredState (an action
-// annotation or an idle shutdown) must not persist the expansion into the
-// user's spec.
+// a read-only input, so the user's spec is never rewritten.
 func (r *DevBoxReconciler) resolveInstanceType(ctx context.Context, box *devpilotv1alpha1.DevBox) (*instanceTypeShape, error) {
 	ref := strings.TrimSpace(box.Spec.InstanceTypeRef)
 	if ref == "" {
 		box.Status.InstanceType = ""
+		r.clearCondition(box, ConditionInstanceTypeWarning)
 		return nil, nil
 	}
 	shape, err := r.readInstanceType(ctx, ref)
@@ -79,6 +105,12 @@ func (r *DevBoxReconciler) resolveInstanceType(ctx context.Context, box *devpilo
 		return nil, err
 	}
 	box.Status.InstanceType = ref
+	if len(shape.UnknownFields) > 0 {
+		r.setCondition(box, ConditionInstanceTypeWarning, metav1ConditionTrue, reasonUnknownInstanceTypeFields,
+			fmt.Sprintf("InstanceType %s has unrecognized spec fields: %s", ref, strings.Join(shape.UnknownFields, ", ")))
+	} else {
+		r.clearCondition(box, ConditionInstanceTypeWarning)
+	}
 	return shape, nil
 }
 
@@ -109,51 +141,166 @@ func (r *DevBoxReconciler) readInstanceType(ctx context.Context, name string) (*
 	return parseInstanceType(obj)
 }
 
-// parseInstanceType maps the workspace InstanceType schema onto the DevBox
-// shape. Unknown or absent fields leave the corresponding DevBox field alone.
+// parseInstanceType maps the workspace.scclabs.dev/v1alpha1 InstanceType schema
+// onto the DevBox shape. Unrecognized spec keys are collected in UnknownFields
+// so callers can surface schema drift via a Condition instead of ignoring them.
 func parseInstanceType(obj *unstructured.Unstructured) (*instanceTypeShape, error) {
-	spec, _, _ := unstructured.NestedMap(obj.Object, "spec")
+	spec, _, err := unstructured.NestedMap(obj.Object, "spec")
+	if err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec: %w", obj.GetName(), err)
+	}
 	shape := &instanceTypeShape{}
 
-	shape.CPU, _, _ = unstructured.NestedInt64(spec, "cpu")
-	if raw, _, _ := unstructured.NestedString(spec, "memory"); strings.TrimSpace(raw) != "" {
-		q, err := apiresource.ParseQuantity(raw)
-		if err != nil {
-			return nil, fmt.Errorf("InstanceType %s has invalid spec.memory %q: %w", obj.GetName(), raw, err)
+	for key := range spec {
+		if _, known := knownInstanceTypeSpecFields[key]; !known {
+			shape.UnknownFields = append(shape.UnknownFields, key)
 		}
+	}
+	slices.Sort(shape.UnknownFields)
+
+	if q, found, err := parseQuantityField(spec, "cpu"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.cpu: %w", obj.GetName(), err)
+	} else if found {
+		shape.CPU = q
+	}
+	if q, found, err := parseQuantityField(spec, "memory"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.memory: %w", obj.GetName(), err)
+	} else if found {
 		shape.Memory = q
 	}
-	if gpus, found, _ := unstructured.NestedInt64(spec, "gpu"); found {
+	if q, found, err := parseQuantityField(spec, "ephemeralStorage"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.ephemeralStorage: %w", obj.GetName(), err)
+	} else if found {
+		shape.EphemeralStorage = q
+	}
+	if q, found, err := parseQuantityField(spec, "sharedMemory"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.sharedMemory: %w", obj.GetName(), err)
+	} else if found {
+		shape.SharedMemory = q
+	}
+	if gpus, found, err := parseInt64Field(spec, "gpu"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.gpu: %w", obj.GetName(), err)
+	} else if found {
+		if gpus < 0 {
+			return nil, fmt.Errorf("InstanceType %s has negative spec.gpu %d", obj.GetName(), gpus)
+		}
 		shape.GPUs = int32(gpus)
 	}
-	shape.GPUModel, _, _ = unstructured.NestedString(spec, "gpuType")
-	if raw, _, _ := unstructured.NestedString(spec, "sharedMemory"); strings.TrimSpace(raw) != "" {
-		if q, err := apiresource.ParseQuantity(raw); err == nil {
-			shape.SharedMemory = q
-		}
+	if model, found, err := unstructured.NestedString(spec, "gpuModel"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.gpuModel: %w", obj.GetName(), err)
+	} else if found {
+		shape.GPUModel = model
 	}
-	if sel, _, _ := unstructured.NestedStringMap(spec, "nodeSelector"); len(sel) > 0 {
+	if rdma, found, err := unstructured.NestedBool(spec, "rdma"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.rdma: %w", obj.GetName(), err)
+	} else if found {
+		shape.RDMA = rdma
+	}
+	if sel, found, err := unstructured.NestedStringMap(spec, "nodeSelector"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.nodeSelector: %w", obj.GetName(), err)
+	} else if found && len(sel) > 0 {
 		shape.NodeSelector = sel
 	}
-	if tol, found, _ := unstructured.NestedMap(spec, "toleration"); found && len(tol) > 0 {
-		shape.Toleration = tolerationFromMap(tol)
+	if rawTols, found, err := unstructured.NestedSlice(spec, "tolerations"); err != nil {
+		return nil, fmt.Errorf("InstanceType %s has invalid spec.tolerations: %w", obj.GetName(), err)
+	} else if found && len(rawTols) > 0 {
+		tols := make([]corev1.Toleration, 0, len(rawTols))
+		for i, item := range rawTols {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("InstanceType %s has non-object spec.tolerations[%d]", obj.GetName(), i)
+			}
+			if tol := tolerationFromMap(m); tol != nil {
+				tols = append(tols, *tol)
+			}
+		}
+		shape.Tolerations = tols
 	}
 	return shape, nil
 }
 
-// tolerationFromMap converts the InstanceType toleration object.
+// parseQuantityField reads an int-or-string Kubernetes Quantity from an
+// unstructured spec map (such as cpu: 16 or cpu: "500m").
+func parseQuantityField(spec map[string]any, key string) (apiresource.Quantity, bool, error) {
+	raw, exists := spec[key]
+	if !exists || raw == nil {
+		return apiresource.Quantity{}, false, nil
+	}
+	var text string
+	switch v := raw.(type) {
+	case string:
+		text = strings.TrimSpace(v)
+		if text == "" {
+			return apiresource.Quantity{}, false, nil
+		}
+	case int64:
+		text = strconv.FormatInt(v, 10)
+	case int32:
+		text = strconv.FormatInt(int64(v), 10)
+	case int:
+		text = strconv.Itoa(v)
+	case float64:
+		text = strconv.FormatFloat(v, 'f', -1, 64)
+	case json.Number:
+		text = v.String()
+	default:
+		return apiresource.Quantity{}, false, fmt.Errorf("unsupported type %T", raw)
+	}
+	q, err := apiresource.ParseQuantity(text)
+	if err != nil {
+		return apiresource.Quantity{}, false, fmt.Errorf("parse %q: %w", text, err)
+	}
+	if q.Sign() < 0 {
+		return apiresource.Quantity{}, false, fmt.Errorf("quantity %q must not be negative", text)
+	}
+	return q, true, nil
+}
+
+// parseInt64Field reads an integer from an unstructured map, tolerating JSON
+// float64 representations that carry exact integer values.
+func parseInt64Field(spec map[string]any, key string) (int64, bool, error) {
+	raw, exists := spec[key]
+	if !exists || raw == nil {
+		return 0, false, nil
+	}
+	switch v := raw.(type) {
+	case int64:
+		return v, true, nil
+	case int32:
+		return int64(v), true, nil
+	case int:
+		return int64(v), true, nil
+	case float64:
+		if float64(int64(v)) != v {
+			return 0, false, fmt.Errorf("value %v is not an integer", v)
+		}
+		return int64(v), true, nil
+	case json.Number:
+		n, err := v.Int64()
+		return n, err == nil, err
+	default:
+		return 0, false, fmt.Errorf("unsupported type %T", raw)
+	}
+}
+
+// tolerationFromMap converts one InstanceType toleration entry.
 func tolerationFromMap(raw map[string]any) *corev1.Toleration {
 	key, _ := raw["key"].(string)
-	if strings.TrimSpace(key) == "" {
+	op, _ := raw["operator"].(string)
+	// A wildcard toleration has an empty key with operator Exists.
+	if strings.TrimSpace(key) == "" && corev1.TolerationOperator(op) != corev1.TolerationOpExists {
 		return nil
 	}
 	tol := &corev1.Toleration{Key: key}
-	if op, ok := raw["operator"].(string); ok {
+	if op != "" {
 		tol.Operator = corev1.TolerationOperator(op)
 	}
 	tol.Value, _ = raw["value"].(string)
 	if effect, ok := raw["effect"].(string); ok {
 		tol.Effect = corev1.TaintEffect(effect)
+	}
+	if secs, found, err := parseInt64Field(raw, "tolerationSeconds"); err == nil && found {
+		tol.TolerationSeconds = &secs
 	}
 	return tol
 }
@@ -162,14 +309,19 @@ func tolerationFromMap(raw map[string]any) *corev1.Toleration {
 // The flavor wins for resources; spec nodeSelector and tolerations win over
 // the flavor's on conflict, and extra entries from both are kept.
 func applyInstanceTypeShape(box *devpilotv1alpha1.DevBox, shape *instanceTypeShape) {
-	if shape.CPU > 0 {
-		box.Spec.Resources.CPU = *apiresource.NewQuantity(shape.CPU, apiresource.DecimalSI)
+	if !shape.CPU.IsZero() {
+		box.Spec.Resources.CPU = shape.CPU.DeepCopy()
 	}
 	if !shape.Memory.IsZero() {
 		box.Spec.Resources.Memory = shape.Memory.DeepCopy()
 	}
+	if !shape.EphemeralStorage.IsZero() {
+		ephemeral := shape.EphemeralStorage.DeepCopy()
+		box.Spec.Resources.EphemeralStorage = &ephemeral
+	}
 	box.Spec.Resources.GPUs = shape.GPUs
 	box.Spec.Resources.GPUModel = shape.GPUModel
+	box.Spec.Resources.RDMA = shape.RDMA
 	// A flavor with an explicit /dev/shm recommendation overrides the ratio
 	// only when the ratio can be derived from the flavor's own memory.
 	if !shape.SharedMemory.IsZero() && !shape.Memory.IsZero() {
@@ -183,8 +335,8 @@ func applyInstanceTypeShape(box *devpilotv1alpha1.DevBox, shape *instanceTypeSha
 		maps.Copy(merged, box.Spec.NodeSelector)
 		box.Spec.NodeSelector = merged
 	}
-	if shape.Toleration != nil {
-		box.Spec.Tolerations = mergeTolerations(shape.Toleration, box.Spec.Tolerations)
+	if len(shape.Tolerations) > 0 {
+		box.Spec.Tolerations = mergeTolerations(shape.Tolerations, box.Spec.Tolerations)
 	}
 }
 
@@ -207,21 +359,45 @@ func shmRatioFor(shared, memory apiresource.Quantity) string {
 	return out
 }
 
-// mergeTolerations prepends the flavor toleration unless the spec already
-// carries an identical one.
-func mergeTolerations(flavor *corev1.Toleration, explicit []corev1.Toleration) []corev1.Toleration {
-	for _, tol := range explicit {
-		if tolerationsEqual(&tol, flavor) {
-			return explicit
+// mergeTolerations prepends flavor tolerations that are not already present in
+// the explicit spec list.
+func mergeTolerations(flavor, explicit []corev1.Toleration) []corev1.Toleration {
+	out := make([]corev1.Toleration, 0, len(flavor)+len(explicit))
+	for i := range flavor {
+		cand := &flavor[i]
+		dup := false
+		for j := range explicit {
+			if tolerationsEqual(&explicit[j], cand) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			for j := range out {
+				if tolerationsEqual(&out[j], cand) {
+					dup = true
+					break
+				}
+			}
+		}
+		if !dup {
+			out = append(out, *cand.DeepCopy())
 		}
 	}
-	out := make([]corev1.Toleration, 0, len(explicit)+1)
-	out = append(out, *flavor.DeepCopy())
 	return append(out, explicit...)
 }
 
 func tolerationsEqual(a, b *corev1.Toleration) bool {
-	return a.Key == b.Key && a.Operator == b.Operator && a.Value == b.Value && a.Effect == b.Effect
+	if a.Key != b.Key || a.Operator != b.Operator || a.Value != b.Value || a.Effect != b.Effect {
+		return false
+	}
+	if (a.TolerationSeconds == nil) != (b.TolerationSeconds == nil) {
+		return false
+	}
+	if a.TolerationSeconds != nil && *a.TolerationSeconds != *b.TolerationSeconds {
+		return false
+	}
+	return true
 }
 
 // devBoxesForInstanceType maps a flavor change to the DevBoxes that reference

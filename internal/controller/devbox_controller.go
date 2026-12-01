@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -67,8 +68,7 @@ type DevBoxReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
 
 // Reconcile drives one DevBox toward its desired state: spec.desiredState
-// selects between the running and stopped halves of the state machine, and
-// the action annotation is consumed before either.
+// selects between the running and stopped halves of the state machine.
 func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -90,29 +90,6 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	original := box.DeepCopy()
-
-	if handled, err := r.applyAction(ctx, box); err != nil {
-		box.Status.Phase = devpilotv1alpha1.PhaseFailed
-		box.Status.Message = err.Error()
-		r.settleMetering(box, timeNow())
-		return ctrl.Result{}, r.patchStatus(ctx, original, box)
-	} else if handled {
-		r.settleMetering(box, timeNow())
-		return ctrl.Result{}, r.patchStatus(ctx, original, box)
-	}
-	if rebased, err := r.applyRebaseAnnotation(ctx, box); err != nil {
-		box.Status.Phase = devpilotv1alpha1.PhaseFailed
-		box.Status.Message = err.Error()
-		r.settleMetering(box, timeNow())
-		return ctrl.Result{}, r.patchStatus(ctx, original, box)
-	} else if rebased {
-		r.settleMetering(box, timeNow())
-		res := ctrl.Result{}
-		if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateRunning {
-			res.RequeueAfter = requeueWhileStarting
-		}
-		return res, r.patchStatus(ctx, original, box)
-	}
 
 	// The flavor seeds resources and scheduling constraints in memory only, so
 	// a missing or broken reference fails the DevBox before any workload is
@@ -144,9 +121,7 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// that is actually running. The segment it just opened is closed here as
 	// IdleTimeout, which is why the settle above must not be skipped when the
 	// devbox is shut down on this pass.
-	if stopped, idleErr := r.shutdownIfIdle(ctx, box, now); idleErr != nil {
-		return ctrl.Result{}, idleErr
-	} else if stopped {
+	if r.shutdownIfIdle(ctx, box, now) {
 		result = ctrl.Result{RequeueAfter: requeueWhileStarting}
 	} else {
 		released = r.settleRetention(box, now)
@@ -169,11 +144,22 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilotv1alpha1.DevBox) (ctrl.Result, error) {
 	pvc, err := r.ensureRootDisk(ctx, box)
 	if err != nil {
-		r.setFailed(ctx, box, "RootDiskFailed", err)
+		reason := "RootDiskFailed"
+		if errors.Is(err, errRootDiskStorageClassRequired) {
+			reason = "RootDiskStorageClassRequired"
+		}
+		r.setFailed(ctx, box, reason, err)
 		return ctrl.Result{}, err
 	}
 	if box.Status.RootDiskPVC != pvc.Name {
 		box.Status.RootDiskPVC = pvc.Name
+	}
+	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+		if box.Status.RootDisk == nil || box.Status.RootDisk.StorageClassName != *pvc.Spec.StorageClassName {
+			box.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{
+				StorageClassName: *pvc.Spec.StorageClassName,
+			}
+		}
 	}
 
 	// The access Service outlives a stop: a northbound gateway binds its routes
@@ -204,9 +190,21 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	}
 
 	var result ctrl.Result
-	if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+	switch {
+	case box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped:
+		box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
+		box.Status.SuspendedRestartAt = ""
+		r.clearCondition(box, ConditionPreempted)
 		result, err = r.reconcileStopped(ctx, box, pod)
-	} else {
+	case box.Status.SuspendedReason != devpilotv1alpha1.SuspendedReasonNone:
+		if box.Spec.RestartAt != box.Status.SuspendedRestartAt {
+			box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
+			box.Status.SuspendedRestartAt = ""
+			result, err = r.reconcileRunning(ctx, box, pvc, pod)
+		} else {
+			result, err = r.reconcileStopped(ctx, box, pod)
+		}
+	default:
 		result, err = r.reconcileRunning(ctx, box, pvc, pod)
 	}
 	if routeErr != nil && (result.RequeueAfter == 0 || result.RequeueAfter > requeueAfterRouteError) {
@@ -236,15 +234,25 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 			if box.Status.NonRunningSince == nil {
 				box.Status.NonRunningSince = &now
 			}
-			box.Status.Message = "Stopped; the GPU is released and the root disk is retained"
-			r.setCondition(box, ConditionReady, metav1ConditionFalse, "Stopped", box.Status.Message)
-			log.Info("DevBox stopped", "rootDiskPVC", box.Status.RootDiskPVC)
+			readyReason := "Stopped"
+			if box.Status.SuspendedReason == devpilotv1alpha1.SuspendedReasonIdleTimeout {
+				readyReason = reasonIdleTimeout
+				if box.Status.Message == "" {
+					box.Status.Message = "Suspended after idle timeout; update spec.restartAt or cycle spec.desiredState to resume"
+				}
+			} else {
+				box.Status.Message = "Stopped; the GPU is released and the root disk is retained"
+			}
+			r.setCondition(box, ConditionReady, metav1ConditionFalse, readyReason, box.Status.Message)
+			log.Info("DevBox stopped", "rootDiskPVC", box.Status.RootDiskPVC, "reason", readyReason)
 		}
 		return ctrl.Result{}, nil
 	}
 
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
-	box.Status.Message = "Waiting for the pod to terminate"
+	if box.Status.SuspendedReason != devpilotv1alpha1.SuspendedReasonIdleTimeout {
+		box.Status.Message = "Waiting for the pod to terminate"
+	}
 	if !pod.DeletionTimestamp.IsZero() {
 		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 	}
@@ -260,9 +268,8 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	log := logf.FromContext(ctx)
 
 	// An interruption is a resting state, not a retry: relaunching in place
-	// would fight the scheduler for the preemptible capacity that just went
-	// away and consume a GPU the user has not asked for again. The start action
-	// leaves it.
+	// would fight the scheduler for the capacity that just went away. Bumping
+	// spec.restartAt or cycling spec.desiredState leaves it.
 	if message, reclaimed := r.reclaim(ctx, box, pod); reclaimed {
 		podName := box.Status.PodName
 		if pod != nil {
@@ -280,15 +287,19 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 		return ctrl.Result{}, nil
 	}
 	if box.Status.Phase == devpilotv1alpha1.PhaseInterrupted {
-		// A pod left behind by the interruption would otherwise be adopted on
-		// the next start and metered as if it had never stopped.
-		if pod != nil {
-			if err := r.deletePod(ctx, pod.Name, box.Namespace); err != nil {
-				return ctrl.Result{}, err
+		if box.Spec.RestartAt != box.Status.SuspendedRestartAt {
+			r.resumeInterrupted(box)
+		} else {
+			// A pod left behind by the interruption would otherwise be adopted on
+			// the next start and metered as if it had never stopped.
+			if pod != nil {
+				if err := r.deletePod(ctx, pod.Name, box.Namespace); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 			}
-			return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, nil
 	}
 
 	if pvc.Status.Phase != corev1.ClaimBound {
@@ -419,6 +430,8 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		box.Status.NonRunningSince = nil
 		box.Status.ScheduledReleaseTime = nil
 		box.Status.InterruptedAt = nil
+		box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
+		box.Status.SuspendedRestartAt = ""
 		r.clearCondition(box, ConditionPreempted)
 		// Running is the one thing that resets the retention countdown, so the
 		// warnings it produced no longer apply.

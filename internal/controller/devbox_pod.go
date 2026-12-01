@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,110 +31,11 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-// applyAction consumes the one-shot action annotation. It reports whether it
-// changed the object, which tells Reconcile to persist status and stop.
-func (r *DevBoxReconciler) applyAction(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
-	log := logf.FromContext(ctx)
-
-	raw := strings.TrimSpace(box.Annotations[AnnotationAction])
-	if raw == "" {
-		return false, nil
-	}
-	parsed, err := parseAction(raw)
-	if err != nil {
-		return false, err
-	}
-
-	// The annotation is consumed by deleting it in the same update that carries
-	// the spec change. A marker was tried first and broke the second request
-	// with the same verb: "stop" is the same string every time, so the marker
-	// made a later stop look like a replay of the first one.
-	delete(box.Annotations, AnnotationAction)
-
-	switch parsed.verb {
-	case actionStop:
-		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
-	case actionStart:
-		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
-		r.resumeInterrupted(box)
-	case actionRestart:
-		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
-		r.resumeInterrupted(box)
-		if err := r.deletePod(ctx, box.Status.PodName, box.Namespace); err != nil {
-			return false, err
-		}
-		log.Info("Restarting DevBox", "pod", box.Status.PodName)
-	case actionResetRootDisk:
-		if !canReset(box.Status.Phase) {
-			return false, fmt.Errorf("reset-rootdisk requires a stopped devbox, current phase is %q", box.Status.Phase)
-		}
-		if err := r.deletePod(ctx, box.Status.PodName, box.Namespace); err != nil {
-			return false, err
-		}
-		if err := r.deletePrepullPod(ctx, box); err != nil {
-			return false, err
-		}
-		if err := r.deleteRootDisk(ctx, box); err != nil {
-			return false, err
-		}
-		log.Info("Reset DevBox root disk", "devbox", box.Name)
-	}
-
-	// The spec change and the annotation removal go out together, so a crash
-	// between them can never replay the action against the new spec. The
-	// update response carries the server's status, so status mutations are
-	// re-applied afterwards and persisted by Reconcile's status patch.
-	status := box.Status
-	if err := r.Update(ctx, box); err != nil {
-		return false, fmt.Errorf("apply action %q: %w", raw, err)
-	}
-	box.Status = status
-
-	switch parsed.verb {
-	case actionRestart:
-		box.Status.Message = "Restarting the devbox pod"
-	case actionResetRootDisk:
-		box.Status.ActiveImage = ""
-		box.Status.ActiveImageDigest = ""
-		box.Status.RootDiskPVC = ""
-		box.Status.LastNodeName = ""
-		box.Status.PrepulledNode = ""
-		box.Status.PrepullPodName = ""
-		box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
-		box.Status.ImageSizeBytes = 0
-		box.Status.Phase = devpilotv1alpha1.PhasePending
-		box.Status.Message = "Root disk deleted; it is recreated on the next start"
-	}
-	return true, nil
-}
-
-// applyRebaseAnnotation consumes the one-shot devbox.scclabs.dev/rebase
-// annotation, removes any running pod, and schedules a root disk rebase onto
-// spec.image while preserving /workspace.
-func (r *DevBoxReconciler) applyRebaseAnnotation(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
-	if !isTruthyAnnotation(box.Annotations[AnnotationRebase]) {
-		return false, nil
-	}
-	delete(box.Annotations, AnnotationRebase)
-
-	status := box.Status
-	if err := r.Update(ctx, box); err != nil {
-		return false, fmt.Errorf("consume rebase annotation: %w", err)
-	}
-	box.Status = status
-
-	if err := r.deletePod(ctx, box.Name+PodSuffix, box.Namespace); err != nil {
-		return false, err
-	}
-	if err := r.deletePrepullPod(ctx, box); err != nil {
-		return false, err
-	}
-	box.Status.PendingRebaseImage = box.Spec.Image
-	box.Status.PrepulledNode = ""
-	box.Status.Message = "Rebasing the root disk onto " + box.Spec.Image
-	logf.FromContext(ctx).Info("Scheduled DevBox rebase from annotation", "devbox", box.Name, "image", box.Spec.Image)
-	return true, nil
-}
+// errRootDiskStorageClassRequired is returned when neither the DevBox spec nor
+// the operator default configures a root disk StorageClass. Falling back to the
+// cluster default StorageClass is intentionally forbidden because OverlayFS
+// upperdir requires an RWO block storage class.
+var errRootDiskStorageClassRequired = errors.New("rootDisk.storageClassName is required when no operator default (--default-root-disk-storage-class) is configured")
 
 // deletePod removes the named pod, tolerating absence.
 func (r *DevBoxReconciler) deletePod(ctx context.Context, name, namespace string) error {
@@ -144,22 +46,6 @@ func (r *DevBoxReconciler) deletePod(ctx context.Context, name, namespace string
 	err := r.Delete(ctx, pod, client.PropagationPolicy(metav1.DeletePropagationBackground))
 	if err != nil && !isNotFound(err) {
 		return fmt.Errorf("delete pod %s: %w", name, err)
-	}
-	return nil
-}
-
-// deleteRootDisk removes the root disk claim; the next start recreates it from
-// the pinned base image.
-func (r *DevBoxReconciler) deleteRootDisk(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
-	name := box.Status.RootDiskPVC
-	if name == "" {
-		name = box.Name + RootDiskPVCSuffix
-	}
-	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: box.Namespace},
-	}
-	if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
-		return fmt.Errorf("delete root disk %s: %w", name, err)
 	}
 	return nil
 }
@@ -192,9 +78,10 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		return nil, fmt.Errorf("get root disk %s: %w", name, err)
 	}
 
-	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != box.Spec.RootDisk.StorageClassName {
+	if specSC := strings.TrimSpace(box.Spec.RootDisk.StorageClassName); specSC != "" &&
+		pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != specSC {
 		return nil, fmt.Errorf("root disk %s uses storage class %q but the spec requires %q; "+
-			"reset the root disk to move it", name, *pvc.Spec.StorageClassName, box.Spec.RootDisk.StorageClassName)
+			"run a DevBoxOperation (ResetRootDisk) to move it", name, *pvc.Spec.StorageClassName, specSC)
 	}
 	if err := r.growRootDisk(ctx, pvc, box.Spec.RootDisk.Size); err != nil {
 		return nil, err
@@ -238,7 +125,13 @@ func (r *DevBoxReconciler) growRootDisk(ctx context.Context, pvc *corev1.Persist
 
 // rootDiskPVC builds the claim for a new DevBox.
 func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string) (*corev1.PersistentVolumeClaim, error) {
-	storageClass := box.Spec.RootDisk.StorageClassName
+	storageClass := strings.TrimSpace(box.Spec.RootDisk.StorageClassName)
+	if storageClass == "" {
+		storageClass = strings.TrimSpace(r.Config.DefaultRootDiskStorageClass)
+	}
+	if storageClass == "" {
+		return nil, errRootDiskStorageClassRequired
+	}
 	mode := corev1.PersistentVolumeFilesystem
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -328,7 +221,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		labels[key] = value
 	}
 
-	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash, AnnotationAction, AnnotationRebase)
+	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash)
 	annotations[AnnotationSpecHash] = hash
 
 	pod := &corev1.Pod{

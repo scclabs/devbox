@@ -74,14 +74,15 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 	log := logf.FromContext(ctx)
 	name := box.Name + SSHSecretSuffix
 
-	gatewayKeys, err := r.gatewayTrustedKeys(ctx)
+	keysRef := r.gatewayTrustedKeysRefForBox(box)
+	gatewayKeys, err := r.gatewayTrustedKeysForRef(ctx, keysRef)
 	if client.IgnoreNotFound(err) != nil {
 		return nil, err
 	}
 	if err != nil {
 		// A missing ConfigMap only costs gateway logins; holding the pod back
 		// for it would cost the user's direct logins too.
-		log.Info("SSH gateway keys not found; rendering user keys only", "configMap", r.Config.SSHGatewayTrustedKeys)
+		log.Info("SSH gateway keys not found; rendering user keys only", "configMap", keysRef)
 	}
 	wanted := authorizedKeysData(box, gatewayKeys)
 

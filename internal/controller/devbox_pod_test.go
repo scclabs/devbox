@@ -150,8 +150,6 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 					"workspace.scclabs.dev/quota": "q1",
 					"devbox.scclabs.dev/note":     "hello",
 					podTestIgnoredKey:             "drop",
-					AnnotationAction:              "restart=1",
-					AnnotationRebase:              testBoolTrue,
 				},
 			},
 			Spec: devpilotv1alpha1.DevBoxSpec{
@@ -191,10 +189,19 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		pod1.Annotations["devbox.scclabs.dev/note"] != "hello" {
 		t.Fatalf("unexpected pod annotations: %+v", pod1.Annotations)
 	}
-	for _, forbidden := range []string{AnnotationAction, AnnotationRebase, podTestIgnoredKey} {
-		if _, leaked := pod1.Annotations[forbidden]; leaked {
-			t.Fatalf("annotation %q should not propagate to pod: %+v", forbidden, pod1.Annotations)
-		}
+	if _, leaked := pod1.Annotations[podTestIgnoredKey]; leaked {
+		t.Fatalf("annotation %q should not propagate to pod: %+v", podTestIgnoredKey, pod1.Annotations)
+	}
+
+	// Mutating spec.restartAt alters specHash so running pods are replaced cleanly.
+	bRestart := baseBox()
+	bRestart.Spec.RestartAt = testRestartToken
+	podRestart, err := r.buildPod(t.Context(), bRestart, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod restartAt: %v", err)
+	}
+	if podRestart.Annotations[AnnotationSpecHash] == pod1.Annotations[AnnotationSpecHash] {
+		t.Fatalf("expected specHash to change when spec.restartAt changes")
 	}
 
 	// Mutating dynamic labels/annotations does not alter specHash.

@@ -39,7 +39,20 @@ const (
 	testShmQuarter         = "0.25"
 
 	// instanceTypeSpecKey* are the InstanceType spec map keys under test.
-	instanceTypeSpecKeyCPU    = "cpu"
-	instanceTypeSpecKeyMemory = "memory"
-	instanceTypeSpecKeyGPU    = "gpu"
+	instanceTypeSpecKeyCPU              = "cpu"
+	instanceTypeSpecKeyMemory           = "memory"
+	instanceTypeSpecKeyGPU              = "gpu"
+	instanceTypeSpecKeyRDMA             = "rdma"
+	instanceTypeSpecKeyEphemeralStorage = "ephemeralStorage"
+	instanceTypeSpecKeyEffect           = "effect"
+	instanceTypeSpecKeyKey              = "key"
+	instanceTypeSpecKeyOperator         = "operator"
+	testFlavorEphemeralStorage          = "200Gi"
+
+	// Shared profile, token, and placeholder names used across controller tests.
+	testProfileInternal = "internal"
+	testProfilePublic   = "public"
+	testProfileMain     = "main"
+	testRestartToken    = "2026-12-01T18:00:00Z"
+	testMissingName     = "does-not-exist"
 )

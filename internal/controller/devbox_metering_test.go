@@ -173,7 +173,7 @@ var _ = Describe("DevBox metering ledger", func() {
 
 	preemptibleBox := func(name string) *devpilotv1alpha1.DevBox {
 		box := newTestDevBox(name, namespace)
-		box.Spec.Preemptible = true
+		box.Labels = map[string]string{"kueue.x-k8s.io/queue-name": "spot"}
 		return box
 	}
 
@@ -272,7 +272,7 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
 		Expect(box.Status.InterruptedAt).NotTo(BeNil())
 		Expect(box.Status.NonRunningSince).NotTo(BeNil())
-		Expect(box.Status.Message).To(ContainSubstring("preemptible node was reclaimed"))
+		Expect(box.Status.Message).To(ContainSubstring("preempted or evicted"))
 		Expect(box.Status.NodeName).To(BeEmpty(), "an interrupted devbox is on no node")
 
 		By("reporting the cause without a running verdict")
@@ -388,15 +388,10 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
 		Expect(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{})).NotTo(Succeed())
 
-		By("starting on request")
+		By("starting on request via spec.restartAt")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		if box.Annotations == nil {
-			box.Annotations = map[string]string{}
-		}
-		box.Annotations[AnnotationAction] = actionStart + "=" + time.Now().UTC().Format(time.RFC3339)
+		box.Spec.RestartAt = time.Now().UTC().Format(time.RFC3339)
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-		_, err = reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -448,21 +443,28 @@ var _ = Describe("DevBox metering ledger", func() {
 			"an interrupted devbox is not relaunched from a stale phase")
 	})
 
-	It("never interrupts a non-preemptible devbox", func() {
-		box := newTestDevBox("nonpreemptible", namespace)
+	It("interrupts any devbox when Kueue or the scheduler marks DisruptionTarget=True", func() {
+		box := newTestDevBox("kueue-disrupted", namespace)
 		key := runUntilRunning(box)
 
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Status.NodeName = testPreemptibleNode
-		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
-		markPodStatus(box.Name, corev1.PodFailed, "Evicted", "The node was low on resource: memory.")
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey(box.Name), pod)).To(Succeed())
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+			Type:    corev1.DisruptionTarget,
+			Status:  corev1.ConditionTrue,
+			Reason:  "PreemptedByKueue",
+			Message: "Preempted to accommodate a higher priority workload",
+		})
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
-		Expect(box.Status.InterruptedAt).To(BeNil())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseInterrupted))
+		Expect(box.Status.InterruptedAt).NotTo(BeNil())
 		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonNodeFailure))
+		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
 	})
 })

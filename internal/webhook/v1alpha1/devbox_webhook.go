@@ -39,7 +39,6 @@ var devboxlog = logf.Log.WithName("devbox-resource")
 // it too, but a webhook gives a far better message.
 const (
 	reservedEnvPrefix = "DEVBOX_"
-	annotationRebase  = "devbox.scclabs.dev/rebase"
 )
 
 // SetupDevBoxWebhookWithManager registers the webhook for DevBox in the manager.
@@ -124,10 +123,6 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 	if strings.TrimSpace(spec.Image) == "" {
 		errs = append(errs, field.Required(field.NewPath("spec", "image"), "a base image is required"))
 	}
-	if spec.RootDisk.StorageClassName == "" {
-		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "storageClassName"),
-			"an RWO block storage class is required"))
-	}
 	if spec.RootDisk.Size.IsZero() {
 		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
 			"a root disk size is required"))
@@ -188,16 +183,11 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 	// over a different base silently corrupts the devbox. The operator's own
 	// rebase is the exception: the new image is the digest the commit published
 	// and devbox-init clears upper/ before it runs, so the move is safe.
-	rebase := (newObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == newObj.Status.PendingRebaseImage) ||
-		isTruthyRebaseAnnotation(newObj.Annotations[annotationRebase])
+	rebase := newObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == newObj.Status.PendingRebaseImage
 	if oldObj.Status.ActiveImageDigest != "" && oldObj.Spec.Image != newObj.Spec.Image && !rebase {
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "image"),
-			fmt.Sprintf("the root disk was created from %s (%s); commit the devbox or reset the root disk before changing the base image",
+			fmt.Sprintf("the root disk was created from %s (%s); commit the devbox or run a DevBoxOperation (ResetRootDisk/Rebase) before changing the base image",
 				oldObj.Status.ActiveImage, oldObj.Status.ActiveImageDigest)))
-	}
-	if oldObj.Spec.Preemptible != newObj.Spec.Preemptible {
-		errs = append(errs, field.Forbidden(field.NewPath("spec", "preemptible"),
-			"preemptible is immutable after creation"))
 	}
 	if oldObj.Spec.RootDisk.StorageClassName != newObj.Spec.RootDisk.StorageClassName {
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "rootDisk", "storageClassName"),
@@ -208,9 +198,4 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 			newObj.Spec.RootDisk.Size.String(), "the root disk may only grow"))
 	}
 	return errs
-}
-
-func isTruthyRebaseAnnotation(raw string) bool {
-	v := strings.TrimSpace(strings.ToLower(raw))
-	return v == "true" || v == "1"
 }

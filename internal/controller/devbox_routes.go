@@ -37,10 +37,10 @@ import (
 )
 
 // The northbound side of a DevBox: the operator attaches the shared access
-// Service to the gateways named in its configuration. The DevBox spec only
-// says which ports exist and whether SSH is on; which gateway serves them and
-// under what hostname is cluster policy, so nothing here is read from the
-// DevBox beyond that intent.
+// Service to cluster-registered gateway profiles (or the single fallback
+// gateway). The DevBox spec only selects logical profile names and whether
+// HTTP/SSH publication is enabled, keeping cluster network topology out of
+// tenant specs.
 
 const (
 	// ConditionAccessReady summarizes whether every northbound route the
@@ -60,12 +60,14 @@ const (
 	gatewayAPIGroup = "gateway.networking.k8s.io"
 	sshgwGroup      = "sshgw.scclabs.dev"
 
-	reasonRoutesAccepted   = "RoutesAccepted"
-	reasonRoutePending     = "RoutePending"
-	reasonRouteRejected    = "RouteRejected"
-	reasonRouteAPIMissing  = "RouteAPIUnavailable"
-	reasonRouteApplyFailed = "RouteApplyFailed"
-	reasonNoAuthorizedKeys = "NoAuthorizedKeys"
+	reasonRoutesAccepted           = "RoutesAccepted"
+	reasonRoutePending             = "RoutePending"
+	reasonRouteRejected            = "RouteRejected"
+	reasonRouteAPIMissing          = "RouteAPIUnavailable"
+	reasonRouteApplyFailed         = "RouteApplyFailed"
+	reasonNoAuthorizedKeys         = "NoAuthorizedKeys"
+	reasonGatewayProfileNotFound   = "GatewayProfileNotFound"
+	reasonGatewayProfileNotAllowed = "GatewayProfileNotAllowed"
 
 	// fieldName and fieldNamespace are the keys of a parent or backend
 	// reference in an unstructured route.
@@ -84,14 +86,37 @@ var (
 // unaffected, so there is no reason to hammer the API server.
 const requeueAfterRouteError = 30 * time.Second
 
+// httpRoutesEnabled reports whether operator-managed HTTP/gRPC route
+// publication is enabled for this DevBox. Defaults to true when omitted.
+func httpRoutesEnabled(box *devpilotv1alpha1.DevBox) bool {
+	if box.Spec.Access.HTTP == nil || box.Spec.Access.HTTP.Enabled == nil {
+		return true
+	}
+	return *box.Spec.Access.HTTP.Enabled
+}
+
+func httpProfileName(box *devpilotv1alpha1.DevBox) string {
+	if box.Spec.Access.HTTP == nil {
+		return ""
+	}
+	return strings.TrimSpace(box.Spec.Access.HTTP.Profile)
+}
+
+func sshProfileName(box *devpilotv1alpha1.DevBox) string {
+	if box.Spec.Access.SSH == nil {
+		return ""
+	}
+	return strings.TrimSpace(box.Spec.Access.SSH.Profile)
+}
+
 // ownedRouteKinds lists the route kinds the operator writes and the cluster
 // serves, which are the kinds worth an informer.
 func (r *DevBoxReconciler) ownedRouteKinds(mapper meta.RESTMapper) []schema.GroupVersionKind {
 	var kinds []schema.GroupVersionKind
-	if r.Config.AccessHTTPGateway.Name != "" {
+	if r.Config.HasHTTPGateways() {
 		kinds = append(kinds, httpRouteGVK, grpcRouteGVK)
 	}
-	if r.Config.AccessSSHGateway.Name != "" {
+	if r.Config.HasSSHGateways() {
 		kinds = append(kinds, sshRouteGVK)
 	}
 	return slices.DeleteFunc(kinds, func(gvk schema.GroupVersionKind) bool {
@@ -120,7 +145,7 @@ func (r *DevBoxReconciler) reconcileRoutes(ctx context.Context, box *devpilotv1a
 	var outcomes []routeOutcome
 	var errs []error
 
-	if r.Config.AccessHTTPGateway.Name != "" {
+	if r.Config.HasHTTPGateways() {
 		ports, out, err := r.reconcileHTTPRoutes(ctx, box)
 		outcomes = append(outcomes, out...)
 		errs = append(errs, err)
@@ -128,7 +153,7 @@ func (r *DevBoxReconciler) reconcileRoutes(ctx context.Context, box *devpilotv1a
 			endpoints.Ports = ports
 		}
 	}
-	if r.Config.AccessSSHGateway.Name != "" {
+	if r.Config.HasSSHGateways() {
 		addr, out, err := r.reconcileSSHRoute(ctx, box)
 		if out != nil {
 			outcomes = append(outcomes, *out)
@@ -184,11 +209,35 @@ func (r *DevBoxReconciler) routeAPIAvailable(gvk schema.GroupVersionKind) bool {
 	return err == nil
 }
 
+func (r *DevBoxReconciler) pruneAllHTTPRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	var errs []error
+	for _, gvk := range []schema.GroupVersionKind{httpRouteGVK, grpcRouteGVK} {
+		if !r.routeAPIAvailable(gvk) {
+			continue
+		}
+		errs = append(errs, r.pruneRoutes(ctx, box, gvk, nil))
+	}
+	return errors.Join(errs...)
+}
+
 // reconcileHTTPRoutes applies one route per access port and removes the
 // routes of ports that are gone. It returns the published URL per port.
 func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) (map[string]string, []routeOutcome, error) {
-	httpScheme, grpcScheme := publishedSchemes(r.Config.AccessScheme)
-	domain := strings.Trim(strings.TrimSpace(r.Config.AccessDomain), ".")
+	if !httpRoutesEnabled(box) || len(box.Spec.Access.Ports) == 0 {
+		return nil, nil, r.pruneAllHTTPRoutes(ctx, box)
+	}
+
+	profile, configured, errReason, errMsg := r.Config.ResolveHTTPGatewayProfile(httpProfileName(box), box.Namespace)
+	if !configured {
+		return nil, nil, r.pruneAllHTTPRoutes(ctx, box)
+	}
+	if errReason != "" {
+		pruneErr := r.pruneAllHTTPRoutes(ctx, box)
+		return nil, []routeOutcome{{reason: errReason, message: errMsg}}, pruneErr
+	}
+
+	httpScheme, grpcScheme := publishedSchemes(profile.Scheme)
+	domain := strings.Trim(strings.TrimSpace(profile.Domain), ".")
 
 	wanted := map[schema.GroupVersionKind][]string{}
 	ports := map[string]string{}
@@ -208,14 +257,14 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 		}
 		wanted[gvk] = append(wanted[gvk], name)
 		host := publishedHost(box, port.Name, domain)
-		route := r.desiredHTTPRoute(box, gvk, name, host, port)
-		out, err := r.applyRoute(ctx, route, r.Config.AccessHTTPGateway)
+		route := desiredHTTPRoute(box, profile, gvk, name, host, port)
+		out, err := r.applyRoute(ctx, route, profile.Gateway)
 		outcomes = append(outcomes, out)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		ports[port.Name] = publishedURL(host, r.Config.AccessPublicPort, scheme)
+		ports[port.Name] = publishedURL(host, profile.PublicPort, scheme)
 	}
 	for _, gvk := range []schema.GroupVersionKind{httpRouteGVK, grpcRouteGVK} {
 		if !r.routeAPIAvailable(gvk) {
@@ -240,7 +289,16 @@ func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv
 		return "", nil, r.pruneRoutes(ctx, box, sshRouteGVK, nil)
 	}
 
-	gatewayKeys, err := r.gatewayTrustedKeys(ctx)
+	profile, configured, errReason, errMsg := r.Config.ResolveSSHGatewayProfile(sshProfileName(box), box.Namespace)
+	if !configured {
+		return "", nil, r.pruneRoutes(ctx, box, sshRouteGVK, nil)
+	}
+	if errReason != "" {
+		pruneErr := r.pruneRoutes(ctx, box, sshRouteGVK, nil)
+		return "", &routeOutcome{reason: errReason, message: errMsg}, pruneErr
+	}
+
+	gatewayKeys, err := r.gatewayTrustedKeysForRef(ctx, profile.TrustedKeys)
 	if err != nil {
 		return "", &routeOutcome{reason: reasonRouteApplyFailed, message: err.Error()}, err
 	}
@@ -256,12 +314,12 @@ func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv
 			message: "spec.access.ssh.authorizedKeys is empty, so the SSH gateway has nobody to admit"}, nil
 	}
 
-	route := r.desiredSSHRoute(box, userKeys)
-	out, err := r.applyRoute(ctx, route, r.Config.AccessSSHGateway)
+	route := desiredSSHRoute(box, profile.Gateway, userKeys)
+	out, err := r.applyRoute(ctx, route, profile.Gateway)
 	if err != nil {
 		return "", &out, err
 	}
-	host, err := r.sshGatewayAddress(ctx)
+	host, err := r.sshGatewayAddressFor(ctx, profile)
 	if err != nil {
 		return "", &out, err
 	}
@@ -300,16 +358,16 @@ func routeObject(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind, name
 // desiredHTTPRoute renders the route for one HTTP or gRPC access port. Fields
 // the API server would default (group, kind, weight) are spelled out so the
 // applied intent equals the stored object and a re-apply is a no-op.
-func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind,
+func desiredHTTPRoute(box *devpilotv1alpha1.DevBox, profile HTTPGatewayProfile, gvk schema.GroupVersionKind,
 	name, host string, port devpilotv1alpha1.DevBoxPort) *unstructured.Unstructured {
 	obj := routeObject(box, gvk, name)
 	parent := map[string]any{
 		"group":        gatewayAPIGroup,
 		"kind":         "Gateway",
-		fieldName:      r.Config.AccessHTTPGateway.Name,
-		fieldNamespace: r.Config.AccessHTTPGateway.Namespace,
+		fieldName:      profile.Gateway.Name,
+		fieldNamespace: profile.Gateway.Namespace,
 	}
-	if section := strings.TrimSpace(r.Config.AccessHTTPSection); section != "" {
+	if section := strings.TrimSpace(profile.Section); section != "" {
 		parent["sectionName"] = section
 	}
 	backend := map[string]any{
@@ -335,7 +393,7 @@ func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk sc
 
 // desiredSSHRoute renders the DevBox's SSHRoute: the gateway admits the user's
 // keys under <namespace>-<devbox> and logs in to the access Service as root.
-func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKeys []string) *unstructured.Unstructured {
+func desiredSSHRoute(box *devpilotv1alpha1.DevBox, gateway types.NamespacedName, userKeys []string) *unstructured.Unstructured {
 	obj := routeObject(box, sshRouteGVK, box.Name)
 	keys := make([]any, 0, len(userKeys))
 	for _, key := range userKeys {
@@ -343,8 +401,8 @@ func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKey
 	}
 	obj.Object["spec"] = map[string]any{
 		"parentRefs": []any{map[string]any{
-			fieldName:      r.Config.AccessSSHGateway.Name,
-			fieldNamespace: r.Config.AccessSSHGateway.Namespace,
+			fieldName:      gateway.Name,
+			fieldNamespace: gateway.Namespace,
 		}},
 		"rules": []any{map[string]any{
 			"matches":        []any{map[string]any{"username": publishedSSHUsername(box)}},
@@ -448,11 +506,20 @@ func (r *DevBoxReconciler) pruneRoutes(ctx context.Context, box *devpilotv1alpha
 	return errors.Join(errs...)
 }
 
-// gatewayTrustedKeys reads the public keys the SSH gateway logs in to backends
-// with. It reads past the cache: one ConfigMap in the gateway's namespace is
-// not worth a cluster-wide ConfigMap informer.
-func (r *DevBoxReconciler) gatewayTrustedKeys(ctx context.Context) ([]string, error) {
-	ref := r.Config.SSHGatewayTrustedKeys
+// gatewayTrustedKeysForBox resolves the trusted-keys ConfigMap for a DevBox's
+// SSH profile, falling back to the standalone --ssh-gateway-trusted-keys knob
+// when SSH routes are still owned externally.
+func (r *DevBoxReconciler) gatewayTrustedKeysRefForBox(box *devpilotv1alpha1.DevBox) types.NamespacedName {
+	if profile, configured, errReason, _ := r.Config.ResolveSSHGatewayProfile(sshProfileName(box), box.Namespace); configured && errReason == "" && profile.TrustedKeys.Name != "" {
+		return profile.TrustedKeys
+	}
+	return r.Config.SSHGatewayTrustedKeys
+}
+
+// gatewayTrustedKeysForRef reads the public keys the SSH gateway logs in to
+// backends with. It reads past the cache: one ConfigMap in the gateway's
+// namespace is not worth a cluster-wide ConfigMap informer.
+func (r *DevBoxReconciler) gatewayTrustedKeysForRef(ctx context.Context, ref types.NamespacedName) ([]string, error) {
 	if ref.Name == "" {
 		return nil, nil
 	}
@@ -463,10 +530,10 @@ func (r *DevBoxReconciler) gatewayTrustedKeys(ctx context.Context) ([]string, er
 	return authorizedKeyLines(cm.Data[GatewayTrustedKeysKey]), nil
 }
 
-// sshGatewayAddress is where clients connect: the configured override, or the
+// sshGatewayAddressFor is where clients connect: the profile override, or the
 // first address the SSHGateway reports. An unprogrammed gateway yields "".
-func (r *DevBoxReconciler) sshGatewayAddress(ctx context.Context) (string, error) {
-	if host := strings.TrimSpace(r.Config.AccessSSHHost); host != "" {
+func (r *DevBoxReconciler) sshGatewayAddressFor(ctx context.Context, profile SSHGatewayProfile) (string, error) {
+	if host := strings.TrimSpace(profile.Host); host != "" {
 		return host, nil
 	}
 	if !r.routeAPIAvailable(sshGatewayGVK) {
@@ -474,8 +541,8 @@ func (r *DevBoxReconciler) sshGatewayAddress(ctx context.Context) (string, error
 	}
 	gw := &unstructured.Unstructured{}
 	gw.SetGroupVersionKind(sshGatewayGVK)
-	if err := r.reader().Get(ctx, r.Config.AccessSSHGateway, gw); err != nil {
-		return "", client.IgnoreNotFound(fmt.Errorf("read SSHGateway %s: %w", r.Config.AccessSSHGateway, err))
+	if err := r.reader().Get(ctx, profile.Gateway, gw); err != nil {
+		return "", client.IgnoreNotFound(fmt.Errorf("read SSHGateway %s: %w", profile.Gateway, err))
 	}
 	addrs, _, _ := unstructured.NestedStringSlice(gw.Object, "status", "addresses")
 	if len(addrs) == 0 {
