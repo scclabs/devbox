@@ -83,11 +83,12 @@ var _ = Describe("User Perspective Scenarios", func() {
 
 	It("runs a CPU-only DevBox without nvidia RuntimeClass or GPU requests", func() {
 		box := newTestDevBox("cpu-only", namespace)
-		box.Spec.Resources = devpilotv1alpha1.DevBoxResources{
-			GPUs:     0,
-			CPU:      resource.MustParse("4"),
-			Memory:   resource.MustParse("16Gi"),
-			ShmRatio: "0.25",
+		box.Spec.NodeSelector = nil
+		box.Spec.Resources = corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("4"),
+				corev1.ResourceMemory: resource.MustParse("16Gi"),
+			},
 		}
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		key := client.ObjectKeyFromObject(box)
@@ -101,7 +102,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 		Expect(pod.Spec.RuntimeClassName).To(BeNil())
-		Expect(pod.Spec.NodeSelector).NotTo(HaveKey(DefaultGPUNodeLabel))
+		Expect(pod.Spec.NodeSelector).NotTo(HaveKey(testGPUNodeLabel))
 
 		main := pod.Spec.Containers[0]
 		Expect(main.Resources.Limits).NotTo(HaveKey(GPUResourceName))
@@ -111,13 +112,12 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(main.Resources.Requests.Memory().String()).To(Equal("16Gi"))
 		Expect(main.Resources.Limits.Memory().String()).To(Equal("16Gi"))
 
-		// 25% of 16Gi is 4Gi.
+		// Memory-backed /dev/shm uses Linux's default (50% of container memory limit).
 		Expect(pod.Spec.Volumes).To(ContainElement(Satisfy(func(v corev1.Volume) bool {
 			return v.Name == ShmVolumeName &&
 				v.EmptyDir != nil &&
 				v.EmptyDir.Medium == corev1.StorageMediumMemory &&
-				v.EmptyDir.SizeLimit != nil &&
-				v.EmptyDir.SizeLimit.Value() == 4*1024*1024*1024
+				v.EmptyDir.SizeLimit == nil
 		})))
 
 		markPodReady(box.Name)
@@ -171,6 +171,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		box.Spec.Env = []corev1.EnvVar{{Name: scenarioEnvHFHome, Value: "/models/hf"}}
 		box.Spec.Zone = scenarioZone
 		box.Spec.NodeSelector = map[string]string{
+			testGPUNodeLabel:         testGPUModelA100,
 			ZoneLabel:                scenarioZoneOvrd,
 			"accelerator.custom/gen": "blackwell",
 		}
@@ -238,13 +239,13 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(slices.Contains(main.Command, "--port")).To(BeTrue())
 		Expect(main.Command[len(main.Command)-2:]).To(Equal([]string{"--port", "8000"}))
 		Expect(main.Env).To(ContainElement(corev1.EnvVar{Name: scenarioEnvHFHome, Value: "/models/hf"}))
-		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(DefaultGPUNodeLabel, testGPUModelA100))
+		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(testGPUNodeLabel, testGPUModelA100))
 		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(ZoneLabel, scenarioZoneOvrd))
 		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue("accelerator.custom/gen", "blackwell"))
 		Expect(pod.Spec.Tolerations).To(ContainElement(box.Spec.Tolerations[0]))
 	})
 
-	It("restarts a Running DevBox, and switches base image after stop + reset-rootdisk", func() {
+	It("restarts a Running DevBox via DevBoxOperation, and switches base image after stop + reset-rootdisk", func() {
 		box := newTestDevBox("restart-and-reset", namespace)
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		key := client.ObjectKeyFromObject(box)
@@ -258,15 +259,20 @@ var _ = Describe("User Perspective Scenarios", func() {
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
-		By("restarting the Pod via spec.restartAt without losing the rootdisk claim")
-		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Spec.RestartAt = testRestartToken
-		Expect(k8sClient.Update(ctx, box)).To(Succeed())
-
-		_, err = reconcileOnce(r, key)
+		By("restarting the Pod via DevBoxOperation(Restart) without losing the rootdisk claim")
+		opReconciler := &DevBoxOperationReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
+		restartOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "restart-scenario", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeRestart,
+			},
+		}
+		Expect(k8sClient.Create(ctx, restartOp)).To(Succeed())
+		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(restartOp)})
 		Expect(err).NotTo(HaveOccurred())
+
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Spec.RestartAt).To(Equal(testRestartToken))
 		Expect(box.Status.Message).To(ContainSubstring("Restarting"))
 
 		By("stopping, resetting the root disk via DevBoxOperation, switching base image, and booting cleanly")
@@ -290,7 +296,6 @@ var _ = Describe("User Perspective Scenarios", func() {
 			},
 		}
 		Expect(k8sClient.Create(ctx, resetOp)).To(Succeed())
-		opReconciler := &DevBoxOperationReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
 		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(resetOp)})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -435,15 +440,16 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(strings.TrimSpace(second.Status.Message)).NotTo(ContainSubstring("Waiting for an earlier commit"))
 	})
 
-	It("configures a multi-GPU fine-tuning DevBox with Guaranteed QoS, scaled /dev/shm, separated weights/workspace PVCs, and TensorBoard", func() {
+	It("configures a multi-GPU fine-tuning DevBox with Guaranteed QoS, memory-backed /dev/shm, separated weights/workspace PVCs, and TensorBoard", func() {
 		box := newSSHDevBox("llm-finetune-4gpu", namespace, testClientKey())
-		box.Spec.Resources = devpilotv1alpha1.DevBoxResources{
-			GPUs:     4,
-			GPUModel: testGPUModelA100,
-			CPU:      resource.MustParse("32"),
-			Memory:   resource.MustParse("128Gi"),
-			ShmRatio: "0.5",
+		box.Spec.Resources = corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				GPUResourceName:       resource.MustParse("4"),
+				corev1.ResourceCPU:    resource.MustParse("32"),
+				corev1.ResourceMemory: resource.MustParse("128Gi"),
+			},
 		}
+		box.Spec.NodeSelector = map[string]string{testGPUNodeLabel: testGPUModelA100}
 		box.Spec.Env = []corev1.EnvVar{
 			{Name: scenarioEnvHFHome, Value: "/workspace/cache/huggingface"},
 			{Name: "TORCH_HOME", Value: "/workspace/cache/torch"},
@@ -481,8 +487,8 @@ var _ = Describe("User Perspective Scenarios", func() {
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 		Expect(pod.Spec.RuntimeClassName).NotTo(BeNil())
-		Expect(*pod.Spec.RuntimeClassName).To(Equal("nvidia"))
-		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(DefaultGPUNodeLabel, testGPUModelA100))
+		Expect(*pod.Spec.RuntimeClassName).To(Equal(testRuntimeNvidia))
+		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(testGPUNodeLabel, testGPUModelA100))
 
 		By("requesting 4 GPUs and equal CPU/memory limits for Guaranteed QoS")
 		main := pod.Spec.Containers[0]
@@ -493,13 +499,12 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(main.Resources.Requests[corev1.ResourceMemory]).To(Equal(resource.MustParse("128Gi")))
 		Expect(main.Resources.Limits[corev1.ResourceMemory]).To(Equal(resource.MustParse("128Gi")))
 
-		By("sizing /dev/shm to 64Gi (50% of 128Gi) for DataLoader and NCCL")
+		By("attaching a memory-backed /dev/shm emptyDir with Linux default 50% size limit")
 		Expect(pod.Spec.Volumes).To(ContainElement(Satisfy(func(v corev1.Volume) bool {
 			return v.Name == ShmVolumeName &&
 				v.EmptyDir != nil &&
 				v.EmptyDir.Medium == corev1.StorageMediumMemory &&
-				v.EmptyDir.SizeLimit != nil &&
-				v.EmptyDir.SizeLimit.Value() == 64*1024*1024*1024
+				v.EmptyDir.SizeLimit == nil
 		})))
 
 		By("mounting read-only base weights and writable workspace with cache redirect env vars")

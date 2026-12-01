@@ -74,6 +74,7 @@ func main() {
 	var defaultRootDiskStorageClass string
 	var snapshotClassMapping string
 	var retentionReclaim string
+	var retentionDaysAfterStop int
 	var buildNamespaceSuffix string
 	var prewarmNamespace string
 	var prepullThreshold string
@@ -86,10 +87,6 @@ func main() {
 	var accessHTTPSection string
 	var accessSSHGateway string
 	var sshGatewayTrustedKeys string
-	var accessDefaultHTTPGateway string
-	var accessHTTPGatewaysJSON string
-	var accessDefaultSSHGateway string
-	var accessSSHGatewaysJSON string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -125,6 +122,8 @@ func main() {
 	flag.StringVar(&retentionReclaim, "retention-reclaim", controller.ReclaimTrash,
 		"What happens to a root disk whose DevBox sat out its retention window: "+
 			"trash hands it to the voltrash recycler, delete removes it at once.")
+	flag.IntVar(&retentionDaysAfterStop, "retention-days-after-stop", int(controller.DefaultRetentionDays),
+		"Number of days a stopped DevBox is retained before automatic release. 0 disables automatic release.")
 	flag.StringVar(&buildNamespaceSuffix, "build-namespace-suffix", controller.BuildNamespaceSuffixDefault,
 		"Suffix of the per-project namespace that holds the copied push credential, "+
 			"e.g. -build. Empty keeps the credential in the project namespace.")
@@ -159,14 +158,6 @@ func main() {
 	flag.StringVar(&accessSSHHost, "access-ssh-host", "",
 		"Public SSH gateway address, optionally with port (for example gw.example.com:2222), "+
 			"published in status.endpoints.ssh. Empty uses the first address the SSHGateway reports.")
-	flag.StringVar(&accessDefaultHTTPGateway, "access-default-http-gateway", "",
-		"Name of the default HTTP gateway profile from --access-http-gateways.")
-	flag.StringVar(&accessHTTPGatewaysJSON, "access-http-gateways", "",
-		"JSON map of named HTTP gateway profiles: {name: {gateway, section, domain, scheme, publicPort, allowedNamespaces}}.")
-	flag.StringVar(&accessDefaultSSHGateway, "access-default-ssh-gateway", "",
-		"Name of the default SSH gateway profile from --access-ssh-gateways.")
-	flag.StringVar(&accessSSHGatewaysJSON, "access-ssh-gateways", "",
-		"JSON map of named SSH gateway profiles: {name: {gateway, trustedKeys, host, allowedNamespaces}}.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -198,16 +189,7 @@ func main() {
 		}
 		gatewayRefs[i] = parsed
 	}
-	httpGatewayProfiles, err := controller.ParseHTTPGatewayProfiles(accessHTTPGatewaysJSON)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse --access-http-gateways")
-		os.Exit(1)
-	}
-	sshGatewayProfiles, err := controller.ParseSSHGatewayProfiles(accessSSHGatewaysJSON)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse --access-ssh-gateways")
-		os.Exit(1)
-	}
+	retentionDays := int32(retentionDaysAfterStop)
 	operatorConfig := controller.Config{
 		InitImage:                   initImage,
 		CommitImage:                 commitImage,
@@ -215,14 +197,11 @@ func main() {
 		DefaultRootDiskStorageClass: defaultRootDiskStorageClass,
 		DefaultSnapshotClasses:      snapshotClasses,
 		RetentionReclaim:            retentionReclaim,
+		RetentionDaysAfterStop:      &retentionDays,
 		BuildNamespaceSuffix:        buildNamespaceSuffix,
 		PrewarmNamespace:            prewarmNamespace,
 		PrepullThresholdBytes:       prepullThresholdBytes,
 		CommitFreezeTimeout:         commitFreezeTimeout,
-		DefaultHTTPGatewayProfile:   accessDefaultHTTPGateway,
-		HTTPGatewayProfiles:         httpGatewayProfiles,
-		DefaultSSHGatewayProfile:    accessDefaultSSHGateway,
-		SSHGatewayProfiles:          sshGatewayProfiles,
 		AccessDomain:                accessDomain,
 		AccessScheme:                accessScheme,
 		AccessPublicPort:            accessPublicPort,
@@ -240,14 +219,11 @@ func main() {
 		"initImage", operatorConfig.InitImage,
 		"commitImage", operatorConfig.CommitImage,
 		"defaultRootDiskStorageClass", operatorConfig.DefaultRootDiskStorageClass,
+		"retentionDaysAfterStop", operatorConfig.RetentionDays(),
 		"prewarmNamespace", operatorConfig.PrewarmNamespaceOrDefault(),
 		"prepullThresholdBytes", operatorConfig.PrepullThresholdBytes,
 		"defaultSnapshotClasses", operatorConfig.SnapshotClassMapping(),
 		"commitFreezeTimeout", operatorConfig.CommitFreezeWindow().String(),
-		"defaultHTTPGatewayProfile", operatorConfig.DefaultHTTPGatewayProfile,
-		"httpGatewayProfiles", len(operatorConfig.HTTPGatewayProfiles),
-		"defaultSSHGatewayProfile", operatorConfig.DefaultSSHGatewayProfile,
-		"sshGatewayProfiles", len(operatorConfig.SSHGatewayProfiles),
 		"accessDomain", operatorConfig.AccessDomain,
 		"accessScheme", operatorConfig.AccessScheme,
 		"accessPublicPort", operatorConfig.AccessPublicPort,

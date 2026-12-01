@@ -99,7 +99,7 @@ var _ = BeforeSuite(func() {
 	// The API server rejects pods naming an absent RuntimeClass; the GPU nodes
 	// on the dev cluster provide the real one through the NVIDIA operator.
 	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &nodev1.RuntimeClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "nvidia"},
+		ObjectMeta: metav1.ObjectMeta{Name: testRuntimeNvidia},
 		Handler:    "nvidia",
 	}))).To(Succeed())
 

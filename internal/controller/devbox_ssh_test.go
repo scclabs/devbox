@@ -46,11 +46,10 @@ func testClientKey() string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
 }
 
-// newSSHDevBox is a startable DevBox with SSH turned on for one key.
+// newSSHDevBox is a startable DevBox with SSH turned on for the given keys.
 func newSSHDevBox(name, namespace string, keys ...string) *devpilotv1alpha1.DevBox {
 	box := newTestDevBox(name, namespace)
 	box.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
-		Enabled:        new(true),
 		AuthorizedKeys: keys,
 	}
 	return box

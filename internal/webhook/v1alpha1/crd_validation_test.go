@@ -141,9 +141,6 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					},
 					"spec": map[string]any{
 						"image": crdTestImage,
-						"resources": map[string]any{
-							"gpus": 0,
-						},
 						"rootDisk": map[string]any{
 							"size":             "50Gi",
 							"storageClassName": crdTestStorageNVMe,
@@ -156,11 +153,8 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			got := &devpilotv1alpha1.DevBox{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "defaults-box"}, got)).To(Succeed())
 			Expect(got.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
-			Expect(got.Spec.Resources.CPU).To(Equal(apiresource.MustParse("4")))
-			Expect(got.Spec.Resources.Memory).To(Equal(apiresource.MustParse("8Gi")))
-			Expect(got.Spec.Resources.ShmRatio).To(Equal("0.5"))
-			Expect(got.Spec.RootDisk.RetentionDaysAfterStop).NotTo(BeNil())
-			Expect(*got.Spec.RootDisk.RetentionDaysAfterStop).To(Equal(int32(15)))
+			Expect(got.Spec.Resources.Limits).To(BeEmpty())
+			Expect(got.Spec.Resources.Requests).To(BeEmpty())
 			Expect(got.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyAuto))
 		})
 
@@ -185,16 +179,6 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			envBox := newMinimalDevBox("bad-env", namespace)
 			envBox.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_ROOT_DISK", Value: "/bad"}}
 			Expect(k8sClient.Create(ctx, envBox)).NotTo(Succeed())
-
-			By("rejecting invalid shmRatio formats")
-			shmBox := newMinimalDevBox("bad-shm", namespace)
-			shmBox.Spec.Resources.ShmRatio = "50%"
-			Expect(k8sClient.Create(ctx, shmBox)).NotTo(Succeed())
-
-			By("rejecting GPU count above schema maximum")
-			gpuBox := newMinimalDevBox("bad-gpu", namespace)
-			gpuBox.Spec.Resources.GPUs = 65
-			Expect(k8sClient.Create(ctx, gpuBox)).NotTo(Succeed())
 
 			By("rejecting reserved port names and duplicate port numbers")
 			reservedPortBox := newMinimalDevBox("bad-port-name", namespace)
@@ -281,6 +265,25 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, rebaseOp)).To(Succeed())
+
+			restartOp := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "restart-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName: crdTestBoxName,
+					Type:       devpilotv1alpha1.OperationTypeRestart,
+				},
+			}
+			Expect(k8sClient.Create(ctx, restartOp)).To(Succeed())
+
+			badRestart := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-restart-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName:  crdTestBoxName,
+					Type:        devpilotv1alpha1.OperationTypeRestart,
+					TargetImage: crdTestImage,
+				},
+			}
+			Expect(k8sClient.Create(ctx, badRestart)).NotTo(Succeed())
 		})
 	})
 

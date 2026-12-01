@@ -13,16 +13,15 @@ spec:
     - name: HF_ENDPOINT
       value: https://hf-mirror.com
   resources:
-    gpus: 1
-    gpuModel: RTX-4090
-    cpu: "8"
-    memory: 32Gi
-    shmRatio: "0.5"
+    limits:
+      cpu: "8"
+      memory: 32Gi
+      nvidia.com/gpu: "1"
+  nodeSelector:
+    nvidia.com/gpu.product: RTX-4090
   rootDisk:
     size: 50Gi
     storageClassName: block-nvme
-    volumeSnapshotClassName: csi-rbdplugin-snapclass
-    retentionDaysAfterStop: 15
   volumes:
     - name: shared-nvme
       persistentVolumeClaim:
@@ -31,7 +30,6 @@ spec:
       readOnly: false
   access:
     ssh:
-      enabled: true
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
     ports:

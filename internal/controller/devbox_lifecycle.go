@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"strconv"
 	"strings"
 	"time"
 
@@ -46,6 +45,12 @@ const (
 	// ValueManagedBy is the LabelManagedBy value.
 	ValueManagedBy = "devbox"
 
+	// LabelInstanceType is the annotation/label key consumed by a Pod-level
+	// mutating webhook (e.g. workspace) to inject flavor resources, nodeSelector,
+	// tolerations, and RuntimeClass. devbox passes it through to the Pod and
+	// hashes it into specHash without reading any workspace CRD.
+	LabelInstanceType = "workspace.scclabs.dev/instance-type"
+
 	// LabelWorkloadRole classifies operator-owned Pods so admission/queueing
 	// systems such as Kueue can exempt auxiliary pods via a single podSelector.
 	LabelWorkloadRole = "devbox.scclabs.dev/workload-role"
@@ -56,6 +61,10 @@ const (
 	// AnnotationSpecHash fingerprints the pod template so an in-place
 	// incompatible spec change triggers a pod replacement.
 	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
+
+	// lifecycleFieldManager owns spec.desiredState transitions initiated by
+	// platform automation (idle shutdown and preemption) under server-side apply.
+	lifecycleFieldManager = "devbox-lifecycle"
 
 	// InitContainerName copies the devbox-init binary into the shared volume.
 	InitContainerName = "devbox-init-install"
@@ -79,13 +88,11 @@ const (
 	// ShmVolumeName is the memory backed /dev/shm volume.
 	ShmVolumeName = "shm"
 
-	// DefaultGPUNodeLabel selects GPU nodes by model on bz1-dev1.
-	DefaultGPUNodeLabel = "scclabs.dev/gpu"
 	// ZoneLabel is the standard zone topology label.
 	ZoneLabel = "topology.kubernetes.io/zone"
 	// GPUResourceName is the NVIDIA extended resource.
 	GPUResourceName corev1.ResourceName = "nvidia.com/gpu"
-	// RDMAResourceName is the RDMA extended resource requested when rdma=true.
+	// RDMAResourceName is the RDMA extended resource.
 	RDMAResourceName corev1.ResourceName = "rdma/hca"
 
 	// ConditionReady summarises whether the DevBox is usable.
@@ -105,11 +112,34 @@ const (
 // canReset reports whether the lifecycle allows wiping the root disk.
 func canReset(phase devpilotv1alpha1.DevBoxPhase) bool {
 	switch phase {
-	case devpilotv1alpha1.PhaseStopped, devpilotv1alpha1.PhaseInterrupted, devpilotv1alpha1.PhaseFailed:
+	case devpilotv1alpha1.PhaseStopped, devpilotv1alpha1.PhaseFailed:
 		return true
 	default:
 		return false
 	}
+}
+
+// instanceTypeHint returns the workspace.scclabs.dev/instance-type value set on
+// the DevBox annotations (preferred) or labels, if any.
+func instanceTypeHint(box *devpilotv1alpha1.DevBox) string {
+	if box == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(box.Annotations[LabelInstanceType]); v != "" {
+		return v
+	}
+	return strings.TrimSpace(box.Labels[LabelInstanceType])
+}
+
+// hasGPURequest reports whether the ResourceRequirements request a positive GPU count.
+func hasGPURequest(res corev1.ResourceRequirements) bool {
+	if q, ok := res.Limits[GPUResourceName]; ok && q.Sign() > 0 {
+		return true
+	}
+	if q, ok := res.Requests[GPUResourceName]; ok && q.Sign() > 0 {
+		return true
+	}
+	return false
 }
 
 // podReady reports the PodReady condition.
@@ -173,62 +203,41 @@ func podFailureMessage(pod *corev1.Pod) string {
 	return strings.Join(parts, ": ")
 }
 
-// shmSize computes the /dev/shm sizeLimit from shmRatio and the memory limit.
-func shmSize(spec devpilotv1alpha1.DevBoxResources) (*apiresource.Quantity, error) {
-	ratio := spec.ShmRatio
-	if ratio == "" {
-		ratio = "0.5"
+// containerResources derives the main container's ResourceRequirements.
+//   - When spec.resources sets limits (and omits requests), limits are mirrored
+//     to requests for Guaranteed QoS.
+//   - When spec.resources is empty and the DevBox carries the
+//     workspace.scclabs.dev/instance-type annotation/label, resources are left
+//     empty so a Pod-level mutating webhook can inject the flavor shape.
+//   - Otherwise, a 4 CPU / 8Gi memory default is applied for bare clusters.
+func containerResources(box *devpilotv1alpha1.DevBox) corev1.ResourceRequirements {
+	spec := box.Spec.Resources
+	hasLimits := len(spec.Limits) > 0
+	hasRequests := len(spec.Requests) > 0
+	if hasLimits || hasRequests {
+		out := *spec.DeepCopy()
+		if !hasRequests && hasLimits {
+			out.Requests = out.Limits.DeepCopy()
+		}
+		return out
 	}
-	memory := spec.Memory
-	if memory.IsZero() {
-		memory = apiresource.MustParse("8Gi")
+	if instanceTypeHint(box) != "" {
+		return corev1.ResourceRequirements{}
 	}
-	fraction, err := strconv.ParseFloat(ratio, 64)
-	if err != nil {
-		return nil, fmt.Errorf("parse shmRatio %q: %w", ratio, err)
+	defaults := corev1.ResourceList{
+		corev1.ResourceCPU:    apiresource.MustParse("4"),
+		corev1.ResourceMemory: apiresource.MustParse("8Gi"),
 	}
-	if fraction < 0 || fraction > 1 {
-		return nil, fmt.Errorf("shmRatio %q must be between 0 and 1", ratio)
+	return corev1.ResourceRequirements{
+		Limits:   defaults,
+		Requests: defaults.DeepCopy(),
 	}
-	size := apiresource.NewQuantity(int64(float64(memory.Value())*fraction), apiresource.BinarySI)
-	return size, nil
 }
 
-// containerResources returns limits and requests. They are equal so a GPU
-// devbox always gets Guaranteed QoS and is never evicted for memory pressure.
-func containerResources(spec devpilotv1alpha1.DevBoxResources) (corev1.ResourceList, corev1.ResourceList) {
-	cpu := spec.CPU
-	if cpu.IsZero() {
-		cpu = apiresource.MustParse("4")
-	}
-	memory := spec.Memory
-	if memory.IsZero() {
-		memory = apiresource.MustParse("8Gi")
-	}
-	limits := corev1.ResourceList{
-		corev1.ResourceCPU:    cpu,
-		corev1.ResourceMemory: memory,
-	}
-	if spec.EphemeralStorage != nil && !spec.EphemeralStorage.IsZero() {
-		limits[corev1.ResourceEphemeralStorage] = spec.EphemeralStorage.DeepCopy()
-	}
-	if spec.GPUs > 0 {
-		gpus := *apiresource.NewQuantity(int64(spec.GPUs), apiresource.DecimalSI)
-		limits[GPUResourceName] = gpus
-	}
-	if spec.RDMA {
-		limits[RDMAResourceName] = *apiresource.NewQuantity(1, apiresource.DecimalSI)
-	}
-	return limits, limits.DeepCopy()
-}
-
-// nodeSelectors merges the user's selector with the GPU model and zone
-// constraints implied by the spec. User entries win on conflict.
+// nodeSelectors merges the user's selector with the zone constraint implied by
+// the spec. User entries win on conflict.
 func nodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
 	out := map[string]string{}
-	if box.Spec.Resources.GPUs > 0 && box.Spec.Resources.GPUModel != "" {
-		out[DefaultGPUNodeLabel] = box.Spec.Resources.GPUModel
-	}
 	if box.Spec.Zone != "" {
 		out[ZoneLabel] = box.Spec.Zone
 	}
@@ -241,11 +250,9 @@ func nodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
 
 // persistWorkspaceEnabled reports whether the controller mounts the root disk
 // subPath "workspace" at /workspace outside the OverlayFS upper/ directory.
+// This is always on unless a user volume in spec.volumes targets /workspace.
 func persistWorkspaceEnabled(box *devpilotv1alpha1.DevBox) bool {
 	if box == nil {
-		return false
-	}
-	if box.Spec.RootDisk.PersistWorkspace != nil && !*box.Spec.RootDisk.PersistWorkspace {
 		return false
 	}
 	for _, extra := range extraVolumes(box) {
@@ -310,29 +317,27 @@ func podHasRebaseFlag(pod *corev1.Pod) bool {
 
 // specHash fingerprints everything the pod template depends on. A change that
 // cannot be applied in place replaces the pod; the root disk survives. Dynamic
-// labels and annotations are excluded intentionally so scheduler/workspace edits
-// never cause pod recreation loops.
+// labels and annotations are excluded intentionally except for
+// workspace.scclabs.dev/instance-type, whose change must rebuild the pod so a
+// Pod-level mutating webhook can inject the new flavor.
 func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (string, error) {
 	payload := struct {
-		Image       string
-		Digest      string
-		Entrypoint  []string
-		Cmd         []string
-		Command     []string
-		Args        []string
-		Env         []corev1.EnvVar
-		PullSecrets []corev1.LocalObjectReference
-		Resources   devpilotv1alpha1.DevBoxResources
-		Volumes     []devpilotv1alpha1.DevBoxVolume
-		NodeSelect  map[string]string
-		Zone        string
-		Tolerations []corev1.Toleration
-		InitImage   string
-		PVC         string
-		// RestartAt forces a pod replacement whenever the user bumps the token.
-		RestartAt string
-		// PersistWorkspace alters pod mounts so changing it must recreate the pod.
-		PersistWorkspace bool
+		Image        string
+		Digest       string
+		Entrypoint   []string
+		Cmd          []string
+		Command      []string
+		Args         []string
+		Env          []corev1.EnvVar
+		PullSecrets  []corev1.LocalObjectReference
+		Resources    corev1.ResourceRequirements
+		InstanceType string
+		Volumes      []devpilotv1alpha1.DevBoxVolume
+		NodeSelect   map[string]string
+		Zone         string
+		Tolerations  []corev1.Toleration
+		InitImage    string
+		PVC          string
 		// SSH only records whether the server runs, never the keys themselves:
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
@@ -340,24 +345,23 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
-		Image:            info.ImageRef,
-		Digest:           info.Digest,
-		Entrypoint:       info.Entrypoint,
-		Cmd:              info.Cmd,
-		Command:          box.Spec.Command,
-		Args:             box.Spec.Args,
-		Env:              box.Spec.Env,
-		PullSecrets:      box.Spec.ImagePullSecrets,
-		Resources:        box.Spec.Resources,
-		Volumes:          box.Spec.Volumes,
-		NodeSelect:       box.Spec.NodeSelector,
-		Zone:             box.Spec.Zone,
-		Tolerations:      box.Spec.Tolerations,
-		InitImage:        "",
-		PVC:              pvcName,
-		RestartAt:        box.Spec.RestartAt,
-		PersistWorkspace: persistWorkspaceEnabled(box),
-		SSH:              sshEnabled(box),
+		Image:        info.ImageRef,
+		Digest:       info.Digest,
+		Entrypoint:   info.Entrypoint,
+		Cmd:          info.Cmd,
+		Command:      box.Spec.Command,
+		Args:         box.Spec.Args,
+		Env:          box.Spec.Env,
+		PullSecrets:  box.Spec.ImagePullSecrets,
+		Resources:    box.Spec.Resources,
+		InstanceType: instanceTypeHint(box),
+		Volumes:      box.Spec.Volumes,
+		NodeSelect:   box.Spec.NodeSelector,
+		Zone:         box.Spec.Zone,
+		Tolerations:  box.Spec.Tolerations,
+		InitImage:    "",
+		PVC:          pvcName,
+		SSH:          sshEnabled(box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

@@ -33,17 +33,27 @@ const (
 )
 
 // DevBoxPhase is the high level lifecycle phase.
-// +kubebuilder:validation:Enum=Pending;Starting;Running;Stopping;Stopped;Interrupted;Failed
+// +kubebuilder:validation:Enum=Pending;Starting;Running;Stopping;Stopped;Failed
 type DevBoxPhase string
 
 const (
-	PhasePending     DevBoxPhase = "Pending"
-	PhaseStarting    DevBoxPhase = "Starting"
-	PhaseRunning     DevBoxPhase = "Running"
-	PhaseStopping    DevBoxPhase = "Stopping"
-	PhaseStopped     DevBoxPhase = "Stopped"
-	PhaseInterrupted DevBoxPhase = "Interrupted"
-	PhaseFailed      DevBoxPhase = "Failed"
+	PhasePending  DevBoxPhase = "Pending"
+	PhaseStarting DevBoxPhase = "Starting"
+	PhaseRunning  DevBoxPhase = "Running"
+	PhaseStopping DevBoxPhase = "Stopping"
+	PhaseStopped  DevBoxPhase = "Stopped"
+	PhaseFailed   DevBoxPhase = "Failed"
+)
+
+// StopReason explains why a DevBox entered Stopped.
+// +kubebuilder:validation:Enum=UserStopped;IdleTimeout;Preempted
+type StopReason string
+
+const (
+	StopReasonNone        StopReason = ""
+	StopReasonUserStopped StopReason = "UserStopped"
+	StopReasonIdleTimeout StopReason = "IdleTimeout"
+	StopReasonPreempted   StopReason = "Preempted"
 )
 
 // StartingStep reports granular progress while phase is Starting.
@@ -93,16 +103,6 @@ const (
 	EndReasonReleased    SegmentEndReason = "Released"
 )
 
-// SuspendedReason explains why a DevBox with desiredState=Running is currently
-// held in a non-running state by platform automation.
-// +kubebuilder:validation:Enum=IdleTimeout
-type SuspendedReason string
-
-const (
-	SuspendedReasonNone        SuspendedReason = ""
-	SuspendedReasonIdleTimeout SuspendedReason = "IdleTimeout"
-)
-
 // DevBoxSpec defines the desired state of DevBox.
 type DevBoxSpec struct {
 	// displayName is a human readable name shown in consoles.
@@ -110,18 +110,12 @@ type DevBoxSpec struct {
 	// +kubebuilder:validation:MaxLength=128
 	DisplayName string `json:"displayName,omitempty"`
 
-	// desiredState is the requested power state.
+	// desiredState is the requested power state. Idle timeout and preemption
+	// also transition desiredState to Stopped under a dedicated fieldManager so
+	// spec and status stay consistent; real failures keep desiredState Running.
 	// +optional
 	// +kubebuilder:default=Running
 	DesiredState DesiredState `json:"desiredState,omitempty"`
-
-	// restartAt is an opaque token (typically an RFC 3339 timestamp) that
-	// triggers a pod restart—or resumes an idle-suspended or interrupted
-	// DevBox—whenever its value changes. It participates in the pod spec hash
-	// so the controller never rewrites spec or metadata.
-	// +optional
-	// +kubebuilder:validation:MaxLength=64
-	RestartAt string `json:"restartAt,omitempty"`
 
 	// image is the base image. The resolved immutable digest is pinned on first
 	// start into status.activeImageDigest.
@@ -151,19 +145,13 @@ type DevBoxSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_'))",message="spec.env must not override reserved DEVBOX_* variables"
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
-	// resources describes the compute shape of the DevBox.
+	// resources follows the standard Pod container ResourceRequirements schema.
+	// Setting limits alone is sufficient: the operator mirrors limits to
+	// requests when requests is omitted to preserve Guaranteed QoS. Leave empty
+	// when a Pod-level mutating webhook (e.g. workspace.scclabs.dev/instance-type)
+	// injects resources at admission time.
 	// +optional
-	// +kubebuilder:default={}
-	Resources DevBoxResources `json:"resources,omitempty"`
-
-	// instanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
-	// InstanceType flavor. When set, the flavor's compute shape (cpu, memory,
-	// gpus, gpuModel, shmRatio) wins over spec.resources, its nodeSelector and
-	// toleration are merged with the spec values (spec entries win on conflict),
-	// and the resolved flavor name is stamped on the pod. rootDisk stays
-	// explicit because the claim shape is immutable in place.
-	// +optional
-	InstanceTypeRef string `json:"instanceTypeRef,omitempty"`
+	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 
 	// zone optionally constrains scheduling to a site/zone label value.
 	// +optional
@@ -216,49 +204,10 @@ type DevBoxScheduling struct {
 	Prepull PrepullPolicy `json:"prepull,omitempty"`
 }
 
-// DevBoxResources describes the compute shape of a DevBox. A zero cpu or
-// memory means "unset" (a typed client cannot omit a non-pointer Quantity), so
-// the operator applies the documented defaults; negative values are rejected.
-// +kubebuilder:validation:XValidation:rule="!has(self.cpu) || quantity(self.cpu).compareTo(quantity('0')) >= 0",message="resources.cpu must not be negative"
-// +kubebuilder:validation:XValidation:rule="!has(self.memory) || quantity(self.memory).compareTo(quantity('0')) >= 0",message="resources.memory must not be negative"
-// +kubebuilder:validation:XValidation:rule="!has(self.ephemeralStorage) || quantity(self.ephemeralStorage).compareTo(quantity('0')) >= 0",message="resources.ephemeralStorage must not be negative"
-type DevBoxResources struct {
-	// gpus is the number of GPUs; 0 means a CPU only devbox.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=64
-	GPUs int32 `json:"gpus,omitempty"`
-
-	// gpuModel selects GPU nodes by label value (scclabs.dev/gpu by default).
-	// +optional
-	GPUModel string `json:"gpuModel,omitempty"`
-
-	// cpu is the CPU request/limit quantity, e.g. "8".
-	// +optional
-	// +kubebuilder:default="4"
-	CPU resource.Quantity `json:"cpu,omitempty"`
-
-	// memory is the memory request/limit quantity, e.g. "32Gi".
-	// +optional
-	// +kubebuilder:default="8Gi"
-	Memory resource.Quantity `json:"memory,omitempty"`
-
-	// ephemeralStorage is the optional local scratch disk request/limit, e.g. "200Gi".
-	// +optional
-	EphemeralStorage *resource.Quantity `json:"ephemeralStorage,omitempty"`
-
-	// rdma requests one RDMA device via the rdma/hca extended resource.
-	// +optional
-	RDMA bool `json:"rdma,omitempty"`
-
-	// shmRatio is the fraction of memory given to /dev/shm, e.g. "0.5".
-	// +optional
-	// +kubebuilder:default="0.5"
-	// +kubebuilder:validation:Pattern=`^(0(\.[0-9]+)?|1(\.0+)?)$`
-	ShmRatio string `json:"shmRatio,omitempty"`
-}
-
-// RootDiskSpec configures the overlay root disk.
+// RootDiskSpec configures the overlay root disk. The root disk always persists
+// /workspace on subPath "workspace" (unless a user volume targets /workspace);
+// snapshot class mapping and stop retention policy are configured on the
+// operator via Helm values.
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity('0')) > 0",message="rootDisk.size must be greater than zero"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.storageClassName) && !has(self.storageClassName)) || (has(oldSelf.storageClassName) && has(self.storageClassName) && self.storageClassName == oldSelf.storageClassName)",message="rootDisk.storageClassName is immutable"
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="rootDisk.size may only grow"
@@ -272,25 +221,6 @@ type RootDiskSpec struct {
 	// storage class to newly created claims.
 	// +optional
 	StorageClassName string `json:"storageClassName,omitempty"`
-
-	// volumeSnapshotClassName overrides the per-storageclass snapshot class
-	// mapping used for online commits.
-	// +optional
-	VolumeSnapshotClassName string `json:"volumeSnapshotClassName,omitempty"`
-
-	// retentionDaysAfterStop releases the devbox after this many days without
-	// running. 0 disables automatic release.
-	// +optional
-	// +kubebuilder:default=15
-	// +kubebuilder:validation:Minimum=0
-	RetentionDaysAfterStop *int32 `json:"retentionDaysAfterStop,omitempty"`
-
-	// persistWorkspace mounts the persistent root disk subPath "workspace" at
-	// /workspace outside the OverlayFS upper/ directory so user code survives
-	// image rebases and never bloats snapshot layers. Defaults to true unless a
-	// user volume in spec.volumes already targets /workspace.
-	// +optional
-	PersistWorkspace *bool `json:"persistWorkspace,omitempty"`
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
@@ -316,19 +246,20 @@ type DevBoxVolume struct {
 	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
-// DevBoxAccess configures the interactive access surface.
-// +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.enabled) || !self.ssh.enabled || !has(self.ports) || self.ports.all(p, p.port != 22)",message="port 22 is reserved by the built-in SSH server"
+// DevBoxAccess configures the interactive access surface using presence-based
+// activation: non-empty ssh.authorizedKeys enables the built-in SSH server
+// (port 22) and SSHRoute, and non-empty ports exposes HTTP/gRPC Service ports
+// and routes.
+// +kubebuilder:validation:XValidation:rule="!has(self.ssh) || !has(self.ssh.authorizedKeys) || size(self.ssh.authorizedKeys) == 0 || !has(self.ports) || self.ports.all(p, p.port != 22)",message="port 22 is reserved by the built-in SSH server"
 type DevBoxAccess struct {
-	// http configures northbound HTTP/gRPC gateway routing for spec.access.ports.
-	// +optional
-	HTTP *HTTPAccess `json:"http,omitempty"`
-
-	// ssh configures the in-container SSH server.
+	// ssh configures the in-container SSH server. When authorizedKeys is
+	// non-empty, sshd listens on port 22 and is published on the access Service.
 	// +optional
 	SSH *SSHAccess `json:"ssh,omitempty"`
 
-	// ports exposes extra web ports on the shared access Service. A northbound
-	// gateway assembles its own routes from the Service and its appProtocol.
+	// ports exposes extra HTTP/gRPC ports on the shared access Service. When
+	// the operator has an HTTP gateway configured, it publishes one HTTPRoute
+	// or GRPCRoute per port.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
@@ -338,47 +269,16 @@ type DevBoxAccess struct {
 	Ports []DevBoxPort `json:"ports,omitempty"`
 }
 
-// HTTPAccess configures northbound HTTP/gRPC route publication.
-type HTTPAccess struct {
-	// enabled turns operator-managed HTTPRoute/GRPCRoute publication on. A
-	// pointer so an explicit false survives serialization against the true
-	// default, leaving only the cluster-internal Service for custom gateways.
-	// +optional
-	// +kubebuilder:default=true
-	Enabled *bool `json:"enabled,omitempty"`
-
-	// profile selects a named HTTP gateway profile registered in the operator
-	// configuration. Empty uses the operator's default HTTP gateway profile.
-	// +optional
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$`
-	Profile string `json:"profile,omitempty"`
-}
-
-// SSHAccess configures SSH.
+// SSHAccess configures SSH login keys.
 type SSHAccess struct {
-	// enabled turns the in-container sshd on. A pointer so an explicit false
-	// survives the omitempty/serialization round trip against the true default.
-	// +optional
-	// +kubebuilder:default=true
-	Enabled *bool `json:"enabled,omitempty"`
-
-	// profile selects a named SSH gateway profile registered in the operator
-	// configuration. Empty uses the operator's default SSH gateway profile.
-	// +optional
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$`
-	Profile string `json:"profile,omitempty"`
-
-	// authorizedKeys is the managed login key set. It is a set so a northbound
-	// gateway can SSA-merge its own identity key under a separate field manager
-	// without disturbing the user's keys.
+	// authorizedKeys is the managed login key set. Providing at least one key
+	// enables the built-in SSH server; leaving it empty disables SSH.
 	// +optional
 	// +listType=set
 	AuthorizedKeys []string `json:"authorizedKeys,omitempty"`
 }
 
-// DevBoxPort is an extra HTTP port.
+// DevBoxPort is an extra HTTP or gRPC port.
 type DevBoxPort struct {
 	// name identifies the exposed port. It becomes the Service port name and the
 	// leftmost label of the public host, so it follows the DNS-1123 label rules.
@@ -443,6 +343,11 @@ type DevBoxStatus struct {
 	// +optional
 	Phase DevBoxPhase `json:"phase,omitempty"`
 
+	// stopReason explains why the DevBox is Stopped (UserStopped, IdleTimeout,
+	// or Preempted). Cleared once the DevBox starts running again.
+	// +optional
+	StopReason StopReason `json:"stopReason,omitempty"`
+
 	// startingStep reports granular progress while phase is Starting.
 	// +optional
 	StartingStep StartingStep `json:"startingStep,omitempty"`
@@ -472,17 +377,6 @@ type DevBoxStatus struct {
 	// +optional
 	RootDisk *RootDiskStatus `json:"rootDisk,omitempty"`
 
-	// suspendedReason records why the controller stopped a DevBox whose
-	// spec.desiredState is still Running (for example IdleTimeout).
-	// +optional
-	SuspendedReason SuspendedReason `json:"suspendedReason,omitempty"`
-
-	// suspendedRestartAt snapshots spec.restartAt at the moment the DevBox
-	// entered an idle suspension or interruption so updating spec.restartAt to
-	// a new value resumes it without the controller ever rewriting spec.
-	// +optional
-	SuspendedRestartAt string `json:"suspendedRestartAt,omitempty"`
-
 	// rebaseCount counts completed rebases.
 	// +optional
 	RebaseCount int32 `json:"rebaseCount,omitempty"`
@@ -497,7 +391,7 @@ type DevBoxStatus struct {
 
 	// lastNodeName remembers the last node that ran this devbox so restarts
 	// can prefer the node with a warm containerd image cache. It is retained
-	// across stops and interruptions and cleared on root disk reset.
+	// across stops and cleared on root disk reset.
 	// +optional
 	LastNodeName string `json:"lastNodeName,omitempty"`
 
@@ -534,25 +428,16 @@ type DevBoxStatus struct {
 	// mean the address is not published yet.
 	// +optional
 	Endpoints *DevBoxEndpoints `json:"endpoints,omitempty"`
-	// instanceType is the flavor whose compute shape and scheduling
-	// constraints were applied from spec.instanceTypeRef. It is empty when no
-	// reference is set.
-	// +optional
-	InstanceType string `json:"instanceType,omitempty"`
 
 	// stoppedAt records when the devbox last entered Stopped.
 	// +optional
 	StoppedAt *metav1.Time `json:"stoppedAt,omitempty"`
 
-	// interruptedAt records when the devbox last entered Interrupted.
-	// +optional
-	InterruptedAt *metav1.Time `json:"interruptedAt,omitempty"`
-
 	// nonRunningSince is the first instant of the current non-running streak.
 	// +optional
 	NonRunningSince *metav1.Time `json:"nonRunningSince,omitempty"`
 
-	// scheduledReleaseTime is nonRunningSince + retentionDaysAfterStop.
+	// scheduledReleaseTime is nonRunningSince + operator retention.daysAfterStop.
 	// +optional
 	ScheduledReleaseTime *metav1.Time `json:"scheduledReleaseTime,omitempty"`
 
@@ -598,7 +483,7 @@ type DevBoxEndpoints struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=dbox
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.desiredState`
-// +kubebuilder:printcolumn:name="Type",type=string,JSONPath=`.status.instanceType`,priority=1
+// +kubebuilder:printcolumn:name="StopReason",type=string,JSONPath=`.status.stopReason`,priority=1
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.activeImage`,priority=1
 // +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

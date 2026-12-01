@@ -41,8 +41,9 @@ const (
 )
 
 // DevBoxOperationReconciler reconciles immutable one-shot DevBoxOperation
-// records (ResetRootDisk, Rebase). Each record runs once to a terminal phase
-// and never re-opens, keeping failures isolated from the DevBox's own status.
+// records (Restart, ResetRootDisk, Rebase). Each record runs once to a terminal
+// phase and never re-opens, keeping failures isolated from the DevBox's own
+// status.
 type DevBoxOperationReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
@@ -119,6 +120,8 @@ func (r *DevBoxOperationReconciler) execute(ctx context.Context, op *devpilotv1a
 	}
 
 	switch op.Spec.Type {
+	case devpilotv1alpha1.OperationTypeRestart:
+		return r.executeRestart(ctx, op, box)
 	case devpilotv1alpha1.OperationTypeResetRootDisk:
 		return r.executeResetRootDisk(ctx, op, box)
 	case devpilotv1alpha1.OperationTypeRebase:
@@ -129,12 +132,53 @@ func (r *DevBoxOperationReconciler) execute(ctx context.Context, op *devpilotv1a
 	}
 }
 
+func (r *DevBoxOperationReconciler) executeRestart(
+	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+) (ctrl.Result, error) {
+	if box.Spec.DesiredState != devpilotv1alpha1.DesiredStateRunning {
+		r.failOperation(op, "DevBoxNotRunning",
+			fmt.Sprintf("Restart requires spec.desiredState=Running, current desiredState is %q", box.Spec.DesiredState))
+		return ctrl.Result{}, nil
+	}
+
+	if err := r.deletePod(ctx, box.Namespace, box.Status.PodName); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.deletePod(ctx, box.Namespace, box.Name+PodSuffix); err != nil {
+		return ctrl.Result{}, err
+	}
+	prepullName := box.Status.PrepullPodName
+	if prepullName == "" {
+		prepullName = box.Name + PrepullPodSuffix
+	}
+	if err := r.deletePod(ctx, box.Namespace, prepullName); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	before := box.DeepCopy()
+	box.Status.PodName = ""
+	box.Status.NodeName = ""
+	box.Status.PrepulledNode = ""
+	box.Status.PrepullPodName = ""
+	box.Status.Phase = devpilotv1alpha1.PhasePending
+	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
+	box.Status.Message = "Restarting the devbox pod"
+	setDevBoxCondition(box, ConditionReady, metav1.ConditionFalse, "Restarting", box.Status.Message)
+	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after restart: %w", box.Name, err)
+	}
+
+	r.succeedOperation(op, fmt.Sprintf("Restarted pod of devbox %s", box.Name))
+	logf.FromContext(ctx).Info("Restarted DevBox pod", "operation", op.Name, "devbox", box.Name)
+	return ctrl.Result{}, nil
+}
+
 func (r *DevBoxOperationReconciler) executeResetRootDisk(
 	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
 ) (ctrl.Result, error) {
 	if !canReset(box.Status.Phase) {
 		r.failOperation(op, "DevBoxNotStopped",
-			fmt.Sprintf("ResetRootDisk requires a stopped, interrupted, or failed devbox, current phase is %q", box.Status.Phase))
+			fmt.Sprintf("ResetRootDisk requires a stopped or failed devbox, current phase is %q", box.Status.Phase))
 		return ctrl.Result{}, nil
 	}
 
@@ -174,8 +218,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 	box.Status.PrepullPodName = ""
 	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
 	box.Status.ImageSizeBytes = 0
-	box.Status.SuspendedReason = devpilotv1alpha1.SuspendedReasonNone
-	box.Status.SuspendedRestartAt = ""
+	box.Status.StopReason = devpilotv1alpha1.StopReasonNone
 	box.Status.Phase = devpilotv1alpha1.PhasePending
 	box.Status.Message = "Root disk deleted; it is recreated on the next start"
 	removeDevBoxCondition(box, ConditionPreempted)
@@ -313,6 +356,34 @@ func removeDevBoxCondition(box *devpilotv1alpha1.DevBox, condType string) {
 		}
 	}
 	box.Status.Conditions = kept
+}
+
+func setDevBoxCondition(
+	box *devpilotv1alpha1.DevBox, condType string, status metav1.ConditionStatus, reason, message string,
+) {
+	now := metav1.NewTime(timeNow())
+	for i := range box.Status.Conditions {
+		cond := &box.Status.Conditions[i]
+		if cond.Type != condType {
+			continue
+		}
+		if cond.Status != status {
+			cond.LastTransitionTime = now
+		}
+		cond.Status = status
+		cond.Reason = reason
+		cond.Message = message
+		cond.ObservedGeneration = box.Generation
+		return
+	}
+	box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
+		Type:               condType,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: box.Generation,
+		LastTransitionTime: now,
+	})
 }
 
 // SetupWithManager sets up the controller with the Manager.

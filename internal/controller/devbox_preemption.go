@@ -18,9 +18,11 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -46,6 +48,29 @@ func (r *DevBoxReconciler) eventf(obj runtime.Object, eventType, reason, message
 		return
 	}
 	r.Recorder.Eventf(obj, nil, eventType, reason, reason, message)
+}
+
+// setDesiredStateStopped transitions spec.desiredState to Stopped via
+// server-side apply under a dedicated fieldManager so spec and status stay
+// aligned after an idle timeout or preemption while leaving all other spec
+// fields untouched.
+func (r *DevBoxReconciler) setDesiredStateStopped(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	patch := &unstructured.Unstructured{}
+	patch.SetGroupVersionKind(devpilotv1alpha1.GroupVersion.WithKind("DevBox"))
+	patch.SetNamespace(box.Namespace)
+	patch.SetName(box.Name)
+	patch.Object["spec"] = map[string]any{
+		"desiredState": string(devpilotv1alpha1.DesiredStateStopped),
+	}
+	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(patch),
+		client.FieldOwner(lifecycleFieldManager), client.ForceOwnership); err != nil {
+		return fmt.Errorf("set desiredState=Stopped on devbox %s: %w", box.Name, err)
+	}
+	box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
+	if gen := patch.GetGeneration(); gen > 0 {
+		box.Generation = gen
+	}
+	return nil
 }
 
 // preempted reports whether the pod itself says the platform, scheduler, or
@@ -81,7 +106,7 @@ func nodeOutOfService(node *corev1.Node) bool {
 // reclaim reports whether the platform, scheduler, or Kueue took capacity back
 // from this devbox, and the message to record when it did. Preemption is
 // controlled by the workload's queue/priority class rather than a boolean on
-// DevBox, so every queue gets the same graceful transition to Interrupted.
+// DevBox, so every queue gets the same graceful stop with stopReason=Preempted.
 func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (string, bool) {
 	switch box.Status.Phase {
 	case devpilotv1alpha1.PhaseRunning, devpilotv1alpha1.PhaseStarting:
@@ -94,7 +119,7 @@ func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.De
 	// The pod can vanish before the controller sees why, so the node in status
 	// is the remaining evidence. A missing node reads as nothing to do: the
 	// controller was not granted enough access to tell, and guessing would
-	// interrupt devboxes on every run.
+	// stop devboxes on every run.
 	if box.Status.NodeName == "" {
 		return "", false
 	}
@@ -108,20 +133,20 @@ func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.De
 	return "", false
 }
 
-// markInterrupted moves the devbox to Interrupted and records why without
-// mutating spec. The root disk is untouched: an interrupted devbox is one the
-// platform took, not one the user released, so it restarts on the same overlay.
-func (r *DevBoxReconciler) markInterrupted(box *devpilotv1alpha1.DevBox, reason, message string) {
+// markPreempted moves the devbox to Stopped with stopReason=Preempted. The root
+// disk is untouched so setting desiredState back to Running resumes on the same
+// overlay.
+func (r *DevBoxReconciler) markPreempted(box *devpilotv1alpha1.DevBox, reason, message string) {
 	now := nowUTC()
-	box.Status.Phase = devpilotv1alpha1.PhaseInterrupted
+	box.Status.Phase = devpilotv1alpha1.PhaseStopped
+	box.Status.StopReason = devpilotv1alpha1.StopReasonPreempted
 	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
-	box.Status.InterruptedAt = &now
-	box.Status.SuspendedRestartAt = box.Spec.RestartAt
+	box.Status.StoppedAt = &now
 	if box.Status.NonRunningSince == nil {
 		box.Status.NonRunningSince = &now
 	}
-	// The devbox occupies no node while interrupted; where the last segment ran
-	// is already in the ledger.
+	// The devbox occupies no node while stopped; where the last segment ran is
+	// already in the ledger.
 	box.Status.NodeName = ""
 	box.Status.PodName = ""
 	box.Status.PrepulledNode = ""
@@ -129,18 +154,5 @@ func (r *DevBoxReconciler) markInterrupted(box *devpilotv1alpha1.DevBox, reason,
 	box.Status.Message = message
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 	r.setCondition(box, ConditionPreempted, metav1ConditionTrue, reason, message)
-	r.eventf(box, corev1.EventTypeWarning, "Interrupted", message)
-}
-
-// resumeInterrupted leaves the interrupted resting state when the user bumps
-// spec.restartAt. The phase becomes Pending and the next reconcile schedules a
-// fresh pod.
-func (r *DevBoxReconciler) resumeInterrupted(box *devpilotv1alpha1.DevBox) {
-	if box.Status.Phase != devpilotv1alpha1.PhaseInterrupted {
-		return
-	}
-	box.Status.Phase = devpilotv1alpha1.PhasePending
-	box.Status.SuspendedRestartAt = ""
-	box.Status.Message = "Restarting after an interruption"
-	r.clearCondition(box, ConditionPreempted)
+	r.eventf(box, corev1.EventTypeWarning, "Preempted", message)
 }

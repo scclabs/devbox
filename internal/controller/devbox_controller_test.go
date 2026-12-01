@@ -77,10 +77,14 @@ func newTestDevBox(name, namespace string) *devpilotv1alpha1.DevBox {
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: devpilotv1alpha1.DevBoxSpec{
 			Image: testDevBoxImage,
-			Resources: devpilotv1alpha1.DevBoxResources{
-				GPUs:     1,
-				GPUModel: testGPUModelA100,
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("4"),
+					corev1.ResourceMemory: resource.MustParse("8Gi"),
+					GPUResourceName:       resource.MustParse("1"),
+				},
 			},
+			NodeSelector: map[string]string{testGPUNodeLabel: testGPUModelA100},
 			RootDisk: devpilotv1alpha1.RootDiskSpec{
 				Size:             resource.MustParse(testVolumeSize),
 				StorageClassName: testStorageClassNVMe,
@@ -201,8 +205,8 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(main.Command[0]).To(Equal(InitBinaryPath))
 		Expect(main.Command).To(ContainElement("--image-digest=" + testDigest))
 		Expect(main.Command[len(main.Command)-1]).To(Equal("torch.distributed.run"))
-		Expect(*pod.Spec.RuntimeClassName).To(Equal("nvidia"))
-		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(DefaultGPUNodeLabel, testGPUModelA100))
+		Expect(*pod.Spec.RuntimeClassName).To(Equal(testRuntimeNvidia))
+		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(testGPUNodeLabel, testGPUModelA100))
 
 		By("recording the pinned digest")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
@@ -448,6 +452,7 @@ var _ = Describe("DevBox Controller", func() {
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonUserStopped))
 		Expect(box.Status.StoppedAt).NotTo(BeNil())
 		Expect(box.Status.NodeName).To(BeEmpty())
 		Expect(box.Status.PodName).To(BeEmpty())
@@ -458,8 +463,10 @@ var _ = Describe("DevBox Controller", func() {
 		}, &corev1.PersistentVolumeClaim{})).To(Succeed())
 	})
 
-	It("replaces the running pod when spec.restartAt changes without writing back to spec", func() {
-		box := newTestDevBox("restart-token", namespace)
+	It("replaces the running pod when workspace.scclabs.dev/instance-type annotation changes", func() {
+		box := newTestDevBox("flavor-change", namespace)
+		box.Spec.Resources = corev1.ResourceRequirements{}
+		box.Annotations = map[string]string{LabelInstanceType: testInstanceTypeA100}
 		key := create(box)
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
@@ -470,15 +477,16 @@ var _ = Describe("DevBox Controller", func() {
 		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
 		before := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, podKey, before)).To(Succeed())
+		Expect(before.Spec.Containers[0].Resources.Limits).To(BeEmpty())
+		Expect(before.Spec.Containers[0].Resources.Requests).To(BeEmpty())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Spec.RestartAt = testRestartToken
+		box.Annotations[LabelInstanceType] = "gpu-h100-2x"
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Spec.RestartAt).To(Equal(testRestartToken))
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
 
 		after := &corev1.Pod{}
@@ -546,7 +554,7 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(k8sClient.Get(ctx, podKey, before)).To(Succeed())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Spec.Resources.CPU = resource.MustParse("8")
+		box.Spec.Resources.Limits[corev1.ResourceCPU] = resource.MustParse("8")
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 
 		_, err = reconcileOnce(r, key)
@@ -603,7 +611,10 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning), "real failures never flip desiredState to Stopped")
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
+		Expect(box.Status.StopReason).To(BeEmpty())
+		Expect(box.Status.ScheduledReleaseTime).To(BeNil())
 		Expect(box.Status.Message).To(ContainSubstring("digest mismatch"))
 	})
 

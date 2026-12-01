@@ -13,17 +13,14 @@ spec:
     - name: PIP_INDEX_URL
       value: https://pypi.tuna.tsinghua.edu.cn/simple
   resources:
-    gpus: 0
-    cpu: "4"
-    memory: 16Gi
-    shmRatio: "0.25"
+    limits:
+      cpu: "4"
+      memory: 16Gi
   rootDisk:
     size: 50Gi
     storageClassName: block-nvme
-    retentionDaysAfterStop: 15
   access:
     ssh:
-      enabled: true
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
   lifecycle:

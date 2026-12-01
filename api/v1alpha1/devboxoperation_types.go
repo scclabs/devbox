@@ -22,10 +22,11 @@ import (
 )
 
 // OperationType selects the one-shot administrative operation executed on a DevBox.
-// +kubebuilder:validation:Enum=ResetRootDisk;Rebase
+// +kubebuilder:validation:Enum=Restart;ResetRootDisk;Rebase
 type OperationType string
 
 const (
+	OperationTypeRestart       OperationType = "Restart"
 	OperationTypeResetRootDisk OperationType = "ResetRootDisk"
 	OperationTypeRebase        OperationType = "Rebase"
 )
@@ -42,9 +43,9 @@ const (
 )
 
 // DevBoxOperationSpec defines one immutable, auditable operation against a
-// DevBox. Splitting destructive and base-image operations into their own
-// resource keeps the DevBox spec declarative and lets clusters gate
-// permissions separately from routine editing.
+// DevBox. Splitting imperative operations into their own resource keeps the
+// DevBox spec declarative and lets clusters gate permissions separately from
+// routine editing.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="DevBoxOperation spec is immutable"
 // +kubebuilder:validation:XValidation:rule="self.type == 'Rebase' || !has(self.targetImage) || size(self.targetImage) == 0",message="targetImage is only allowed when type is Rebase"
 type DevBoxOperationSpec struct {
@@ -52,9 +53,10 @@ type DevBoxOperationSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	DevBoxName string `json:"devBoxName"`
 
-	// type selects the operation: ResetRootDisk wipes the persistent root disk
-	// claim of a non-running DevBox; Rebase clears upper/ onto targetImage on
-	// the next start while preserving /workspace.
+	// type selects the operation: Restart replaces the Pod of a Running/Failed
+	// DevBox while preserving the root disk; ResetRootDisk wipes the persistent
+	// root disk claim of a Stopped or Failed DevBox; Rebase clears upper/ onto
+	// targetImage on the next start while preserving /workspace.
 	Type OperationType `json:"type"`
 
 	// targetImage is the base image reference for a Rebase operation. When

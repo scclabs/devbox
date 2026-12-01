@@ -149,14 +149,6 @@ rules:
       - patch
       - update
       - watch
-  - apiGroups:
-      - workspace.scclabs.dev
-    resources:
-      - instancetypes
-    verbs:
-      - get
-      - list
-      - watch
   # Northbound access: the operator owns the routes that attach DevBox access
   # Services to the configured Gateway API Gateway and sshgw SSHGateway, and
   # reads the SSHGateway's address to publish it.

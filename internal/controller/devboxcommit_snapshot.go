@@ -95,12 +95,9 @@ func (r *DevBoxCommitReconciler) effectiveRootDiskStorageClass(ctx context.Conte
 	return strings.TrimSpace(r.Config.DefaultRootDiskStorageClass)
 }
 
-// snapshotClass resolves the volume snapshot class for the root disk: the
-// DevBox override wins, otherwise the operator-wide per-storageclass mapping.
+// snapshotClass resolves the volume snapshot class for the root disk from the
+// operator-wide per-storageclass mapping.
 func (r *DevBoxCommitReconciler) snapshotClass(ctx context.Context, box *devpilotv1alpha1.DevBox) (string, error) {
-	if class := box.Spec.RootDisk.VolumeSnapshotClassName; class != "" {
-		return class, nil
-	}
 	return r.Config.SnapshotClass(r.effectiveRootDiskStorageClass(ctx, box))
 }
 
@@ -159,7 +156,7 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		// failing: the offline path picks up as soon as the pod is gone.
 		commit.Status.Phase = devpilotv1alpha1.CommitPhasePending
 		commit.Status.Message = fmt.Sprintf(
-			"Waiting for the pod of %s to terminate: %v; set rootDisk.volumeSnapshotClassName to commit it while it runs",
+			"Waiting for the pod of %s to terminate: %v; configure a default VolumeSnapshotClass for its StorageClass to commit it while it runs",
 			box.Name, err)
 		return commitSource{}, true, nil
 	}

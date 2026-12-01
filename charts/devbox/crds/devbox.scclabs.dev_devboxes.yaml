@@ -23,8 +23,8 @@ spec:
     - jsonPath: .spec.desiredState
       name: State
       type: string
-    - jsonPath: .status.instanceType
-      name: Type
+    - jsonPath: .status.stopReason
+      name: StopReason
       priority: 1
       type: string
     - jsonPath: .status.activeImage
@@ -66,31 +66,13 @@ spec:
               access:
                 description: access configures SSH and custom web ports.
                 properties:
-                  http:
-                    description: http configures northbound HTTP/gRPC gateway routing
-                      for spec.access.ports.
-                    properties:
-                      enabled:
-                        default: true
-                        description: |-
-                          enabled turns operator-managed HTTPRoute/GRPCRoute publication on. A
-                          pointer so an explicit false survives serialization against the true
-                          default, leaving only the cluster-internal Service for custom gateways.
-                        type: boolean
-                      profile:
-                        description: |-
-                          profile selects a named HTTP gateway profile registered in the operator
-                          configuration. Empty uses the operator's default HTTP gateway profile.
-                        maxLength: 63
-                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$
-                        type: string
-                    type: object
                   ports:
                     description: |-
-                      ports exposes extra web ports on the shared access Service. A northbound
-                      gateway assembles its own routes from the Service and its appProtocol.
+                      ports exposes extra HTTP/gRPC ports on the shared access Service. When
+                      the operator has an HTTP gateway configured, it publishes one HTTPRoute
+                      or GRPCRoute per port.
                     items:
-                      description: DevBoxPort is an extra HTTP port.
+                      description: DevBoxPort is an extra HTTP or gRPC port.
                       properties:
                         name:
                           description: |-
@@ -130,36 +112,24 @@ spec:
                       rule: self.all(p, self.filter(q, q.port == p.port).size() ==
                         1)
                   ssh:
-                    description: ssh configures the in-container SSH server.
+                    description: |-
+                      ssh configures the in-container SSH server. When authorizedKeys is
+                      non-empty, sshd listens on port 22 and is published on the access Service.
                     properties:
                       authorizedKeys:
                         description: |-
-                          authorizedKeys is the managed login key set. It is a set so a northbound
-                          gateway can SSA-merge its own identity key under a separate field manager
-                          without disturbing the user's keys.
+                          authorizedKeys is the managed login key set. Providing at least one key
+                          enables the built-in SSH server; leaving it empty disables SSH.
                         items:
                           type: string
                         type: array
                         x-kubernetes-list-type: set
-                      enabled:
-                        default: true
-                        description: |-
-                          enabled turns the in-container sshd on. A pointer so an explicit false
-                          survives the omitempty/serialization round trip against the true default.
-                        type: boolean
-                      profile:
-                        description: |-
-                          profile selects a named SSH gateway profile registered in the operator
-                          configuration. Empty uses the operator's default SSH gateway profile.
-                        maxLength: 63
-                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$
-                        type: string
                     type: object
                 type: object
                 x-kubernetes-validations:
                 - message: port 22 is reserved by the built-in SSH server
-                  rule: '!has(self.ssh) || !has(self.ssh.enabled) || !self.ssh.enabled
-                    || !has(self.ports) || self.ports.all(p, p.port != 22)'
+                  rule: '!has(self.ssh) || !has(self.ssh.authorizedKeys) || size(self.ssh.authorizedKeys)
+                    == 0 || !has(self.ports) || self.ports.all(p, p.port != 22)'
               args:
                 description: args overrides the image CMD when command is set.
                 items:
@@ -174,7 +144,10 @@ spec:
                 type: array
               desiredState:
                 default: Running
-                description: desiredState is the requested power state.
+                description: |-
+                  desiredState is the requested power state. Idle timeout and preemption
+                  also transition desiredState to Stopped under a dedicated fieldManager so
+                  spec and status stay consistent; real failures keep desiredState Running.
                 enum:
                 - Running
                 - Stopped
@@ -378,15 +351,6 @@ spec:
                   x-kubernetes-map-type: atomic
                 type: array
                 x-kubernetes-list-type: atomic
-              instanceTypeRef:
-                description: |-
-                  instanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
-                  InstanceType flavor. When set, the flavor's compute shape (cpu, memory,
-                  gpus, gpuModel, shmRatio) wins over spec.resources, its nodeSelector and
-                  toleration are merged with the spec values (spec entries win on conflict),
-                  and the resolved flavor name is stamped on the pod. rootDisk stays
-                  explicit because the claim shape is immutable in place.
-                type: string
               lifecycle:
                 description: lifecycle configures idle shutdown and runtime limits.
                 properties:
@@ -403,92 +367,73 @@ spec:
                 description: nodeSelector is merged into the pod scheduling requirements.
                 type: object
               resources:
-                default: {}
-                description: resources describes the compute shape of the DevBox.
-                properties:
-                  cpu:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    default: "4"
-                    description: cpu is the CPU request/limit quantity, e.g. "8".
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  ephemeralStorage:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: ephemeralStorage is the optional local scratch disk
-                      request/limit, e.g. "200Gi".
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  gpuModel:
-                    description: gpuModel selects GPU nodes by label value (scclabs.dev/gpu
-                      by default).
-                    type: string
-                  gpus:
-                    description: gpus is the number of GPUs; 0 means a CPU only devbox.
-                    format: int32
-                    maximum: 64
-                    minimum: 0
-                    type: integer
-                  memory:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    default: 8Gi
-                    description: memory is the memory request/limit quantity, e.g.
-                      "32Gi".
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  rdma:
-                    description: rdma requests one RDMA device via the rdma/hca extended
-                      resource.
-                    type: boolean
-                  shmRatio:
-                    default: "0.5"
-                    description: shmRatio is the fraction of memory given to /dev/shm,
-                      e.g. "0.5".
-                    pattern: ^(0(\.[0-9]+)?|1(\.0+)?)$
-                    type: string
-                type: object
-                x-kubernetes-validations:
-                - message: resources.cpu must not be negative
-                  rule: '!has(self.cpu) || quantity(self.cpu).compareTo(quantity(''0''))
-                    >= 0'
-                - message: resources.memory must not be negative
-                  rule: '!has(self.memory) || quantity(self.memory).compareTo(quantity(''0''))
-                    >= 0'
-                - message: resources.ephemeralStorage must not be negative
-                  rule: '!has(self.ephemeralStorage) || quantity(self.ephemeralStorage).compareTo(quantity(''0''))
-                    >= 0'
-              restartAt:
                 description: |-
-                  restartAt is an opaque token (typically an RFC 3339 timestamp) that
-                  triggers a pod restart—or resumes an idle-suspended or interrupted
-                  DevBox—whenever its value changes. It participates in the pod spec hash
-                  so the controller never rewrites spec or metadata.
-                maxLength: 64
-                type: string
+                  resources follows the standard Pod container ResourceRequirements schema.
+                  Setting limits alone is sufficient: the operator mirrors limits to
+                  requests when requests is omitted to preserve Guaranteed QoS. Leave empty
+                  when a Pod-level mutating webhook (e.g. workspace.scclabs.dev/instance-type)
+                  injects resources at admission time.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
               rootDisk:
                 description: rootDisk configures the persistent overlay upperdir block
                   volume.
                 properties:
-                  persistWorkspace:
-                    description: |-
-                      persistWorkspace mounts the persistent root disk subPath "workspace" at
-                      /workspace outside the OverlayFS upper/ directory so user code survives
-                      image rebases and never bloats snapshot layers. Defaults to true unless a
-                      user volume in spec.volumes already targets /workspace.
-                    type: boolean
-                  retentionDaysAfterStop:
-                    default: 15
-                    description: |-
-                      retentionDaysAfterStop releases the devbox after this many days without
-                      running. 0 disables automatic release.
-                    format: int32
-                    minimum: 0
-                    type: integer
                   size:
                     anyOf:
                     - type: integer
@@ -502,11 +447,6 @@ spec:
                       storageClassName must be an RWO block storage class such as block-nvme.
                       When omitted, the operator applies its configured default root disk
                       storage class to newly created claims.
-                    type: string
-                  volumeSnapshotClassName:
-                    description: |-
-                      volumeSnapshotClassName overrides the per-storageclass snapshot class
-                      mapping used for online commits.
                     type: string
                 required:
                 - size
@@ -752,21 +692,11 @@ spec:
                   the image manifest.
                 format: int64
                 type: integer
-              instanceType:
-                description: |-
-                  instanceType is the flavor whose compute shape and scheduling
-                  constraints were applied from spec.instanceTypeRef. It is empty when no
-                  reference is set.
-                type: string
-              interruptedAt:
-                description: interruptedAt records when the devbox last entered Interrupted.
-                format: date-time
-                type: string
               lastNodeName:
                 description: |-
                   lastNodeName remembers the last node that ran this devbox so restarts
                   can prefer the node with a warm containerd image cache. It is retained
-                  across stops and interruptions and cleared on root disk reset.
+                  across stops and cleared on root disk reset.
                 type: string
               message:
                 description: message explains the current phase.
@@ -796,7 +726,6 @@ spec:
                 - Running
                 - Stopping
                 - Stopped
-                - Interrupted
                 - Failed
                 type: string
               podName:
@@ -830,7 +759,7 @@ spec:
                 description: rootDiskPVC is the generated root disk claim name.
                 type: string
               scheduledReleaseTime:
-                description: scheduledReleaseTime is nonRunningSince + retentionDaysAfterStop.
+                description: scheduledReleaseTime is nonRunningSince + operator retention.daysAfterStop.
                 format: date-time
                 type: string
               segments:
@@ -892,22 +821,18 @@ spec:
                 - PullingImage
                 - StartingContainers
                 type: string
+              stopReason:
+                description: |-
+                  stopReason explains why the DevBox is Stopped (UserStopped, IdleTimeout,
+                  or Preempted). Cleared once the DevBox starts running again.
+                enum:
+                - UserStopped
+                - IdleTimeout
+                - Preempted
+                type: string
               stoppedAt:
                 description: stoppedAt records when the devbox last entered Stopped.
                 format: date-time
-                type: string
-              suspendedReason:
-                description: |-
-                  suspendedReason records why the controller stopped a DevBox whose
-                  spec.desiredState is still Running (for example IdleTimeout).
-                enum:
-                - IdleTimeout
-                type: string
-              suspendedRestartAt:
-                description: |-
-                  suspendedRestartAt snapshots spec.restartAt at the moment the DevBox
-                  entered an idle suspension or interruption so updating spec.restartAt to
-                  a new value resumes it without the controller ever rewriting spec.
                 type: string
               totalUsageSeconds:
                 description: totalUsageSeconds aggregates closed usage segments.

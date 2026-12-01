@@ -1,5 +1,5 @@
 # 单机多卡交互式模型微调（LoRA / QLoRA / SFT）示例：
-# - 申请 4 张 GPU、Guaranteed QoS 内存与大比例 /dev/shm（shmRatio: "0.5"），保障 PyTorch DataLoader 与 NCCL 通信
+# - 申请 4 张 GPU、Guaranteed QoS 内存与 memory-backed /dev/shm（默认上限为容器内存限额 50%），保障 PyTorch DataLoader 与 NCCL 通信
 # - 底座权重（只读）与微调数据集/Checkpoint（读写）全部放在共享 PVC，避免大权重落入系统盘触发镜像膨胀
 # - 将 HF_HOME / TORCH_HOME 环境变量重定向到共享缓存目录
 # - 开启 SSH + TensorBoard，支持在不中断微调的情况下通过 DevBoxCommit 在线固化环境
@@ -20,16 +20,15 @@ spec:
     - name: NCCL_DEBUG
       value: WARN
   resources:
-    gpus: 4
-    gpuModel: rtx-5090
-    cpu: "32"
-    memory: 128Gi
-    shmRatio: "0.5"
+    limits:
+      cpu: "32"
+      memory: 128Gi
+      nvidia.com/gpu: "4"
+  nodeSelector:
+    nvidia.com/gpu.product: rtx-5090
   rootDisk:
     size: 100Gi
     storageClassName: block-nvme
-    volumeSnapshotClassName: csi-rbdplugin-snapclass
-    retentionDaysAfterStop: 15
   volumes:
     - name: base-models
       persistentVolumeClaim:
@@ -43,7 +42,6 @@ spec:
       readOnly: false
   access:
     ssh:
-      enabled: true
       authorizedKeys:
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
     ports:
