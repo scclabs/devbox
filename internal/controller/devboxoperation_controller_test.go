@@ -199,6 +199,10 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhasePending))
 		Expect(box.Status.PodName).To(BeEmpty())
+		readyCond := conditionOf(box, ConditionReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal("Restarting"))
 
 		By("rejecting Restart on a Stopped DevBox without modifying the DevBox")
 		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped

@@ -163,6 +163,7 @@ func (r *DevBoxOperationReconciler) executeRestart(
 	box.Status.Phase = devpilotv1alpha1.PhasePending
 	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 	box.Status.Message = "Restarting the devbox pod"
+	setDevBoxCondition(box, ConditionReady, metav1.ConditionFalse, "Restarting", box.Status.Message)
 	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after restart: %w", box.Name, err)
 	}
@@ -355,6 +356,34 @@ func removeDevBoxCondition(box *devpilotv1alpha1.DevBox, condType string) {
 		}
 	}
 	box.Status.Conditions = kept
+}
+
+func setDevBoxCondition(
+	box *devpilotv1alpha1.DevBox, condType string, status metav1.ConditionStatus, reason, message string,
+) {
+	now := metav1.NewTime(timeNow())
+	for i := range box.Status.Conditions {
+		cond := &box.Status.Conditions[i]
+		if cond.Type != condType {
+			continue
+		}
+		if cond.Status != status {
+			cond.LastTransitionTime = now
+		}
+		cond.Status = status
+		cond.Reason = reason
+		cond.Message = message
+		cond.ObservedGeneration = box.Generation
+		return
+	}
+	box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
+		Type:               condType,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: box.Generation,
+		LastTransitionTime: now,
+	})
 }
 
 // SetupWithManager sets up the controller with the Manager.
