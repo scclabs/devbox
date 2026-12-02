@@ -240,7 +240,7 @@ DevBox 与普通无状态 Pod 不同，`devbox-init` 会在容器启动瞬间执
 
 针对极端外部冷镜像（预计拉取 > 5 分钟）且集群 GPU 紧张的场景，可在 P1/P2 引入 **两阶段启动（Two-Phase Pre-Pull）**：
 1. Operator 检测到目标候选 GPU 节点均无该镜像缓存且镜像体积 > 阈值（如 `> 20 GiB`，可通过读取 Manifest 各层 `size` 求和秒级获知！）时：
-2. 先在选定的目标节点上创建一个 **零 GPU 请求（`gpus: 0`）** 的轻量 `prepull` Pod 将镜像拉取解包落盘；在此期间该节点的 GPU 仍可被其他短时任务使用，不锁死稀缺算力；
+2. 先在选定的目标节点上创建一个 **零 GPU 请求（不申请 `nvidia.com/gpu`）** 的轻量 `prepull` Pod 将镜像拉取解包落盘；在此期间该节点的 GPU 仍可被其他短时任务使用，不锁死稀缺算力；
 3. 待 `prepull` 完成后，立即在同一节点（`nodeName` 精确绑定）拉起真正的 GPU `DevBox` Pod，此时 GPU 锁定到进入 `Running` 仅需 **2–3 秒**！
 
 ---

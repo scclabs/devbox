@@ -200,4 +200,4 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
     1. `devbox-commit` 将静态一致的 `base + upper` 固化推送到 Harbor 得到新镜像 `repo:tag@sha256:new_digest`；
     2. Operator 将 `DevBox` 的 `status.pendingRebaseImage` 记录为该新镜像摘要；
     3. 下次用户开机启动 `DevBox` 时，Operator 以 `new_digest` 拉起 Pod，`devbox-init` 校验新底座镜像就绪后，调用 [`initroot.RebaseUpper`](../internal/initroot/baseimage.go) 原子清理旧 `upper/` + `work/` + `merged/` 并重写 `.meta/base-image.json`（`rebaseCount + 1`）。
-    4. 自此 `upper/` 归零轻装上阵，文件系统状态 100% 连续无损（配合 `bz1-dev1` 已部署的 `spegel` P2P 镜像分发加速节点拉取）。若在共享存储 `disk.img` 且底层不支持 `FITRIM` 打洞的环境上需要彻底归零物理高水位，可在停机态使用 `devbox.scclabs.dev/action: reset-rootdisk` 重建 PVC。
+    4. 自此 `upper/` 归零轻装上阵，文件系统状态 100% 连续无损（配合 `bz1-dev1` 已部署的 `spegel` P2P 镜像分发加速节点拉取）。若在共享存储 `disk.img` 且底层不支持 `FITRIM` 打洞的环境上需要彻底归零物理高水位，可在停机态创建 `type: ResetRootDisk` 的 `DevBoxOperation` 重建 PVC。
