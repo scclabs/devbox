@@ -65,3 +65,71 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- join "," $pairs -}}
 {{- end }}
+
+{{/* Target namespace for namespaced resources. */}}
+{{- define "devbox.namespace" -}}
+{{- .Values.namespaceOverride | default .Release.Namespace -}}
+{{- end }}
+
+{{/* Listener name on the chart-managed HTTP Gateway. */}}
+{{- define "devbox.httpGatewayListenerName" -}}
+{{- if .Values.access.gateway.listenerName -}}
+{{- .Values.access.gateway.listenerName -}}
+{{- else if .Values.access.gateway.tls.enabled -}}
+https
+{{- else -}}
+http
+{{- end -}}
+{{- end }}
+
+{{/* Listener hostname on the chart-managed HTTP Gateway. */}}
+{{- define "devbox.httpGatewayHostname" -}}
+{{- if .Values.access.gateway.hostname -}}
+{{- .Values.access.gateway.hostname -}}
+{{- else if and .Values.access.gateway.tls.enabled .Values.access.domain -}}
+{{- printf "*.%s" .Values.access.domain -}}
+{{- end -}}
+{{- end }}
+
+{{/* TLS Secret name referenced by the chart-managed HTTP Gateway and Certificate. */}}
+{{- define "devbox.httpGatewayTLSSecretName" -}}
+{{- default (printf "%s-tls" .Values.access.gateway.name) .Values.access.gateway.tls.secretName -}}
+{{- end }}
+
+{{/* Effective --access-http-gateway value. */}}
+{{- define "devbox.httpGatewayRef" -}}
+{{- if .Values.access.httpGateway -}}
+{{- .Values.access.httpGateway -}}
+{{- else if .Values.access.gateway.create -}}
+{{- printf "%s/%s" (include "devbox.namespace" .) .Values.access.gateway.name -}}
+{{- end -}}
+{{- end }}
+
+{{/* Effective --access-http-section value. */}}
+{{- define "devbox.httpSection" -}}
+{{- if .Values.access.httpSection -}}
+{{- .Values.access.httpSection -}}
+{{- else if .Values.access.gateway.create -}}
+{{- include "devbox.httpGatewayListenerName" . -}}
+{{- end -}}
+{{- end }}
+
+{{/* Effective --access-scheme value. */}}
+{{- define "devbox.accessScheme" -}}
+{{- if .Values.access.scheme -}}
+{{- .Values.access.scheme -}}
+{{- else if .Values.access.gateway.create -}}
+{{- if .Values.access.gateway.tls.enabled -}}https{{- else -}}http{{- end -}}
+{{- else -}}
+https
+{{- end -}}
+{{- end }}
+
+{{/* Effective --access-public-port value. */}}
+{{- define "devbox.accessPublicPort" -}}
+{{- if .Values.access.publicPort -}}
+{{- .Values.access.publicPort -}}
+{{- else if .Values.access.gateway.create -}}
+{{- .Values.access.gateway.port -}}
+{{- end -}}
+{{- end }}

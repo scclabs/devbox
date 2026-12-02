@@ -59,10 +59,12 @@ spec:
             - --prewarm-namespace={{ . }}
             {{- end }}
             - --prepull-threshold={{ .Values.prepull.threshold }}
-            {{- with .Values.access.httpGateway }}
+            {{- $httpGateway := include "devbox.httpGatewayRef" . }}
+            {{- with $httpGateway }}
             - --access-http-gateway={{ . }}
             {{- end }}
-            {{- with .Values.access.httpSection }}
+            {{- $httpSection := include "devbox.httpSection" . }}
+            {{- with $httpSection }}
             - --access-http-section={{ . }}
             {{- end }}
             {{- with .Values.access.sshGateway }}
@@ -74,11 +76,13 @@ spec:
             {{- with .Values.access.domain }}
             - --access-domain={{ . }}
             {{- end }}
-            {{- with .Values.access.scheme }}
+            {{- $accessScheme := include "devbox.accessScheme" . }}
+            {{- with $accessScheme }}
             - --access-scheme={{ . }}
             {{- end }}
-            {{- if .Values.access.publicPort }}
-            - --access-public-port={{ .Values.access.publicPort }}
+            {{- $accessPublicPort := include "devbox.accessPublicPort" . }}
+            {{- if $accessPublicPort }}
+            - --access-public-port={{ $accessPublicPort }}
             {{- end }}
             {{- with .Values.access.sshHost }}
             - --access-ssh-host={{ . }}

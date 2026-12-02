@@ -58,9 +58,12 @@ prepull:
 # routing and status.endpoints are left to another component. Off by default.
 access:
   # Gateway API Gateway for HTTP/gRPC access ports, <namespace>/<name>. The
-  # operator creates one HTTPRoute (GRPCRoute for gRPC ports) per port.
+  # operator creates one HTTPRoute (GRPCRoute for gRPC ports) per port. When
+  # empty and access.gateway.create is true, defaults to
+  # <namespace>/<access.gateway.name>.
   httpGateway: ""
-  # Listener (sectionName) on httpGateway to bind to; empty binds to all.
+  # Listener (sectionName) on httpGateway to bind to; empty binds to all (or
+  # to access.gateway's listener when access.gateway.create is true).
   httpSection: ""
   # sshgw SSHGateway for SSH, <namespace>/<name>. The operator creates one
   # SSHRoute per DevBox with at least one authorized key.
@@ -72,15 +75,52 @@ access:
   # Public DNS suffix of route hostnames, <port>-<devbox>-<namespace>.<domain>,
   # e.g. dev.example.com. Required with httpGateway.
   domain: ""
-  # https (default) or http; http also switches gRPC endpoints to grpc.
-  scheme: https
+  # URL scheme for published HTTP endpoints: https or http (which also switches
+  # gRPC endpoints to grpc). When empty, defaults to https (or http when
+  # access.gateway.create is true and access.gateway.tls.enabled is false).
+  scheme: ""
   # External port used in published URLs; 0 omits the port for the scheme
-  # default (443/80).
+  # default (443/80), or uses access.gateway.port when access.gateway.create
+  # is true.
   publicPort: 0
   # Public SSH address, optionally with port, e.g. gw.example.com:2222,
   # published in status.endpoints.ssh. Empty uses the address the SSHGateway
   # reports in its status.
   sshHost: ""
+
+  # Optional chart-managed Gateway API Gateway and TLS Certificate for DevBox
+  # HTTP/gRPC access ports. Off by default so clusters can bring their own
+  # Gateway.
+  gateway:
+    create: false
+    name: devbox
+    gatewayClassName: agentgateway
+    port: 2233
+    # Listener name on the Gateway. Defaults to "https" when tls.enabled is
+    # true, otherwise "http".
+    listenerName: ""
+    # Listener hostname filter (e.g. "*.dev.example.com"). When empty and
+    # tls.enabled is true with access.domain set, defaults to "*.<access.domain>".
+    hostname: ""
+    annotations: {}
+    # Optional Gateway spec.infrastructure (e.g. AgentgatewayParameters ref).
+    infrastructure: {}
+    # Optional TLS termination on the Gateway listener.
+    tls:
+      enabled: false
+      # TLS Secret name in the Gateway namespace. Defaults to "<gateway.name>-tls".
+      secretName: ""
+      # Optional cert-manager Certificate to automatically issue and renew the
+      # TLS Secret above (wildcard hostnames require a DNS-01 issuer).
+      certManager:
+        enabled: false
+        issuerRef:
+          kind: ClusterIssuer
+          name: ""
+        # Optional explicit SANs; defaults to [listener hostname] (or
+        # ["*.<access.domain>"]).
+        dnsNames: []
+        annotations: {}
 
 imagePullSecrets: []
 
