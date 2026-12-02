@@ -378,6 +378,19 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		box.Status.NodeName = pod.Spec.NodeName
 	}
 
+	// A pod on its way out (Restart, a manual delete) usually ends Failed or
+	// Succeeded once its process gets SIGTERM. That is a replacement in
+	// progress, not a failure: reporting it as Starting keeps the metering
+	// segment open instead of closing it as NodeFailure. Node loss and eviction
+	// are caught earlier by reclaim.
+	if !pod.DeletionTimestamp.IsZero() {
+		box.Status.Phase = devpilotv1alpha1.PhaseStarting
+		box.Status.StartingStep = devpilotv1alpha1.StartingStepAllocatingResources
+		box.Status.Message = "Waiting for the previous pod to terminate"
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Restarting", box.Status.Message)
+		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+	}
+
 	switch pod.Status.Phase {
 	case corev1.PodRunning:
 		// devbox-init cleared upper/ before this container started, so the
