@@ -2,6 +2,8 @@
 
 每个里程碑均以「自动化单测/envtest 通过 + 在开发集群 `bz1-dev1`（或基于 `bz1-dev1` 创建的 `vcluster` 开发集群）端到端验证」作为关闭条件。
 
+> 各里程碑下的「实测记录」按当时的 API 原样保留（如 `Interrupted` 阶段、`billingMode` / `pricePerHour`、`retentionDaysAfterStop`、内置 JupyterLab、`<devbox>-pod` 命名），之后的 API 变更见 [v0.7 ADR](design/v0.7-api-simplification.md) 与 [v0.8 ADR](design/v0.8-api-streamlining.md)，现行字段以 [operator-and-crd.md](operator-and-crd.md) 为准。
+
 ---
 
 ## M0 架构与 CRD 规范设计

@@ -8,14 +8,12 @@ metadata:
 spec:
   displayName: "M1 persistence verification"
   desiredState: Running
-  preemptible: false
   image: nvcr.io/nvidia/pytorch:25.08-py3
   resources:
-    gpus: 1
-    gpuModel: rtx-5090
-    cpu: "8"
-    memory: 32Gi
-    shmRatio: "0.5"
+    limits:
+      cpu: "8"
+      memory: 32Gi
+      nvidia.com/gpu: "1"
   rootDisk:
     size: 50Gi
     storageClassName: block-nvme

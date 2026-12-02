@@ -83,6 +83,15 @@ const (
 	// RootDiskMountPath must match initroot.DefaultRootDisk.
 	RootDiskMountPath = "/mnt/.devbox-rootdisk"
 
+	// PodTerminationGracePeriodSeconds is set explicitly on every DevBox pod
+	// so a later change to the cluster default cannot shrink it below the
+	// window devbox-init needs: the managed command gets
+	// initroot.DefaultGracePeriod (20s) to exit, and the remaining time is
+	// left for refreshing the opaque index and flushing the root disk before
+	// the kubelet sends SIGKILL. 30s also matches the reclaim notice that
+	// spot and preemptible nodes typically give.
+	PodTerminationGracePeriodSeconds int64 = 30
+
 	// RootDiskVolumeName is the pod volume backed by the root disk claim.
 	RootDiskVolumeName = "rootdisk"
 	// ShmVolumeName is the memory backed /dev/shm volume.

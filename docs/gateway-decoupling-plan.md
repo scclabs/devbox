@@ -1,6 +1,8 @@
 # 北向网关解耦与 `kubeport` 组装落地方案
 
 > **状态：已被取代。** `kubeport` 收敛为瘦网关后，北向路由与 `status.endpoints` 改由 `devbox` Operator 依集群级参数自行组装（见 [access-and-security.md](access-and-security.md) 1.3 与 [roadmap.md](roadmap.md) M8）。本文的南向契约（共享 `Service`、`appProtocol`、`<devbox>-hostkey`）仍然有效；由 `kubeport` 投射路由、把网关公钥 SSA 合并进 `spec.access.ssh.authorizedKeys` 的部分不再实施。
+>
+> 文中其余描述也停留在当时的 API：内置 JupyterLab（`<devbox>-jupyter` Secret、`jupyter` 端口）已于 0.5.0 移除，`ssh.enabled` 已于 v0.8 移除（`authorizedKeys` 非空即启用），Pod 名已由 `<devbox>-pod` 改为 `<devbox>`，`retentionDaysAfterStop` 已收敛为 Helm `retention.daysAfterStop`。以 [operator-and-crd.md](operator-and-crd.md) 与 [user-guide.md](user-guide.md) 为准。
 
 ## 1. 背景与定位边界
 
@@ -43,7 +45,7 @@
 ┌─────────────────────────── 南向原语层：scclabs/devbox ─────────────────────────────┐
 │  devbox-controller-manager (零外部网关 CRD 依赖，无 ingresses/sshroutes RBAC)      │
 │   ├─ Service: <devbox>          ClusterIP (22 / 8888 / 自定义端口 + appProtocol)   │
-│   │                             Stopped / Interrupted 期间保留，提供稳定后端锚点   │
+│   │                             Stopped（含被抢占）期间保留，提供稳定后端锚点      │
 │   ├─ Secret:  <devbox>-hostkey  持久化 ed25519 主机密钥与渲染后的受管登录公钥      │
 │   ├─ Secret:  <devbox>-jupyter  持久化 JupyterLab 访问 Token                       │
 │   └─ Pod:     <devbox>-pod      devbox-init 切根并托管容器内 sshd / Jupyter / CMD  │
@@ -103,7 +105,7 @@ type DevBoxStatus struct {
      - `ssh`：`port: 22, targetPort: 22, protocol: TCP, appProtocol: "ssh"`（当 `ssh.enabled` 为 `true`）
      - `jupyter`：`port: <jupyterPort>, targetPort: <jupyterPort>, protocol: TCP, appProtocol: "http"`（当 `jupyter.enabled` 为 `true`）
      - 自定义端口 `spec.access.ports[]`：`name: <p.name>, port: <p.port>, targetPort: <p.port>, protocol: TCP`，当 `p.protocol == "GRPC"` 时设置标准 `h2c` / `grpc` `appProtocol`，否则设置 `appProtocol: "http"`。
-   - 生命周期：`DevBox` 处于 `Stopped` 或 `Interrupted` 期间该 `Service` 保持不删，确保上层绑定的 `SSHRoute` 或 `HTTPRoute` 后端引用始终有效。
+   - 生命周期：`DevBox` 处于 `Stopped`（任意 `stopReason`）期间该 `Service` 保持不删，确保上层绑定的 `SSHRoute` 或 `HTTPRoute` 后端引用始终有效。
 2. **SSH HostKey 与 Jupyter Token `Secret`**：
    - `<devbox-name>-hostkey`：固定持久化 `ed25519` 主机密钥对与受管公钥条目。`sshgw` 控制器按 `<backend-service>-hostkey` 约定自动读取后端公钥进行严格主机密钥校验，无需 `devbox` 引入任何 `sshgw` 代码。
    - `<devbox-name>-jupyter`：固定包含 32 字节随机十六进制 `token`（当未指定自定义 `tokenSecretRef` 时由 `devbox` 生成并持久化）。
@@ -116,7 +118,7 @@ type DevBoxStatus struct {
    - 由于 `authorizedKeys` 为 `+listType=set`，Kubernetes API Server 自动去重合并两边公钥；若后续关闭网关暴露，仅需清除 `kp-apiserver-projection` 在该字段上的 ownership，用户原有公钥毫发无损。
 2. **伴生路由的 `ownerReferences` 生命周期绑定**：
    - `kp-apiserver-projection` 在同命名空间创建的 `SSHRoute/<name>`、`HTTPRoute/<name>`、`GRPCRoute/<name>`（或 `Ingress/<name>`）统一携带指向 `DevBox` 的 `ownerReferences`（`kind: DevBox, controller: false, blockOwnerDeletion: false`）。
-   - 开发机停机时 `DevBox` CR 仍在，伴生路由保留（SSH 用户名与 Web 子域名不被抢占）；开发机被删除或超期释放（`retentionDaysAfterStop`）时，Kubernetes Garbage Collector 自动级联清理全部伴生路由。
+   - 开发机停机时 `DevBox` CR 仍在，伴生路由保留（SSH 用户名与 Web 子域名不被抢占）；开发机被删除或超期释放（Operator 级 `retention.daysAfterStop`）时，Kubernetes Garbage Collector 自动级联清理全部伴生路由。
 
 ---
 

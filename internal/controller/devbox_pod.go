@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/initroot"
 )
 
 // errRootDiskStorageClassRequired is returned when neither the DevBox spec nor
@@ -238,10 +239,11 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
-			Hostname:                     podHostname(box.Name),
-			RestartPolicy:                corev1.RestartPolicyNever,
-			AutomountServiceAccountToken: new(false),
-			EnableServiceLinks:           new(false),
+			Hostname:                      podHostname(box.Name),
+			RestartPolicy:                 corev1.RestartPolicyNever,
+			TerminationGracePeriodSeconds: new(PodTerminationGracePeriodSeconds),
+			AutomountServiceAccountToken:  new(false),
+			EnableServiceLinks:            new(false),
 			// RuntimeDefault rejects pivot_root with EPERM: the profile only
 			// allows it for CAP_SYS_ADMIN holders when no_new_privs is off, and
 			// allowPrivilegeEscalation=false sets no_new_privs. Both devbox-init
@@ -252,9 +254,9 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
 			},
 			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
-			InitContainers:   []corev1.Container{initContainer(r.Config.InitImage)},
+			InitContainers:   []corev1.Container{devBoxInitContainer(r.Config.InitImage, resources)},
 			Containers:       []corev1.Container{mainContainer(box, info, rebase, env, resources)},
-			Volumes:          volumes(box, pvc),
+			Volumes:          volumes(box, pvc, resources),
 			NodeSelector:     nodeSelectors(box),
 			Tolerations:      box.Spec.Tolerations,
 			Affinity:         nodeAffinityForBox(box),
@@ -329,6 +331,31 @@ func initContainer(image string) corev1.Container {
 			{Name: InitVolumeName, MountPath: InitMountPath},
 		},
 	}
+}
+
+// devBoxInitContainer is the install init container of a DevBox pod. It
+// carries the main container's CPU and memory shape: an init container without
+// limits leaves the pod Burstable and its memory limit undeclared, which makes
+// kubelet size the memory-backed /dev/shm to the whole node allocatable memory.
+// Init containers do not add to the pod's effective request (that is the max
+// of the init and the sum of the app containers), so this reserves nothing
+// extra. Extended resources such as GPUs are not copied.
+func devBoxInitContainer(image string, resources corev1.ResourceRequirements) corev1.Container {
+	c := initContainer(image)
+	pick := func(src corev1.ResourceList) corev1.ResourceList {
+		out := corev1.ResourceList{}
+		for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+			if q, ok := src[name]; ok {
+				out[name] = q.DeepCopy()
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	c.Resources = corev1.ResourceRequirements{Limits: pick(resources.Limits), Requests: pick(resources.Requests)}
+	return c
 }
 
 // mainContainer runs devbox-init as PID 1, which assembles the overlay and
@@ -450,28 +477,34 @@ func isBareShell(argv []string) bool {
 func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []string {
 	user := startCommand(box, info)
 	argv := make([]string, 0, 8+len(user))
-	argv = append(argv, "--image-ref="+info.ImageRef, "--image-digest="+info.Digest)
+	argv = append(argv, "--image-ref="+info.ImageRef, "--image-digest="+info.Digest,
+		// Pinned here rather than left to the helper's default so an older
+		// devbox-init image still stops the command before the pod's
+		// termination grace period runs out.
+		"--grace-period="+initroot.DefaultGracePeriod.String())
 	if rebase {
 		argv = append(argv, "--rebase")
 	}
 	if sshEnabled(box) {
 		argv = append(argv, sshCommandFlags()...)
 	}
+	// Without an explicit spec.shmSize, devbox-init enforces the 50% default
+	// against the container's cgroup limit. That covers memory injected by a
+	// Pod-level mutating webhook, which the controller cannot see; when the
+	// sizeLimit below already applies, the check is a no-op.
+	if box.Spec.ShmSize == nil {
+		argv = append(argv, "--shm-auto-size")
+	}
 	argv = append(argv, "--")
 	return append(argv, user...)
 }
 
 // volumes lists the pod volumes: the helper binary, the root disk and shared
-// memory. /dev/shm becomes a memory backed emptyDir with no fixed sizeLimit so
-// Linux defaults it to 50% of the container's memory limit (whether set on
-// spec.resources or injected by a Pod-level mutating webhook).
-func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim) []corev1.Volume {
+// memory. /dev/shm is a memory backed emptyDir sized by shmSizeLimit.
+func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, resources corev1.ResourceRequirements) []corev1.Volume {
 	shm := &corev1.EmptyDirVolumeSource{
-		Medium: corev1.StorageMediumMemory,
-	}
-	if box.Spec.ShmSize != nil {
-		q := box.Spec.ShmSize.DeepCopy()
-		shm.SizeLimit = &q
+		Medium:    corev1.StorageMediumMemory,
+		SizeLimit: shmSizeLimit(box, resources),
 	}
 	vols := []corev1.Volume{
 		{
@@ -609,4 +642,22 @@ func (r *DevBoxReconciler) patchStatus(ctx context.Context, before, after *devpi
 		return fmt.Errorf("patch DevBox status: %w", err)
 	}
 	return nil
+}
+
+// shmSizeLimit returns the /dev/shm emptyDir sizeLimit: spec.shmSize when set,
+// otherwise half of the main container's memory limit. kubelet sizes a
+// memory-backed emptyDir without sizeLimit to the pod memory limit (or the
+// node's allocatable memory when the pod has none), never to 50%, so the
+// default has to be explicit. Nil means the memory limit is unknown here (a
+// Pod-level webhook injects it) and devbox-init applies the 50% at boot.
+func shmSizeLimit(box *devpilotv1alpha1.DevBox, resources corev1.ResourceRequirements) *apiresource.Quantity {
+	if box.Spec.ShmSize != nil {
+		q := box.Spec.ShmSize.DeepCopy()
+		return &q
+	}
+	limit, ok := resources.Limits[corev1.ResourceMemory]
+	if !ok || limit.Sign() <= 0 {
+		return nil
+	}
+	return apiresource.NewQuantity(limit.Value()/2, apiresource.BinarySI)
 }

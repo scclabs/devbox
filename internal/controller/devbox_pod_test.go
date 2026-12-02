@@ -672,3 +672,93 @@ func TestFindDevBoxPodLegacyAdoption(t *testing.T) {
 		t.Fatalf("expected canonical pod preference, got %v", got)
 	}
 }
+
+func TestShmSizingAndInitContainerResources(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add devpilot scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+	r := &DevBoxReconciler{Scheme: scheme}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-shm-rootdisk"}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+	newBox := func() *devpilotv1alpha1.DevBox {
+		return &devpilotv1alpha1.DevBox{
+			ObjectMeta: metav1.ObjectMeta{Name: "box-shm", Namespace: "team-shm"},
+			Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+		}
+	}
+	shmOf := func(pod *corev1.Pod) *corev1.EmptyDirVolumeSource {
+		for _, v := range pod.Spec.Volumes {
+			if v.Name == ShmVolumeName {
+				return v.EmptyDir
+			}
+		}
+		t.Fatalf("pod has no %s volume", ShmVolumeName)
+		return nil
+	}
+	build := func(box *devpilotv1alpha1.DevBox) *corev1.Pod {
+		pod, err := r.buildPod(t.Context(), box, pvc, info, false)
+		if err != nil {
+			t.Fatalf("buildPod: %v", err)
+		}
+		return pod
+	}
+	const autoFlag = "--shm-auto-size"
+
+	// Default 4 CPU / 8Gi: /dev/shm is capped at 4Gi, the init container
+	// carries the same CPU/memory, and devbox-init double-checks the size.
+	pod := build(newBox())
+	if got := shmOf(pod).SizeLimit; got == nil || got.Cmp(apiresource.MustParse("4Gi")) != 0 {
+		t.Fatalf("default shm sizeLimit = %v, want 4Gi", got)
+	}
+	initRes := pod.Spec.InitContainers[0].Resources
+	if initRes.Limits.Memory().Cmp(apiresource.MustParse("8Gi")) != 0 || initRes.Limits.Cpu().Cmp(apiresource.MustParse("4")) != 0 ||
+		initRes.Requests.Memory().Cmp(apiresource.MustParse("8Gi")) != 0 || initRes.Requests.Cpu().Cmp(apiresource.MustParse("4")) != 0 {
+		t.Fatalf("init container resources = %+v, want the main container's 4 CPU / 8Gi", initRes)
+	}
+	if !slices.Contains(pod.Spec.Containers[0].Command, autoFlag) {
+		t.Fatalf("expected %s without spec.shmSize, got %v", autoFlag, pod.Spec.Containers[0].Command)
+	}
+
+	// GPUs are not copied onto the init container.
+	bGPU := newBox()
+	bGPU.Spec.Resources.Limits = corev1.ResourceList{
+		corev1.ResourceMemory: apiresource.MustParse("100Gi"),
+		GPUResourceName:       apiresource.MustParse("2"),
+	}
+	podGPU := build(bGPU)
+	if _, ok := podGPU.Spec.InitContainers[0].Resources.Limits[GPUResourceName]; ok {
+		t.Fatalf("init container must not request GPUs: %+v", podGPU.Spec.InitContainers[0].Resources)
+	}
+	if got := shmOf(podGPU).SizeLimit; got == nil || got.Value() != 50*(int64(1)<<30) {
+		t.Fatalf("gpu shm sizeLimit = %v, want 50Gi", got)
+	}
+
+	// An explicit spec.shmSize wins and turns the boot-time check off.
+	bExplicit := newBox()
+	bExplicit.Spec.ShmSize = new(apiresource.MustParse("16Gi"))
+	podExplicit := build(bExplicit)
+	if got := shmOf(podExplicit).SizeLimit; got == nil || got.Cmp(apiresource.MustParse("16Gi")) != 0 {
+		t.Fatalf("explicit shm sizeLimit = %v, want 16Gi", got)
+	}
+	if slices.Contains(podExplicit.Spec.Containers[0].Command, autoFlag) {
+		t.Fatalf("unexpected %s with explicit spec.shmSize", autoFlag)
+	}
+
+	// Webhook-injected flavor: memory is unknown here, so devbox-init sizes it.
+	bFlavor := newBox()
+	bFlavor.Annotations = map[string]string{LabelInstanceType: testInstanceTypeA100}
+	podFlavor := build(bFlavor)
+	if got := shmOf(podFlavor).SizeLimit; got != nil {
+		t.Fatalf("flavor shm sizeLimit = %v, want nil", got)
+	}
+	if len(podFlavor.Spec.InitContainers[0].Resources.Limits) != 0 {
+		t.Fatalf("flavor init container resources = %+v, want empty", podFlavor.Spec.InitContainers[0].Resources)
+	}
+	if !slices.Contains(podFlavor.Spec.Containers[0].Command, autoFlag) {
+		t.Fatalf("expected %s for webhook-injected resources", autoFlag)
+	}
+}

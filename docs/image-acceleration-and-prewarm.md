@@ -67,9 +67,9 @@ P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环�
 
 #### 3.1.1 `DevBox` 历史节点软亲和（Sticky Cache Affinity）
 
-- **现状痛点**：当前 `DevBox` 关机（`Stopped`）或被抢占（`Interrupted`）时，`status.nodeName` 会被清空；下次开机重新创建 Pod 时完全随机交由 K8s Scheduler 调度。哪怕集群有 10 台空闲 GPU 节点，Pod 也有 90% 概率落到没有缓存该用户镜像的节点上，白白重拉几十 GB。
+- **现状痛点**：当前 `DevBox` 关机或被抢占（均为 `Stopped`，`stopReason` 分别为 `UserStopped` / `Preempted`）时，`status.nodeName` 会被清空；下次开机重新创建 Pod 时完全随机交由 K8s Scheduler 调度。哪怕集群有 10 台空闲 GPU 节点，Pod 也有 90% 概率落到没有缓存该用户镜像的节点上，白白重拉几十 GB。
 - **规划设计**：
-  1. 在 `DevBoxStatus` 中新增持久化字段 `lastNodeName`（每次成功进入 `Running` 时更新，关机/中断时**不清空**，仅在 `reset-rootdisk` 时清空）。
+  1. 在 `DevBoxStatus` 中新增持久化字段 `lastNodeName`（每次成功进入 `Running` 时更新，关机/抢占时**不清空**，仅在 `DevBoxOperation` `ResetRootDisk` 时清空）。
   2. `buildPod` 在构造开发机 Pod 时，若 `status.lastNodeName != ""` 且未发生强制节点排斥，自动注入软亲和（Soft Node Affinity）：
      ```yaml
      affinity:
@@ -240,7 +240,7 @@ DevBox 与普通无状态 Pod 不同，`devbox-init` 会在容器启动瞬间执
 
 针对极端外部冷镜像（预计拉取 > 5 分钟）且集群 GPU 紧张的场景，可在 P1/P2 引入 **两阶段启动（Two-Phase Pre-Pull）**：
 1. Operator 检测到目标候选 GPU 节点均无该镜像缓存且镜像体积 > 阈值（如 `> 20 GiB`，可通过读取 Manifest 各层 `size` 求和秒级获知！）时：
-2. 先在选定的目标节点上创建一个 **零 GPU 请求（`gpus: 0`）** 的轻量 `prepull` Pod 将镜像拉取解包落盘；在此期间该节点的 GPU 仍可被其他短时任务使用，不锁死稀缺算力；
+2. 先在选定的目标节点上创建一个 **零 GPU 请求（不申请 `nvidia.com/gpu`）** 的轻量 `prepull` Pod 将镜像拉取解包落盘；在此期间该节点的 GPU 仍可被其他短时任务使用，不锁死稀缺算力；
 3. 待 `prepull` 完成后，立即在同一节点（`nodeName` 精确绑定）拉起真正的 GPU `DevBox` Pod，此时 GPU 锁定到进入 `Running` 仅需 **2–3 秒**！
 
 ---

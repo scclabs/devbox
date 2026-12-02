@@ -68,10 +68,22 @@ type Process interface {
 // Starter spawns the managed process in its own process group.
 type Starter func(Command) (Process, error)
 
+// DefaultGracePeriod is how long the managed command gets to exit after
+// SIGTERM. It must stay below the pod's terminationGracePeriodSeconds (30s,
+// set by the operator) so the final flush still runs before the kubelet sends
+// SIGKILL: a spot or preemptible node gives the pod about 30s, and a command
+// that ignores SIGTERM would otherwise use up the whole window.
+const DefaultGracePeriod = 20 * time.Second
+
 // ShutdownConfig controls what happens on SIGTERM.
 type ShutdownConfig struct {
 	// GracePeriod is how long children get to exit after SIGTERM.
 	GracePeriod time.Duration
+	// EarlySync, when set, starts as soon as a shutdown signal arrives and runs
+	// alongside the grace period. It pushes most dirty pages to the root disk
+	// while the command is still exiting, so the final Flush only has the tail
+	// left to write. Nil skips it.
+	EarlySync func() error
 	// Flush persists overlay state and pushes dirty pages to the root disk.
 	// Nil means Sync() only; devbox-init supplies a closure that also
 	// refreshes the opaque directory index.
@@ -98,7 +110,7 @@ func Run(cmd Command, start Starter, cfg ShutdownConfig) (int, error) {
 		return 1, errors.New("no process starter configured")
 	}
 	if cfg.GracePeriod <= 0 {
-		cfg.GracePeriod = 30 * time.Second
+		cfg.GracePeriod = DefaultGracePeriod
 	}
 
 	sigs := cfg.Signals
@@ -151,6 +163,16 @@ func shutdown(child Process, done <-chan int, sig os.Signal, cfg ShutdownConfig)
 	cfg.logf("Received shutdown signal, stopping managed process", "signal", sig.String(), "pid", child.Pid())
 	if err := child.SignalGroup(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		cfg.logf("Could not forward shutdown signal", "err", err.Error())
+	}
+	if cfg.EarlySync != nil {
+		// The final flush waits for nothing this goroutine holds: syncfs calls
+		// on the same filesystem serialize in the kernel, and whatever this
+		// one already wrote back is left out of the next.
+		go func() {
+			if err := cfg.EarlySync(); err != nil {
+				cfg.logf("Could not flush the root filesystem early", "err", err.Error())
+			}
+		}()
 	}
 
 	timer := time.NewTimer(cfg.GracePeriod)

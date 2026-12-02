@@ -72,6 +72,7 @@ defaults:
 ```
 
 - 用户侧的 `DevBox` 声明和用块存储时完全一样，只需把 `spec.rootDisk.storageClassName` 设为 `devbox-loop-vast`。
+- 在线快照类只能在 Operator 级通过 `defaults.snapshotClassByStorageClass` 按 PVC 实际的 StorageClass 映射，`DevBox` 上没有对应字段。
 - 如果自定义了 loop-csi 的 `driverName`，要把新名字加入 `freezeCSIDrivers`。
 - 默认列表保留了旧的内置驱动名 `loop.devbox.scclabs.dev`，用于兼容存量 PV。
 - 从旧的内置驱动迁移时，可以在 loop-csi Chart 中设置 `driverName: loop.devbox.scclabs.dev`，让存量 PV 继续由新驱动服务。

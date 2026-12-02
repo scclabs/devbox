@@ -65,6 +65,10 @@ type BootOptions struct {
 	// Nil leaves the container without a built-in server, which is right when
 	// the image runs its own sshd or the user asked for no SSH access.
 	SSH *SSHOptions
+	// ShmAutoSize shrinks /dev/shm to half of the container's cgroup memory
+	// limit before the root is assembled. The operator sets it whenever the
+	// DevBox has no explicit spec.shmSize.
+	ShmAutoSize bool
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
@@ -75,6 +79,9 @@ type BootOptions struct {
 	// SyncFn flushes dirty pages before the checkpoint. Nil means Sync, which
 	// syncs the real root filesystem and therefore never belongs in a test.
 	SyncFn func() error
+	// ShmFn resizes /dev/shm. Nil means AutoSizeShm, which remounts the real
+	// /dev/shm and therefore never belongs in a test.
+	ShmFn func() (current, target int64, resized bool, err error)
 }
 
 func (o BootOptions) logf(msg string, kv ...any) {
@@ -160,6 +167,21 @@ func Boot(opts BootOptions) (int, error) {
 		return 1, err
 	}
 
+	// Sizing /dev/shm needs CAP_SYS_ADMIN, which Setup drops. A failure only
+	// leaves the kubelet's size in place, so it never blocks the boot.
+	if opts.ShmAutoSize {
+		shmFn := opts.ShmFn
+		if shmFn == nil {
+			shmFn = AutoSizeShm
+		}
+		switch current, target, resized, err := shmFn(); {
+		case err != nil:
+			opts.logf("Could not size shared memory", "path", ShmPath, "err", err.Error())
+		case resized:
+			opts.logf("Resized shared memory to half of the memory limit", "path", ShmPath, "from", current, "to", target)
+		}
+	}
+
 	paths := Paths{Root: opts.Root, Lower: opts.Lower}
 	if err := opts.SetupFn(paths); err != nil {
 		return 1, err
@@ -189,6 +211,7 @@ func Boot(opts BootOptions) (int, error) {
 
 	code, runErr := Run(opts.Command, opts.Starter, ShutdownConfig{
 		GracePeriod: opts.GracePeriod,
+		EarlySync:   opts.SyncFn,
 		Flush:       flush,
 		Logf:        opts.Logf,
 	})
