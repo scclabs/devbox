@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/initroot"
 )
 
 // errRootDiskStorageClassRequired is returned when neither the DevBox spec nor
@@ -238,10 +239,11 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
-			Hostname:                     podHostname(box.Name),
-			RestartPolicy:                corev1.RestartPolicyNever,
-			AutomountServiceAccountToken: new(false),
-			EnableServiceLinks:           new(false),
+			Hostname:                      podHostname(box.Name),
+			RestartPolicy:                 corev1.RestartPolicyNever,
+			TerminationGracePeriodSeconds: new(PodTerminationGracePeriodSeconds),
+			AutomountServiceAccountToken:  new(false),
+			EnableServiceLinks:            new(false),
 			// RuntimeDefault rejects pivot_root with EPERM: the profile only
 			// allows it for CAP_SYS_ADMIN holders when no_new_privs is off, and
 			// allowPrivilegeEscalation=false sets no_new_privs. Both devbox-init
@@ -450,7 +452,11 @@ func isBareShell(argv []string) bool {
 func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []string {
 	user := startCommand(box, info)
 	argv := make([]string, 0, 8+len(user))
-	argv = append(argv, "--image-ref="+info.ImageRef, "--image-digest="+info.Digest)
+	argv = append(argv, "--image-ref="+info.ImageRef, "--image-digest="+info.Digest,
+		// Pinned here rather than left to the helper's default so an older
+		// devbox-init image still stops the command before the pod's
+		// termination grace period runs out.
+		"--grace-period="+initroot.DefaultGracePeriod.String())
 	if rebase {
 		argv = append(argv, "--rebase")
 	}

@@ -67,7 +67,7 @@ P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环�
 
 #### 3.1.1 `DevBox` 历史节点软亲和（Sticky Cache Affinity）
 
-- **现状痛点**：当前 `DevBox` 关机（`Stopped`）或被抢占（`Interrupted`）时，`status.nodeName` 会被清空；下次开机重新创建 Pod 时完全随机交由 K8s Scheduler 调度。哪怕集群有 10 台空闲 GPU 节点，Pod 也有 90% 概率落到没有缓存该用户镜像的节点上，白白重拉几十 GB。
+- **现状痛点**：当前 `DevBox` 关机（`Stopped`）或被抢占（`Stopped` + `stopReason: Preempted`）时，`status.nodeName` 会被清空；下次开机重新创建 Pod 时完全随机交由 K8s Scheduler 调度。哪怕集群有 10 台空闲 GPU 节点，Pod 也有 90% 概率落到没有缓存该用户镜像的节点上，白白重拉几十 GB。
 - **规划设计**：
   1. 在 `DevBoxStatus` 中新增持久化字段 `lastNodeName`（每次成功进入 `Running` 时更新，关机/中断时**不清空**，仅在 `reset-rootdisk` 时清空）。
   2. `buildPod` 在构造开发机 Pod 时，若 `status.lastNodeName != ""` 且未发生强制节点排斥，自动注入软亲和（Soft Node Affinity）：

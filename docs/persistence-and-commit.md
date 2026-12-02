@@ -170,7 +170,7 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
 ## 4. 离线提交 vs 在线热提交（CSI `VolumeSnapshot`）
 
 ```text
-情况 A：DevBox 处于 Stopped / Interrupted（离线提交）
+情况 A：DevBox 处于 Stopped（含被抢占，离线提交）
   rootdisk PVC (未挂载) ──(ReadOnlyMany / RWO 只读挂载)──► Commit Job ──► Harbor
 
 情况 B：DevBox 处于 Running（在线热提交，不中断 GPU 进程）
@@ -195,7 +195,7 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
 如果用户在数月内对同一台开发机连续执行了十几次环境大改与 `DevBoxCommit`：
 - 若不清理，`upper/` 会累积历史所有变更；
 - 若开启 `DevBoxCommit.spec.rebaseDevBox: true`：
-  - **数据零丢失安全约束（Invariant）**：`rebaseDevBox: true` **仅允许在离线停机提交（`DevBox` 处于 `Stopped` / `Interrupted`，此时无并发写入）时生效**！若对运行中的开发机做在线热快照提交，用户在快照时刻之后继续写入 `upper/` 的新文件并未包含在该快照镜像里，一旦重启清空 `upper/` 会导致快照后的增量修改静默丢失，因此控制器显式拒绝在在线热提交时启用 `rebaseDevBox: true`。
+  - **数据零丢失安全约束（Invariant）**：`rebaseDevBox: true` **仅允许在离线停机提交（`DevBox` 处于 `Stopped`（含被抢占），此时无并发写入）时生效**！若对运行中的开发机做在线热快照提交，用户在快照时刻之后继续写入 `upper/` 的新文件并未包含在该快照镜像里，一旦重启清空 `upper/` 会导致快照后的增量修改静默丢失，因此控制器显式拒绝在在线热提交时启用 `rebaseDevBox: true`。
   - **停机变基流程**：
     1. `devbox-commit` 将静态一致的 `base + upper` 固化推送到 Harbor 得到新镜像 `repo:tag@sha256:new_digest`；
     2. Operator 将 `DevBox` 的 `status.pendingRebaseImage` 记录为该新镜像摘要；

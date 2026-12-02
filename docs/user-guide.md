@@ -146,7 +146,6 @@ v0.8 起 `spec.rootDisk.persistWorkspace` 与默认的根盘 `/workspace` 子路
 | `access.ports` | 可改 | 修改端口会同步更新共享 Service 的端口与 `appProtocol`，并按需重建 Pod；北向路由由 `kubeport` 跟随收敛 |
 | `rootDisk.size` | **仅允许扩容** | 不可缩小，支持在线/离线向底层 CSI 扩容 |
 | `rootDisk.storageClassName` | **不可变** | 创建后禁止修改（需重置系统盘场景除外） |
-| `preemptible` | **不可变** | 抢占模式（`true`）与非抢占模式（`false`）创建后不可互转 |
 | `spec.image` | **根盘创建后锁定** | 一旦绑定 `status.activeImageDigest`，直接修改会被拒绝，必须通过「Commit + Rebase」或「`reset-rootdisk`」切换 |
 
 ---
@@ -219,32 +218,43 @@ kubectl patch devbox kcs-pytorch-dev --type=merge -p '{"spec":{"desiredState":"S
 kubectl patch devbox kcs-pytorch-dev --type=merge -p '{"spec":{"desiredState":"Running"}}'
 ```
 
-**方式 B：使用单次动作注解 `devbox.scclabs.dev/action`**（推荐脚本或自动化系统重复触发）：
+被抢占或闲置超时后，控制器会把 `spec.desiredState` 推进为 `Stopped`（`status.stopReason` 记录原因），重新开机同样只需把它改回 `Running`。
 
-控制器会在执行后自动清除该注解，因此相同的动作（例如多次 `stop` 或多次 `restart`）可以带上时间戳反复下发：
+**方式 B：创建一次性 `DevBoxOperation`**（重启容器、重置系统盘等命令式操作；`spec` 不可变，每次操作一个对象，便于审计）：
 
 ```bash
-# 关机
-kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="stop=$(date +%s)" --overwrite
-
-# 开机（也可用于从抢占中断态 Interrupted 恢复）
-kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="start=$(date +%s)" --overwrite
-
-# 重启容器（删除并重建 Pod，保留全部根盘数据）
-kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="restart=$(date +%s)" --overwrite
-
-# 重置系统盘（仅在 Stopped / Interrupted / Failed 状态下允许！）
-kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="reset-rootdisk=$(date +%s)" --overwrite
+# 重启容器（删除并重建 Pod，保留全部根盘数据；仅 Running / Failed 状态）
+kubectl create -f - <<YAML
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxOperation
+metadata:
+  generateName: kcs-pytorch-dev-restart-
+spec:
+  devBoxName: kcs-pytorch-dev
+  type: Restart            # Restart | ResetRootDisk | Rebase
+  ttlSecondsAfterFinished: 3600
+YAML
 ```
+
+`ResetRootDisk` 仅在 `Stopped` / `Failed` 状态下允许。
 
 > **提示**：执行 `reset-rootdisk` 会删除 `<name>-rootdisk` PVC（包括 `/workspace` 在内的全部根文件系统改动，见 3.3.1）并清空 `status.activeImageDigest` 与 `status.lastNodeName`——这是**不通过 Commit 直接切换 `spec.image` 基础镜像**的唯一途径；在 `Running` 状态下调用会被拒绝。
 
-### 5.2 抢占式实例（`preemptible: true`）中断行为
+### 5.2 抢占式（Spot）实例中断行为
 
-当 `preemptible: true` 的 DevBox 所在节点发生抢占、驱逐或被标记 `node.kubernetes.io/out-of-service:NoExecute` 时：
-1. DevBox 会立即停机并进入 `Interrupted` 状态，设置 `Preempted=True` Condition 与 Kubernetes Event。
-2. 当前计量段立刻闭合（`endReason: Preempted`），系统盘与共享盘完整保留。
-3. **控制器不会在后台盲目自动拉起抢占实例**（避免反复争抢资源或产生非预期资源占用）；当你需要继续工作时，执行 `action: start` 或将 `spec.desiredState` 置为 `Running` 即可重新调度。
+DevBox **没有** `spot` / `preemptible` 字段：是否跑在抢占式容量上由平台调度层决定，通常是 Kueue 队列标签 `kueue.x-k8s.io/queue-name: spot`，再由外部 Pod Mutating Webhook 按 `workspace.scclabs.dev/instance-type` 注入 spot 节点的 `nodeSelector` / `tolerations`（也可在 `spec.nodeSelector` / `spec.tolerations` 中直接声明）。控制器对任何队列的回收都一视同仁。
+
+当 DevBox 的 Pod 被抢占或驱逐（`Reason=Preempted|Evicted`、`DisruptionTarget=True`），或所在节点被打上 `node.kubernetes.io/out-of-service:NoExecute` 污点时：
+1. kubelet 向容器发送 SIGTERM。`devbox-init` 立即开始把脏页刷到根盘，同时给你的进程 **20 秒**退出；超时后强杀进程组，刷新 opaque 索引并做最终 `syncfs`。Pod 的 `terminationGracePeriodSeconds` 固定为 **30 秒**，保证最终落盘在 kubelet 发出 SIGKILL 之前完成。
+2. DevBox 转为 `Stopped`，`status.stopReason: Preempted`，设置 `Preempted=True` Condition 与 `Warning Preempted` Event；控制器同时把 `spec.desiredState` 推进为 `Stopped`。
+3. 当前计量段立刻闭合（`endReason: Preempted`），系统盘与共享盘完整保留，并开始停机保留期倒计时。
+4. **控制器不会在后台自动拉起被抢占的实例**（避免反复争抢资源或产生非预期占用）；需要继续工作时把 `spec.desiredState` 改回 `Running` 即可在同一块根盘上重新调度。
+
+**使用 Spot 的前提与注意事项**：
+- **根盘必须是网络块存储**（如 Ceph RBD `block-nvme`、VAST `block-vast-cs`）。若 `rootDisk.storageClassName` 指向节点本地盘（local PV / hostPath 类 CSI），节点被回收即意味着根盘数据丢失。
+- 节点被突然回收（未经过正常驱逐）时，RWO 卷可能需要等待 `out-of-service` 污点或约 6 分钟的强制 detach 后才能挂到新节点，期间重新开机会停留在 `Starting`。
+- 只有**文件系统状态**会被保留：内存中的进程（Jupyter kernel、tmux 会话、训练进程）在回收后必然丢失。长时训练请定期把 Checkpoint 写到 `spec.volumes` 挂载的共享 PVC，或改用 `TrainJob`。
+- 不响应 SIGTERM 的进程在 20 秒后被强杀，其尚未 `write` 的用户态缓冲数据无法保证落盘。
 
 ### 5.3 闲置自动关机与超期数据保留（GC）
 
@@ -252,7 +262,7 @@ kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="reset-rootdis
   - 设置大于 0 的分钟数后，若自开机或最近一次 `devbox.scclabs.dev/last-active` 活跃时间起超过该阈值未活跃，DevBox 会自动将实例关机并闭合当前计量段（`endReason: IdleTimeout`）。
 - **停机后保留期（`spec.rootDisk.retentionDaysAfterStop`）**：
   - 默认 `15` 天（`0` 表示永久保留不自动清理）。
-  - 自实例进入 `Stopped` 或 `Interrupted` 起累计连续未运行时间（可在 `status.scheduledReleaseTime` 查看预计清理时间）；在到期前 72 小时和 24 小时发送预警（`ShutdownRetentionExpiring` Condition 与 Event）。
+  - 自实例进入 `Stopped`（含被抢占）起累计连续未运行时间（可在 `status.scheduledReleaseTime` 查看预计清理时间）；在到期前 72 小时和 24 小时发送预警（`ShutdownRetentionExpiring` Condition 与 Event）。
   - 重新开机后会清零停机计时并清除预警。
 
 ### 5.4 查看运行段计量明细
@@ -338,7 +348,7 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
    - **重定向下载缓存环境变量**：在 `spec.env` 中配置 `HF_HOME=/workspace/cache/huggingface` 与 `TORCH_HOME=/workspace/cache/torch`，避免 Hugging Face / TorchHub 权重默认落入 `/root/.cache`，进而在提交镜像时触发 ≥ 5 GiB 的 `LargeModelCache` 体积告警并拖慢推送。注意：`/workspace` 需已通过 `spec.volumes` 挂载共享 PVC，否则缓存仍写入根盘 `upper/` 并会被打包进镜像。
 3. **训练不断线导出环境镜像，无缝衔接大规模训练**：
    - 调试跑通单机 4 卡/8 卡微调脚本与超参后，可直接在训练运行中提交 `consistency: Sync` 的 `DevBoxCommit`，无需停掉当前微调实验即可把最终环境固化为 OCI 镜像。
-   - 通过 `spec.access.ports` 暴露 TensorBoard（`6006/HTTP`）实时观察 Loss/梯度曲线；若使用 `preemptible: true` 跑长时微调，务必将 Checkpoint 定期保存到 `spec.volumes` 挂载的共享 PVC（如 `/workspace`），以便被抢占进入 `Stopped`（`status.stopReason: Preempted`）后重新开机并从最新 Checkpoint 续训（`resume_from_checkpoint`）。
+   - 通过 `spec.access.ports` 暴露 TensorBoard（`6006/HTTP`）实时观察 Loss/梯度曲线；若在 Spot 队列上跑长时微调，务必将 Checkpoint 定期保存到 `spec.volumes` 挂载的共享 PVC（如 `/workspace`），以便被抢占进入 `Stopped`（`status.stopReason: Preempted`）后重新开机并从最新 Checkpoint 续训（`resume_from_checkpoint`）。
 
 ### 9.2 与多机分布式训练（TrainJob）的明确边界
 
@@ -357,7 +367,7 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
    - **解决**：如果希望保留当前系统环境并切换基础镜像，请先关机后创建 `rebaseDevBox: true` 的 `DevBoxCommit`；如果不需要旧根盘数据，先关机再执行 `kubectl annotate devbox <name> devbox.scclabs.dev/action="reset-rootdisk=$(date +%s)" --overwrite`，然后再修改 `spec.image` 开机。
 
 2. **执行 `reset-rootdisk` 报错 `reset-rootdisk requires a stopped devbox`？**
-   - 仅支持在 `Stopped`、`Interrupted` 或 `Failed` 阶段重置根盘。请先关机并等待 `status.phase` 变为 `Stopped` 后再重试。
+   - 仅支持在 `Stopped` 或 `Failed` 阶段重置根盘。请先关机并等待 `status.phase` 变为 `Stopped` 后再重试。
 
 3. **DevBox 启动后很快变为 `Failed`（`the devbox command exited successfully`）？**
    - 镜像自定义的 `spec.command` 执行完即退出（DevBox 需要一个前台常驻进程作为 PID 1 托管目标）。如果只需交互式开发，请移除短命令或改为长驻进程（例如 `sleep infinity`）。

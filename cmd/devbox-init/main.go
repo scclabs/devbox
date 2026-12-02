@@ -96,7 +96,7 @@ func runIOWithContext(ctx context.Context, args []string, stdin io.Reader, stdou
 		"Base image digest; must match the pinned digest once upper/ holds data.")
 	fs.StringVar(&lower, "lower", initroot.BaseLower,
 		"Path the container's initial / is bound to read-only and used as lowerdir.")
-	fs.DurationVar(&gracePeriod, "grace-period", 30*time.Second,
+	fs.DurationVar(&gracePeriod, "grace-period", initroot.DefaultGracePeriod,
 		"How long the managed command gets to exit after SIGTERM before its process group is killed.")
 	fs.BoolVar(&rebase, "rebase", false,
 		"Discard upper/ and pin the pod's base image as the new lower layer; set by the operator after a rebase commit.")
