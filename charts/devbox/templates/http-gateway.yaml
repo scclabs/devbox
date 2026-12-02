@@ -1,0 +1,75 @@
+{{- $ns := include "devbox.namespace" . -}}
+{{- $gw := .Values.access.gateway -}}
+{{- $tls := $gw.tls -}}
+{{- $secretName := include "devbox.httpGatewayTLSSecretName" . -}}
+{{- $hostname := include "devbox.httpGatewayHostname" . -}}
+{{- if and $tls.enabled $tls.certManager.enabled }}
+{{- if not $tls.certManager.issuerRef.name }}
+{{- fail "access.gateway.tls.certManager.issuerRef.name is required when certManager.enabled is true" }}
+{{- end }}
+{{- $dnsNames := $tls.certManager.dnsNames -}}
+{{- if not $dnsNames }}
+{{- if $hostname }}
+{{- $dnsNames = list $hostname }}
+{{- else if .Values.access.domain }}
+{{- $dnsNames = list (printf "*.%s" .Values.access.domain) }}
+{{- else }}
+{{- fail "access.gateway.tls.certManager.dnsNames or access.domain is required when certManager.enabled is true" }}
+{{- end }}
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+  {{- with $tls.certManager.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  secretName: {{ $secretName }}
+  dnsNames:
+    {{- toYaml $dnsNames | nindent 4 }}
+  issuerRef:
+    kind: {{ default "ClusterIssuer" $tls.certManager.issuerRef.kind }}
+    name: {{ $tls.certManager.issuerRef.name }}
+{{- end }}
+{{- if $gw.create }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $gw.name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+  {{- with $gw.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  gatewayClassName: {{ $gw.gatewayClassName }}
+  {{- with $gw.infrastructure }}
+  infrastructure:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  listeners:
+    - name: {{ include "devbox.httpGatewayListenerName" . }}
+      port: {{ $gw.port }}
+      protocol: {{ if $tls.enabled }}HTTPS{{ else }}HTTP{{ end }}
+      {{- with $hostname }}
+      hostname: {{ . | quote }}
+      {{- end }}
+      {{- if $tls.enabled }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ $secretName }}
+      {{- end }}
+      allowedRoutes:
+        namespaces:
+          from: All
+{{- end }}
