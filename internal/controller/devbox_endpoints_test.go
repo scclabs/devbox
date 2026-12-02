@@ -67,13 +67,16 @@ func TestPublishedURLs(t *testing.T) {
 	if got := publishedURL(host, 443, "http"); got != "http://api-demo-team-a.dev.example.com:443/" {
 		t.Fatalf("non-default port omitted: %q", got)
 	}
-	if got := publishedSSHEndpoint("team-a-demo", "ssh.example.com:2222"); got != "ssh://team-a-demo@ssh.example.com:2222" {
+	if got := publishedSSHUsername(box); got != "demo-team-a" {
+		t.Fatalf("ssh username = %q, want %q", got, "demo-team-a")
+	}
+	if got := publishedSSHEndpoint("demo-team-a", "ssh.example.com:2222"); got != "ssh://demo-team-a@ssh.example.com:2222" {
 		t.Fatalf("ssh endpoint = %q", got)
 	}
-	if got := publishedSSHEndpoint("team-a-demo", "ssh.example.com:22"); got != "ssh://team-a-demo@ssh.example.com" {
+	if got := publishedSSHEndpoint("demo-team-a", "ssh.example.com:22"); got != "ssh://demo-team-a@ssh.example.com" {
 		t.Fatalf("ssh default port endpoint = %q", got)
 	}
-	if got := publishedSSHEndpoint("team-a-demo", "ssh.example.com"); got != "ssh://team-a-demo@ssh.example.com" {
+	if got := publishedSSHEndpoint("demo-team-a", "ssh.example.com"); got != "ssh://demo-team-a@ssh.example.com" {
 		t.Fatalf("ssh bare host endpoint = %q", got)
 	}
 }
@@ -83,6 +86,9 @@ func TestPublishedNamesAreBoundedAndStable(t *testing.T) {
 	user := publishedSSHUsername(box)
 	if len(user) > maxPublishedSSHUsernameLen {
 		t.Fatalf("ssh username %q exceeds %d characters", user, maxPublishedSSHUsernameLen)
+	}
+	if !strings.HasPrefix(user, "ddd") {
+		t.Fatalf("ssh username %q should preserve devbox name prefix over namespace", user)
 	}
 	if again := publishedSSHUsername(box); again != user {
 		t.Fatalf("ssh username is not deterministic: %q vs %q", user, again)

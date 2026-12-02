@@ -333,7 +333,7 @@ func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk sc
 }
 
 // desiredSSHRoute renders the DevBox's SSHRoute: the gateway admits the user's
-// keys under <namespace>-<devbox> and logs in to the access Service as root.
+// keys under <devbox>-<namespace> and logs in to the access Service as root.
 func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKeys []string) *unstructured.Unstructured {
 	obj := routeObject(box, sshRouteGVK, box.Name)
 	keys := make([]any, 0, len(userKeys))
