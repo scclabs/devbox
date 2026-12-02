@@ -17,10 +17,10 @@
 
 1. **外部私有 CRD 与跨命名空间高危权限耦合**：
    - [`go.mod`](../go.mod) 直接引入外部 `scclabs/sshgw` 模块依赖，[`cmd/main.go`](../cmd/main.go) 注册 `sshgatewayv1alpha1` Scheme，[`internal/controller/testdata/crds/`](../internal/controller/testdata/crds) 需同步维护三份 `sshgw` CRD 快照。
-   - [`internal/controller/devbox_sshroute.go`](../internal/controller/devbox_sshroute.go) 硬编码了 `DefaultSSHGatewayNamespace = "sshgw-system"` 与 `GatewayIdentitySecretName = "sshgw-identity"`，并在 [`internal/controller/devbox_ssh.go`](../internal/controller/devbox_ssh.go) 的 `ensureSSHSecret` 中跨命名空间读取网关身份公钥；[`charts/devbox/templates/clusterrole.yaml`](../charts/devbox/templates/clusterrole.yaml) 因此必须额外申请全集群 `sshroutes` 与 `sshgateways` 权限。
+   - `internal/controller/devbox_sshroute.go` 硬编码了 `DefaultSSHGatewayNamespace = "sshgw-system"` 与 `GatewayIdentitySecretName = "sshgw-identity"`，并在 [`internal/controller/devbox_ssh.go`](../internal/controller/devbox_ssh.go) 的 `ensureSSHSecret` 中跨命名空间读取网关身份公钥；[`charts/devbox/templates/clusterrole.yaml`](../charts/devbox/templates/clusterrole.yaml) 因此必须额外申请全集群 `sshroutes` 与 `sshgateways` 权限。
    - [`internal/controller/devbox_controller.go`](../internal/controller/devbox_controller.go) 在进程启动时通过 `hasSSHRouteAPI` 静态检查 RESTMapper：若集群先安装 `devbox`、后安装 `sshgw` CRD，控制器不重启便无法建立 `Owns(&SSHRoute{})` Watch。
 2. **硬编码绑定 `ingress-nginx` 专有注解与子域名规则**：
-   - [`internal/controller/devbox_http.go`](../internal/controller/devbox_http.go) 硬编码了 `ingress-nginx` 专有代理缓冲、长连接超时与 `backend-protocol: "GRPC"` 注解，为了区分 HTTP 与 gRPC 被迫拆分为 `<name>` 与 `<name>-grpc` 两个 `networking/v1` `Ingress`，并通过 `--ingress-class`、`--ingress-domain`、`--ingress-port` 拼接公网 URL。
+   - `internal/controller/devbox_http.go` 硬编码了 `ingress-nginx` 专有代理缓冲、长连接超时与 `backend-protocol: "GRPC"` 注解，为了区分 HTTP 与 gRPC 被迫拆分为 `<name>` 与 `<name>-grpc` 两个 `networking/v1` `Ingress`，并通过 `--ingress-class`、`--ingress-domain`、`--ingress-port` 拼接公网 URL。
    - 独立部署 `devbox` 的集群若采用标准 Kubernetes Gateway API（Envoy Gateway、Cilium Gateway、Istio）、Traefik 或自有反向代理，无法直接复用该实现，反而被迫授予控制器全集群 `ingresses` 读写权限。
 3. **与 `kubeport` 投射层职责重叠**：
    - `kubeport` 的 `kp-apiserver-projection` 本就负责按集群能力投射伴生路由并聚合网关地址；若 `devbox` 自身继续创建 `SSHRoute` 和 `Ingress` 并写入 `status.endpoints`，会导致双写冲突以及变更集群域名或网关端口时必须重启底层工作负载控制器。
@@ -56,9 +56,9 @@
 
 | 能力模块 | 现有代码位置 | `devbox` 侧动作 | `kubeport` / 独立部署承接方式 |
 | --- | --- | --- | --- |
-| **SSH 路由投射** | [`devbox_sshroute.go`](../internal/controller/devbox_sshroute.go)、`spec.access.ssh.gatewayRef`、`ConditionSSHRouteReady`、`go.mod` `sshgw` 依赖 | **移除** | `kp-apiserver-projection` 在检测到 `sshgw` API 已安装时投射同名 `SSHRoute`；独立部署用户可自由挂载 `TCPRoute`、LoadBalancer 或跳板机 |
+| **SSH 路由投射** | `devbox_sshroute.go`、`spec.access.ssh.gatewayRef`、`ConditionSSHRouteReady`、`go.mod` `sshgw` 依赖 | **移除** | `kp-apiserver-projection` 在检测到 `sshgw` API 已安装时投射同名 `SSHRoute`；独立部署用户可自由挂载 `TCPRoute`、LoadBalancer 或跳板机 |
 | **网关免密公钥注入** | [`devbox_ssh.go`](../internal/controller/devbox_ssh.go) 中跨命名空间读取 `sshgw-system/sshgw-identity` | **移除跨 NS 读取** | `kp-apiserver-projection` 通过独立 SSA `fieldManager` 将网关公钥并入 `spec.access.ssh.authorizedKeys`（`+listType=set`） |
-| **HTTP/gRPC Ingress** | [`devbox_http.go`](../internal/controller/devbox_http.go) 中 Ingress 逻辑、[`config.go`](../internal/controller/config.go) `--ingress-*` 参数、`ingresses` RBAC | **移除** | `kp-apiserver-projection` 优先投射 Gateway API `HTTPRoute` / `GRPCRoute`（无 Gateway API 时降级投射 `Ingress`） |
+| **HTTP/gRPC Ingress** | `devbox_http.go` 中 Ingress 逻辑、[`config.go`](../internal/controller/config.go) `--ingress-*` 参数、`ingresses` RBAC | **移除** | `kp-apiserver-projection` 优先投射 Gateway API `HTTPRoute` / `GRPCRoute`（无 Gateway API 时降级投射 `Ingress`） |
 | **外部公网地址回填** | [`devbox_types.go`](../api/v1alpha1/devbox_types.go) 中 `status.endpoints` | **移除外部 URL 拼接**（改为记录集群内 `status.serviceName`） | `kp-apiserver` 读取时从 Informer 缓存实时组合 `SSHGateway.status.addresses` 与网关域名返回给客户端 |
 | **容器内守护与 `core/v1` 契约** | `devbox-init` 内置 `sshd`/Jupyter、`<name>-hostkey` Secret、`<name>-jupyter` Secret、共享 ClusterIP `Service` | **完整保留并增强 `appProtocol`** | 作为任意上层网关、`kubectl port-forward` 或 ClusterIP 直连的稳定标准后端契约 |
 
@@ -132,8 +132,8 @@ type DevBoxStatus struct {
    - [`api/v1alpha1/devbox_types.go`](../api/v1alpha1/devbox_types.go)：移除 `SSHAccess.GatewayRef`、`DevBoxEndpoint`、`DevBoxStatus.Endpoints`（及不再使用的 `NamespacedName`），新增 `DevBoxStatus.ServiceName`；更新端口字段注释。
    - [`internal/webhook/v1alpha1/devbox_webhook.go`](../internal/webhook/v1alpha1/devbox_webhook.go) 及同目录单测：清理与 `gatewayRef` 相关的校验或测试断言，保留端口名保留字（`ssh` / `jupyter`）及端口冲突校验。
 2. **控制器层**：
-   - 删除 [`internal/controller/devbox_sshroute.go`](../internal/controller/devbox_sshroute.go)、[`internal/controller/devbox_sshroute_test.go`](../internal/controller/devbox_sshroute_test.go) 以及 [`internal/controller/testdata/crds/`](../internal/controller/testdata/crds) 下的 3 个 `sshgw` 快照文件。
-   - 将 [`internal/controller/devbox_http.go`](../internal/controller/devbox_http.go)（及 `devbox_http_test.go`）重构收敛为 `devbox_access.go`（及 `devbox_access_test.go`）：
+   - 删除 `internal/controller/devbox_sshroute.go`、`internal/controller/devbox_sshroute_test.go` 以及 [`internal/controller/testdata/crds/`](../internal/controller/testdata/crds) 下的 3 个 `sshgw` 快照文件。
+   - 将 `internal/controller/devbox_http.go`（及 `devbox_http_test.go`）重构收敛为 `devbox_access.go`（及 `devbox_access_test.go`）：
      - 保留 `ensureJupyterSecret`、`jupyterVolume`、`jupyterCommandFlags`、`accessServicePorts`（补充 `AppProtocol`）、`ensureAccessService`、`withdrawAccessService`；
      - 删除 `ensureHTTPAccess`、`observeHTTPAccess`、`httpIngresses`、`ingress`、`ensureIngress`、`withdrawIngress`、`httpHost`、`dnsLabel`、`httpURL`、`httpEndpoints`、`IngressGRPCSuffix` 与 `ConditionHTTPAccessReady`。
    - [`internal/controller/devbox_ssh.go`](../internal/controller/devbox_ssh.go)（及 `devbox_ssh_test.go`）：在 `ensureSSHSecret` 中删除 `r.gatewayIdentityKey(ctx, box)` 调用；删除 `sshEndpoint`。
