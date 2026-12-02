@@ -35,8 +35,12 @@ import (
 const (
 	// RootDiskPVCSuffix is appended to the DevBox name for the root disk claim.
 	RootDiskPVCSuffix = "-rootdisk"
-	// PodSuffix is appended to the DevBox name for the running pod.
-	PodSuffix = "-pod"
+	// PodSuffix is appended to the DevBox name for the running pod. The main
+	// pod uses the DevBox name directly (matching Service and SSHRoute).
+	PodSuffix = ""
+	// legacyPodSuffix is the historical pod suffix checked on lookup/cleanup so
+	// running pods created before the rename are adopted across upgrades.
+	legacyPodSuffix = "-pod"
 
 	// LabelManagedBy marks every object the operator owns.
 	LabelManagedBy = devpilotv1alpha1.LabelManagedBy

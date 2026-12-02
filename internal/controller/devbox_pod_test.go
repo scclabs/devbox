@@ -585,6 +585,10 @@ func TestSpecHashStableForUnsetNewFields(t *testing.T) {
 }
 
 func TestPodHostnameMatchesDevBoxName(t *testing.T) {
+	const (
+		boxName = "dev-jupyter"
+		testNS  = "hostname-ns"
+	)
 	scheme := runtime.NewScheme()
 	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -599,19 +603,19 @@ func TestPodHostnameMatchesDevBoxName(t *testing.T) {
 	}
 
 	box := &devpilotv1alpha1.DevBox{
-		ObjectMeta: metav1.ObjectMeta{Name: "dev-jupyter", Namespace: "hostname-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: boxName, Namespace: testNS},
 		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
 	}
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "dev-jupyter-rootdisk", Namespace: "hostname-ns"}}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: boxName + "-rootdisk", Namespace: testNS}}
 	pod, err := r.buildPod(t.Context(), box, pvc, ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pod.Name != "dev-jupyter-pod" {
-		t.Fatalf("pod.Name = %q, want %q", pod.Name, "dev-jupyter-pod")
+	if pod.Name != boxName {
+		t.Fatalf("pod.Name = %q, want %q", pod.Name, boxName)
 	}
-	if pod.Spec.Hostname != "dev-jupyter" {
-		t.Fatalf("pod.Spec.Hostname = %q, want %q", pod.Spec.Hostname, "dev-jupyter")
+	if pod.Spec.Hostname != boxName {
+		t.Fatalf("pod.Spec.Hostname = %q, want %q", pod.Spec.Hostname, boxName)
 	}
 
 	for _, raw := range []string{"dev.with.dots", strings.Repeat("a", 80)} {
@@ -619,5 +623,43 @@ func TestPodHostnameMatchesDevBoxName(t *testing.T) {
 		if errs := validation.IsDNS1123Label(got); len(errs) != 0 {
 			t.Fatalf("podHostname(%q) = %q is not a valid DNS-1123 label: %v", raw, got, errs)
 		}
+	}
+}
+
+func TestFindDevBoxPodLegacyAdoption(t *testing.T) {
+	const (
+		boxName    = "dev-jupyter"
+		testNS     = "hostname-ns"
+		legacyName = boxName + legacyPodSuffix
+	)
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: boxName, Namespace: testNS},
+		Status:     devpilotv1alpha1.DevBoxStatus{PodName: legacyName},
+	}
+	legacyPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: testNS}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(legacyPod).Build()
+
+	got, err := findDevBoxPod(t.Context(), c, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Name != legacyName {
+		t.Fatalf("expected legacy pod adoption, got %v", got)
+	}
+
+	canonicalPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: boxName, Namespace: testNS}}
+	if err := c.Create(t.Context(), canonicalPod); err != nil {
+		t.Fatal(err)
+	}
+	got, err = findDevBoxPod(t.Context(), c, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Name != boxName {
+		t.Fatalf("expected canonical pod preference, got %v", got)
 	}
 }

@@ -725,15 +725,14 @@ func (r *DevBoxCommitReconciler) scheduleRebase(
 		return "; could not schedule the rebase on " + commit.Spec.DevBoxName
 	}
 
-	pod := &corev1.Pod{}
-	podKey := types.NamespacedName{Namespace: box.Namespace, Name: box.Name + PodSuffix}
-	switch err := r.Get(ctx, podKey, pod); {
-	case err == nil:
-		log.Info("Skipped rebase scheduling: the root disk is in use", "devbox", box.Name, "pod", pod.Name)
-		return fmt.Sprintf("; %s started before the build finished, so pendingRebaseImage was not set", box.Name)
-	case !isNotFound(err):
+	pod, err := findDevBoxPod(ctx, r.Client, box)
+	switch {
+	case err != nil:
 		log.Error(err, "Could not read the DevBox pod to schedule its rebase", "devbox", box.Name)
 		return "; could not schedule the rebase on " + box.Name
+	case pod != nil:
+		log.Info("Skipped rebase scheduling: the root disk is in use", "devbox", box.Name, "pod", pod.Name)
+		return fmt.Sprintf("; %s started before the build finished, so pendingRebaseImage was not set", box.Name)
 	}
 
 	box.Status.PendingRebaseImage = image

@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -275,6 +277,35 @@ func podHostname(name string) string {
 		return name
 	}
 	return publishedDNSLabel(name)
+}
+
+// devboxPodCandidateNames returns the ordered Pod names to check for a DevBox:
+// the canonical name (<devbox>), any recorded status.podName, and the legacy
+// <devbox>-pod name so existing running pods are adopted across upgrades
+// without triggering RWO multi-attach conflicts.
+func devboxPodCandidateNames(box *devpilotv1alpha1.DevBox) []string {
+	names := []string{box.Name + PodSuffix}
+	for _, extra := range []string{box.Status.PodName, box.Name + legacyPodSuffix} {
+		if extra != "" && !slices.Contains(names, extra) {
+			names = append(names, extra)
+		}
+	}
+	return names
+}
+
+// findDevBoxPod returns the live pod owned by the DevBox (preferring the
+// canonical name and falling back to legacy names), or nil when none exists.
+func findDevBoxPod(ctx context.Context, reader client.Reader, box *devpilotv1alpha1.DevBox) (*corev1.Pod, error) {
+	for _, podName := range devboxPodCandidateNames(box) {
+		pod := &corev1.Pod{}
+		key := types.NamespacedName{Namespace: box.Namespace, Name: podName}
+		if err := reader.Get(ctx, key, pod); err == nil {
+			return pod, nil
+		} else if !isNotFound(err) {
+			return nil, fmt.Errorf("get pod %s: %w", podName, err)
+		}
+	}
+	return nil, nil
 }
 
 // initContainer copies the helper binary into the shared emptyDir. The user
