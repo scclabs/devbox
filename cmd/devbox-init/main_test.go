@@ -154,3 +154,28 @@ func TestRunThawWithoutRootDiskFails(t *testing.T) {
 		t.Errorf("stderr = %q, want the thaw error", out)
 	}
 }
+
+func TestEffectiveShmPercent(t *testing.T) {
+	cases := []struct {
+		percent  int
+		autoSize bool
+		want     int
+	}{
+		{0, false, 0},
+		{0, true, 50},
+		{80, false, 80},
+		{80, true, 80},
+	}
+	for _, tc := range cases {
+		if got := effectiveShmPercent(tc.percent, tc.autoSize); got != tc.want {
+			t.Errorf("effectiveShmPercent(%d, %t) = %d, want %d", tc.percent, tc.autoSize, got, tc.want)
+		}
+	}
+}
+
+func TestRunAcceptsDeprecatedShmAutoSize(t *testing.T) {
+	code, out := captureStderr(t, []string{"--shm-auto-size", "--noop"})
+	if code != 0 {
+		t.Errorf("run(--shm-auto-size --noop) = %d, want 0 (out=%q)", code, out)
+	}
+}
