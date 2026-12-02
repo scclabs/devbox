@@ -1430,8 +1430,11 @@ spec:
                 - type: string
                 description: |-
                   shmSize optionally sets the sizeLimit of the memory-backed /dev/shm emptyDir
-                  volume (useful for PyTorch DataLoader / NCCL workloads). When omitted, Linux
-                  defaults /dev/shm to 50% of the container memory limit.
+                  volume (useful for PyTorch DataLoader / NCCL workloads). When omitted,
+                  /dev/shm is capped at 50% of the container memory limit: the operator sets
+                  that sizeLimit from resources.limits.memory, and devbox-init enforces it
+                  against the cgroup limit when a Pod-level webhook injects resources.
+                  tmpfs pages count against the container memory limit either way.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
                 x-kubernetes-validations:

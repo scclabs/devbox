@@ -159,8 +159,11 @@ type DevBoxSpec struct {
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 
 	// shmSize optionally sets the sizeLimit of the memory-backed /dev/shm emptyDir
-	// volume (useful for PyTorch DataLoader / NCCL workloads). When omitted, Linux
-	// defaults /dev/shm to 50% of the container memory limit.
+	// volume (useful for PyTorch DataLoader / NCCL workloads). When omitted,
+	// /dev/shm is capped at 50% of the container memory limit: the operator sets
+	// that sizeLimit from resources.limits.memory, and devbox-init enforces it
+	// against the cgroup limit when a Pod-level webhook injects resources.
+	// tmpfs pages count against the container memory limit either way.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="quantity(self).compareTo(quantity('0')) > 0",message="shmSize must be greater than zero"
 	ShmSize *resource.Quantity `json:"shmSize,omitempty"`

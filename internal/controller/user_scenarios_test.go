@@ -112,12 +112,13 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(main.Resources.Requests.Memory().String()).To(Equal("16Gi"))
 		Expect(main.Resources.Limits.Memory().String()).To(Equal("16Gi"))
 
-		// Memory-backed /dev/shm uses Linux's default (50% of container memory limit).
+		// Memory-backed /dev/shm is capped at 50% of the container memory limit;
+		// kubelet would otherwise size it to the pod limit or the whole node.
 		Expect(pod.Spec.Volumes).To(ContainElement(Satisfy(func(v corev1.Volume) bool {
 			return v.Name == ShmVolumeName &&
 				v.EmptyDir != nil &&
 				v.EmptyDir.Medium == corev1.StorageMediumMemory &&
-				v.EmptyDir.SizeLimit == nil
+				v.EmptyDir.SizeLimit != nil && v.EmptyDir.SizeLimit.Cmp(resource.MustParse("8Gi")) == 0
 		})))
 
 		markPodReady(box.Name)
@@ -502,12 +503,19 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(main.Resources.Requests[corev1.ResourceMemory]).To(Equal(resource.MustParse("128Gi")))
 		Expect(main.Resources.Limits[corev1.ResourceMemory]).To(Equal(resource.MustParse("128Gi")))
 
-		By("attaching a memory-backed /dev/shm emptyDir with Linux default 50% size limit")
+		By("giving the init container the same CPU/memory so the pod is Guaranteed")
+		initC := pod.Spec.InitContainers[0]
+		Expect(initC.Resources.Limits).To(Equal(corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourceMemory: resource.MustParse("128Gi"),
+		}))
+		Expect(initC.Resources.Requests).To(Equal(initC.Resources.Limits))
+
+		By("attaching a memory-backed /dev/shm emptyDir capped at 50% of the memory limit")
 		Expect(pod.Spec.Volumes).To(ContainElement(Satisfy(func(v corev1.Volume) bool {
 			return v.Name == ShmVolumeName &&
 				v.EmptyDir != nil &&
 				v.EmptyDir.Medium == corev1.StorageMediumMemory &&
-				v.EmptyDir.SizeLimit == nil
+				v.EmptyDir.SizeLimit != nil && v.EmptyDir.SizeLimit.Cmp(resource.MustParse("64Gi")) == 0
 		})))
 
 		By("mounting read-only base weights and writable workspace with cache redirect env vars")

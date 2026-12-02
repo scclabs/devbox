@@ -27,7 +27,7 @@
 
 北向路由由 `devbox` Operator 按集群级配置自行组装，`kubeport` 只做认证、鉴权与转发，不再投射路由、不写 `status.endpoints`：
 
-1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped`（含被抢占）时该 Service 与路由保留，地址不漂移。
+1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped`（任意 `stopReason`）时该 Service 与路由保留，地址不漂移。`ssh` 端口仅在 `spec.access.ssh.authorizedKeys` 非空时出现，自定义端口仅在 `spec.access.ports` 非空时出现（存在即启用，无 `enabled` 开关）。
 2. **路由由 Operator 拥有（默认关闭）**：网关选择是集群策略而非用户意图，因此通过 Manager 参数 / Chart values 配置，不进入 `DevBox` spec：
 
    | 参数 | Chart values | 作用 |
@@ -36,7 +36,7 @@
    | `--access-http-section` | `access.httpSection` | 绑定的 Gateway listener（`sectionName`） |
    | `--access-domain` | `access.domain` | 路由主机名后缀；配置 HTTP 网关时必填 |
    | `--access-scheme` / `--access-public-port` | `access.scheme` / `access.publicPort` | 发布 URL 的协议与外部端口（如 `bz1-dev1` 的 `7443`） |
-   | `--access-ssh-gateway=<ns>/<name>` | `access.sshGateway` | 每个启用 SSH 的开发机生成一条 `sshgw` `SSHRoute`，用户名 `<ns>-<devbox>`，后端 `Service/<devbox>:22` 的 `root` |
+   | `--access-ssh-gateway=<ns>/<name>` | `access.sshGateway` | 每个配置了 `authorizedKeys` 的开发机生成一条 `sshgw` `SSHRoute`，用户名 `<devbox>-<ns>`（与 HTTP 主机名 `<port>-<devbox>-<ns>` 顺序一致），后端 `Service/<devbox>:22` 的 `root` |
    | `--access-ssh-host` | `access.sshHost` | 覆盖发布的 SSH 地址；为空时取 `SSHGateway.status.addresses[0]` |
    | `--ssh-gateway-trusted-keys=<ns>/<name>` | `access.sshTrustedKeys` | 网关身份公钥 ConfigMap，见 1.2 |
 
@@ -66,7 +66,7 @@ DevBox Pod 内 TensorBoard / Web 服务
 ```
 
 1. **用户自行托管的 Web 服务**：DevBox 不再内置 JupyterLab 等交互式 Web 服务。镜像或启动命令自行启动的服务（JupyterLab、TensorBoard、Gradio、Code-Server 等）只要监听 `0.0.0.0` 并通过 `spec.access.ports[]` 暴露，即可获得发布的访问 URL；Token / 密码由镜像或用户进程自行管理。
-2. **多端口按需预览**：`spec.access.ports[]` 声明的每个端口都会出现在共享 Service 上，Operator 据此为每个端口生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped`（含被抢占）时，Service 与伴生路由保留，避免主机名或连接串漂移。
+2. **多端口按需预览**：`spec.access.ports[]` 声明的每个端口都会出现在共享 Service 上，Operator 据此为每个端口生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped`（无论 `stopReason` 为 `UserStopped`、`IdleTimeout` 还是 `Preempted`）时，Service 与伴生路由保留，避免主机名或连接串漂移。
 3. **WebSSH 终端**：平台控制台或内置看板可通过 K8s `pods/exec` WebSocket（或连接容器内 SSH）提供浏览器一键 WebSSH，同时定期刷新活跃心跳注解 `devbox.scclabs.dev/last-active` 防止触发闲置关机。
 
 ---
@@ -98,6 +98,6 @@ DevBox Pod 内 TensorBoard / Web 服务
 ### 3.3 多租户网络与 RBAC 集成
 
 当集群安装了 `workspace.scclabs.dev`（`project` Operator）时：
-- DevBox 提供带标签 `workspace.scclabs.dev/aggregate-to-member: "true"` 的聚合 `ClusterRole`（`devbox-member-edit` 与 `devbox-member-view`），使项目成员天然具备自身命名空间下 `DevBox` 与 `DevBoxCommit` 的管理权限；
+- DevBox 提供带标签 `workspace.scclabs.dev/aggregate-to-member`（取值 `edit` / `view`）的聚合 `ClusterRole`（`devbox-member-edit` 与 `devbox-member-view`），使项目成员天然具备自身命名空间下 `DevBox`、`DevBoxCommit` 与 `DevBoxOperation` 的管理权限；
 - 遵循项目命名空间默认 `NetworkPolicy`：不同项目的开发机之间东西向网络默认隔离，仅放行来自北向网关命名空间（如 `sshgw-system` 端口 22）与 Gateway API Gateway（HTTP 暴露端口）的入站流量。
-- `devbox` 控制器不再申请集群级 `ingresses` / `sshroutes` / `sshgateways` 权限：北向路由的创建与外部地址合成属于 `kubeport`，工作负载控制器只维护 `pods`、`services`、`secrets` 等 `core/v1` 南向资源。
+- `devbox` 控制器不申请 `ingresses` 权限，也不读取 `workspace.scclabs.dev` 的任何 CRD；只为 1.3 节的自有路由申请 `httproutes` / `grpcroutes` / `sshroutes` 写权限及 `sshgateways` 只读权限，未配置网关时这些路由与 `status.endpoints` 完全不受影响。
