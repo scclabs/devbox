@@ -1,0 +1,69 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+// Well-known labels, annotations, and condition types forming the public API
+// contract between the devbox operator and external platforms (consoles,
+// gateways, schedulers, and metering collectors).
+const (
+	// LabelManagedBy marks every Kubernetes object managed by the devbox operator.
+	LabelManagedBy = "app.kubernetes.io/managed-by"
+	// ValueManagedBy is the LabelManagedBy value written by the devbox operator.
+	ValueManagedBy = "devbox"
+
+	// LabelDevBoxName points from a child resource back to its owning DevBox.
+	LabelDevBoxName = "devbox.scclabs.dev/devbox"
+	// LabelCommit links build Jobs, snapshots, and helper resources to a DevBoxCommit.
+	LabelCommit = "devbox.scclabs.dev/commit"
+	// LabelImagePrewarm links pre-warm Pods and synced pull Secrets to an ImagePrewarm.
+	LabelImagePrewarm = "devbox.scclabs.dev/imageprewarm"
+	// LabelPodRole distinguishes auxiliary helper Pods (prepull, prewarm) from workload Pods.
+	LabelPodRole = "devbox.scclabs.dev/role"
+	// LabelWorkloadRole classifies operator-owned Pods so admission/queueing systems
+	// (e.g. Kueue) can exempt auxiliary helper Pods via a single selector.
+	LabelWorkloadRole = "devbox.scclabs.dev/workload-role"
+	// WorkloadRoleHelper marks non-workload auxiliary Pods (prepull, prewarm, commit Jobs).
+	WorkloadRoleHelper = "helper"
+
+	// LabelInstanceType is the annotation/label key consumed by a Pod-level mutating
+	// webhook (e.g. workspace) to inject flavor resources, nodeSelector, tolerations,
+	// and RuntimeClass. DevBox propagates it to Pods without reading workspace CRDs.
+	LabelInstanceType = "workspace.scclabs.dev/instance-type"
+
+	// LabelExpireAt marks a root disk PVC handed to the voltrash recycler.
+	LabelExpireAt = "voltrash.scclabs.dev/expire-at"
+
+	// AnnotationLastActive is the RFC 3339 heartbeat timestamp refreshed by a console
+	// or platform while a DevBox is actively used. Used by spec.lifecycle.idleShutdownMinutes.
+	AnnotationLastActive = "devbox.scclabs.dev/last-active"
+	// AnnotationSpecHash fingerprints the rendered Pod template on a DevBox Pod.
+	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
+	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.
+	AnnotationPrewarmNode = "devbox.scclabs.dev/prewarm-node"
+
+	// ConditionReady summarises whether a DevBox, DevBoxCommit, DevBoxOperation,
+	// or ImagePrewarm has reached its ready/succeeded state.
+	ConditionReady = "Ready"
+	// ConditionRootDiskReady tracks whether the DevBox root disk PVC is bound.
+	ConditionRootDiskReady = "RootDiskReady"
+	// ConditionPreempted records that the DevBox was stopped due to preemption/reclaim.
+	ConditionPreempted = "Preempted"
+	// ConditionRetentionExpiring warns that a stopped DevBox is approaching automatic release.
+	ConditionRetentionExpiring = "RetentionExpiring"
+	// ConditionAccessReady tracks whether northbound HTTP/gRPC/SSH routes are accepted.
+	ConditionAccessReady = "AccessReady"
+)

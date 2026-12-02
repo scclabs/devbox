@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -65,21 +66,35 @@ func metaCondition(box *devpilotv1alpha1.DevBox, condType string) *metav1.Condit
 }
 
 var _ = Describe("Metering arithmetic", func() {
-	It("drops the oldest closed segments and keeps the open one", func() {
-		box := &devpilotv1alpha1.DevBox{}
+	It("drops the oldest closed segments, preserves their duration in archivedUsageSeconds, and snapshots resources", func() {
+		box := &devpilotv1alpha1.DevBox{
+			Spec: devpilotv1alpha1.DevBoxSpec{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU: apiresource.MustParse("8"),
+					},
+				},
+			},
+		}
 		for i := 1; i <= maxUsageSegments; i++ {
-			end := metav1.NewTime(time.Unix(int64(i), 0))
+			end := metav1.NewTime(time.Unix(int64(i)*100, 0))
 			box.Status.Segments = append(box.Status.Segments, devpilotv1alpha1.UsageSegment{
-				ID:      int64(i),
-				EndTime: &end,
+				ID:              int64(i),
+				EndTime:         &end,
+				DurationSeconds: 10,
 			})
 		}
+		Expect(totalUsageSeconds(box)).To(Equal(int64(maxUsageSegments * 10)))
 
-		openSegment(box, time.Unix(10_000, 0))
+		openSegment(box, time.Unix(100_000, 0))
 
 		Expect(box.Status.Segments).To(HaveLen(maxUsageSegments))
 		Expect(box.Status.Segments[0].ID).To(Equal(int64(2)), "the oldest closed segment goes first")
-		Expect(box.Status.Segments[len(box.Status.Segments)-1].EndTime).To(BeNil())
+		Expect(box.Status.ArchivedUsageSeconds).To(Equal(int64(10)))
+		Expect(totalUsageSeconds(box)).To(Equal(int64(maxUsageSegments*10)), "totalUsageSeconds stays monotonic across trims")
+		last := box.Status.Segments[len(box.Status.Segments)-1]
+		Expect(last.EndTime).To(BeNil())
+		Expect(last.Resources).To(HaveKeyWithValue(corev1.ResourceCPU, apiresource.MustParse("8")))
 	})
 
 	It("adopts an open segment instead of opening a second one", func() {

@@ -105,14 +105,14 @@ const (
 	// the kubelet copies into the container's terminated state.
 	CommitResultPath = "/dev/termination-log"
 	// CommitJobLabel marks the build Job for convenient selection.
-	CommitJobLabel = "devbox.scclabs.dev/commit"
+	CommitJobLabel = devpilotv1alpha1.LabelCommit
 
 	requeueWhileCommitting = 5 * time.Second
 	modelCacheWarningBytes = int64(5) << 30
 )
 
 // CommitConditionReady summarises whether the image was published.
-const CommitConditionReady = "Ready"
+const CommitConditionReady = devpilotv1alpha1.ConditionReady
 
 type buildStats struct {
 	ModelCacheBytes int64 `json:"modelCacheBytes"`
@@ -152,7 +152,7 @@ func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err := r.releaseBuildJob(ctx, commit); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, nil
+		return r.reconcileCommitTTL(ctx, commit)
 	}
 	if !controllerutil.ContainsFinalizer(commit, CommitFinalizer) {
 		if err := r.patchCommitFinalizer(ctx, commit, true); err != nil {
@@ -172,7 +172,35 @@ func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if statusErr := r.patchCommitStatus(ctx, original, commit); statusErr != nil {
 		return result, statusErr
 	}
+	if commit.Status.Phase == devpilotv1alpha1.CommitPhaseSucceeded ||
+		commit.Status.Phase == devpilotv1alpha1.CommitPhaseFailed {
+		ttlRes, ttlErr := r.reconcileCommitTTL(ctx, commit)
+		if ttlErr != nil {
+			return result, ttlErr
+		}
+		if ttlRes.RequeueAfter > 0 && (result.RequeueAfter == 0 || ttlRes.RequeueAfter < result.RequeueAfter) {
+			result.RequeueAfter = ttlRes.RequeueAfter
+		}
+	}
 	return result, err
+}
+
+func (r *DevBoxCommitReconciler) reconcileCommitTTL(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
+) (ctrl.Result, error) {
+	if commit.Spec.TTLSecondsAfterFinished == nil || commit.Status.CompletionTime == nil {
+		return ctrl.Result{}, nil
+	}
+	ttl := time.Duration(*commit.Spec.TTLSecondsAfterFinished) * time.Second
+	remaining := commit.Status.CompletionTime.Add(ttl).Sub(timeNow())
+	if remaining <= 0 {
+		logf.FromContext(ctx).Info("Deleting expired DevBoxCommit", "commit", commit.Name, "phase", commit.Status.Phase)
+		if err := r.Delete(ctx, commit); err != nil && !isNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("delete expired devboxcommit %s: %w", commit.Name, err)
+		}
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: remaining}, nil
 }
 
 // reconcileCommit advances the commit by one step: pick the source path, start
@@ -608,6 +636,8 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 		return ""
 	}
 
+	pullSecrets := r.postCommitPrewarmPullSecrets(ctx, commit, box)
+
 	ipw := &devpilotv1alpha1.ImagePrewarm{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: prewarmPodName("commit-"+commit.Namespace, commit.Name),
@@ -621,6 +651,7 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 			Image:                 image,
 			NodeSelector:          map[string]string{corev1.LabelHostname: targetNode},
 			Tolerations:           box.Spec.Tolerations,
+			ImagePullSecrets:      pullSecrets,
 			MaxConcurrency:        1,
 			TTLHoursAfterComplete: 1,
 		},
@@ -634,6 +665,43 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 	}
 	log.Info("Scheduled post-commit ImagePrewarm", "imageprewarm", ipw.Name, "node", targetNode, "image", image)
 	return fmt.Sprintf("; prewarming %s on node %s", box.Name, targetNode)
+}
+
+func (r *DevBoxCommitReconciler) postCommitPrewarmPullSecrets(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
+) []devpilotv1alpha1.PrewarmSecretReference {
+	seen := make(map[string]struct{})
+	var out []devpilotv1alpha1.PrewarmSecretReference
+	add := func(ns, name string) {
+		if ns == "" || name == "" {
+			return
+		}
+		key := ns + "/" + name
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, devpilotv1alpha1.PrewarmSecretReference{
+			Name:      name,
+			Namespace: ns,
+		})
+	}
+	if regSecret := r.Config.RegistrySecret; regSecret != "" {
+		if buildNS := r.buildNamespace(commit); buildNS != "" {
+			sec := &corev1.Secret{}
+			if err := r.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: regSecret}, sec); err == nil {
+				add(buildNS, regSecret)
+			}
+		}
+		sec := &corev1.Secret{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: regSecret}, sec); err == nil {
+			add(commit.Namespace, regSecret)
+		}
+	}
+	for _, ref := range box.Spec.ImagePullSecrets {
+		add(box.Namespace, ref.Name)
+	}
+	return out
 }
 
 // scheduleRebase points the DevBox at the image this commit published, so its

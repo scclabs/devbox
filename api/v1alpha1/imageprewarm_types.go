@@ -22,9 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
 // ImagePrewarmPhase summarises the rollout progress across matching nodes.
 // +kubebuilder:validation:Enum=Pending;Running;Completed;Degraded
 type ImagePrewarmPhase string
@@ -35,6 +32,19 @@ const (
 	ImagePrewarmPhaseCompleted ImagePrewarmPhase = "Completed"
 	ImagePrewarmPhaseDegraded  ImagePrewarmPhase = "Degraded"
 )
+
+// PrewarmSecretReference references a registry pull Secret for a cluster-scoped
+// ImagePrewarm. When namespace is omitted, the operator's pre-warm namespace is used.
+type PrewarmSecretReference struct {
+	// name is the Secret name.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// namespace is the Secret namespace. When omitted, the operator's pre-warm
+	// namespace is used.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+}
 
 // ImagePrewarmSpec defines the desired state of ImagePrewarm.
 type ImagePrewarmSpec struct {
@@ -49,12 +59,17 @@ type ImagePrewarmSpec struct {
 	// tolerations are attached to the pre-warm Pods so tainted GPU nodes can
 	// be warmed.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
-	// imagePullSecrets references pull secrets in the pre-warm namespace for
-	// private registries.
+	// imagePullSecrets references pull secrets used both to resolve the image
+	// digest and to pull the image on target nodes. Secrets located outside the
+	// pre-warm namespace are transiently mirrored into it for the lifetime of
+	// this ImagePrewarm.
 	// +optional
-	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=16
+	ImagePullSecrets []PrewarmSecretReference `json:"imagePullSecrets,omitempty"`
 
 	// maxConcurrency caps the number of nodes pulling the image simultaneously.
 	// +optional
@@ -128,6 +143,7 @@ type ImagePrewarmStatus struct {
 // +kubebuilder:printcolumn:name="Warmed",type=integer,JSONPath=`.status.warmedNodes`
 // +kubebuilder:printcolumn:name="Failed",type=integer,JSONPath=`.status.failedNodes`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Digest",type=string,JSONPath=`.status.resolvedDigest`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // ImagePrewarm is the Schema for the imageprewarms API.

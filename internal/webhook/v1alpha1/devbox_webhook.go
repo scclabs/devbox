@@ -127,6 +127,10 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
 			"a root disk size is required"))
 	}
+	if spec.ShmSize != nil && spec.ShmSize.Sign() <= 0 {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "shmSize"),
+			spec.ShmSize.String(), "shmSize must be greater than zero"))
+	}
 	for i, env := range spec.Env {
 		if strings.HasPrefix(env.Name, reservedEnvPrefix) {
 			errs = append(errs, field.Forbidden(
@@ -134,14 +138,57 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 				fmt.Sprintf("%s* names are reserved for the operator", reservedEnvPrefix)))
 		}
 	}
-	for i, volume := range spec.Volumes {
-		if volume.PersistentVolumeClaim == nil {
-			errs = append(errs, field.Required(field.NewPath("spec", "volumes").Index(i).Child("persistentVolumeClaim"),
-				"only persistentVolumeClaim volumes are supported"))
-		}
-	}
+	errs = append(errs, validateVolumes(spec.Volumes)...)
 	errs = append(errs, validateAccessPorts(spec.Access)...)
 	return errs
+}
+
+var reservedVolumeNames = map[string]struct{}{
+	"devbox-init": {},
+	"rootdisk":    {},
+	"shm":         {},
+	"ssh-hostkey": {},
+}
+
+func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
+	var errs field.ErrorList
+	volumesPath := field.NewPath("spec", "volumes")
+	seenMountPaths := make(map[string]string, len(volumes))
+
+	for i, volume := range volumes {
+		idxPath := volumesPath.Index(i)
+		if _, reserved := reservedVolumeNames[volume.Name]; reserved {
+			errs = append(errs, field.Forbidden(idxPath.Child("name"),
+				fmt.Sprintf("%q is reserved for an operator-managed volume", volume.Name)))
+		}
+		if volume.PersistentVolumeClaim == nil || strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName) == "" {
+			errs = append(errs, field.Required(idxPath.Child("persistentVolumeClaim"),
+				"only persistentVolumeClaim volumes are supported"))
+		}
+		mp := volume.MountPath
+		if !strings.HasPrefix(mp, "/") || mp == "/" {
+			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
+				"mountPath must be a non-root absolute path"))
+		} else if strings.Contains(mp, "//") || hasParentDirSegment(mp) {
+			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
+				"mountPath must be a clean normalized path without '//' or '..'"))
+		} else if prev, dup := seenMountPaths[mp]; dup {
+			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
+				fmt.Sprintf("mountPath %q is already used by volume %q", mp, prev)))
+		} else {
+			seenMountPaths[mp] = volume.Name
+		}
+	}
+	return errs
+}
+
+func hasParentDirSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // reservedServicePortNames are the ports the operator reserves on the shared
@@ -189,9 +236,16 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 			fmt.Sprintf("the root disk was created from %s (%s); commit the devbox or run a DevBoxOperation (ResetRootDisk/Rebase) before changing the base image",
 				oldObj.Status.ActiveImage, oldObj.Status.ActiveImageDigest)))
 	}
-	if oldObj.Spec.RootDisk.StorageClassName != newObj.Spec.RootDisk.StorageClassName {
-		errs = append(errs, field.Forbidden(field.NewPath("spec", "rootDisk", "storageClassName"),
-			"storageClassName is immutable; reset the root disk to move it"))
+	hasRootDisk := oldObj.Status.RootDiskPVC != "" ||
+		(oldObj.Status.RootDisk != nil && oldObj.Status.RootDisk.StorageClassName != "")
+	if hasRootDisk && oldObj.Spec.RootDisk.StorageClassName != newObj.Spec.RootDisk.StorageClassName {
+		backfill := oldObj.Spec.RootDisk.StorageClassName == "" &&
+			oldObj.Status.RootDisk != nil &&
+			newObj.Spec.RootDisk.StorageClassName == oldObj.Status.RootDisk.StorageClassName
+		if !backfill {
+			errs = append(errs, field.Forbidden(field.NewPath("spec", "rootDisk", "storageClassName"),
+				"storageClassName is immutable while a root disk exists; run a DevBoxOperation (ResetRootDisk) to move it"))
+		}
 	}
 	if newObj.Spec.RootDisk.Size.Cmp(oldObj.Spec.RootDisk.Size) < 0 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "rootDisk", "size"),

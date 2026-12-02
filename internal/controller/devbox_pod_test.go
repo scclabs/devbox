@@ -17,7 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
@@ -34,6 +37,7 @@ import (
 )
 
 const (
+	testPodDigest   = "sha256:abc"
 	testShell       = "/bin/bash"
 	testSleep       = "sleep"
 	testInfinity    = "infinity"
@@ -164,7 +168,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	}
 
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-meta-rootdisk"}}
-	info := ImageInfo{ImageRef: testUbuntuImage, Digest: "sha256:abc"}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
 
 	// Default persistWorkspace=nil -> mounts /workspace subPath="workspace".
 	b1 := baseBox()
@@ -234,7 +238,7 @@ func TestContainerResourcesAndInstanceTypePropagation(t *testing.T) {
 	}
 	r := &DevBoxReconciler{Scheme: scheme}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-res-rootdisk"}}
-	info := ImageInfo{ImageRef: testUbuntuImage, Digest: "sha256:abc"}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
 
 	newBox := func() *devpilotv1alpha1.DevBox {
 		return &devpilotv1alpha1.DevBox{
@@ -431,5 +435,149 @@ func TestDockerConfigKeychainAndImagePullSecrets(t *testing.T) {
 	}
 	if podNoPull.Annotations[AnnotationSpecHash] == pod.Annotations[AnnotationSpecHash] {
 		t.Fatal("specHash must change when spec.imagePullSecrets changes")
+	}
+}
+
+func TestBuildPodArgsShmSizeAndAffinity(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+	rec := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		Scheme: scheme,
+		Config: Config{InitImage: "init:test"},
+	}
+	shm := apiresource.MustParse("16Gi")
+	userAffinity := &corev1.Affinity{
+		NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{{
+						Key:      "nvidia.com/gpu.product",
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{"A100", "H100"},
+					}},
+				}},
+			},
+		},
+	}
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "ai-box", Namespace: "team-a"},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:   "nvcr.io/nvidia/pytorch:25.08-py3",
+			Args:    []string{"--bind", "0.0.0.0", "8888"},
+			ShmSize: &shm,
+			Scheduling: devpilotv1alpha1.DevBoxScheduling{
+				Affinity: userAffinity,
+			},
+		},
+		Status: devpilotv1alpha1.DevBoxStatus{
+			LastNodeName: "gpu-node-1",
+		},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "ai-box-rootdisk"}}
+	info := ImageInfo{
+		ImageRef:   box.Spec.Image,
+		Digest:     "sha256:ai123",
+		Entrypoint: []string{"python3", "-m", "uvicorn"},
+		Cmd:        []string{"app:main"},
+	}
+
+	pod, err := rec.buildPod(t.Context(), box, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod: %v", err)
+	}
+	// Args without Command should override CMD while preserving ENTRYPOINT.
+	cmd := pod.Spec.Containers[0].Command
+	wantTail := []string{"python3", "-m", "uvicorn", "--bind", "0.0.0.0", "8888"}
+	if len(cmd) < len(wantTail) || !slices.Equal(cmd[len(cmd)-len(wantTail):], wantTail) {
+		t.Fatalf("container command = %v, want tail %v", cmd, wantTail)
+	}
+	// ShmSize should propagate to /dev/shm EmptyDir.SizeLimit.
+	var shmVol *corev1.Volume
+	for i := range pod.Spec.Volumes {
+		if pod.Spec.Volumes[i].Name == ShmVolumeName {
+			shmVol = &pod.Spec.Volumes[i]
+			break
+		}
+	}
+	if shmVol == nil || shmVol.EmptyDir == nil || shmVol.EmptyDir.SizeLimit == nil || shmVol.EmptyDir.SizeLimit.Cmp(shm) != 0 {
+		t.Fatalf("shm volume = %+v, want SizeLimit %s", shmVol, shm.String())
+	}
+	// User NodeAffinity should be preserved alongside sticky node preferred term.
+	if pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil {
+		t.Fatalf("expected merged NodeAffinity, got %+v", pod.Spec.Affinity)
+	}
+	if pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		t.Fatal("expected user RequiredDuringSchedulingIgnoredDuringExecution to be preserved")
+	}
+	if len(pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 1 {
+		t.Fatalf("expected 1 sticky preferred term, got %d", len(pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution))
+	}
+}
+
+// TestSpecHashStableForUnsetNewFields guards the operator upgrade path: a DevBox
+// that sets neither spec.shmSize nor spec.scheduling.affinity must hash exactly
+// as it did before those fields existed, or every running pod is replaced.
+func TestSpecHashStableForUnsetNewFields(t *testing.T) {
+	box := &devpilotv1alpha1.DevBox{}
+	box.Name = "hash-stable"
+	box.Spec.Image = testDevBoxImage
+	box.Spec.Command = []string{testSleep, testInfinity}
+	info := ImageInfo{ImageRef: testDevBoxImage, Digest: testPodDigest}
+
+	legacy := struct {
+		Image        string
+		Digest       string
+		Entrypoint   []string
+		Cmd          []string
+		Command      []string
+		Args         []string
+		Env          []corev1.EnvVar
+		PullSecrets  []corev1.LocalObjectReference
+		Resources    corev1.ResourceRequirements
+		InstanceType string
+		Volumes      []devpilotv1alpha1.DevBoxVolume
+		NodeSelect   map[string]string
+		Zone         string
+		Tolerations  []corev1.Toleration
+		InitImage    string
+		PVC          string
+		SSH          bool
+	}{
+		Image:        info.ImageRef,
+		Digest:       info.Digest,
+		Command:      box.Spec.Command,
+		InstanceType: instanceTypeHint(box),
+		PVC:          "pvc",
+		SSH:          sshEnabled(box),
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	want := hex.EncodeToString(sum[:8])
+
+	got, err := specHash(box, "pvc", info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("specHash changed for a DevBox without shmSize/affinity: got %s, want %s", got, want)
+	}
+
+	shm := apiresource.MustParse("1Gi")
+	box.Spec.ShmSize = &shm
+	withShm, err := specHash(box, "pvc", info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withShm == want {
+		t.Fatal("expected specHash to change when spec.shmSize is set")
 	}
 }

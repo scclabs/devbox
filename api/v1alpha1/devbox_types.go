@@ -125,16 +125,21 @@ type DevBoxSpec struct {
 	// imagePullSecrets references pull secrets in the same namespace used to
 	// resolve and pull a private base image.
 	// +optional
-	// +listType=atomic
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// command overrides the image ENTRYPOINT/CMD. Empty inherits them; when the
 	// image has no long running command the container falls back to sleep infinity.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	Command []string `json:"command,omitempty"`
 
-	// args overrides the image CMD when command is set.
+	// args overrides the image CMD (or supplies arguments to command when set),
+	// matching standard Kubernetes Container.args semantics.
 	// +optional
+	// +kubebuilder:validation:MaxItems=128
 	Args []string `json:"args,omitempty"`
 
 	// env is appended to the container environment. DEVBOX_* names are reserved.
@@ -153,6 +158,13 @@ type DevBoxSpec struct {
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 
+	// shmSize optionally sets the sizeLimit of the memory-backed /dev/shm emptyDir
+	// volume (useful for PyTorch DataLoader / NCCL workloads). When omitted, Linux
+	// defaults /dev/shm to 50% of the container memory limit.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="quantity(self).compareTo(quantity('0')) > 0",message="shmSize must be greater than zero"
+	ShmSize *resource.Quantity `json:"shmSize,omitempty"`
+
 	// zone optionally constrains scheduling to a site/zone label value.
 	// +optional
 	Zone string `json:"zone,omitempty"`
@@ -164,6 +176,8 @@ type DevBoxSpec struct {
 	// +optional
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:XValidation:rule="self.all(v, self.filter(w, w.mountPath == v.mountPath).size() == 1)",message="volumes[].mountPath must be unique"
 	Volumes []DevBoxVolume `json:"volumes,omitempty"`
 
 	// access configures SSH and custom web ports.
@@ -180,15 +194,17 @@ type DevBoxSpec struct {
 
 	// tolerations are passed through to the pod.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
-	// scheduling configures sticky node cache affinity and GPU-free pre-pulling.
+	// scheduling configures sticky node cache affinity, custom pod/node affinity,
+	// and GPU-free pre-pulling.
 	// +optional
 	// +kubebuilder:default={}
 	Scheduling DevBoxScheduling `json:"scheduling,omitempty"`
 }
 
-// DevBoxScheduling configures image locality and pre-pull scheduling hints.
+// DevBoxScheduling configures image locality, custom affinity, and pre-pull scheduling hints.
 type DevBoxScheduling struct {
 	// stickyNodeAffinity prefers scheduling the DevBox back onto status.lastNodeName
 	// so the node's local containerd layer cache is reused. Defaults to true.
@@ -202,14 +218,23 @@ type DevBoxScheduling struct {
 	// +optional
 	// +kubebuilder:default=Auto
 	Prepull PrepullPolicy `json:"prepull,omitempty"`
+
+	// affinity specifies optional Kubernetes scheduling affinity (such as
+	// NodeAffinity In-expressions for multi-GPU-model matching). Any sticky or
+	// pre-pulled node preference is merged alongside user-defined terms.
+	// +optional
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 }
 
 // RootDiskSpec configures the overlay root disk. The root disk always persists
 // /workspace on subPath "workspace" (unless a user volume targets /workspace);
 // snapshot class mapping and stop retention policy are configured on the
 // operator via Helm values.
+//
+// Immutability of storageClassName while a root disk claim exists is enforced
+// by the validating webhook (which can inspect status.rootDiskPVC so
+// ResetRootDisk and default backfill remain possible).
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity('0')) > 0",message="rootDisk.size must be greater than zero"
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.storageClassName) && !has(self.storageClassName)) || (has(oldSelf.storageClassName) && has(self.storageClassName) && self.storageClassName == oldSelf.storageClassName)",message="rootDisk.storageClassName is immutable"
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="rootDisk.size may only grow"
 type RootDiskSpec struct {
 	// size is the volume size; online expansion is supported, shrinking is not.
@@ -224,12 +249,16 @@ type RootDiskSpec struct {
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
+// +kubebuilder:validation:XValidation:rule="!['devbox-init', 'rootdisk', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
 // +kubebuilder:validation:XValidation:rule="has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0",message="volumes[].persistentVolumeClaim.claimName is required"
-// +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/')",message="volumes[].mountPath must be an absolute path"
+// +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
+// +kubebuilder:validation:XValidation:rule="!self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '..')",message="volumes[].mountPath must be a clean normalized path without '//' or '..'"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.startsWith('/mnt/.devbox-rootdisk') && !self.mountPath.startsWith('/run/devbox') && !self.mountPath.startsWith('/dev/shm')",message="volumes[].mountPath must not shadow a path the operator owns (/mnt/.devbox-rootdisk, /run/devbox, /dev/shm)"
 type DevBoxVolume struct {
-	// name identifies the volume.
+	// name identifies the volume and must follow DNS-1123 label rules.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
 	// persistentVolumeClaim references an existing claim in the same namespace.
@@ -237,11 +266,13 @@ type DevBoxVolume struct {
 	PersistentVolumeClaim *corev1.PersistentVolumeClaimVolumeSource `json:"persistentVolumeClaim,omitempty"`
 
 	// mountPath is where the volume is mounted inside the devbox root. It must
-	// be absolute and outside the paths the operator owns.
+	// be absolute, normalized, and outside the paths the operator owns.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
 	MountPath string `json:"mountPath"`
 
-	// readOnly mounts the volume read only.
+	// readOnly mounts the volume read only. Setting either this field or
+	// persistentVolumeClaim.readOnly mounts both the volume and mount read-only.
 	// +optional
 	ReadOnly bool `json:"readOnly,omitempty"`
 }
@@ -275,6 +306,7 @@ type SSHAccess struct {
 	// enables the built-in SSH server; leaving it empty disables SSH.
 	// +optional
 	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
 	AuthorizedKeys []string `json:"authorizedKeys,omitempty"`
 }
 
@@ -331,6 +363,11 @@ type UsageSegment struct {
 	// endReason closes the segment.
 	// +optional
 	EndReason SegmentEndReason `json:"endReason,omitempty"`
+
+	// resources snapshots the effective container resource limits (or requests)
+	// allocated during this running segment so billing remains accurate across resizes.
+	// +optional
+	Resources corev1.ResourceList `json:"resources,omitempty"`
 }
 
 // DevBoxStatus defines the observed state of DevBox.
@@ -441,7 +478,13 @@ type DevBoxStatus struct {
 	// +optional
 	ScheduledReleaseTime *metav1.Time `json:"scheduledReleaseTime,omitempty"`
 
-	// totalUsageSeconds aggregates closed usage segments.
+	// archivedUsageSeconds accumulates the closed durations of usage segments
+	// trimmed from status.segments once the 256-entry window is exceeded, so
+	// totalUsageSeconds remains strictly monotonic over the DevBox lifetime.
+	// +optional
+	ArchivedUsageSeconds int64 `json:"archivedUsageSeconds,omitempty"`
+
+	// totalUsageSeconds aggregates archivedUsageSeconds plus closed usage segments.
 	// +optional
 	TotalUsageSeconds int64 `json:"totalUsageSeconds,omitempty"`
 
@@ -482,10 +525,12 @@ type DevBoxEndpoints struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=dbox
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.desiredState`
 // +kubebuilder:printcolumn:name="StopReason",type=string,JSONPath=`.status.stopReason`,priority=1
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.activeImage`,priority=1
 // +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`,priority=1
+// +kubebuilder:printcolumn:name="SSH",type=string,JSONPath=`.status.endpoints.ssh`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type DevBox struct {
 	metav1.TypeMeta `json:",inline"`
