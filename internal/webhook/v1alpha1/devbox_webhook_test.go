@@ -44,7 +44,7 @@ func newDevBox() *devpilotv1alpha1.DevBox {
 			Image: "pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime",
 			RootDisk: devpilotv1alpha1.RootDiskSpec{
 				Size:             apiresource.MustParse("100Gi"),
-				StorageClassName: "block-nvme",
+				StorageClassName: crdTestStorageNVMe,
 			},
 		},
 	}
@@ -124,10 +124,36 @@ var _ = Describe("DevBox Webhook", func() {
 		})
 
 		It("rejects a volume without a claim", func() {
-			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{Name: "data", MountPath: "/data"}}
+			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{Name: "data", MountPath: crdTestDataMount}}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("persistentVolumeClaim"))
+		})
+
+		It("rejects reserved volume names, duplicate mountPaths, and invalid shmSize", func() {
+			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+				Name:                  "rootdisk",
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-a"},
+				MountPath:             crdTestDataMount,
+			}}
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("reserved"))
+
+			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
+				{Name: "a", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-a"}, MountPath: crdTestDataMount},
+				{Name: "b", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-b"}, MountPath: crdTestDataMount},
+			}
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("already used"))
+
+			obj.Spec.Volumes = nil
+			zero := apiresource.MustParse("0")
+			obj.Spec.ShmSize = &zero
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("shmSize"))
 		})
 
 		// The shared access Service carries this name, so a spec port that
@@ -217,11 +243,30 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("rejects storage class changes", func() {
+		It("rejects storage class changes while a root disk exists", func() {
+			oldObj.Status.RootDiskPVC = "box-rootdisk"
+			oldObj.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{StorageClassName: crdTestStorageNVMe}
 			obj.Spec.RootDisk.StorageClassName = crdTestStorageVast
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("storageClassName is immutable"))
+		})
+
+		It("allows storage class backfill when omitted at creation and matching bound storageClass", func() {
+			oldObj.Spec.RootDisk.StorageClassName = ""
+			oldObj.Status.RootDiskPVC = "box-rootdisk"
+			oldObj.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{StorageClassName: crdTestStorageNVMe}
+			obj.Spec.RootDisk.StorageClassName = crdTestStorageNVMe
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("allows storage class changes after ResetRootDisk clears status.rootDiskPVC", func() {
+			oldObj.Status.RootDiskPVC = ""
+			oldObj.Status.RootDisk = nil
+			obj.Spec.RootDisk.StorageClassName = crdTestStorageVast
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("rejects shrinking the root disk", func() {

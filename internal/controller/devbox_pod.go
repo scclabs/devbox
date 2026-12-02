@@ -340,10 +340,11 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 		})
 	}
 	for _, extra := range extraVolumes(box) {
+		ro := extra.ReadOnly || (extra.PersistentVolumeClaim != nil && extra.PersistentVolumeClaim.ReadOnly)
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      extra.Name,
 			MountPath: extra.MountPath,
-			ReadOnly:  extra.ReadOnly,
+			ReadOnly:  ro,
 		})
 	}
 	if persistWorkspaceEnabled(box) {
@@ -374,6 +375,9 @@ var shellNames = map[string]struct{}{
 func startCommand(box *devpilotv1alpha1.DevBox, info ImageInfo) []string {
 	if len(box.Spec.Command) > 0 {
 		return append(append([]string{}, box.Spec.Command...), box.Spec.Args...)
+	}
+	if len(box.Spec.Args) > 0 {
+		return append(append([]string{}, info.Entrypoint...), box.Spec.Args...)
 	}
 	argv := append(append([]string{}, info.Entrypoint...), info.Cmd...)
 	if len(info.Cmd) == 0 || isBareShell(argv) {
@@ -416,6 +420,13 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []
 // Linux defaults it to 50% of the container's memory limit (whether set on
 // spec.resources or injected by a Pod-level mutating webhook).
 func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim) []corev1.Volume {
+	shm := &corev1.EmptyDirVolumeSource{
+		Medium: corev1.StorageMediumMemory,
+	}
+	if box.Spec.ShmSize != nil {
+		q := box.Spec.ShmSize.DeepCopy()
+		shm.SizeLimit = &q
+	}
 	vols := []corev1.Volume{
 		{
 			Name:         InitVolumeName,
@@ -430,9 +441,7 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim) []
 		{
 			Name: ShmVolumeName,
 			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{
-					Medium: corev1.StorageMediumMemory,
-				},
+				EmptyDir: shm,
 			},
 		},
 	}
@@ -440,10 +449,14 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim) []
 		vols = append(vols, sshVolume(box))
 	}
 	for _, extra := range extraVolumes(box) {
+		pvcSrc := extra.PersistentVolumeClaim.DeepCopy()
+		if extra.ReadOnly {
+			pvcSrc.ReadOnly = true
+		}
 		vols = append(vols, corev1.Volume{
 			Name: extra.Name,
 			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: extra.PersistentVolumeClaim.DeepCopy(),
+				PersistentVolumeClaim: pvcSrc,
 			},
 		})
 	}

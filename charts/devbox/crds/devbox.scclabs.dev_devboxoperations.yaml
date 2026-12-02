@@ -63,6 +63,14 @@ spec:
                   targetImage is the base image reference for a Rebase operation. When
                   omitted on Rebase, the target DevBox's current spec.image is re-resolved.
                 type: string
+              ttlSecondsAfterFinished:
+                description: |-
+                  ttlSecondsAfterFinished automatically deletes this DevBoxOperation once it
+                  has been in a terminal phase (Succeeded or Failed) for the given seconds.
+                  Omitted disables automatic cleanup.
+                format: int32
+                minimum: 0
+                type: integer
               type:
                 description: |-
                   type selects the operation: Restart replaces the Pod of a Running/Failed

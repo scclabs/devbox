@@ -65,6 +65,7 @@ const (
 // DevBoxCommitSpec defines the desired state of DevBoxCommit. The whole spec is
 // immutable: every commit is an independent, auditable build record.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="DevBoxCommit spec is immutable"
+// +kubebuilder:validation:XValidation:rule="!(has(self.rebaseDevBox) && self.rebaseDevBox && has(self.consistency) && self.consistency == 'Freeze')",message="rebaseDevBox cannot be combined with consistency=Freeze; rebase is only allowed for offline commits"
 type DevBoxCommitSpec struct {
 	// devBoxName is the source DevBox in this namespace.
 	// +kubebuilder:validation:MinLength=1
@@ -111,12 +112,21 @@ type DevBoxCommitSpec struct {
 	// true and false otherwise.
 	// +optional
 	PrewarmNode *bool `json:"prewarmNode,omitempty"`
+
+	// ttlSecondsAfterFinished automatically deletes this DevBoxCommit once it
+	// has been in a terminal phase (Succeeded or Failed) for the given seconds.
+	// Omitted disables automatic cleanup.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 }
 
 // CommitDestination is a registry repository plus tags.
 type CommitDestination struct {
-	// repository is registry/project/repo without a tag.
+	// repository is registry/project/repo without a tag or digest.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:XValidation:rule="!self.contains('@') && !self.split('/')[size(self.split('/')) - 1].contains(':')",message="repository must not include a tag or digest"
 	Repository string `json:"repository"`
 
 	// tags are pushed for the resulting manifest. At least one tag is required:
@@ -124,7 +134,9 @@ type CommitDestination struct {
 	// the build job starts.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
-	// +kubebuilder:validation:XValidation:rule="self.all(t, t.size() > 0)",message="tags must not be empty"
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=128
+	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`
 	// +listType=set
 	Tags []string `json:"tags"`
 }
@@ -139,10 +151,12 @@ type CommitChanges struct {
 	// +optional
 	Comment string `json:"comment,omitempty"`
 
-	// env entries are appended.
+	// env entries are appended. DEVBOX_* names are reserved.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_'))",message="changes.env must not override reserved DEVBOX_* variables"
 	Env []NameValue `json:"env,omitempty"`
 
 	// workingDir replaces the config working directory.

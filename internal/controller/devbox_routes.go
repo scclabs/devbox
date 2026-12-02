@@ -44,7 +44,7 @@ import (
 const (
 	// ConditionAccessReady summarizes whether every northbound route the
 	// operator owns for this DevBox has been accepted by its gateway.
-	ConditionAccessReady = "AccessReady"
+	ConditionAccessReady = devpilotv1alpha1.ConditionAccessReady
 
 	// accessFieldManager owns the routes under server-side apply. Forcing
 	// ownership lets the operator adopt routes another projector created under

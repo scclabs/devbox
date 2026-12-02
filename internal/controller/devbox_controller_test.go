@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -616,6 +617,53 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.StopReason).To(BeEmpty())
 		Expect(box.Status.ScheduledReleaseTime).To(BeNil())
 		Expect(box.Status.Message).To(ContainSubstring("digest mismatch"))
+	})
+
+	It("treats a terminating pod that exits Failed as a restart, not a node failure", func() {
+		box := newTestDevBox("terminating", namespace)
+		key := create(box)
+		_, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+
+		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
+		Expect(box.Status.Segments).To(HaveLen(1))
+
+		By("deleting the pod (as Restart does) while a finalizer holds it in Terminating")
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+		pod.Finalizers = append(pod.Finalizers, "test.devbox.scclabs.dev/hold")
+		Expect(k8sClient.Update(ctx, pod)).To(Succeed())
+		DeferCleanup(func() {
+			held := &corev1.Pod{}
+			if k8sClient.Get(ctx, podKey, held) == nil {
+				held.Finalizers = nil
+				_ = k8sClient.Update(ctx, held)
+			}
+		})
+		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+		pod.Status.Phase = corev1.PodFailed
+		pod.Status.Message = "terminated by SIGTERM"
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
+		Expect(meta.FindStatusCondition(box.Status.Conditions, ConditionReady).Reason).To(Equal("Restarting"))
+		Expect(box.Status.Segments).To(HaveLen(1))
+		Expect(box.Status.Segments[0].EndTime).To(BeNil(), "the restart must not close the segment as NodeFailure")
 	})
 
 	It("relaunches the pod with --rebase once PendingRebaseImage is scheduled by DevBoxOperation", func() {

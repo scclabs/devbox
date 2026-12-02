@@ -38,16 +38,16 @@ const (
 	PrepullPodSuffix = "-prepull"
 
 	// LabelImagePrewarm marks Pods created by an ImagePrewarm resource.
-	LabelImagePrewarm = "devbox.scclabs.dev/imageprewarm"
+	LabelImagePrewarm = devpilotv1alpha1.LabelImagePrewarm
 	// LabelPodRole distinguishes auxiliary prewarm/prepull Pods from DevBox pods.
-	LabelPodRole = "devbox.scclabs.dev/role"
+	LabelPodRole = devpilotv1alpha1.LabelPodRole
 	// PodRolePrepull marks two-phase DevBox pre-pull Pods.
 	PodRolePrepull = "prepull"
 	// PodRolePrewarm marks ImagePrewarm Pods.
 	PodRolePrewarm = "prewarm"
 
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.
-	AnnotationPrewarmNode = "devbox.scclabs.dev/prewarm-node"
+	AnnotationPrewarmNode = devpilotv1alpha1.AnnotationPrewarmNode
 
 	stickyNodeAffinityWeight    int32 = 80
 	prepulledNodeAffinityWeight int32 = 100
@@ -68,8 +68,9 @@ func stickyNodeAffinityEnabled(box *devpilotv1alpha1.DevBox) bool {
 	return *box.Spec.Scheduling.StickyNodeAffinity
 }
 
-// nodeAffinityForBox builds soft node affinity preferring the pre-pulled node
-// (weight 100) or the previous node (weight 80) so containerd reuses cached layers.
+// nodeAffinityForBox builds Pod Affinity merging user-defined spec.scheduling.affinity
+// with soft node affinity preferring the pre-pulled node (weight 100) or the
+// previous node (weight 80) so containerd reuses cached layers.
 func nodeAffinityForBox(box *devpilotv1alpha1.DevBox) *corev1.Affinity {
 	var target string
 	var weight int32
@@ -80,10 +81,37 @@ func nodeAffinityForBox(box *devpilotv1alpha1.DevBox) *corev1.Affinity {
 	case stickyNodeAffinityEnabled(box) && box.Status.LastNodeName != "":
 		target = box.Status.LastNodeName
 		weight = stickyNodeAffinityWeight
-	default:
-		return nil
 	}
-	return hostnameAffinity(target, weight)
+	return mergeHostnameAffinity(box.Spec.Scheduling.Affinity, target, weight)
+}
+
+func mergeHostnameAffinity(base *corev1.Affinity, nodeName string, weight int32) *corev1.Affinity {
+	if base == nil {
+		return hostnameAffinity(nodeName, weight)
+	}
+	out := base.DeepCopy()
+	if nodeName == "" {
+		return out
+	}
+	if out.NodeAffinity == nil {
+		out.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	out.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = append(
+		out.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution,
+		corev1.PreferredSchedulingTerm{
+			Weight: weight,
+			Preference: corev1.NodeSelectorTerm{
+				MatchExpressions: []corev1.NodeSelectorRequirement{
+					{
+						Key:      corev1.LabelHostname,
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{nodeName},
+					},
+				},
+			},
+		},
+	)
+	return out
 }
 
 func hostnameAffinity(nodeName string, weight int32) *corev1.Affinity {
@@ -387,10 +415,11 @@ func (r *DevBoxReconciler) reconcilePrepull(
 }
 
 func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1alpha1.DevBox, info ImageInfo) (*corev1.Pod, error) {
-	var affinity *corev1.Affinity
+	var target string
 	if stickyNodeAffinityEnabled(box) && box.Status.LastNodeName != "" {
-		affinity = hostnameAffinity(box.Status.LastNodeName, stickyNodeAffinityWeight)
+		target = box.Status.LastNodeName
 	}
+	affinity := mergeHostnameAffinity(box.Spec.Scheduling.Affinity, target, stickyNodeAffinityWeight)
 	selectors := maps.Clone(nodeSelectors(box))
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

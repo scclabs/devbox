@@ -32,6 +32,10 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
+    - jsonPath: .status.resolvedDigest
+      name: Digest
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -67,25 +71,30 @@ spec:
                 type: string
               imagePullSecrets:
                 description: |-
-                  imagePullSecrets references pull secrets in the pre-warm namespace for
-                  private registries.
+                  imagePullSecrets references pull secrets used both to resolve the image
+                  digest and to pull the image on target nodes. Secrets located outside the
+                  pre-warm namespace are transiently mirrored into it for the lifetime of
+                  this ImagePrewarm.
                 items:
                   description: |-
-                    LocalObjectReference contains enough information to let you locate the
-                    referenced object inside the same namespace.
+                    PrewarmSecretReference references a registry pull Secret for a cluster-scoped
+                    ImagePrewarm. When namespace is omitted, the operator's pre-warm namespace is used.
                   properties:
                     name:
-                      default: ""
-                      description: |-
-                        Name of the referent.
-                        This field is effectively required, but due to backwards compatibility is
-                        allowed to be empty. Instances of this type with an empty value here are
-                        almost certainly wrong.
-                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      description: name is the Secret name.
+                      minLength: 1
                       type: string
+                    namespace:
+                      description: |-
+                        namespace is the Secret namespace. When omitted, the operator's pre-warm
+                        namespace is used.
+                      type: string
+                  required:
+                  - name
                   type: object
-                  x-kubernetes-map-type: atomic
+                maxItems: 16
                 type: array
+                x-kubernetes-list-type: atomic
               maxConcurrency:
                 default: 5
                 description: maxConcurrency caps the number of nodes pulling the image
@@ -146,6 +155,7 @@ spec:
                         If the operator is Exists, the value should be empty, otherwise just a regular string.
                       type: string
                   type: object
+                maxItems: 64
                 type: array
               ttlHoursAfterComplete:
                 description: |-

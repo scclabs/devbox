@@ -76,7 +76,7 @@ spec:
                     description: comment sets the config comment.
                     type: string
                   env:
-                    description: env entries are appended.
+                    description: env entries are appended. DEVBOX_* names are reserved.
                     items:
                       description: NameValue is an environment entry.
                       properties:
@@ -88,10 +88,14 @@ spec:
                       required:
                       - name
                       type: object
+                    maxItems: 128
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                    x-kubernetes-validations:
+                    - message: changes.env must not override reserved DEVBOX_* variables
+                      rule: self.all(e, !e.name.startsWith('DEVBOX_'))
                   workingDir:
                     description: workingDir replaces the config working directory.
                     type: string
@@ -122,23 +126,29 @@ spec:
                 description: destination is the registry repository and tags to push.
                 properties:
                   repository:
-                    description: repository is registry/project/repo without a tag.
+                    description: repository is registry/project/repo without a tag
+                      or digest.
+                    maxLength: 256
                     minLength: 1
                     type: string
+                    x-kubernetes-validations:
+                    - message: repository must not include a tag or digest
+                      rule: '!self.contains(''@'') && !self.split(''/'')[size(self.split(''/''))
+                        - 1].contains('':'')'
                   tags:
                     description: |-
                       tags are pushed for the resulting manifest. At least one tag is required:
                       a repository-only destination cannot be pushed and would only fail once
                       the build job starts.
                     items:
+                      maxLength: 128
+                      minLength: 1
+                      pattern: ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$
                       type: string
                     maxItems: 16
                     minItems: 1
                     type: array
                     x-kubernetes-list-type: set
-                    x-kubernetes-validations:
-                    - message: tags must not be empty
-                      rule: self.all(t, t.size() > 0)
                 required:
                 - repository
                 - tags
@@ -165,6 +175,14 @@ spec:
                   rebaseDevBox switches the devbox base to the new image and clears upper/
                   on the next start. Only allowed for offline commits.
                 type: boolean
+              ttlSecondsAfterFinished:
+                description: |-
+                  ttlSecondsAfterFinished automatically deletes this DevBoxCommit once it
+                  has been in a terminal phase (Succeeded or Failed) for the given seconds.
+                  Omitted disables automatic cleanup.
+                format: int32
+                minimum: 0
+                type: integer
             required:
             - destination
             - devBoxName
@@ -172,6 +190,10 @@ spec:
             x-kubernetes-validations:
             - message: DevBoxCommit spec is immutable
               rule: self == oldSelf
+            - message: rebaseDevBox cannot be combined with consistency=Freeze; rebase
+                is only allowed for offline commits
+              rule: '!(has(self.rebaseDevBox) && self.rebaseDevBox && has(self.consistency)
+                && self.consistency == ''Freeze'')'
           status:
             description: status defines the observed state of DevBoxCommit
             properties:

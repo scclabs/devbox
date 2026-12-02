@@ -63,6 +63,13 @@ type DevBoxOperationSpec struct {
 	// omitted on Rebase, the target DevBox's current spec.image is re-resolved.
 	// +optional
 	TargetImage string `json:"targetImage,omitempty"`
+
+	// ttlSecondsAfterFinished automatically deletes this DevBoxOperation once it
+	// has been in a terminal phase (Succeeded or Failed) for the given seconds.
+	// Omitted disables automatic cleanup.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 }
 
 // DevBoxOperationStatus defines the observed state of DevBoxOperation.
