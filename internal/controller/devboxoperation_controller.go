@@ -169,10 +169,7 @@ func (r *DevBoxOperationReconciler) executeRestart(
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.deletePod(ctx, box.Namespace, box.Status.PodName); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.deletePod(ctx, box.Namespace, box.Name+PodSuffix); err != nil {
+	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
 	}
 	prepullName := box.Status.PrepullPodName
@@ -210,10 +207,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.deletePod(ctx, box.Namespace, box.Status.PodName); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.deletePod(ctx, box.Namespace, box.Name+PodSuffix); err != nil {
+	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
 	}
 	prepullName := box.Status.PrepullPodName
@@ -268,7 +262,7 @@ func (r *DevBoxOperationReconciler) executeRebase(
 		targetImage = box.Spec.Image
 	}
 
-	if err := r.deletePod(ctx, box.Namespace, box.Name+PodSuffix); err != nil {
+	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
 	}
 	prepullName := box.Status.PrepullPodName
@@ -308,6 +302,15 @@ func (r *DevBoxOperationReconciler) operationInProgress(ctx context.Context, cur
 		}
 	}
 	return false, nil
+}
+
+func (r *DevBoxOperationReconciler) deleteDevBoxPods(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	for _, podName := range devboxPodCandidateNames(box) {
+		if err := r.deletePod(ctx, box.Namespace, podName); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *DevBoxOperationReconciler) deletePod(ctx context.Context, namespace, name string) error {

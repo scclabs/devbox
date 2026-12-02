@@ -24,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -521,12 +520,7 @@ func (r *DevBoxReconciler) consumeRebase(ctx context.Context, box *devpilotv1alp
 
 // currentPod returns the pod owned by the DevBox, or nil.
 func (r *DevBoxReconciler) currentPod(ctx context.Context, box *devpilotv1alpha1.DevBox) (*corev1.Pod, error) {
-	pod := &corev1.Pod{}
-	name := types.NamespacedName{Namespace: box.Namespace, Name: box.Name + PodSuffix}
-	if err := r.Get(ctx, name, pod); err != nil {
-		return nil, client.IgnoreNotFound(fmt.Errorf("get pod %s: %w", name.Name, err))
-	}
-	return pod, nil
+	return findDevBoxPod(ctx, r.Client, box)
 }
 
 // reader returns the client the reconciler reads DevBoxes with: the direct API

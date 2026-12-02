@@ -110,12 +110,8 @@ func (r *DevBoxCommitReconciler) resolveSource(
 ) (commitSource, bool, error) {
 	log := logf.FromContext(ctx)
 
-	pod := &corev1.Pod{}
-	podKey := types.NamespacedName{Namespace: box.Namespace, Name: box.Name + PodSuffix}
-	switch err := r.Get(ctx, podKey, pod); {
-	case isNotFound(err):
-		pod = nil
-	case err != nil:
+	pod, err := findDevBoxPod(ctx, r.Client, box)
+	if err != nil {
 		log.Error(err, "Could not read the DevBox pod", "devbox", box.Name)
 		return commitSource{}, true, nil
 	}
