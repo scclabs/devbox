@@ -232,9 +232,10 @@ type DevBoxScheduling struct {
 // DefaultRootDiskSize is the default size for spec.rootDisk.size when omitted.
 const DefaultRootDiskSize = "100Gi"
 
-// RootDiskSpec configures the overlay root disk. The root disk always persists
-// /workspace on subPath "workspace" (unless a user volume targets /workspace);
-// snapshot class mapping and stop retention policy are configured on the
+// RootDiskSpec configures the overlay root disk. The root disk persists the
+// whole OverlayFS root (including /workspace) and is the only rootdisk mount;
+// directories that must outlive a rebase or reset belong on spec.volumes.
+// Snapshot class mapping and stop retention policy are configured on the
 // operator via Helm values.
 //
 // Immutability of storageClassName while a root disk claim exists is enforced

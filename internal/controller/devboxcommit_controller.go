@@ -312,7 +312,7 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 	if err != nil {
 		return nil, r.failCommit(ctx, commit, "RegistryCredentialFailed", err)
 	}
-	job, err := r.buildJob(commit, box, source, credential)
+	job, err := r.buildJob(commit, source, credential)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +339,7 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 // so a compromised commit binary cannot write the source or assume a cluster
 // role.
 func (r *DevBoxCommitReconciler) buildJob(
-	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, credential string,
+	commit *devpilotv1alpha1.DevBoxCommit, source commitSource, credential string,
 ) (*batchv1.Job, error) {
 	backoff := int32(0)
 	runAsNonRoot := false
@@ -381,7 +381,7 @@ func (r *DevBoxCommitReconciler) buildJob(
 						},
 					},
 					Volumes:    r.commitVolumes(source.PVCName, credential),
-					Containers: []corev1.Container{r.commitContainer(commit, persistWorkspaceEnabled(box), credential)},
+					Containers: []corev1.Container{r.commitContainer(commit, credential)},
 				},
 			},
 		},
@@ -434,7 +434,7 @@ func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []cor
 // commitContainer renders the build container and its flags from the spec, so
 // the binary never has to read the DevBox API itself.
 func (r *DevBoxCommitReconciler) commitContainer(
-	commit *devpilotv1alpha1.DevBoxCommit, excludeWorkspace bool, credential string,
+	commit *devpilotv1alpha1.DevBoxCommit, credential string,
 ) corev1.Container {
 	spec := commit.Spec
 	args := []string{
@@ -446,19 +446,7 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		"--scratch-dir=" + CommitScratchMount,
 		"--result-file=" + CommitResultPath,
 	}
-	excludes := append([]string(nil), spec.ExcludePaths...)
-	if excludeWorkspace {
-		hasWorkspaceExclude := false
-		for _, p := range excludes {
-			if strings.TrimPrefix(strings.TrimSpace(p), "/") == "workspace/**" {
-				hasWorkspaceExclude = true
-				break
-			}
-		}
-		if !hasWorkspaceExclude {
-			excludes = append(excludes, "workspace/**")
-		}
-	}
+	excludes := spec.ExcludePaths
 	if len(excludes) > 0 {
 		args = append(args, "--exclude="+strings.Join(excludes, ","))
 	}

@@ -357,13 +357,6 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 			ReadOnly:  ro,
 		})
 	}
-	if persistWorkspaceEnabled(box) {
-		mounts = append(mounts, corev1.VolumeMount{
-			Name:      RootDiskVolumeName,
-			MountPath: WorkspaceMountPath,
-			SubPath:   WorkspaceSubPath,
-		})
-	}
 	return mounts
 }
 

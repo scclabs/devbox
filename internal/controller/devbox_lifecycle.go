@@ -78,10 +78,6 @@ const (
 	InitBinaryPath = InitMountPath + "/devbox-init"
 	// RootDiskMountPath must match initroot.DefaultRootDisk.
 	RootDiskMountPath = "/mnt/.devbox-rootdisk"
-	// WorkspaceMountPath is the default persistent /workspace mount path.
-	WorkspaceMountPath = "/workspace"
-	// WorkspaceSubPath is the root disk PVC subPath backing /workspace.
-	WorkspaceSubPath = "workspace"
 
 	// RootDiskVolumeName is the pod volume backed by the root disk claim.
 	RootDiskVolumeName = "rootdisk"
@@ -246,21 +242,6 @@ func nodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
 		return nil
 	}
 	return out
-}
-
-// persistWorkspaceEnabled reports whether the controller mounts the root disk
-// subPath "workspace" at /workspace outside the OverlayFS upper/ directory.
-// This is always on unless a user volume in spec.volumes targets /workspace.
-func persistWorkspaceEnabled(box *devpilotv1alpha1.DevBox) bool {
-	if box == nil {
-		return false
-	}
-	for _, extra := range extraVolumes(box) {
-		if strings.TrimRight(extra.MountPath, "/") == WorkspaceMountPath {
-			return false
-		}
-	}
-	return true
 }
 
 var propagatedMetadataPrefixes = []string{

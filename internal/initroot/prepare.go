@@ -133,6 +133,18 @@ func Boot(opts BootOptions) (int, error) {
 		return 1, err
 	}
 
+	// Operators that mounted a persistent /workspace subPath left the user's
+	// data beside upper/. It runs after the pin so a pending rebase cannot
+	// discard it, and before the mount so upper/ is still offline.
+	switch moved, err := MigrateLegacyWorkspace(opts.Root); {
+	case errors.Is(err, ErrLegacyWorkspaceConflict):
+		opts.logf("Kept legacy workspace in place", "path", LegacyWorkspaceDir, "err", err.Error())
+	case err != nil:
+		return 1, err
+	case moved != "":
+		opts.logf("Migrated legacy workspace into the overlay root", "from", LegacyWorkspaceDir, "to", moved)
+	}
+
 	generation, err := nextGeneration(opts.Root)
 	if err != nil {
 		return 1, err
