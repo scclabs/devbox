@@ -125,7 +125,7 @@ func TestStartCommand(t *testing.T) {
 	}
 }
 
-func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
+func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add devpilot scheme: %v", err)
@@ -138,6 +138,7 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	const (
 		podTestNS         = "team-a"
 		podTestIgnoredKey = "unrelated.example.com/ignored"
+		podTestWorkspace  = "/workspace"
 	)
 
 	baseBox := func() *devpilotv1alpha1.DevBox {
@@ -172,17 +173,21 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-meta-rootdisk"}}
 	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
 
-	// Default persistWorkspace=nil -> mounts /workspace subPath="workspace".
+	// The root disk is only mounted at its own path: /workspace is part of the
+	// OverlayFS root like any other directory, never a rootdisk subPath mount.
 	b1 := baseBox()
 	pod1, err := r.buildPod(t.Context(), b1, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod default: %v", err)
 	}
 	mounts1 := pod1.Spec.Containers[0].VolumeMounts
-	if !slices.ContainsFunc(mounts1, func(m corev1.VolumeMount) bool {
-		return m.Name == RootDiskVolumeName && m.MountPath == WorkspaceMountPath && m.SubPath == WorkspaceSubPath
-	}) {
-		t.Fatalf("expected /workspace subPath mount by default, got %+v", mounts1)
+	for _, m := range mounts1 {
+		if m.Name == RootDiskVolumeName && (m.MountPath != RootDiskMountPath || m.SubPath != "") {
+			t.Fatalf("unexpected extra rootdisk mount %+v", m)
+		}
+	}
+	if slices.ContainsFunc(mounts1, func(m corev1.VolumeMount) bool { return m.MountPath == podTestWorkspace }) {
+		t.Fatalf("unexpected /workspace mount by default, got %+v", mounts1)
 	}
 	// Label/annotation propagation keeps recognized prefixes & drops transient/unrelated keys.
 	if pod1.Labels["kueue.x-k8s.io/queue-name"] != "ondemand" || pod1.Labels["workspace.scclabs.dev/name"] != podTestNS ||
@@ -212,21 +217,25 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		t.Fatalf("specHash drifted on metadata mutation: %s vs %s", podMutated.Annotations[AnnotationSpecHash], pod1.Annotations[AnnotationSpecHash])
 	}
 
-	// User volume targeting /workspace overrides automatic subPath mount.
+	// A user volume is the only way to put a separate disk at /workspace.
 	bVol := baseBox()
 	bVol.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 		Name:                  "user-ws",
-		MountPath:             "/workspace/",
+		MountPath:             podTestWorkspace,
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "custom-pvc"},
 	}}
 	podVol, err := r.buildPod(t.Context(), bVol, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod custom /workspace volume: %v", err)
 	}
+	var wsMounts []corev1.VolumeMount
 	for _, m := range podVol.Spec.Containers[0].VolumeMounts {
-		if m.Name == RootDiskVolumeName && m.SubPath == WorkspaceSubPath {
-			t.Fatalf("unexpected rootdisk /workspace subPath mount when user volume targets /workspace: %+v", m)
+		if m.MountPath == podTestWorkspace {
+			wsMounts = append(wsMounts, m)
 		}
+	}
+	if len(wsMounts) != 1 || wsMounts[0].Name != "user-ws" {
+		t.Fatalf("expected only the user volume at /workspace, got %+v", wsMounts)
 	}
 }
 

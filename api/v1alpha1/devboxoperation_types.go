@@ -56,7 +56,8 @@ type DevBoxOperationSpec struct {
 	// type selects the operation: Restart replaces the Pod of a Running/Failed
 	// DevBox while preserving the root disk; ResetRootDisk wipes the persistent
 	// root disk claim of a Stopped or Failed DevBox; Rebase clears upper/ onto
-	// targetImage on the next start while preserving /workspace.
+	// targetImage on the next start. Both discard every rootfs change,
+	// /workspace included; only spec.volumes survive.
 	Type OperationType `json:"type"`
 
 	// targetImage is the base image reference for a Rebase operation. When

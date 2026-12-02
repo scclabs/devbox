@@ -245,6 +245,36 @@ func TestBootRebaseClearsThePreviousBaseImage(t *testing.T) {
 	}
 }
 
+// A root disk from an operator that mounted /workspace as a subPath has the
+// user's data beside upper/; Boot must move it in before the overlay mounts.
+func TestBootMigratesLegacyWorkspaceBeforeSetup(t *testing.T) {
+	root := newRootDisk(t)
+	writeLegacyFile(t, filepath.Join(root, LegacyWorkspaceDir), testLegacyFile, "legacy")
+
+	h := newBootHarness()
+	opts := h.options(root)
+	migrated := false
+	opts.SetupFn = func(p Paths) error {
+		_, err := os.Stat(filepath.Join(p.Upper(), LegacyWorkspaceDir, testLegacyFile))
+		migrated = err == nil
+		return nil
+	}
+
+	done := make(chan runResult, 1)
+	go func() {
+		code, err := Boot(opts)
+		done <- runResult{code: code, err: err}
+	}()
+	h.child.exits <- 0
+	if got := waitResult(t, done); got.err != nil {
+		t.Fatalf("Boot() error = %v", got.err)
+	}
+	if !migrated {
+		t.Fatal("legacy workspace was not in upper/ when Setup assembled the overlay")
+	}
+	assertMissing(t, filepath.Join(root, LegacyWorkspaceDir))
+}
+
 func TestBootStopsWhenSetupFails(t *testing.T) {
 	root := newRootDisk(t)
 	h := newBootHarness()
