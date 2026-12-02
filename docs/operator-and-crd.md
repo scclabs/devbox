@@ -50,8 +50,11 @@ spec:
   zone: shandong-1                       # 可选，映射为 topology.kubernetes.io/zone
   nodeSelector:
     nvidia.com/gpu.product: RTX-4090
-  # scheduling:
-  #   affinity: {...}                    # 可选：多 GPU 型号 In 表达式等自定义亲和，与粘性/预拉取节点偏好合并
+  tolerations: []
+  scheduling:
+    stickyNodeAffinity: true             # 默认 true：优先调度回 status.lastNodeName 复用本地镜像缓存
+    prepull: Auto                        # Auto | Always | Never：GPU 开发机先用 0-GPU Pod 预拉大镜像再申请 GPU
+    # affinity: {...}                    # 可选：多 GPU 型号 In 表达式等自定义亲和，与粘性/预拉取节点偏好合并
 
   # 根文件系统持久化盘（OverlayFS upperdir + workdir，含 /workspace 在内的整个根文件系统）
   rootDisk:
@@ -98,9 +101,10 @@ status:
   rebaseCount: 0
 
   # 运行实例与南向后端契约
-  podName: kcs-mclsrexo
+  podName: kcs-mclsrexo                  # Pod 与 DevBox 同名（旧版 <name>-pod 会被自动接管）
   nodeName: gn-10-243-145-105
   lastNodeName: gn-10-243-145-105        # 跨停机保留，用于粘性节点缓存亲和；ResetRootDisk 时清空
+  imageCacheState: CacheHit              # CacheHit | P2PPulling | Prepulling | ColdPulling
   # 稳定 ClusterIP Service 名称（端口带 appProtocol: ssh/http/grpc）。
   serviceName: kcs-mclsrexo
   # 北向地址：仅在配置了 --access-http-gateway / --access-ssh-gateway 时由
@@ -203,15 +207,17 @@ status:
 | `Rebase` | 无 | 将 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动时清空 `upper/`（`/workspace` 一并清空，仅 `spec.volumes` 保留）并切换底座；若开发机正在运行则立即重建 Pod 生效 |
 
 - `spec` 整体不可变；同一 `DevBox` 上的多个 `DevBoxOperation` 串行执行（后来者保持 `Pending` 等待）。
+- 失败只记录在 `DevBoxOperation` 自身 `status` 中，不污染 `DevBox.status.phase`；`spec.volumes` 挂载的共享 PVC 不受 `ResetRootDisk` / `Rebase` 影响。
+- v0.7 起不再支持 `devbox.scclabs.dev/action` / `devbox.scclabs.dev/rebase` 注解，v0.8 起不再支持 `spec.restartAt`；命令式操作统一使用 `DevBoxOperation`。
 - 前置条件不满足时操作直接进入 `Failed`（如 `DevBoxNotRunning`、`DevBoxNotStopped`、`DevBoxNotFound`），可通过 `status.message` 与 `Ready` Condition 查看原因。
 
 ### 1.4 准入校验规则（CEL + ValidatingWebhook）
 
 1. **`rootDisk.storageClassName` 不可变**：根盘 PVC 存在期间禁止修改（仅允许把省略的值回填为 `status.rootDisk.storageClassName`），防止孤儿数据卷；如需更换，先执行 `ResetRootDisk`。
 2. **`rootDisk.size` 单调不减**：只允许在线扩容（`self.size >= oldSelf.size`），禁止缩容。
-3. **`spec.image` 保护**：当 `DevBox` 已绑定 `status.activeImageDigest` 时，直接修改 `spec.image` 会被 Webhook 拒绝并提示先通过 `DevBoxCommit` 保存镜像，或执行 `DevBoxOperation`（`ResetRootDisk` / `Rebase`）后再切换基础镜像。
+3. **`spec.image` 保护**：当 `DevBox` 已绑定 `status.activeImageDigest` 时，直接修改 `spec.image` 会被 Webhook 拒绝并提示先通过 `DevBoxCommit` 保存镜像，或执行 `DevBoxOperation`（`ResetRootDisk` / `Rebase`）后再切换基础镜像；控制器自身完成的 Rebase（`spec.image` 等于 `status.pendingRebaseImage`）除外。
 4. **保留环境变量名保护**：禁止 `spec.env` 覆盖 `DEVBOX_*` 内部系统变量。
-5. **接入端口与卷校验**：`access.ports[].name` 不得为 `ssh`、端口号唯一，且配置了 `authorizedKeys` 时不得占用 22 端口；`volumes[]` 不得使用保留卷名（`devbox-init`、`rootdisk`、`shm`、`ssh-hostkey`），`mountPath` 须为规范化的非根绝对路径、彼此唯一，且不得遮蔽 `/mnt/.devbox-rootdisk`、`/run/devbox`、`/dev/shm`。
+5. **接入端口与卷校验**：`access.ports[].name` 不得为 `ssh`、端口号唯一，且配置了 `authorizedKeys` 时不得占用 22 端口；`volumes[]` 不得使用保留卷名（`devbox-init`、`rootdisk`、`shm`、`ssh-hostkey`），`mountPath` 须为规范化的非根绝对路径、彼此唯一，且不得遮蔽 `/mnt/.devbox-rootdisk`、`/run/devbox`、`/dev/shm`；只支持 `persistentVolumeClaim` 卷。
 6. **`shmSize` 必须大于 0**（设置时）。
 
 ---
@@ -290,11 +296,11 @@ status:
 
 ---
 
-## 3. 连续停机超期回收（15 天自动释放）
+## 3. 连续停机超期回收（默认 15 天自动释放）
 
 对齐 `ai-prd` §3.1 与 §6.2 规则。保留期是 Operator 级集群策略，不在 `DevBox` spec 中声明：由 Manager 参数 `--retention-days-after-stop`（Helm `retention.daysAfterStop`，默认 `15`，`0` 关闭自动释放）与 `--retention-reclaim`（Helm `retention.reclaim`，`trash` | `delete`，默认 `trash`）配置。
 
 1. 每当 `DevBox` 进入 `Stopped` 状态（无论 `stopReason` 为 `UserStopped`、`IdleTimeout` 还是 `Preempted`）时，若之前未处于停机态，记录首次进入时间 `status.nonRunningSince`；`Stopped` 期间原因变化不重置累计时长，只有真正恢复到 `Running` 才清零该计时器。`Failed`（`desiredState` 仍为 `Running`）、`Starting`、`Stopping` 不计入倒计时。
 2. 计算 `status.scheduledReleaseTime = nonRunningSince + retention.daysAfterStop * 24h`（默认 15 天）。
 3. 释放前预警：在距离 `scheduledReleaseTime` 剩余 72h、24h 时设置 `RetentionExpiring=True` Condition（`reason: ExpiringIn72h` / `ExpiringIn24h`）并各发出一次标准 K8s Warning Event（`ShutdownRetentionExpiring`），供上层平台消费发送站内信或邮件。
-4. 到期回收：到达 `scheduledReleaseTime` 后，Operator 闭合计量段（`endReason: Released`）并删除 `DevBox`；rootdisk PVC 按 `retention.reclaim` 处理——`trash`（默认）为其打上 `voltrash.scclabs.dev/expire-at` 标签并解除 OwnerReference 移入 `voltrash` 回收站缓冲期，`delete` 则直接删除。
+4. 到期回收：到达 `scheduledReleaseTime` 后，Operator 闭合计量段（`endReason: Released`）并发出 `Released` Event 后删除 `DevBox`；rootdisk PVC 按 `retention.reclaim` 处理——`trash`（默认）为其打上 `voltrash.scclabs.dev/expire-at` 标签并解除 OwnerReference 移入 `voltrash` 回收站缓冲期，`delete` 则直接删除。

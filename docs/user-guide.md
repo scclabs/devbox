@@ -50,7 +50,7 @@
 
 以 [devbox-pytorch.yaml](../deploy/examples/devbox-pytorch.yaml) 为例：
 
-1. 将文件中的 `spec.access.ssh.authorizedKeys` 替换为你自己的 SSH 公钥，按需调整 `storageClassName`、`nodeSelector`（GPU 型号节点标签）与 `volumes`（若暂无共享 PVC 可先删除 `volumes` 段）。
+1. 将文件中的 `spec.access.ssh.authorizedKeys` 替换为你自己的 SSH 公钥，按需调整 `storageClassName`、`resources.limits`、`nodeSelector`（GPU 型号节点标签）与 `volumes`（若暂无共享 PVC 可先删除 `volumes` 段）。
 2. 提交创建：
 
 ```bash
@@ -151,7 +151,7 @@ v0.8 起 `spec.rootDisk.persistWorkspace` 与默认的根盘 `/workspace` 子路
 - **调度控制**：
   - `spec.zone`：自动映射为 `topology.kubernetes.io/zone`。
   - `spec.nodeSelector`：与 `zone` 合并，冲突时以 `spec.nodeSelector` 优先；GPU 型号即通过它匹配节点标签。
-  - `spec.scheduling.affinity`：标准 Kubernetes `Affinity`（如多 GPU 型号的 `nodeAffinity` `In` 表达式），与粘性节点 / 预拉取节点偏好合并。
+  - `spec.scheduling`：`stickyNodeAffinity`（默认 `true`，优先回到上次节点复用镜像缓存）、`prepull`（`Auto | Always | Never`）与自定义 `affinity`（标准 Kubernetes `Affinity`，如多 GPU 型号的 `nodeAffinity` `In` 表达式，与粘性节点 / 预拉取节点偏好合并）。
   - `spec.tolerations`：透传至 Pod，便于调度到带专用 GPU 污点的节点。
 
 ### 3.5 创建后哪些字段可改、哪些不可变？
@@ -298,6 +298,7 @@ DevBox **没有** `spot` / `preemptible` 字段：是否跑在抢占式容量上
 - **停机后保留期（Operator 级配置，Helm `retention.daysAfterStop` / `--retention-days-after-stop`）**：
   - 由平台管理员统一配置，默认 `15` 天（`0` 表示永久保留不自动清理），`DevBox` 上没有对应字段。
   - 自实例进入 `Stopped`（任意 `stopReason`）起累计连续停机时间（可在 `status.scheduledReleaseTime` 查看预计清理时间）；在到期前 72 小时和 24 小时发送预警（`RetentionExpiring` Condition 与 `ShutdownRetentionExpiring` Event）。
+  - 到期后根盘按 Helm `retention.reclaim` 处理：默认 `trash` 移入 voltrash 回收站缓冲期，`delete` 直接删除。
   - 重新开机后会清零停机计时并清除预警。
 
 ### 5.5 查看运行段计量明细
