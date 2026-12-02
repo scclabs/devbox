@@ -6,7 +6,7 @@
 
 在整体云原生基础设施分工中，`scclabs/devbox` 与 `scclabs/kubeport` 承担两层正交职责：
 
-- **`scclabs/devbox`（灵活、无耦合的工作负载原语层）**：聚焦容器全根文件系统持久化（OverlayFS `upperdir` + 块存储 / 可选 `loopCSI`）、非特权流式镜像固化（`DevBoxCommit`）、基础镜像预热（`ImagePrewarm`）及容器内进程托管（`devbox-init` 拉起 `sshd` 与 `JupyterLab`）。它应当能在任意纯净 Kubernetes 集群独立安装运行，不预设外部网关选型，也不强依赖兄弟组件的私有 CRD。
+- **`scclabs/devbox`（灵活、无耦合的工作负载原语层）**：聚焦容器全根文件系统持久化（OverlayFS `upperdir` + 块存储 / 可选外部 `scclabs/loop-csi`）、非特权流式镜像固化（`DevBoxCommit`）、基础镜像预热（`ImagePrewarm`）及容器内进程托管（`devbox-init` 拉起 `sshd` 与 `JupyterLab`）。它应当能在任意纯净 Kubernetes 集群独立安装运行，不预设外部网关选型，也不强依赖兄弟组件的私有 CRD。
 - **`scclabs/kubeport`（开箱即用的无状态能力感知组装网关）**：通过 `kp-apiserver` + `charts/kubeport` 动态探测集群已安装能力（`v1/capabilities` 接口），利用多 `fieldManager` Server-Side Apply（SSA）按需组装伴生资源（如 `SSHRoute`、`HTTPRoute`、`GRPCRoute`、`Ingress`、`FileServer` 等），并通过只读动态 Informer 缓存实时聚合外部访问地址返回给 CLI（`kpctl`）与前端。
 
 ### 1.1 当前实现存在的耦合痛点

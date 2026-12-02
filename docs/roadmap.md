@@ -198,17 +198,15 @@
 
 ---
 
-## M6 共享存储可选 `disk.img` 根盘后端（实验性实现，待目标集群 PoC）
+## M6 共享存储可选 `disk.img` 根盘后端（驱动已拆分至 scclabs/loop-csi）
 
-目标：在无分布式块存储 CSI 的共享并行存储（GPFS / VAST NFS / CephFS）上，通过宿主机 Loop CSI + 用户态只读 `ext4` 解析器实现与块存储同构的非特权 DevBox 与在线/离线 Commit（详见 [shared-storage-disk-img.md](shared-storage-disk-img.md)）。
+目标：在无分布式块存储 CSI 的共享并行存储（GPFS / VAST NFS / CephFS）上，通过宿主机 Loop CSI（现为独立仓库 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)，驱动名 `loop.csi.scclabs.dev`）+ 用户态只读 `ext4` 解析器实现与块存储同构的非特权 DevBox 与在线/离线 Commit（详见 [shared-storage-disk-img.md](shared-storage-disk-img.md)）。
 
-- [x] 实现 [`internal/loopdev`](../internal/loopdev)（Linux `LOOP_CONFIGURE` / 4 KiB 块 / `LO_FLAGS_DIRECT_IO` 回读校验 / `LO_FLAGS_AUTOCLEAR` / `FIFREEZE` / `FITHAW` / `FITRIM`）
-- [x] 实现 [`internal/loopcsi`](../internal/loopcsi) 与 [`cmd/devbox-loop-csi`](../cmd/devbox-loop-csi/main.go)（`loop.devbox.scclabs.dev` CSI Controller & Node，Publish-only 分流 `ModeReadWrite` 与 `ModeRaw`、`disk.img` `F_OFD_SETLK` 独占锁 + `disk.img.lease` 心跳 + `ext4` MMP 三层防脑裂、在线扩容、稀疏拷贝/`FICLONE`/`cephfs-snapdir` 快照）
+- [x] 实现 Loop CSI 驱动（`LOOP_CONFIGURE` / 4 KiB 块 / Direct I/O 回读校验、`F_OFD_SETLK` + `disk.img.lease` + `ext4` MMP 三层防脑裂、Publish-only 读写与 `raw` 只读发布、在线扩容、稀疏拷贝/`FICLONE`/`cephfs-snapdir` 快照），后拆分至 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)，本仓库的 `internal/loopdev`、`internal/loopcsi`、`cmd/devbox-loop-csi` 已移除
 - [x] 实现 [`internal/ext4`](../internal/ext4) 纯 Go 只读 `ext4` 解析器（含内存 jbd2 日志重放、extent/indirect、htree、`inline_data`、`trusted.*`/`user.*` xattr）并接入 [`internal/commit/ext4source.go`](../internal/commit/ext4source.go) 与 [`cmd/devbox-commit`](../cmd/devbox-commit/main.go)
-- [x] 实现在线 `FIFREEZE`/`FITHAW` 与 `loop.devbox.scclabs.dev` PV `Sync`→`Freeze` 自动提升（`--commit-freeze-timeout=30s`、[`devbox-init --freeze/--thaw`](../internal/initroot/freeze_linux.go)、[`devboxcommit_freeze.go`](../internal/controller/devboxcommit_freeze.go)）
-- [x] 补齐 Helm Chart（`loopCSI.enabled` 默认 `false`）、`Dockerfile.loop-csi` 与多架构发布流水线支持
-- [x] 单元测试与容器化真实内核 E2E 验证：`make lint-fix && make test`、`GOOS=linux go vet/build`、`make helm-lint` 与 [`hack/loop-csi-e2e.sh`](../hack/loop-csi-e2e.sh) 全数通过
-- [ ] 待完成：在真实 IBM Storage Scale / VAST Data NFS / CephFS 多节点集群与真实 Kubernetes Kubelet 环境下执行 PoC 验收（OFD 锁断网释放、Direct I/O 实测、大规模热拷贝 freeze 窗口评估、`ExecFreezer` 联调）
+- [x] 实现在线 `FIFREEZE`/`FITHAW` 与 loop-csi PV `Sync`→`Freeze` 自动提升（`--freeze-csi-drivers` 默认含 `loop.csi.scclabs.dev` 与旧名 `loop.devbox.scclabs.dev`、`--commit-freeze-timeout=30s`、[`devbox-init --freeze/--thaw`](../internal/initroot/freeze_linux.go)、[`devboxcommit_freeze.go`](../internal/controller/devboxcommit_freeze.go)）
+- [x] 驱动侧 Helm Chart、镜像发布、真实内核 E2E 以及 GPFS / VAST NFSv3 多节点功能、性能与安全验证在 loop-csi 仓库完成（见其 [测试文档](https://github.com/scclabs/loop-csi/blob/main/docs/testing.md)）
+- [ ] 待完成：DevBox 侧联调——在 loop-csi 根盘上跑通在线 `DevBoxCommit`（`ExecFreezer` + 稀疏拷贝快照的冻结窗口评估）与离线 `raw` 提交；CephFS 池验证
 
 ---
 

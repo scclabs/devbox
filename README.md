@@ -37,7 +37,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 | 全盘持久化 | 块存储 PVC 承载 `upper/` + `work/`，内核原生 `overlay` 零 FUSE 元数据损耗；无块存储时可对接独立 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi) 承载共享盘 `disk.img` | `block-nvme` (Ceph RBD)、`block-vast-cs` (VAST Block)、外部 `loop.csi.scclabs.dev` |
 | GPU 驱动兼容 | `pivot_root` 前自动枚举 `/proc/self/mountinfo` 迁移 `nvidia-container-toolkit` 注入的驱动与设备挂载 | `RuntimeClass: nvidia`、HAMi vGPU、RDMA |
 | 开关机与抢占 | 关机删 Pod 释放 GPU/CPU/内存；抢占驱逐转入 `Interrupted` 保留系统盘与共享盘；连续关机/中断超期（默认 15 天）自动回收 | 对齐抢占式中断语义与运行段计量台账 |
-| 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `devbox-loop-snapclass`、Harbor `project-registry` |
+| 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `loop-csi-snapclass`、Harbor `project-registry` |
 | 开发环境接入 | `devbox-init` 在切根后的主容器内拉起内置 Go SSH 服务（直通完整 rootfs 与 GPU，仅公钥认证）；共享 ClusterIP `Service` 声明 `appProtocol`，北向路由由外部组装 | `core/v1` Service / Secret 南向契约；`kubeport` 组装 `SSHRoute`、Gateway API (`:7443`) |
 
 ## 文档目录
