@@ -66,20 +66,24 @@ var _ = Describe("DevBox Webhook", func() {
 	})
 
 	Context("When defaulting", func() {
-		It("fills the power state and prepull policy", func() {
+		It("fills the power state, prepull policy, and default rootDisk size", func() {
 			obj.Spec.DesiredState = ""
 			obj.Spec.Scheduling.Prepull = ""
+			obj.Spec.RootDisk.Size = apiresource.Quantity{}
 			Expect(defaulter.Default(ctx, obj)).To(Succeed())
 			Expect(obj.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
 			Expect(obj.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyAuto))
+			Expect(obj.Spec.RootDisk.Size).To(Equal(apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)))
 		})
 
-		It("never overrides an explicit stopped state or prepull policy", func() {
+		It("never overrides an explicit stopped state, prepull policy, or rootDisk size", func() {
 			obj.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
 			obj.Spec.Scheduling.Prepull = devpilotv1alpha1.PrepullPolicyNever
+			obj.Spec.RootDisk.Size = apiresource.MustParse("50Gi")
 			Expect(defaulter.Default(ctx, obj)).To(Succeed())
 			Expect(obj.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
 			Expect(obj.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyNever))
+			Expect(obj.Spec.RootDisk.Size).To(Equal(apiresource.MustParse("50Gi")))
 		})
 	})
 

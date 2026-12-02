@@ -143,10 +143,6 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					},
 					"spec": map[string]any{
 						"image": crdTestImage,
-						"rootDisk": map[string]any{
-							"size":             "50Gi",
-							"storageClassName": crdTestStorageNVMe,
-						},
 					},
 				},
 			}
@@ -155,9 +151,33 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			got := &devpilotv1alpha1.DevBox{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "defaults-box"}, got)).To(Succeed())
 			Expect(got.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateRunning))
+			Expect(got.Spec.RootDisk.Size).To(Equal(apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)))
 			Expect(got.Spec.Resources.Limits).To(BeEmpty())
 			Expect(got.Spec.Resources.Requests).To(BeEmpty())
 			Expect(got.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyAuto))
+
+			By("also defaulting rootDisk.size to 100Gi when only storageClassName is set")
+			rawSCOnly := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": devpilotv1alpha1.GroupVersion.String(),
+					"kind":       "DevBox",
+					"metadata": map[string]any{
+						"name":      "defaults-sc-only",
+						"namespace": namespace,
+					},
+					"spec": map[string]any{
+						"image": crdTestImage,
+						"rootDisk": map[string]any{
+							"storageClassName": crdTestStorageNVMe,
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, rawSCOnly)).To(Succeed())
+			gotSCOnly := &devpilotv1alpha1.DevBox{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "defaults-sc-only"}, gotSCOnly)).To(Succeed())
+			Expect(gotSCOnly.Spec.RootDisk.Size).To(Equal(apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)))
+			Expect(gotSCOnly.Spec.RootDisk.StorageClassName).To(Equal(crdTestStorageNVMe))
 		})
 
 		It("admits a DevBox with omitted rootDisk.storageClassName, allows backfill, and enforces immutability while bound", func() {

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -65,6 +66,9 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 	}
 	if obj.Spec.Scheduling.Prepull == "" {
 		obj.Spec.Scheduling.Prepull = devpilotv1alpha1.PrepullPolicyAuto
+	}
+	if obj.Spec.RootDisk.Size.IsZero() {
+		obj.Spec.RootDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)
 	}
 	return nil
 }

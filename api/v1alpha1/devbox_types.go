@@ -170,7 +170,10 @@ type DevBoxSpec struct {
 	Zone string `json:"zone,omitempty"`
 
 	// rootDisk configures the persistent overlay upperdir block volume.
-	RootDisk RootDiskSpec `json:"rootDisk"`
+	// Defaults to 100Gi when omitted.
+	// +optional
+	// +kubebuilder:default={size: "100Gi"}
+	RootDisk RootDiskSpec `json:"rootDisk,omitempty"`
 
 	// volumes are extra shared data mounts; they are never captured by a commit.
 	// +optional
@@ -226,6 +229,9 @@ type DevBoxScheduling struct {
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 }
 
+// DefaultRootDiskSize is the default size for spec.rootDisk.size when omitted.
+const DefaultRootDiskSize = "100Gi"
+
 // RootDiskSpec configures the overlay root disk. The root disk always persists
 // /workspace on subPath "workspace" (unless a user volume targets /workspace);
 // snapshot class mapping and stop retention policy are configured on the
@@ -238,8 +244,11 @@ type DevBoxScheduling struct {
 // +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="rootDisk.size may only grow"
 type RootDiskSpec struct {
 	// size is the volume size; online expansion is supported, shrinking is not.
+	// Defaults to 100Gi when omitted.
+	// +optional
+	// +kubebuilder:default="100Gi"
 	// +kubebuilder:validation:XIntOrString
-	Size resource.Quantity `json:"size"`
+	Size resource.Quantity `json:"size,omitempty"`
 
 	// storageClassName must be an RWO block storage class such as block-nvme.
 	// When omitted, the operator applies its configured default root disk

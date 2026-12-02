@@ -50,10 +50,20 @@ func (r *DevBoxReconciler) deletePod(ctx context.Context, name, namespace string
 	return nil
 }
 
+// effectiveRootDiskSize returns spec.rootDisk.size, falling back to 100Gi for
+// clients that bypass CRD/webhook defaulting.
+func effectiveRootDiskSize(box *devpilotv1alpha1.DevBox) apiresource.Quantity {
+	if !box.Spec.RootDisk.Size.IsZero() {
+		return box.Spec.RootDisk.Size
+	}
+	return apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)
+}
+
 // ensureRootDisk creates the claim when missing and grows it in place when the
 // user raises spec.rootDisk.size.
 func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1alpha1.DevBox) (*corev1.PersistentVolumeClaim, error) {
 	name := box.Name + RootDiskPVCSuffix
+	size := effectiveRootDiskSize(box)
 	pvc := &corev1.PersistentVolumeClaim{}
 	err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc)
 	if isNotFound(err) {
@@ -61,7 +71,7 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		logf.FromContext(ctx).Info("Creating root disk claim", "pvc", name, "size", box.Spec.RootDisk.Size.String())
+		logf.FromContext(ctx).Info("Creating root disk claim", "pvc", name, "size", size.String())
 		if createErr := r.Create(ctx, wanted); createErr != nil {
 			if isAlreadyExists(createErr) {
 				// Another reconcile won the race; read the winner back.
@@ -83,7 +93,7 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		return nil, fmt.Errorf("root disk %s uses storage class %q but the spec requires %q; "+
 			"run a DevBoxOperation (ResetRootDisk) to move it", name, *pvc.Spec.StorageClassName, specSC)
 	}
-	if err := r.growRootDisk(ctx, pvc, box.Spec.RootDisk.Size); err != nil {
+	if err := r.growRootDisk(ctx, pvc, size); err != nil {
 		return nil, err
 	}
 	return pvc, nil
@@ -148,7 +158,7 @@ func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string
 			VolumeMode:       &mode,
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: box.Spec.RootDisk.Size,
+					corev1.ResourceStorage: effectiveRootDiskSize(box),
 				},
 			},
 		},
