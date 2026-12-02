@@ -44,9 +44,6 @@ const (
 	SSHMountPath = "/run/devbox-ssh"
 	// SSHPort is the port the built-in server listens on.
 	SSHPort int32 = 22
-	// SSHPasswordMessage explains why passwordSecretRef does not take effect.
-	SSHPasswordMessage = "passwordSecretRef requires an image that runs its own sshd; " +
-		"the built-in server accepts keys only"
 )
 
 // Secret data keys. The names are what sshd itself looks for, so an image that

@@ -177,7 +177,7 @@ var _ = Describe("DevBox Controller", func() {
 		By("waiting for the claim instead of starting the pod")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhasePending))
-		Expect(box.Status.StartingStep).To(Equal(devpilotv1alpha1.StartingStepAllocatingResources))
+		Expect(box.Status.StartingStep).To(BeEmpty(), "startingStep only applies while Starting")
 		Expect(box.Status.RootDiskPVC).To(Equal(box.Name + RootDiskPVCSuffix))
 
 		pod := &corev1.Pod{}
@@ -187,6 +187,11 @@ var _ = Describe("DevBox Controller", func() {
 
 	It("starts the pod once the claim is bound", func() {
 		box := newTestDevBox("bound", namespace)
+		box.Labels = map[string]string{
+			LabelWorkloadRole:      WorkloadRoleHelper,
+			LabelPodRole:           PodRolePrepull,
+			"devbox.scclabs.dev/x": "copied",
+		}
 		key := create(box)
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
@@ -198,6 +203,9 @@ var _ = Describe("DevBox Controller", func() {
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 		Expect(pod.Labels[LabelDevBoxName]).To(Equal(box.Name))
+		Expect(pod.Labels).To(HaveKeyWithValue(LabelPodRole, PodRoleWorkload), "only the workload pod backs the access Service")
+		Expect(pod.Labels).NotTo(HaveKey(LabelWorkloadRole), "a member cannot mark the workload as a helper")
+		Expect(pod.Labels).To(HaveKeyWithValue("devbox.scclabs.dev/x", "copied"))
 		Expect(pod.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyNever))
 		Expect(pod.Spec.InitContainers).To(HaveLen(1))
 		Expect(pod.Spec.InitContainers[0].Image).To(Equal(testInit))
@@ -269,7 +277,7 @@ var _ = Describe("DevBox Controller", func() {
 		))
 	})
 
-	It("refuses to mount the root disk over a base image that moved", func() {
+	It("keeps the pinned digest when the tag moves and refuses a different base image", func() {
 		box := newTestDevBox("moved", namespace)
 		key := create(box)
 		_, err := reconcileOnce(r, key)
@@ -277,14 +285,29 @@ var _ = Describe("DevBox Controller", func() {
 		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		pinned := box.Status.ActiveImageDigest
+		Expect(pinned).NotTo(BeEmpty())
 
+		By("reading the pinned digest instead of the moved tag")
 		resolver.digestByRef = map[string]string{box.Spec.Image: "sha256:deadbeef"}
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).NotTo(Equal(devpilotv1alpha1.PhaseFailed))
+		Expect(box.Status.ActiveImageDigest).To(Equal(pinned))
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
+		Expect(pod.Spec.Containers[0].Image).To(HaveSuffix("@" + pinned))
 
+		By("failing a spec image that resolves to another digest with an actionable message")
+		other := "registry.example.com/team/other:1"
+		resolver.digestByRef[other] = "sha256:deadbeef"
+		box.Spec.Image = other
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 		_, err = reconcileOnce(r, key)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("commit it or reset the root disk"))
-
-		By("failing the DevBox with an actionable message")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
 		Expect(box.Status.Message).To(ContainSubstring("commit it or reset the root disk"))
@@ -747,7 +770,7 @@ var _ = Describe("DevBox Controller", func() {
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhasePending))
-		Expect(box.Status.StartingStep).To(Equal(devpilotv1alpha1.StartingStepAllocatingResources))
+		Expect(box.Status.StartingStep).To(BeEmpty(), "startingStep only applies while Starting")
 		Expect(box.Status.Message).To(ContainSubstring("exceeded quota"))
 		Expect(metaConditionStatus(box, ConditionReady)).To(Equal(metav1.ConditionFalse))
 		readyCond := conditionOf(box, ConditionReady)

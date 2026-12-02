@@ -178,6 +178,27 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("port 3000 is already used by \"api\""))
 		})
 
+		It("rejects port 22 while the built-in SSH server runs", func() {
+			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
+				AuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey test@host"},
+			}
+			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: testPortName, Port: 22}}
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("port 22 is reserved"))
+		})
+
+		It("rejects a volume that shadows an operator path", func() {
+			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+				Name:                  "data",
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+				MountPath:             "/run/devbox-ssh",
+			}}
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("a path the operator owns"))
+		})
+
 		It("admits a distinct set of access ports", func() {
 			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
 				AuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey test@host"},

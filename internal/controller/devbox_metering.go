@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,10 +41,12 @@ const (
 // closing it would split one continuous run.
 // It runs on every reconcile, the failing ones included, so an eviction is
 // still metered.
-func (r *DevBoxReconciler) settleMetering(box *devpilotv1alpha1.DevBox, now time.Time) {
+func (r *DevBoxReconciler) settleMetering(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) {
 	switch box.Status.Phase {
 	case devpilotv1alpha1.PhaseRunning:
-		openSegment(box, now)
+		if openUsageSegment(box) == nil {
+			openSegment(box, now, r.segmentResources(ctx, box))
+		}
 	case devpilotv1alpha1.PhaseStopped:
 		reason := devpilotv1alpha1.EndReasonUserStopped
 		switch box.Status.StopReason {
@@ -74,10 +77,27 @@ func totalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
 	return total
 }
 
+// segmentResources snapshots what the running pod was actually allocated. The
+// pod is read rather than the spec because an instance-type webhook fills the
+// resources in at admission and leaves spec.resources empty; the spec is the
+// fallback when the pod cannot be read.
+func (r *DevBoxReconciler) segmentResources(ctx context.Context, box *devpilotv1alpha1.DevBox) corev1.ResourceList {
+	if pod, err := r.currentPod(ctx, box); err == nil && pod != nil {
+		for _, c := range pod.Spec.Containers {
+			if c.Name != MainContainerName {
+				continue
+			}
+			if res := effectiveSegmentResources(c.Resources); res != nil {
+				return res
+			}
+		}
+	}
+	return effectiveSegmentResources(containerResources(box))
+}
+
 // effectiveSegmentResources returns a snapshot of the container resource limits
 // (falling back to requests) active when a metering segment opens.
-func effectiveSegmentResources(box *devpilotv1alpha1.DevBox) corev1.ResourceList {
-	res := containerResources(box)
+func effectiveSegmentResources(res corev1.ResourceRequirements) corev1.ResourceList {
 	if len(res.Limits) > 0 {
 		return res.Limits.DeepCopy()
 	}
@@ -90,7 +110,7 @@ func effectiveSegmentResources(box *devpilotv1alpha1.DevBox) corev1.ResourceList
 // openSegment starts a metering interval unless one is already open. A segment
 // left open by a controller that died mid-reconcile is adopted rather than
 // duplicated, so a restart cannot double count an interval.
-func openSegment(box *devpilotv1alpha1.DevBox, now time.Time) {
+func openSegment(box *devpilotv1alpha1.DevBox, now time.Time, resources corev1.ResourceList) {
 	if current := openUsageSegment(box); current != nil {
 		return
 	}
@@ -98,7 +118,7 @@ func openSegment(box *devpilotv1alpha1.DevBox, now time.Time) {
 		ID:        nextSegmentID(box),
 		NodeName:  box.Status.NodeName,
 		StartTime: metav1.NewTime(now.UTC()),
-		Resources: effectiveSegmentResources(box),
+		Resources: resources,
 	}
 	box.Status.Segments = append(box.Status.Segments, segment)
 	trimSegments(box)

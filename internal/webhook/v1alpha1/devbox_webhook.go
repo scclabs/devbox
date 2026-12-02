@@ -176,6 +176,9 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 		} else if strings.Contains(mp, "//") || hasParentDirSegment(mp) {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				"mountPath must be a clean normalized path without '//' or '..'"))
+		} else if owned := operatorOwnedMountPath(mp); owned != "" {
+			errs = append(errs, field.Forbidden(idxPath.Child("mountPath"),
+				fmt.Sprintf("mountPath must not shadow %s, a path the operator owns", owned)))
 		} else if prev, dup := seenMountPaths[mp]; dup {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				fmt.Sprintf("mountPath %q is already used by volume %q", mp, prev)))
@@ -184,6 +187,19 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 		}
 	}
 	return errs
+}
+
+// operatorOwnedMountPaths mirror the CEL prefix rule on volumes[].mountPath.
+var operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/dev/shm"}
+
+// operatorOwnedMountPath returns the operator path p would shadow, or "".
+func operatorOwnedMountPath(p string) string {
+	for _, prefix := range operatorOwnedMountPaths {
+		if strings.HasPrefix(p, prefix) {
+			return prefix
+		}
+	}
+	return ""
 }
 
 func hasParentDirSegment(p string) bool {
@@ -206,8 +222,13 @@ func validateAccessPorts(access devpilotv1alpha1.DevBoxAccess) field.ErrorList {
 	var errs field.ErrorList
 	portsPath := field.NewPath("spec", "access", "ports")
 
+	sshOn := access.SSH != nil && len(access.SSH.AuthorizedKeys) > 0
 	seen := map[int32]string{}
 	for i, extra := range access.Ports {
+		if sshOn && extra.Port == 22 {
+			errs = append(errs, field.Forbidden(portsPath.Index(i).Child("port"),
+				"port 22 is reserved by the built-in SSH server"))
+		}
 		for _, reserved := range reservedServicePortNames {
 			if extra.Name == reserved {
 				errs = append(errs, field.Forbidden(portsPath.Index(i).Child("name"),

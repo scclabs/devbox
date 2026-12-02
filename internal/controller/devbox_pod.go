@@ -224,9 +224,14 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		{Name: "HOME", Value: "/root"},
 	}, box.Spec.Env...)
 
-	labels := filterPrefixedMetadata(box.Labels, LabelManagedBy, LabelDevBoxName)
+	// Operator-owned keys are never copied from the DevBox: a member must not
+	// be able to mark the workload as a helper (and so dodge queueing) or
+	// attach it to a commit or prewarm.
+	labels := filterPrefixedMetadata(box.Labels, LabelManagedBy, LabelDevBoxName,
+		LabelPodRole, LabelWorkloadRole, CommitJobLabel, LabelImagePrewarm)
 	labels[LabelManagedBy] = ValueManagedBy
 	labels[LabelDevBoxName] = box.Name
+	labels[LabelPodRole] = PodRoleWorkload
 
 	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash)
 	annotations[AnnotationSpecHash] = hash
@@ -362,8 +367,9 @@ func devBoxInitContainer(image string, resources corev1.ResourceRequirements) co
 // supervises the image's own entrypoint.
 func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, env []corev1.EnvVar, resources corev1.ResourceRequirements) corev1.Container {
 	return corev1.Container{
-		Name:            MainContainerName,
-		Image:           info.ImageRef,
+		Name: MainContainerName,
+		// The pod pulls the pinned digest, never a tag that may have moved.
+		Image:           pinnedImageRef(info.ImageRef, info.Digest),
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info, rebase, resources)...),
 		Env:             env,
@@ -565,7 +571,7 @@ func extraVolumes(box *devpilotv1alpha1.DevBox) []devpilotv1alpha1.DevBoxVolume 
 // ResourceQuota rejects pod creation so the reconciler retries until quota is freed.
 func (r *DevBoxReconciler) setQuotaExceeded(ctx context.Context, box *devpilotv1alpha1.DevBox, podName string, err error) {
 	box.Status.Phase = devpilotv1alpha1.PhasePending
-	box.Status.StartingStep = devpilotv1alpha1.StartingStepAllocatingResources
+	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 	box.Status.Message = err.Error()
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, "QuotaExceeded", err.Error())
 	logf.FromContext(ctx).Info("Waiting for namespace quota", "devbox", box.Name, "pod", podName, "message", err.Error())

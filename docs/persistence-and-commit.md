@@ -179,7 +179,7 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
   1. Operator 调用 Pod 内 devbox-init 管理接口执行 sync + 刷新 .meta/opaque-dirs.json（Freeze 模式则调用 --freeze）
   2. 创建 VolumeSnapshot (引用 csi-rbdplugin-snapclass、vast-snapshot-cs 或 loop-csi-snapclass)
   3. 等待 VolumeSnapshot 确认切点并变为 readyToUse == true (Freeze 模式在确认切点后立即解冻)
-  4. 从 VolumeSnapshot 恢复临时只读 PVC: commit-<name>-ro
+  4. 从 VolumeSnapshot（<commit>-snapshot）恢复临时只读 PVC: <commit>-ro
   5. 启动 Commit Job (可调度在任意普通 CPU 节点) 流式打包并推送到 Harbor
   6. 成功后删除临时 PVC 与 VolumeSnapshot (通过 OwnerReference + Finalizer 双重保障清理)
 ```

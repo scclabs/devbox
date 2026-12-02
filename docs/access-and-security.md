@@ -14,7 +14,7 @@
 
 在 DevBox 中，SSH 服务直接由 `devbox-init` 在 `pivot_root` **之后的同一容器根文件系统与进程/GPU 命名空间**中拉起：
 - `devbox-init` 始终运行内置的 Go SSH 服务（`golang.org/x/crypto/ssh`），不探测也不复用镜像自带的 `/usr/sbin/sshd`，因此任意基础镜像（含未装 `openssh-server` 的极简镜像）开箱即连，且无需污染 `/etc/ssh/sshd_config`；
-- 内置服务当前提供交互式 Shell 与 `exec` 通道，**不支持 SFTP 子系统、`direct-tcpip` 本地端口转发与 agent/X11 转发**。VS Code / Cursor 的 Remote-SSH 需要这些能力，请改用 `spec.access.ports[]` 暴露 Web 端口、或经北向网关提供转发能力。
+- 内置服务当前提供交互式 Shell、`exec` 通道与仅限回环地址的 `direct-tcpip` 本地端口转发（见 1.3 第 6 条），**不支持 SFTP 子系统与 agent/X11 转发**。依赖 SFTP 的客户端功能请改用 `spec.access.ports[]` 暴露 Web 端口、或经北向网关提供。
 
 ### 1.2 持久化 HostKey 与登录凭据
 
@@ -93,7 +93,7 @@ DevBox Pod 内 TensorBoard / Web 服务
 ### 3.2 镜像仓库凭证隔离（对齐 `imgbuild` 契约）
 
 - **拉取凭证（Pull）**：开发机 Pod 通过 `imagePullSecrets` 引用只读拉取密钥，kubelet 在节点侧完成镜像拉取，容器内部文件系统中不存在任何 Docker `config.json`。
-- **推送凭证（Push）**：运行 `DevBoxCommit` 时，Commit Job 运行在受控的 `<project>-build`（或 `devbox-system`）命名空间中，普通项目成员对该命名空间的 Secret **零读取权限**，只能通过 `DevBoxCommit.status` 和只读 Job 日志查看构建进度与镜像摘要，确保租户无法提取高权限 Registry Robot Push Token 覆盖他人镜像。
+- **推送凭证（Push）**：推送凭证（`--devbox-registry-secret`）的持久副本保存在受控的 `<project>-build` 命名空间（`--build-namespace-suffix`，Helm `build.namespaceSuffix`，默认 `-build`），普通项目成员对该命名空间的 Secret **零读取权限**。Commit Job 必须与源 PVC 同命名空间，因此在项目命名空间运行，并只挂载一份按提交临时复制的 `<commit>-registry` Secret（由 `DevBoxCommit` 拥有，构建结束即删除）；成员通过 `DevBoxCommit.status` 与 Job 日志查看构建进度与镜像摘要。后缀设为空时凭证直接从项目命名空间读取，仅适用于成员无法读取该命名空间 Secret 的集群。
 
 ### 3.3 多租户网络与 RBAC 集成
 

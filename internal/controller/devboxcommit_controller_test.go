@@ -232,10 +232,10 @@ var _ = Describe("DevBoxCommit Controller", func() {
 				"--repository="+testCommitRepository,
 				"--tags="+testCommitTag,
 				"--compression=zstd",
-				"--exclude=tmp/scratch",
+				`--exclude=["tmp/scratch"]`,
 				"--clean-package-cache=true",
 				"--author=alice",
-				"--env=EIN=1",
+				`--env=["EIN=1"]`,
 				`--cmd=["python","train.py"]`,
 			))
 			Expect(container.VolumeMounts).To(ContainElement(HaveField("MountPath", RootDiskMountPath)))
