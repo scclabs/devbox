@@ -98,7 +98,7 @@ status:
   rebaseCount: 0
 
   # 运行实例与南向后端契约
-  podName: kcs-mclsrexo-pod
+  podName: kcs-mclsrexo
   nodeName: gn-10-243-145-105
   lastNodeName: gn-10-243-145-105        # 跨停机保留，用于粘性节点缓存亲和；ResetRootDisk 时清空
   # 稳定 ClusterIP Service 名称（端口带 appProtocol: ssh/http/grpc）。
