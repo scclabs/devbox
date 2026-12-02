@@ -450,15 +450,20 @@ spec:
                     type: object
                 type: object
               rootDisk:
-                description: rootDisk configures the persistent overlay upperdir block
-                  volume.
+                default:
+                  size: 100Gi
+                description: |-
+                  rootDisk configures the persistent overlay upperdir block volume.
+                  Defaults to 100Gi when omitted.
                 properties:
                   size:
                     anyOf:
                     - type: integer
                     - type: string
-                    description: size is the volume size; online expansion is supported,
-                      shrinking is not.
+                    default: 100Gi
+                    description: |-
+                      size is the volume size; online expansion is supported, shrinking is not.
+                      Defaults to 100Gi when omitted.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                   storageClassName:
@@ -467,8 +472,6 @@ spec:
                       When omitted, the operator applies its configured default root disk
                       storage class to newly created claims.
                     type: string
-                required:
-                - size
                 type: object
                 x-kubernetes-validations:
                 - message: rootDisk.size must be greater than zero
@@ -1554,7 +1557,6 @@ spec:
                 type: string
             required:
             - image
-            - rootDisk
             type: object
           status:
             description: status defines the observed state of DevBox
