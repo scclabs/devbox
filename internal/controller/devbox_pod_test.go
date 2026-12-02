@@ -170,7 +170,9 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-meta-rootdisk"}}
 	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
 
-	// Default persistWorkspace=nil -> mounts /workspace subPath="workspace".
+	// No user volume targets /workspace -> rootdisk subPath="workspace" is
+	// always mounted at /workspace (spec.rootDisk.persistWorkspace was removed
+	// in v0.8; the persistent workspace is unconditional).
 	b1 := baseBox()
 	pod1, err := r.buildPod(t.Context(), b1, pvc, info, false)
 	if err != nil {
@@ -225,6 +227,23 @@ func TestPersistWorkspaceMountsAndMetadataPropagation(t *testing.T) {
 		if m.Name == RootDiskVolumeName && m.SubPath == WorkspaceSubPath {
 			t.Fatalf("unexpected rootdisk /workspace subPath mount when user volume targets /workspace: %+v", m)
 		}
+	}
+
+	// A user volume nested under /workspace does not displace the rootdisk mount.
+	bNested := baseBox()
+	bNested.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+		Name:                  "datasets",
+		MountPath:             "/workspace/datasets",
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "nested-datasets-pvc"},
+	}}
+	podNested, err := r.buildPod(t.Context(), bNested, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod nested /workspace volume: %v", err)
+	}
+	if !slices.ContainsFunc(podNested.Spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool {
+		return m.Name == RootDiskVolumeName && m.MountPath == WorkspaceMountPath && m.SubPath == WorkspaceSubPath
+	}) {
+		t.Fatalf("expected rootdisk /workspace mount alongside nested user volume, got %+v", podNested.Spec.Containers[0].VolumeMounts)
 	}
 }
 

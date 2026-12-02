@@ -116,6 +116,17 @@ spec:
 
 > **重要特性**：`spec.volumes` 挂载的共享目录是独立子挂载，**不会被 `DevBoxCommit` 打包进容器镜像**。请把代码/数据放在共享卷或独立目录中，只把操作系统库、Conda/Python 依赖等放进根盘。
 
+### 3.3.1 默认持久化的 `/workspace`
+
+v0.8 起 `spec.rootDisk.persistWorkspace` 字段已移除，但**持久化 `/workspace` 功能本身并未移除，而是恒为开启**（见 [v0.8 ADR](design/v0.8-api-streamlining.md)）：
+
+- 控制器始终把根盘 PVC 的 `workspace` 子目录（`subPath: workspace`）挂载到 `/workspace`，它位于 OverlayFS `upper/` 之外：
+  - **不会**被 `DevBoxCommit` 打包进镜像（Commit 自动排除 `workspace/**`）；
+  - Commit + Rebase 或 `DevBoxOperation` `Rebase` 清空 `upper/` 时**完整保留**；
+  - 占用根盘容量（`spec.rootDisk.size`），且 `ResetRootDisk` 删除根盘 PVC 时**一并清空**。
+- **唯一让位方式**：在 `spec.volumes` 中显式声明 `mountPath: /workspace` 的卷（例如团队共享 PVC），此时控制器不再挂载根盘 `workspace` 子目录；根盘中已有的 `workspace/` 数据仍保留在 PVC 上，只是被遮蔽。
+- 挂载到 `/workspace` 子路径（如上例 `/workspace/datasets`）**不会**触发让位，两者叠加挂载。
+
 ### 3.4 自定义启动命令、环境变量与调度约束
 
 - **`spec.command` / `spec.args`**：留空或镜像默认 CMD 为裸 Shell（如 `/bin/bash`、`sh`、`zsh`）时，DevBox 会自动回退为 `sleep infinity` 以保持容器常驻可连接；若镜像本身需要启动守护进程或自定义训练前初始化脚本，可显式指定 `command`/`args`。
@@ -226,7 +237,7 @@ kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="restart=$(dat
 kubectl annotate devbox kcs-pytorch-dev devbox.scclabs.dev/action="reset-rootdisk=$(date +%s)" --overwrite
 ```
 
-> **提示**：执行 `reset-rootdisk` 会删除 `<name>-rootdisk` PVC 并清空 `status.activeImageDigest` 与 `status.lastNodeName`——这是**不通过 Commit 直接切换 `spec.image` 基础镜像**的唯一途径；在 `Running` 状态下调用会被拒绝。
+> **提示**：执行 `reset-rootdisk` 会删除 `<name>-rootdisk` PVC（包括其承载的默认 `/workspace` 数据，见 3.3.1）并清空 `status.activeImageDigest` 与 `status.lastNodeName`——这是**不通过 Commit 直接切换 `spec.image` 基础镜像**的唯一途径；在 `Running` 状态下调用会被拒绝。
 
 ### 5.2 抢占式实例（`preemptible: true`）中断行为
 
@@ -323,11 +334,11 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
    - PyTorch `DDP` / `FSDP` / `DeepSpeed` 多进程 `DataLoader` 与 NCCL 进程间通信强依赖共享内存。请按显存与并发 `num_workers` 合理配置主机内存与 `shmRatio`（默认 `"0.5"`，例如 `memory: 128Gi` 对应 `/dev/shm` `64Gi`）。
 2. **存储分层：避免权重与 Checkpoint 撑爆根盘**：
    - **环境放根盘（rootdisk）**：CUDA 工具链、PyTorch、`deepspeed`、`peft`、`flash-attn` 等系统库与 Python 依赖留在根盘，便于跨机保留与 `DevBoxCommit` 固化。
-   - **权重与样本放共享 PVC（`spec.volumes`）**：通过只读卷挂载底座权重（如 `/models`，`readOnly: true`），通过读写卷挂载数据集与 Checkpoint 输出目录（如 `/workspace`，`readOnly: false`）。
-   - **重定向下载缓存环境变量**：在 `spec.env` 中配置 `HF_HOME=/workspace/cache/huggingface` 与 `TORCH_HOME=/workspace/cache/torch`，避免 Hugging Face / TorchHub 权重默认落入 `/root/.cache`——不仅消耗 `rootdisk`，还会在提交镜像时触发 ≥ 5 GiB 的 `LargeModelCache` 体积告警并拖慢推送。
+   - **权重与样本放共享 PVC（`spec.volumes`）**：通过只读卷挂载底座权重（如 `/models`，`readOnly: true`），通过读写卷挂载数据集与 Checkpoint 输出目录（如 `/workspace`，`readOnly: false`；显式挂载 `/workspace` 会替代默认的根盘 `/workspace`，见 3.3.1）。
+   - **重定向下载缓存环境变量**：在 `spec.env` 中配置 `HF_HOME=/workspace/cache/huggingface` 与 `TORCH_HOME=/workspace/cache/torch`，避免 Hugging Face / TorchHub 权重默认落入 `/root/.cache`，进而在提交镜像时触发 ≥ 5 GiB 的 `LargeModelCache` 体积告警并拖慢推送。注意：若未用共享 PVC 替代 `/workspace`，这些缓存仍落在根盘 `workspace` 子目录（不进镜像，但占用 `rootDisk.size`）。
 3. **训练不断线导出环境镜像，无缝衔接大规模训练**：
    - 调试跑通单机 4 卡/8 卡微调脚本与超参后，可直接在训练运行中提交 `consistency: Sync` 的 `DevBoxCommit`，无需停掉当前微调实验即可把最终环境固化为 OCI 镜像。
-   - 通过 `spec.access.ports` 暴露 TensorBoard（`6006/HTTP`）实时观察 Loss/梯度曲线；若使用 `preemptible: true` 跑长时微调，务必将 Checkpoint 定期保存到共享 PVC（`/workspace`），以便被抢占进入 `Interrupted` 后重新开机并从最新 Checkpoint 续训（`resume_from_checkpoint`）。
+   - 通过 `spec.access.ports` 暴露 TensorBoard（`6006/HTTP`）实时观察 Loss/梯度曲线；若使用 `preemptible: true` 跑长时微调，务必将 Checkpoint 定期保存到 `/workspace`（默认根盘持久目录或显式挂载的共享 PVC），以便被抢占进入 `Stopped`（`status.stopReason: Preempted`）后重新开机并从最新 Checkpoint 续训（`resume_from_checkpoint`）。
 
 ### 9.2 与多机分布式训练（TrainJob）的明确边界
 
