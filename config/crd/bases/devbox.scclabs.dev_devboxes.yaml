@@ -23,23 +23,27 @@ spec:
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
       type: string
+    - jsonPath: .status.endpoints.ssh
+      name: SSH
+      type: string
     - jsonPath: .spec.desiredState
       name: State
+      priority: 1
       type: string
     - jsonPath: .status.stopReason
       name: StopReason
-      priority: 1
-      type: string
-    - jsonPath: .status.activeImage
-      name: Image
       priority: 1
       type: string
     - jsonPath: .status.nodeName
       name: Node
       priority: 1
       type: string
-    - jsonPath: .status.endpoints.ssh
-      name: SSH
+    - jsonPath: .status.activeImage
+      name: Image
+      priority: 1
+      type: string
+    - jsonPath: .status.endpoints.ports.*
+      name: Ports
       priority: 1
       type: string
     - jsonPath: .metadata.creationTimestamp
@@ -1649,6 +1653,8 @@ spec:
                     description: |-
                       ssh is the public SSH target in [user@]host[:port] form. It is empty
                       when SSH is disabled or no public gateway has been assigned.
+                      ssh is the SSH URI for connecting through the cluster SSH gateway,
+                      formatted as ssh://<user>@<host>:<port> (omitting :22 on the default port).
                     type: string
                 type: object
               imageCacheState:
