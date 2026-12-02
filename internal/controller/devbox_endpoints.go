@@ -81,10 +81,10 @@ func publishedSSHEndpoint(username, addr string) string {
 }
 
 // publishedSSHUsername is the gateway login name the operator puts on the
-// DevBox's SSHRoute: <namespace>-<devbox>, sanitized and bounded. It keeps the
-// format kubeport used, so connection strings survive the hand-over.
+// DevBox's SSHRoute: <devbox>-<namespace>, sanitized and bounded, aligned with
+// the <port>-<devbox>-<namespace> ordering used for HTTP/gRPC route hostnames.
 func publishedSSHUsername(box *devpilotv1alpha1.DevBox) string {
-	base := publishedSSHBase(box.Namespace + "-" + box.Name)
+	base := publishedSSHBase(box.Name + "-" + box.Namespace)
 	if len(base) <= maxPublishedSSHUsernameLen {
 		return base
 	}

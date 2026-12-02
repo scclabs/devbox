@@ -143,7 +143,7 @@ var _ = Describe("DevBox northbound routes", func() {
 
 		By("publishing the addresses those routes serve")
 		Expect(box.Status.Endpoints).NotTo(BeNil())
-		Expect(box.Status.Endpoints.SSH).To(Equal("ssh://" + namespace + "-demo@" + testSSHHost))
+		Expect(box.Status.Endpoints.SSH).To(Equal("ssh://demo-" + namespace + "@" + testSSHHost))
 		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("api",
 			"https://api-demo-"+namespace+"."+testAccessDomain+":7443/"))
 		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("infer",
