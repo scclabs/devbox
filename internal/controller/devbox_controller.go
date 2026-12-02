@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -47,6 +48,10 @@ type DevBoxReconciler struct {
 	// cache. A nil one falls back to Client, which is what the envtest suite
 	// wants because its client does not cache.
 	APIReader client.Reader
+
+	// pinnedImages caches ImageInfo by repo@digest. A digest is immutable, so
+	// entries never go stale.
+	pinnedImages sync.Map
 }
 
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;create;update;patch;delete
@@ -97,7 +102,7 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// status patch that moves the devbox to Stopped or Failed.
 	now := timeNow()
 	released := false
-	r.settleMetering(box, now)
+	r.settleMetering(ctx, box, now)
 
 	// Idle shutdown runs after the pod is observed, so it only stops a devbox
 	// that is actually running. The segment it just opened is closed here as
@@ -171,6 +176,9 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 
 	pod, err := r.currentPod(ctx, box)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.ensureWorkloadRoleLabel(ctx, pod); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -282,8 +290,10 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	r.clearCondition(box, ConditionPreempted)
 
 	if pvc.Status.Phase != corev1.ClaimBound {
+		// startingStep only describes a Starting devbox; the message and the
+		// RootDiskReady condition carry the detail while it is Pending.
 		box.Status.Phase = devpilotv1alpha1.PhasePending
-		box.Status.StartingStep = devpilotv1alpha1.StartingStepAllocatingResources
+		box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 		box.Status.Message = "Waiting for the root disk claim to be bound"
 		r.setCondition(box, ConditionRootDiskReady, metav1ConditionFalse, "Provisioning", box.Status.Message)
 		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
@@ -292,6 +302,12 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 
 	info, err := r.resolveImage(ctx, box)
 	if err != nil {
+		// A registry outage must not fail a devbox whose pod is already up:
+		// the pod keeps running and the resolve is retried with backoff.
+		if pod != nil && !errors.Is(err, errImageDigestMismatch) {
+			logf.FromContext(ctx).Error(err, "Failed to resolve the base image, retrying", "image", box.Spec.Image)
+			return ctrl.Result{}, err
+		}
 		r.setFailed(ctx, box, "ImageResolutionFailed", err)
 		return ctrl.Result{}, err
 	}
@@ -410,7 +426,12 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		}
 		box.Status.Phase = devpilotv1alpha1.PhaseRunning
 		box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
-		box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateCacheHit
+		// imageCacheState records how this start obtained the image, so the
+		// value classified while starting is kept; only a pod adopted without
+		// one (it was already up) is reported as a cache hit.
+		if box.Status.ImageCacheState == devpilotv1alpha1.ImageCacheStateNone {
+			box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateCacheHit
+		}
 		if pod.Spec.NodeName != "" {
 			box.Status.LastNodeName = pod.Spec.NodeName
 		}
@@ -480,6 +501,13 @@ func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alph
 	if pending := box.Status.PendingRebaseImage; pending != "" {
 		return r.resolveImageWithKeychain(ctx, box, pending)
 	}
+	// Once the digest is pinned the image is read by digest, so a tag that
+	// moved on in the registry cannot fail a devbox that keeps its image. The
+	// result is immutable and cached, so a steady-state reconcile does not
+	// depend on the registry at all.
+	if pinned := box.Status.ActiveImageDigest; pinned != "" && box.Status.ActiveImage == box.Spec.Image {
+		return r.resolvePinnedImage(ctx, box, pinned)
+	}
 	info, err := r.resolveImageWithKeychain(ctx, box, box.Spec.Image)
 	if err != nil {
 		return ImageInfo{}, err
@@ -490,10 +518,31 @@ func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alph
 		return info, nil
 	}
 	if box.Status.ActiveImageDigest != info.Digest {
-		return ImageInfo{}, fmt.Errorf("image %q now resolves to %s but the root disk was created from %s; "+
+		return ImageInfo{}, fmt.Errorf("%w: image %q now resolves to %s but the root disk was created from %s; "+
 			"commit it or reset the root disk before switching base images",
-			box.Spec.Image, info.Digest, box.Status.ActiveImageDigest)
+			errImageDigestMismatch, box.Spec.Image, info.Digest, box.Status.ActiveImageDigest)
 	}
+	return info, nil
+}
+
+// errImageDigestMismatch marks a spec image that no longer matches the root
+// disk. Unlike a registry outage it is a user error, so it fails the devbox.
+var errImageDigestMismatch = errors.New("base image changed")
+
+// resolvePinnedImage reads the pinned digest of spec.image. ImageRef keeps the
+// tag the user wrote, so the spec hash of a running pod does not change.
+func (r *DevBoxReconciler) resolvePinnedImage(ctx context.Context, box *devpilotv1alpha1.DevBox, digest string) (ImageInfo, error) {
+	ref := pinnedImageRef(box.Spec.Image, digest)
+	if cached, ok := r.pinnedImages.Load(ref); ok {
+		return cached.(ImageInfo), nil
+	}
+	info, err := r.resolveImageWithKeychain(ctx, box, ref)
+	if err != nil {
+		return ImageInfo{}, err
+	}
+	info.ImageRef = box.Spec.Image
+	info.Digest = digest
+	r.pinnedImages.Store(ref, info)
 	return info, nil
 }
 

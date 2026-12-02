@@ -180,6 +180,27 @@ func TestSplitList(t *testing.T) {
 	}
 }
 
+func TestParseListJSONKeepsCommas(t *testing.T) {
+	got, err := parseList(`["NO_PROXY=a,b", "", "{x,y}/*"]`)
+	if err != nil {
+		t.Fatalf("parseList: %v", err)
+	}
+	want := []string{"NO_PROXY=a,b", "{x,y}/*"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("parseList = %v, want %v", got, want)
+	}
+	if got, _ := parseList("a, b"); !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Errorf("legacy parseList = %v", got)
+	}
+	if _, err := parseList(`["unterminated`); err == nil {
+		t.Error("a malformed JSON list should fail")
+	}
+	changes, err := buildChanges("", "", `["NO_PROXY=a,b"]`, "", "")
+	if err != nil || len(changes.Env) != 1 || changes.Env[0].Value != "a,b" {
+		t.Errorf("buildChanges JSON env = %+v, %v", changes.Env, err)
+	}
+}
+
 func decompressFixture(t *testing.T, name, dst string) {
 	t.Helper()
 	src, err := os.Open(filepath.Join("..", "..", "internal", "ext4", "testdata", name+".img.gz"))

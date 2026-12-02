@@ -126,6 +126,15 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		return commitSource{PVCName: rootDiskClaimName(box), Mode: devpilotv1alpha1.CommitModeOfflinePVC}, false, nil
 	}
 
+	// OfflineOnly waits for the pod to go before anything else, so an offline
+	// rebase commit created while the devbox runs waits instead of failing.
+	if pod != nil && commit.Spec.Consistency == devpilotv1alpha1.ConsistencyOfflineOnly {
+		commit.Status.Phase = devpilotv1alpha1.CommitPhasePending
+		commit.Status.Message = fmt.Sprintf(
+			"Waiting for the pod of %s to terminate; consistency is OfflineOnly", box.Name)
+		return commitSource{}, true, nil
+	}
+
 	// Rebasing clears upper/ on the next start, which silently drops every write
 	// made after the snapshot. Only an offline commit, where nothing writes,
 	// may rebase.
@@ -137,13 +146,6 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		// The phase is already Failed; reporting it as an error stops the caller
 		// from treating the empty source as a resolved one.
 		return commitSource{}, true, errors.New(commit.Status.Message)
-	}
-
-	if pod != nil && commit.Spec.Consistency == devpilotv1alpha1.ConsistencyOfflineOnly {
-		commit.Status.Phase = devpilotv1alpha1.CommitPhasePending
-		commit.Status.Message = fmt.Sprintf(
-			"Waiting for the pod of %s to terminate; consistency is OfflineOnly", box.Name)
-		return commitSource{}, true, nil
 	}
 
 	class, err := r.snapshotClass(ctx, box)

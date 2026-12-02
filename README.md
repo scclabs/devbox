@@ -47,11 +47,11 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 - [架构总览与方案选型](docs/architecture.md) — 方案对比、整体拓扑、关键设计决策（D1–D12）与核心工作流
 - [持久化与镜像提交机制深潜](docs/persistence-and-commit.md) — `devbox-init` 切根细节、NVIDIA 子挂载迁移、Whiteout 转 OCI 层、CSI 热快照与 Rebase
 - [超大基础镜像加速与预热规划](docs/image-acceleration-and-prewarm.md) — 30–100 GB 镜像冷启动瓶颈拆解、节点缓存亲和、`ImagePrewarm`、Spegel P2P 与 `zstd:chunked`/Nydus 懒加载分阶段设计
-- [共享存储可选 `disk.img` 根盘架构设计与实现说明](docs/shared-storage-disk-img.md) — 基于 `loop.devbox.scclabs.dev` 在 GPFS / VAST Data / CephFS 承载稀疏 `ext4` 根盘的锁围栏、`LO_FLAGS_DIRECT_IO` 与用户态 `ext4` 热固化实现（实验性，Chart 默认关闭）
-- [Operator 与 CRD 规范](docs/operator-and-crd.md) — `DevBox`、`DevBoxCommit` 与 `DevBoxOperation` 完整字段定义、状态机、计量段与生命周期 GC
-- [接入体系与安全边界](docs/access-and-security.md) — SSH 直连、共享 `Service` 南向契约（端口 `7443` 的外部路由由 `kubeport` 组装）、最小权限 `SecurityContext` 与凭证隔离
-- [北向网关解耦与 `kubeport` 组装落地方案](docs/gateway-decoupling-plan.md) — 移除内置 `Ingress`/`SSHRoute` 耦合、收敛纯 `core/v1` 南向后端契约并由 `kubeport` SSA 动态组装的双仓改造方案
-- [演进路线图](docs/roadmap.md) — M0–M7 阶段划分与验证状态
+- [共享存储承载 `disk.img` 根盘：DevBox 对接 loop-csi](docs/shared-storage-disk-img.md) — 通过外部 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)（`loop.csi.scclabs.dev`）在 GPFS / VAST Data / CephFS 上承载稀疏 `ext4` 根盘，DevBox 侧的 `--freeze-csi-drivers` 在线冻结与用户态 `ext4` 解析固化（可选，需另行部署 loop-csi）
+- [Operator 与 CRD 规范](docs/operator-and-crd.md) — `DevBox`、`DevBoxCommit`、`DevBoxOperation` 与 `ImagePrewarm` 完整字段定义、状态机、计量段与生命周期 GC
+- [接入体系与安全边界](docs/access-and-security.md) — SSH 直连、共享 `Service` 南向契约、配置接入网关时由 Operator 自行组装的 `SSHRoute` / `HTTPRoute` / `GRPCRoute` 北向路由（如 `bz1-dev1` 的 `7443` 端口）、最小权限 `SecurityContext` 与凭证隔离
+- [北向网关解耦与 `kubeport` 组装落地方案](docs/gateway-decoupling-plan.md) — （已被取代，仅存档）曾计划由 `kubeport` SSA 动态组装北向路由的双仓改造方案；现行方案见接入体系文档
+- [演进路线图](docs/roadmap.md) — M0–M8 阶段划分与验证状态
 
 ## 发布与安装
 

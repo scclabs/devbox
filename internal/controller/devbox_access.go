@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -73,6 +74,12 @@ func accessServicePorts(box *devpilotv1alpha1.DevBox) []corev1.ServicePort {
 	return ports
 }
 
+// accessServiceSelector picks the workload pod only. Commit build and prepull
+// pods share the devbox label, so the role label keeps traffic off them.
+func accessServiceSelector(box *devpilotv1alpha1.DevBox) map[string]string {
+	return map[string]string{LabelDevBoxName: box.Name, LabelPodRole: PodRoleWorkload}
+}
+
 // accessService is the Service that fronts every access path into the devbox.
 func accessService(box *devpilotv1alpha1.DevBox) *corev1.Service {
 	return &corev1.Service{
@@ -82,7 +89,7 @@ func accessService(box *devpilotv1alpha1.DevBox) *corev1.Service {
 			Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name},
 		},
 		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{LabelDevBoxName: box.Name},
+			Selector: accessServiceSelector(box),
 			Ports:    accessServicePorts(box),
 		},
 	}
@@ -156,5 +163,24 @@ func (r *DevBoxReconciler) withdrawAccessService(ctx context.Context, box *devpi
 	default:
 		return fmt.Errorf("get service %s: %w", key.Name, err)
 	}
+	return nil
+}
+
+// ensureWorkloadRoleLabel labels a pod created before the access Service
+// selected on the role, so an upgrade does not drop its endpoints until the
+// next restart.
+func (r *DevBoxReconciler) ensureWorkloadRoleLabel(ctx context.Context, pod *corev1.Pod) error {
+	if pod == nil || pod.DeletionTimestamp != nil || pod.Labels[LabelPodRole] == PodRoleWorkload {
+		return nil
+	}
+	before := pod.DeepCopy()
+	if pod.Labels == nil {
+		pod.Labels = map[string]string{}
+	}
+	pod.Labels[LabelPodRole] = PodRoleWorkload
+	if err := r.Patch(ctx, pod, client.MergeFrom(before)); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("label pod %s: %w", pod.Name, err)
+	}
+	logf.FromContext(ctx).Info("Labeled DevBox pod as workload", "pod", pod.Name)
 	return nil
 }

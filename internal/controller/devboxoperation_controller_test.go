@@ -184,6 +184,30 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
 		Expect(k8sClient.Get(ctx, podKey, &corev1.Pod{})).To(Succeed())
 
+		By("rejecting Restart while the DevBox is still starting")
+		earlyOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "restart-early", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: box.Name,
+				Type:       devpilotv1alpha1.OperationTypeRestart,
+			},
+		}
+		Expect(k8sClient.Create(ctx, earlyOp)).To(Succeed())
+		early := reconcileOp(client.ObjectKeyFromObject(earlyOp))
+		Expect(early.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
+		Expect(early.Status.Message).To(ContainSubstring("running or failed devbox"))
+
+		By("bringing the DevBox to Running")
+		livePod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey, livePod)).To(Succeed())
+		livePod.Status.Phase = corev1.PodRunning
+		livePod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(ctx, livePod)).To(Succeed())
+		_, err = reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
+
 		By("executing Restart on a running DevBox and deleting the pod")
 		restartOp := &devpilotv1alpha1.DevBoxOperation{
 			ObjectMeta: metav1.ObjectMeta{Name: "restart-live", Namespace: namespace},
@@ -221,6 +245,36 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		badGot := reconcileOp(client.ObjectKeyFromObject(badRestart))
 		Expect(badGot.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
 		Expect(badGot.Status.Message).To(ContainSubstring("desiredState=Running"))
+	})
+
+	It("runs operations on one DevBox in creation order", func() {
+		box := newTestDevBox("serial-target", namespace)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		_, err := reconcileOnce(boxRec, client.ObjectKeyFromObject(box))
+		Expect(err).NotTo(HaveOccurred())
+
+		newOp := func(name string) *devpilotv1alpha1.DevBoxOperation {
+			op := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName: box.Name,
+					Type:       devpilotv1alpha1.OperationTypeRebase,
+				},
+			}
+			Expect(k8sClient.Create(ctx, op)).To(Succeed())
+			return op
+		}
+		first, second := newOp("serial-a"), newOp("serial-b")
+
+		By("holding the later operation while the earlier one is unfinished")
+		got := reconcileOp(client.ObjectKeyFromObject(second))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhasePending))
+
+		By("running the earlier one, then the later one")
+		got = reconcileOp(client.ObjectKeyFromObject(first))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
+		got = reconcileOp(client.ObjectKeyFromObject(second))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
 	})
 
 	It("deletes finished operations once ttlSecondsAfterFinished expires", func() {

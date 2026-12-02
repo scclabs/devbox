@@ -130,7 +130,8 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		updated := &devpilotv1alpha1.DevBox{}
 		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
 		Expect(updated.Status.LastNodeName).To(Equal(nodeName))
-		Expect(updated.Status.ImageCacheState).To(Equal(devpilotv1alpha1.ImageCacheStateCacheHit))
+		Expect(updated.Status.ImageCacheState).To(Equal(devpilotv1alpha1.ImageCacheStateColdPulling),
+			"Running keeps how this start obtained the image")
 
 		By("stopping the DevBox and verifying lastNodeName is preserved")
 		updated.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped

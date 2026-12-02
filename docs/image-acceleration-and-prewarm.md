@@ -1,6 +1,6 @@
 # 超大 AI 基础镜像（30–100 GB）加速与预热架构规划
 
-> **状态**：设计规划（Design Proposal，仅规划与架构文档，尚未进入编码实施）
+> **状态**：设计规划（Design Proposal）。其中 P0/P1 的 Operator 侧能力已落地：`status.lastNodeName` + `spec.scheduling.stickyNodeAffinity` 粘性调度、`ImagePrewarm` CRD、`DevBoxCommit.spec.prewarmNode` 变基后预热、`spec.scheduling.prepull` 两阶段无卡预拉取（`--prepull-threshold`，默认 `20Gi`）与 `status.imageCacheState` / `status.imageSizeBytes`；P2 懒加载等仍为规划。现行字段以 [Operator 与 CRD 规范](operator-and-crd.md) 为准，下文保留设计时的推演。
 > **关联组件**：`DevBoxReconciler`、`devbox-init`、`devbox-commit`、集群容器运行时（`containerd 2.0+` / `Spegel`）
 
 ---
@@ -115,7 +115,7 @@ P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环�
     resolvedDigest: sha256:8f4e2c9a...
   ```
 - **核心设计要点**：
-  1. **零 GPU 占用**：预热 Pod 使用 `pause` / `/devbox-init --noop` 极简入口，`resources` **绝不申请 `nvidia.com/gpu`**（仅挂 `tolerations` 容忍 GPU 污点），拉完并完成 `containerd` 解包后立即退出（Job 模式）或转为 `1m CPU / 4Mi Memory` 睡眠哨兵。
+  1. **零 GPU 占用**：预热 Pod 使用 `pause` / `/devbox-init --noop` 极简入口，`resources` **绝不申请 `nvidia.com/gpu`**（仅挂 `tolerations` 容忍 GPU 污点），拉完并完成 `containerd` 解包后立即退出（Job 模式）或转为 `5m CPU / 8Mi Memory` 睡眠哨兵（`pinImage: true`）。
   2. **并发流控（Concurrency Throttling）**：通过 `maxConcurrency` 控制分批预热（例如先预热 2 台种子节点，随后其余 30 台节点自动走 Spegel P2P 从这 2 台种子节点内网拉取！）。
   3. **新增 GPU 节点自动感知**：控制器 Watch `Node` 资源，新扩容入网的 GPU 节点在开放用户调度前（或入网第一时间）自动补齐预热任务。
 
@@ -123,7 +123,7 @@ P0 阶段完全在 `devbox` Operator、镜像规范与节点配置层面闭环�
 
 当用户执行 `DevBoxCommit` 并开启 `rebaseDevBox: true` 时，虽然 `devbox-commit` 推送到 Harbor 是流式增量追加，但下次开机 Pod 引用的是新镜像 Digest：
 - **好消息**：新镜像的前 $N$ 层与原基础镜像完全相同（Digest 100% 一致），若调度回 `lastNodeName`，`containerd` 对前 $N$ 层全部跳过下载与解包，**仅需拉取最后 1 层 `upper` 增量层**！
-- **进一步优化**：`DevBoxCommit.spec` 可增加可选 `prewarmTargetNode: true`（默认对 `rebaseDevBox: true` 开启），在 Commit 推送成功后立即向 `lastNodeName` 异步下发一次无 GPU 预拉取任务，等用户真正点击“开机”时连增量层也已在本地解包完毕。
+- **进一步优化**：`DevBoxCommit.spec` 可增加可选 `prewarmNode: true`（已实现；省略时随 `rebaseDevBox` 取值），在 Commit 推送成功后立即向 `lastNodeName` 异步下发一次无 GPU 预拉取任务，等用户真正点击“开机”时连增量层也已在本地解包完毕。
 
 #### 3.1.4 节点本地存储与 Kubelet ImageGC 防抖治理（必做运维基线）
 
@@ -229,10 +229,11 @@ DevBox 与普通无状态 Pod 不同，`devbox-init` 会在容器启动瞬间执
 
 ### 4.1 细粒度拉取状态与缓存命中可视化
 
-扩展 `DevBox.status` 与内置看板（`internal/dashboard`）在 `Starting` 阶段的信息透明度：
-- 在 `StartingStep == PullingImage` 时，结合 Pod Event 与节点镜像检查区分三种子状态展示给用户：
+扩展 `DevBox.status`（`status.startingStep` / `status.imageCacheState`）与平台控制台在 `Starting` 阶段的信息透明度：
+- 在 `StartingStep == PullingImage` 时，结合 Pod Event 与节点镜像检查区分以下子状态展示给用户：
   - `CacheHit`：「已命中节点本地镜像缓存，正在挂载持久化根盘（预计 < 5 秒）」
   - `P2PPulling`：「正在通过集群高速内网同步镜像（P2P 加速中）」
+  - `Prepulling`：「正在用 0-GPU Pod 预拉取镜像，完成后再申请 GPU」（对应 `startingStep: PrepullingImage`）
   - `ColdPulling`：「首次拉取外部超大镜像（建议等待完成，后续开关机将秒级启动）」
 - 若节点 Kubelet 开启 `CRI Image Pull Progress` 事件上报，同步提取已拉取字节百分比展示在控制台卡片上，避免用户误判死机而反复点击重启。
 

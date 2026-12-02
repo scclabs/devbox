@@ -43,6 +43,10 @@ const (
 	LabelPodRole = devpilotv1alpha1.LabelPodRole
 	// PodRolePrepull marks two-phase DevBox pre-pull Pods.
 	PodRolePrepull = "prepull"
+	// PodRoleWorkload marks the DevBox workload Pod itself, the only Pod the
+	// access Service may select: prepull pods and commit build pods carry the
+	// same devbox label but serve nothing.
+	PodRoleWorkload = "workload"
 	// PodRolePrewarm marks ImagePrewarm Pods.
 	PodRolePrewarm = "prewarm"
 

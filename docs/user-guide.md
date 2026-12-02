@@ -40,7 +40,7 @@
 
 ### 2.1 前置条件
 
-1. 集群已安装 DevBox Operator（含 CRD 与 Webhook）。
+1. 集群已安装 DevBox Operator 与 CRD。`spec.image` 锁定与 `rootDisk.storageClassName` 不可变保护（见 3.5）还需要注册准入 Webhook：Helm Chart 默认 `webhook.enabled: false` 且不渲染 `ValidatingWebhookConfiguration`，需由平台另行注册（参考 `config/webhook`）。
 2. 目标命名空间可用以下基础设施：
    - **块存储 StorageClass**（推荐 `ReadWriteOnce`，如 `block-nvme`），若需运行中在线 Commit 需配套 `VolumeSnapshotClass`（如 `csi-rbdplugin-snapclass`）。
    - 如需保存镜像到仓库，需配置好镜像推送凭证 Secret（或由平台自动注入）。
@@ -72,7 +72,7 @@ kubectl get devbox kcs-pytorch-dev -o yaml
 在 `status.serviceName` 中可以看到稳定后端的 Service 名称（存在接入端口时等于 DevBox 名称）：
 - `status.serviceName` 指向同命名空间的 ClusterIP Service，端口带 `appProtocol: ssh/http/grpc`；只要开发机声明了任一接入端口，该 Service 就跨开关机保留。
 - 平台为 Operator 配置了接入网关（`--access-http-gateway` / `--access-ssh-gateway`）时，外部 SSH 连接串与自定义端口 URL 发布在 `status.endpoints.ssh` / `status.endpoints.ports`（`kubectl get devbox` 的 `SSH` 列即为前者）；未配置时该字段留给负责路由的其他组件。
-- 未部署北向网关的纯净集群，可直接 `kubectl port-forward svc/<name> 2222:22 8888:8888` 访问。
+- 未部署北向网关的纯净集群，可直接 `kubectl port-forward svc/<name> 2222:22 6006:6006` 访问（按实际声明的端口调整）。
 
 ---
 
@@ -109,7 +109,7 @@ spec:
 ### 3.2 创建时先准备磁盘暂不开机（`desiredState: Stopped`）
 
 创建 `DevBox` 时若将 `spec.desiredState` 设为 `Stopped`：
-- 控制器会提前创建好根盘 PVC（`<name>-rootdisk`）、SSH HostKey Secret 与共享 Service，确保后端锚点与密钥提前固定；配置了接入网关时北向路由也随之创建；
+- 控制器会提前创建好根盘 PVC（`<name>-rootdisk`）与共享 Service，确保后端锚点提前固定；配置了接入网关时北向路由也随之创建；SSH HostKey Secret（`<name>-hostkey`）在首次开机时生成，此后跨开关机保持不变；
 - **不会创建 Pod，不会占用 GPU/CPU 算力，也不会开启计量段**；
 - 需要使用时再开机（见第 5 节）。
 
@@ -164,8 +164,8 @@ v0.8 起 `spec.rootDisk.persistWorkspace` 与默认的根盘 `/workspace` 子路
 | `access.ssh.authorizedKeys` | 可改 | **热更新**：直接刷新 Secret，不重启运行中的 Pod；但从空变为非空（或清空）会开启/关闭 SSH 服务并重建 Pod |
 | `access.ports` | 可改 | 修改端口会同步更新共享 Service 的端口与 `appProtocol`，并按需重建 Pod；配置了接入网关时北向路由跟随收敛 |
 | `rootDisk.size` | **仅允许扩容** | 不可缩小，支持在线/离线向底层 CSI 扩容 |
-| `rootDisk.storageClassName` | **根盘存在期间不可变** | 需先通过 `DevBoxOperation` `ResetRootDisk` 删除根盘后才能更换 |
-| `spec.image` | **根盘创建后锁定** | 一旦绑定 `status.activeImageDigest`，直接修改会被拒绝，必须通过「Commit + Rebase」或 `DevBoxOperation`（`Rebase` / `ResetRootDisk`）切换 |
+| `rootDisk.storageClassName` | **根盘存在期间不可变**（Webhook 校验） | 需先通过 `DevBoxOperation` `ResetRootDisk` 删除根盘后才能更换；已存在的 PVC 始终保持原 StorageClass |
+| `spec.image` | **根盘创建后锁定** | 一旦绑定 `status.activeImageDigest`，直接修改会被 Webhook 拒绝，必须通过「Commit + Rebase」或 `DevBoxOperation`（`Rebase` / `ResetRootDisk`）切换；未注册 Webhook 时修改虽能写入，但新镜像摘要与锁定摘要不一致，开机会以 `ImageResolutionFailed` 失败 |
 
 ---
 
@@ -186,7 +186,7 @@ access:
 
 2. **HostKey 持久化**：DevBox 会在同命名空间自动生成 `<name>-hostkey` Secret 并跨关机/迁移节点永久复用，因此再次开机不会出现客户端 `REMOTE HOST IDENTIFICATION HAS CHANGED` 告警。如需主动轮换，直接删除该 Secret 再重调谐即可。
 3. **动态增删公钥不中断连接**：向 `authorizedKeys` 追加或删减公钥不会重建 Pod，下一次 SSH 登录即刻生效。
-4. **注意**：`devbox-init` 内置的 Go SSH 服务只接受公钥认证（`authorizedKeys`），不提供用户名与密码登录；它也不实现 SFTP 与 `direct-tcpip` 端口转发，VS Code / Cursor Remote-SSH 请改用 `spec.access.ports[]` 暴露的 Web 端口（如 code-server）。
+4. **注意**：`devbox-init` 内置的 Go SSH 服务只接受公钥认证（`authorizedKeys`），不提供用户名与密码登录；`direct-tcpip` 本地端口转发（`ssh -L`）只允许转发到回环地址（`localhost` / `127.0.0.0/8` / `::1`），且不实现 SFTP 子系统，依赖 SFTP 的工具（如 VS Code / Cursor Remote-SSH 的文件传输）请改用 `spec.access.ports[]` 暴露的 Web 端口（如 code-server）。
 
 **在本地 `~/.ssh/config` 中配置（结合 SSHGateway 时）**：
 
@@ -270,9 +270,10 @@ EOF
 kubectl get devboxoperation
 ```
 
-- **`Restart`**：删除并重建 Pod，根盘完整保留；若存在 `status.pendingRebaseImage` 则在本次重启时完成 Rebase。
-- **`ResetRootDisk`**：删除 `<name>-rootdisk` PVC（包括 `/workspace` 在内的全部根文件系统改动，见 3.3.1）并清空 `status.activeImageDigest` 与 `status.lastNodeName`——这是**不通过 Commit 直接切换 `spec.image` 基础镜像**的途径；DevBox 不处于 `Stopped` / `Failed` 时操作会以 `DevBoxNotStopped` 失败。
-- **`Rebase`**：可选 `spec.targetImage`（省略时为当前 `spec.image`），在下次启动时清空 `upper/`（同样清空 `/workspace`，仅 `spec.volumes` 保留）并切换到新底座；运行中的开发机会立即重建 Pod 生效。
+- **`Restart`**：删除并重建 Pod，根盘完整保留；若存在 `status.pendingRebaseImage` 则在本次重启时完成 Rebase。仅对 `Running` / `Failed` 阶段的开发机生效，启动中（`Pending` / `Starting`）会以 `DevBoxNotRunning` 失败。
+- 同一开发机上的多个操作按创建顺序串行执行：执行中的操作为 `Running`，排队的操作为 `Pending`。
+- **`ResetRootDisk`**：删除 `<name>-rootdisk` PVC（包括 `/workspace` 在内的全部根文件系统改动，见 3.3.1）并清空 `status.activeImageDigest`、`status.pendingRebaseImage` 与 `status.lastNodeName`——这是**不通过 Commit 直接切换 `spec.image` 基础镜像**的途径；DevBox 不处于 `Stopped` / `Failed` 时操作会以 `DevBoxNotStopped` 失败。
+- **`Rebase`**：可选 `spec.targetImage`（省略时为当前 `spec.image`），在下次启动时清空 `upper/`（同样清空 `/workspace`，仅 `spec.volumes` 保留）并切换到新底座，完成后控制器把 `spec.image` 改写为该镜像；运行中的开发机会立即重建 Pod 生效。
 
 ### 5.3 抢占式（Spot）实例中断行为
 
@@ -352,7 +353,7 @@ PyTorch/CUDA 基础镜像通常达到 15–30 GB。DevBox 提供两层机制缩�
 
 1. **DevBox 级缓存亲和与双阶段无卡预拉取（`spec.scheduling`）**：
    - `stickyNodeAffinity: true`（默认）：关机再开机时优先调度回上次运行节点（`status.lastNodeName`），复用本地镜像缓存。
-   - `prepull: Auto`（默认，`Always` 强制 / `Never` 禁用）：当 GPU 开发机需要调度且满足预拉取条件时，先用 **0 GPU** 轻量 Pod 在节点完成基础镜像拉取，确认缓存就绪后再创建正式 GPU Pod，避免拉取镜像的数分钟空占昂贵 GPU 算力。可通过 `status.imageCacheState` 观察当前状态。
+   - `prepull: Auto`（默认，`Always` 强制 / `Never` 禁用）：当 GPU 开发机需要调度且满足预拉取条件时，先用 **0 GPU** 轻量 Pod 在节点完成基础镜像拉取，确认缓存就绪后再创建正式 GPU Pod，避免拉取镜像的数分钟空占昂贵 GPU 算力。是否为 GPU 开发机按 `spec.resources` 判断；通过 `workspace.scclabs.dev/instance-type` 由 Webhook 注入 GPU 的开发机看不到 GPU 请求，不会触发预拉取。可通过 `status.imageCacheState` 观察本次启动获取镜像的方式（进入 `Running` 后保留不变）。
 
 2. **管理员级集群预热（`ImagePrewarm`）**：
    参见 [image-prewarm.yaml](../deploy/examples/image-prewarm.yaml)。支持对满足 `nodeSelector` / `tolerations` 的节点分批并发（`maxConcurrency`）预拉取指定镜像，且当集群新扩容节点匹配标签时自动补齐；开启 `pinImage: true` 后可运行极轻量（5m CPU / 8Mi 内存 / 0 GPU）哨兵 Pod 防止 kubelet 镜像垃圾回收（GC）误删热门基础镜像。
@@ -364,9 +365,11 @@ PyTorch/CUDA 基础镜像通常达到 15–30 GB。DevBox 提供两层机制缩�
 DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`：
 
 - **`devbox-member-edit`**（开发成员）：允许创建/删除/修改/查看 `devboxes`、`devboxcommits` 与 `devboxoperations`（及读取 `/status`）。
-- **`devbox-member-view`**（只读访客）：仅允许查看 `devboxes`、`devboxcommits`、`devboxoperations`、`imageprewarms`（及 `/status`）。
+- **`devbox-member-view`**（只读访客）：仅允许查看 `devboxes`、`devboxcommits`、`devboxoperations`（及 `/status`）。
 
-在提交 `DevBoxCommit` 时，若平台配置了隔离构建命名空间（默认 `--build-namespace-suffix=-build`），推送镜像所需的 Registry Secret 会被限制在 `<ns>-build` 命名空间内运行构建任务，普通用户无法在开发机容器或项目命名空间内窃取仓库推送凭证。
+集群级的 `ImagePrewarm` 不在上述两个项目角色中，由集群管理员管理。
+
+在提交 `DevBoxCommit` 时，若平台配置了凭证隔离命名空间（默认 `--build-namespace-suffix=-build`），推送镜像所需 Registry Secret 的持久副本只保存在 `<ns>-build` 命名空间；构建 Job 仍在项目命名空间运行，只挂载按提交临时复制、构建结束即删除的 `<commit>-registry` Secret，开发机容器内不会出现推送凭证。
 
 ---
 

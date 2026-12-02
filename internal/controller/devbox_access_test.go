@@ -83,7 +83,7 @@ var _ = Describe("DevBox access hosting", func() {
 		svc := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name}, svc)).To(Succeed())
 		Expect(svc.Labels).To(HaveKeyWithValue(LabelManagedBy, ValueManagedBy))
-		Expect(svc.Spec.Selector).To(Equal(map[string]string{LabelDevBoxName: box.Name}))
+		Expect(svc.Spec.Selector).To(Equal(map[string]string{LabelDevBoxName: box.Name, LabelPodRole: PodRoleWorkload}))
 
 		By("advertising the wire protocol of every port")
 		names := make([]string, 0, len(svc.Spec.Ports))

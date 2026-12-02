@@ -29,7 +29,10 @@ spec:
 
   # 基础镜像（首次启动自动锁定 digest 到 status.activeImageDigest）
   image: cr.example.com/public/pytorch:2.4.0-cuda12.4-ubuntu22.04
-  command: []                            # 为空时沿用原镜像 ENTRYPOINT/CMD；无常驻命令时兜底 sleep infinity
+  imagePullSecrets:                      # 可选：同命名空间拉取凭证，用于解析摘要与拉取私有镜像（最多 16 个）
+    - name: harbor-pull
+  command: []                            # 为空时沿用原镜像 ENTRYPOINT/CMD；无常驻命令（或仅为裸 Shell）时兜底 sleep infinity
+  args: []                               # 可选：覆盖镜像 CMD（或作为 command 的参数），语义同 Container.args
   env:
     - name: HF_ENDPOINT
       value: https://hf-mirror.com
@@ -53,7 +56,7 @@ spec:
   tolerations: []
   scheduling:
     stickyNodeAffinity: true             # 默认 true：优先调度回 status.lastNodeName 复用本地镜像缓存
-    prepull: Auto                        # Auto | Always | Never：GPU 开发机先用 0-GPU Pod 预拉大镜像再申请 GPU
+    prepull: Auto                        # Auto | Always | Never：spec.resources 申请 GPU 的开发机先用 0-GPU Pod 预拉大镜像再申请 GPU（instance-type Webhook 注入的 GPU 不可见，不触发）
     # affinity: {...}                    # 可选：多 GPU 型号 In 表达式等自定义亲和，与粘性/预拉取节点偏好合并
 
   # 根文件系统持久化盘（OverlayFS upperdir + workdir，含 /workspace 在内的整个根文件系统）
@@ -73,7 +76,7 @@ spec:
   # 交互接入配置（存在即启用）
   access:
     ssh:
-      authorizedKeys:                    # 非空即启用内置 SSH 服务（22 端口）与 SSHRoute；留空即关闭 SSH
+      authorizedKeys:                    # 非空即启用内置 SSH 服务（22 端口）；配置了 SSH 网关时同时生成 SSHRoute；留空即关闭 SSH
         - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
     ports:                               # 非空即暴露自定义 Web 端口（TensorBoard / Gradio / Code-Server）
       - name: tensorboard
@@ -88,7 +91,7 @@ status:
   observedGeneration: 3
   phase: Running                         # Pending | Starting | Running | Stopping | Stopped | Failed
   stopReason: ""                         # 仅 Stopped 时有值：UserStopped | IdleTimeout | Preempted
-  startingStep: ""                       # AllocatingResources | MountingStorage | PrepullingImage | PullingImage | StartingContainers
+  startingStep: ""                       # 仅 Starting 阶段有值：AllocatingResources | MountingStorage | PrepullingImage | PullingImage | StartingContainers
   message: ""
 
   # 镜像与根盘状态
@@ -104,9 +107,12 @@ status:
   podName: kcs-mclsrexo                  # Pod 与 DevBox 同名（旧版 <name>-pod 会被自动接管）
   nodeName: gn-10-243-145-105
   lastNodeName: gn-10-243-145-105        # 跨停机保留，用于粘性节点缓存亲和；ResetRootDisk 时清空
-  imageCacheState: CacheHit              # CacheHit | P2PPulling | Prepulling | ColdPulling
+  imageCacheState: CacheHit              # 本次启动获取镜像的方式：CacheHit | P2PPulling | Prepulling | ColdPulling；进入 Running 后保留不变
+  imageSizeBytes: 21474836480            # 镜像 Manifest 各层压缩大小之和，用于判定是否两阶段预拉取
+  prepullPodName: ""                     # 两阶段无卡预拉取期间的临时 0-GPU Pod（<name>-prepull）
+  prepulledNode: ""                      # 已完成预拉取的节点，GPU Pod 优先调度到该节点
   # 稳定 ClusterIP Service 名称（端口带 appProtocol: ssh/http/grpc）。
-  serviceName: kcs-mclsrexo
+  serviceName: kcs-mclsrexo              # 共享访问 Service，selector 为 devbox.scclabs.dev/devbox=<name> + devbox.scclabs.dev/role=workload
   # 北向地址：仅在配置了 --access-http-gateway / --access-ssh-gateway 时由
   # Operator 单写，且每项都来自它实际 apply 的 HTTPRoute / GRPCRoute / SSHRoute。
   # 未配置网关时 Operator 不碰此字段。
@@ -121,7 +127,8 @@ status:
   scheduledReleaseTime: null             # 进入 Stopped 后 = nonRunningSince + Operator retention.daysAfterStop
 
   # 计量台账（纯资源使用时长记录，不含价格或费用）
-  totalUsageSeconds: 7200
+  archivedUsageSeconds: 0                # 超出 256 条窗口后被裁剪的已闭合段时长累计
+  totalUsageSeconds: 7200                # = archivedUsageSeconds + 已闭合段时长之和
   segments:
     - id: 1
       nodeName: gn-10-243-145-105
@@ -129,6 +136,10 @@ status:
       endTime: "2026-11-11T10:00:00Z"
       durationSeconds: 7200
       endReason: UserStopped             # Running 段为空；闭合后为 UserStopped | IdleTimeout | Preempted | NodeFailure | Released
+      resources:                         # 该段生效的容器资源 limits（无 limits 时为 requests）快照
+        cpu: "8"
+        memory: 32Gi
+        nvidia.com/gpu: "1"
 
   conditions:
     - type: RootDiskReady
@@ -204,14 +215,17 @@ status:
 | --- | --- | --- |
 | `Restart` | `spec.desiredState: Running`（`Running` 或 `Failed` 阶段） | 删除并重建开发机 Pod，根盘内容完整保留；若存在 `status.pendingRebaseImage`，则在本次重建时完成 Rebase |
 | `ResetRootDisk` | `status.phase` 为 `Stopped` 或 `Failed` | 删除 `<name>-rootdisk` PVC（含 `/workspace` 在内的全部根文件系统改动），清空 `status.activeImageDigest`、`status.lastNodeName` 与 `status.pendingRebaseImage`；下次开机按当前 `spec.image` 重建根盘。这是**不经 Commit 直接更换 `spec.image` 或 `rootDisk.storageClassName`** 的途径 |
-| `Rebase` | 无 | 将 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动时清空 `upper/`（`/workspace` 一并清空，仅 `spec.volumes` 保留）并切换底座；若开发机正在运行则立即重建 Pod 生效 |
+| `Rebase` | 无 | 将 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动时清空 `upper/`（`/workspace` 一并清空，仅 `spec.volumes` 保留）并切换底座，变基完成后控制器把 `spec.image` 改写为该镜像、`status.rebaseCount` 加 1；若开发机正在运行则立即重建 Pod 生效 |
 
-- `spec` 整体不可变；同一 `DevBox` 上的多个 `DevBoxOperation` 串行执行（后来者保持 `Pending` 等待）。
+- `spec` 整体不可变；同一 `DevBox` 上的多个 `DevBoxOperation` 按创建时间（同一时刻按名称）串行执行：控制器先把 `status.phase` 写为 `Running` 再动 `DevBox`，后来者在前序操作结束前保持 `Pending` 等待。
+- `Restart` 只接受 `Running` / `Failed` 阶段，`Pending` / `Starting` 中的开发机会以 `DevBoxNotRunning` 失败。
 - 失败只记录在 `DevBoxOperation` 自身 `status` 中，不污染 `DevBox.status.phase`；`spec.volumes` 挂载的共享 PVC 不受 `ResetRootDisk` / `Rebase` 影响。
 - v0.7 起不再支持 `devbox.scclabs.dev/action` / `devbox.scclabs.dev/rebase` 注解，v0.8 起不再支持 `spec.restartAt`；命令式操作统一使用 `DevBoxOperation`。
 - 前置条件不满足时操作直接进入 `Failed`（如 `DevBoxNotRunning`、`DevBoxNotStopped`、`DevBoxNotFound`），可通过 `status.message` 与 `Ready` Condition 查看原因。
 
 ### 1.4 准入校验规则（CEL + ValidatingWebhook）
+
+> 第 1、3 条只由 Validating Webhook 执行（两者都要读取 `status`，CEL 无法表达）。Helm Chart 默认 `webhook.enabled: false`，且 Chart 目前不渲染 `ValidatingWebhookConfiguration`；未注册 Webhook 的集群中这两条保护不生效，需按 `config/webhook` 另行注册。其余规则由 CRD 内置 CEL 保证，始终生效。
 
 1. **`rootDisk.storageClassName` 不可变**：根盘 PVC 存在期间禁止修改（仅允许把省略的值回填为 `status.rootDisk.storageClassName`），防止孤儿数据卷；如需更换，先执行 `ResetRootDisk`。
 2. **`rootDisk.size` 单调不减**：只允许在线扩容（`self.size >= oldSelf.size`），禁止缩容。
@@ -238,10 +252,10 @@ spec:
   # 来源开发机（位于同一 namespace）
   devBoxName: kcs-mclsrexo
 
-  # 目标仓库与标签（最终推送为 <registry>/<namespace>/<repository>:<tag>）
+  # 目标仓库与标签：repository 为完整的 registry/project/repo（不含 tag 或 digest），按原样推送为 <repository>:<tag>
   destination:
-    repository: devbox/pytorch-flashattn
-    tags:
+    repository: cr.example.com/forge-demo/devbox/pytorch-flashattn
+    tags:                                # 至少 1 个、最多 16 个，每个须匹配 ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$
       - v1
       - cuda12.4-latest
 
@@ -261,7 +275,8 @@ spec:
         value: llm
     workingDir: /root
 
-  # 提交成功后是否在下次启动时自动将该镜像设为 DevBox 新底座并清空 upper/（仅离线停机提交允许设为 true，防止在线快照后的写入丢失）
+  # 提交成功后是否在下次启动时自动将该镜像设为 DevBox 新底座并清空 upper/（仅离线停机提交允许设为 true，防止在线快照后的写入丢失：
+  # CEL 拒绝与 consistency: Freeze 组合；若构建开始时 DevBox 仍有 Pod 持有根盘，提交以 RebaseOnLiveCommit 失败）
   rebaseDevBox: false
   prewarmNode: false                     # 推送成功后在源 DevBox 上次所在节点预热新镜像；省略时随 rebaseDevBox 取值
   ttlSecondsAfterFinished: 86400         # 可选：进入 Succeeded/Failed 后 N 秒自动删除本对象
@@ -273,6 +288,7 @@ status:
   baseImageDigest: sha256:8f4e2c9a71b3...
   layerDiffID: sha256:4a1b90e2c3d4...
   layerSize: 1482910208                  # 压缩后增量层字节数（约 1.38 GiB）
+  modelCacheBytes: 0                     # upper/ 中检测到的模型缓存（如 ~/.cache/huggingface）未压缩字节数；≥ 5 GiB 时发出 LargeModelCache Warning Event
   digest: sha256:e9c1778a02f4...         # 新镜像 Manifest Digest
   images:
     - cr.example.com/forge-demo/devbox/pytorch-flashattn:v1
@@ -290,13 +306,51 @@ status:
 
 ### 2.2 并发互斥与垃圾回收（GC）
 
-1. **同一 `DevBox` 提交串行化**：若同一 `devBoxName` 已有处于 `Snapshotting` / `Building` 阶段的 `DevBoxCommit`，新提交保持在 `Pending`（`reason: WaitingForActiveCommit`），避免并发生成冗余快照。
-2. **快照期间防误删锁**：`DevBoxCommit` 添加 Finalizer `devbox.scclabs.dev/commit`。无论构建成功、失败还是中途被用户删除 CR，Operator 都确保构建命名空间中的临时 PVC、跨命名空间或同命名空间的 `VolumeSnapshot` 以及临时凭据被彻底清理，不留存储泄漏。
-3. **停机期间提交锁**：当离线提交正在读取 `Stopped` 开发机的 rootdisk PVC 时，若用户此刻点击开机（`desiredState: Running`），`DevBoxReconciler` 检测到存在活跃离线 Commit Job，会在 `Starting`（`MountingStorage`）短暂等待 Commit 读取完毕释放 RWO 卷后再挂载启动，避免 RWO Multi-Attach 错误。
+1. **同一 `DevBox` 提交串行化**：若同一 `devBoxName` 已有处于 `Snapshotting` / `Building` 阶段的 `DevBoxCommit`，新提交保持在 `Pending`（`status.message` 为 `Waiting for an earlier commit of <devbox> to finish`），避免并发生成冗余快照。
+2. **快照期间防误删锁**：`DevBoxCommit` 添加 Finalizer `devbox.scclabs.dev/commit`。无论构建成功、失败还是中途被用户删除 CR，Operator 都确保项目命名空间中的临时 `VolumeSnapshot`（`<commit>-snapshot`）、快照恢复的只读 PVC（`<commit>-ro`）以及临时凭据副本（`<commit>-registry`）被彻底清理，不留存储泄漏。
+3. **离线提交期间开机**：`DevBoxReconciler` 目前**不会**检测活跃的离线 Commit Job。离线提交正在只读挂载 `Stopped` 开发机的 rootdisk PVC 时若重新开机，开发机 Pod 只能依赖 RWO 卷的 Multi-Attach 限制停留在 `Starting`（跨节点时），直到 Commit Job 结束释放卷；为保证镜像一致，离线提交完成前请勿开机。提交结束时若开发机已有 Pod，`rebaseDevBox` 不会写入 `status.pendingRebaseImage`（原因记录在 `status.message`）。
 
 ---
 
-## 3. 连续停机超期回收（默认 15 天自动释放）
+## 3. `ImagePrewarm` CRD 定义
+
+`ImagePrewarm` 为集群级（Cluster-scoped）资源，用 0-GPU Pod 按并发上限在匹配节点上预拉取镜像，新加入的匹配节点会自动补齐。
+
+```yaml
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: ImagePrewarm
+metadata:
+  name: official-pytorch-25-08-py3
+spec:
+  image: nvcr.io/nvidia/pytorch:25.08-py3    # 必填
+  nodeSelector:                              # 可选：只预热标签匹配的节点
+    nvidia.com/gpu.present: "true"
+  tolerations:                               # 可选：容忍 GPU 污点（最多 64 条）
+    - key: nvidia.com/gpu
+      operator: Exists
+  imagePullSecrets:                          # 可选（最多 16 个）：namespace 省略时取 Operator 的预热命名空间；
+    - name: harbor-pull                      # 其他命名空间的 Secret 会在本对象存续期间临时同步到预热命名空间
+      namespace: team-a
+  maxConcurrency: 5                          # 默认 5，取值 1–200：同时拉取的节点数上限
+  pinImage: true                             # 每节点保留 5m CPU / 8Mi 内存 / 0 GPU 的 sleep 哨兵 Pod，防止 kubelet 镜像 GC
+  ttlHoursAfterComplete: 0                   # Completed 后 N 小时自动删除本对象，0 表示不过期
+status:
+  phase: Completed                           # Pending | Running | Completed | Degraded
+  resolvedDigest: sha256:8f4e2c9a71b3...
+  desiredNodes: 32
+  warmedNodes: 32
+  inProgressNodes: 0
+  failedNodes: 0
+  message: ""
+  completedAt: "2026-11-11T10:00:00Z"
+```
+
+- 预热 Pod 运行在 Manager 参数 `--prewarm-namespace`（Helm `prewarm.namespace`，默认 Operator 所在命名空间）中，带 `devbox.scclabs.dev/imageprewarm=<name>`、`devbox.scclabs.dev/workload-role=helper` 标签，目标节点记录在注解 `devbox.scclabs.dev/prewarm-node`。
+- `DevBoxCommit` 的 `prewarmNode` 会在推送成功后自动创建一个针对源 DevBox 上次所在节点的短期 `ImagePrewarm`。
+
+---
+
+## 4. 连续停机超期回收（默认 15 天自动释放）
 
 对齐 `ai-prd` §3.1 与 §6.2 规则。保留期是 Operator 级集群策略，不在 `DevBox` spec 中声明：由 Manager 参数 `--retention-days-after-stop`（Helm `retention.daysAfterStop`，默认 `15`，`0` 关闭自动释放）与 `--retention-reclaim`（Helm `retention.reclaim`，`trash` | `delete`，默认 `trash`）配置。
 

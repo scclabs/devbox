@@ -86,7 +86,7 @@ var _ = Describe("Metering arithmetic", func() {
 		}
 		Expect(totalUsageSeconds(box)).To(Equal(int64(maxUsageSegments * 10)))
 
-		openSegment(box, time.Unix(100_000, 0))
+		openSegment(box, time.Unix(100_000, 0), effectiveSegmentResources(containerResources(box)))
 
 		Expect(box.Status.Segments).To(HaveLen(maxUsageSegments))
 		Expect(box.Status.Segments[0].ID).To(Equal(int64(2)), "the oldest closed segment goes first")
@@ -99,8 +99,8 @@ var _ = Describe("Metering arithmetic", func() {
 
 	It("adopts an open segment instead of opening a second one", func() {
 		box := &devpilotv1alpha1.DevBox{}
-		openSegment(box, time.Unix(100, 0))
-		openSegment(box, time.Unix(200, 0))
+		openSegment(box, time.Unix(100, 0), nil)
+		openSegment(box, time.Unix(200, 0), nil)
 
 		Expect(box.Status.Segments).To(HaveLen(1))
 		Expect(box.Status.Segments[0].StartTime.Time.Unix()).To(Equal(int64(100)))
@@ -108,13 +108,13 @@ var _ = Describe("Metering arithmetic", func() {
 
 	It("sums closed segments and clamps negative durations", func() {
 		box := &devpilotv1alpha1.DevBox{}
-		openSegment(box, time.Unix(500, 0))
+		openSegment(box, time.Unix(500, 0), nil)
 		closeSegment(box, time.Unix(400, 0), devpilotv1alpha1.EndReasonUserStopped)
 		Expect(box.Status.Segments[0].DurationSeconds).To(Equal(int64(0)))
 
-		openSegment(box, time.Unix(1000, 0))
+		openSegment(box, time.Unix(1000, 0), nil)
 		closeSegment(box, time.Unix(1120, 0), devpilotv1alpha1.EndReasonUserStopped)
-		openSegment(box, time.Unix(2000, 0))
+		openSegment(box, time.Unix(2000, 0), nil)
 
 		Expect(totalUsageSeconds(box)).To(Equal(int64(120)))
 	})

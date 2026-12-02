@@ -147,6 +147,19 @@ func (r *DevBoxOperationReconciler) execute(ctx context.Context, op *devpilotv1a
 		return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
 	}
 
+	// Running is persisted before the operation touches the devbox, so a later
+	// operation on the same devbox waits for it even if this controller dies
+	// half way; the retry then re-runs the (idempotent) steps.
+	if op.Status.Phase != devpilotv1alpha1.OperationPhaseRunning {
+		before := op.DeepCopy()
+		op.Status.Phase = devpilotv1alpha1.OperationPhaseRunning
+		op.Status.Message = fmt.Sprintf("Running %s on devbox %s", op.Spec.Type, box.Name)
+		r.setOperationCondition(op, metav1.ConditionFalse, "Running", op.Status.Message)
+		if err := r.patchOperationStatus(ctx, before, op); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	switch op.Spec.Type {
 	case devpilotv1alpha1.OperationTypeRestart:
 		return r.executeRestart(ctx, op, box)
@@ -166,6 +179,11 @@ func (r *DevBoxOperationReconciler) executeRestart(
 	if box.Spec.DesiredState != devpilotv1alpha1.DesiredStateRunning {
 		r.failOperation(op, "DevBoxNotRunning",
 			fmt.Sprintf("Restart requires spec.desiredState=Running, current desiredState is %q", box.Spec.DesiredState))
+		return ctrl.Result{}, nil
+	}
+	if box.Status.Phase != devpilotv1alpha1.PhaseRunning && box.Status.Phase != devpilotv1alpha1.PhaseFailed {
+		r.failOperation(op, "DevBoxNotRunning",
+			fmt.Sprintf("Restart requires a running or failed devbox, current phase is %q", box.Status.Phase))
 		return ctrl.Result{}, nil
 	}
 
@@ -242,7 +260,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 	box.Status.ImageSizeBytes = 0
 	box.Status.StopReason = devpilotv1alpha1.StopReasonNone
 	box.Status.Phase = devpilotv1alpha1.PhasePending
-	box.Status.Message = "Root disk deleted; it is recreated on the next start"
+	box.Status.Message = "Root disk deleted; a fresh one is provisioned from spec.image"
 	removeDevBoxCondition(box, ConditionPreempted)
 	removeDevBoxCondition(box, ConditionRootDiskReady)
 	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
@@ -297,11 +315,27 @@ func (r *DevBoxOperationReconciler) operationInProgress(ctx context.Context, cur
 		if other.Name == current.Name || other.Spec.DevBoxName != current.Spec.DevBoxName {
 			continue
 		}
-		if other.Status.Phase == devpilotv1alpha1.OperationPhaseRunning {
+		switch other.Status.Phase {
+		case devpilotv1alpha1.OperationPhaseRunning:
+			return true, nil
+		case devpilotv1alpha1.OperationPhaseSucceeded, devpilotv1alpha1.OperationPhaseFailed:
+			continue
+		}
+		// Unfinished operations run in creation order, so two operations created
+		// together cannot both pass this check and race on the devbox.
+		if createdBefore(other, current) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// createdBefore orders operations by creation time, then by name.
+func createdBefore(a, b *devpilotv1alpha1.DevBoxOperation) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return a.Name < b.Name
 }
 
 func (r *DevBoxOperationReconciler) deleteDevBoxPods(ctx context.Context, box *devpilotv1alpha1.DevBox) error {

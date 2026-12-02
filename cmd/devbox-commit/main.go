@@ -117,7 +117,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	flags.StringVar(&compression, "compression", commit.CompressionZstd,
 		"Layer compression: zstd, zstd:chunked, or gzip. A docker base image accepts gzip only.")
 	flags.StringVar(&excludes, "exclude", "",
-		"Comma separated extra globs to skip, relative to the layer root.")
+		"Extra globs to skip, relative to the layer root: a JSON string array, or a comma separated list.")
 	flags.BoolVar(&cleanCache, "clean-package-cache", true,
 		"Strip apt archives and pip, uv and npm caches from the layer.")
 	flags.StringVar(&scratchDir, "scratch-dir", os.Getenv("TMPDIR"),
@@ -133,7 +133,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	flags.StringVar(&author, "author", "", "Set the image config author.")
 	flags.StringVar(&comment, "comment", "", "Set the commit message recorded in the image history.")
 	flags.StringVar(&envPairs, "env", "",
-		"Comma separated NAME=VALUE entries to set in the image config.")
+		"NAME=VALUE entries to set in the image config: a JSON string array, or a comma separated list.")
 	flags.StringVar(&workingDir, "working-dir", "", "Replace the image config working directory.")
 	flags.StringVar(&cmdLine, "cmd", "",
 		"Replace the image config CMD; a shell quoted string, parsed like a Dockerfile CMD.")
@@ -186,6 +186,11 @@ func run(args []string, stdout, stderr *os.File) int {
 		logf("Startup failed", "err", err.Error())
 		return 2
 	}
+	excludePaths, err := parseList(excludes)
+	if err != nil {
+		logf("Startup failed", "err", "invalid --exclude: "+err.Error())
+		return 2
+	}
 
 	secrets, err := readPassword(password, passwordFile)
 	if err != nil {
@@ -221,7 +226,7 @@ func run(args []string, stdout, stderr *os.File) int {
 		UpperDir:          input.upperDir,
 		Source:            input.source,
 		OpaqueDirs:        input.opaque,
-		ExcludePaths:      splitList(excludes),
+		ExcludePaths:      excludePaths,
 		CleanPackageCache: cleanCache,
 		Compression:       compression,
 		Changes:           changes,
@@ -397,7 +402,11 @@ func resolveBaseMeta(meta *initroot.BaseImageMeta, err error, image, digest *str
 // buildChanges assembles the config overlay from the CLI.
 func buildChanges(author, comment, envPairs, workingDir, cmdLine string) (commit.Changes, error) {
 	changes := commit.Changes{Author: author, Comment: comment, WorkingDir: workingDir}
-	for _, pair := range splitList(envPairs) {
+	pairs, err := parseList(envPairs)
+	if err != nil {
+		return changes, fmt.Errorf("invalid --env: %w", err)
+	}
+	for _, pair := range pairs {
 		key, value, ok := strings.Cut(pair, "=")
 		if !ok || key == "" {
 			return changes, fmt.Errorf("invalid env entry %q, want NAME=VALUE", pair)
@@ -562,6 +571,27 @@ func printSummary(stdout *os.File, result *commit.PushResult) {
 		_, _ = fmt.Fprintf(w, "IMAGE\t%s\n", image)
 	}
 	_ = w.Flush()
+}
+
+// parseList reads a list flag. A JSON string array keeps entries verbatim, so a
+// value may contain commas (NO_PROXY=a,b or a {a,b} glob); any other value is
+// read as the legacy comma separated list.
+func parseList(value string) ([]string, error) {
+	trimmed := strings.TrimSpace(value)
+	if !strings.HasPrefix(trimmed, "[") {
+		return splitList(value), nil
+	}
+	var entries []string
+	if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
+		return nil, fmt.Errorf("parse JSON list: %w", err)
+	}
+	out := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry != "" {
+			out = append(out, entry)
+		}
+	}
+	return out, nil
 }
 
 // splitList splits a comma separated flag, dropping blank entries.

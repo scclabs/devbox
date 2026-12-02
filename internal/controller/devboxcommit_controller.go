@@ -446,9 +446,12 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		"--scratch-dir=" + CommitScratchMount,
 		"--result-file=" + CommitResultPath,
 	}
-	excludes := spec.ExcludePaths
-	if len(excludes) > 0 {
-		args = append(args, "--exclude="+strings.Join(excludes, ","))
+	// Lists are passed as JSON so an entry may contain a comma (a {a,b} glob,
+	// NO_PROXY=a,b); the CLI still reads a plain comma separated list.
+	if excludes := spec.ExcludePaths; len(excludes) > 0 {
+		if data, err := json.Marshal(excludes); err == nil {
+			args = append(args, "--exclude="+string(data))
+		}
 	}
 	changes := spec.Changes
 	if changes == nil {
@@ -915,11 +918,19 @@ func cleanPackageCache(spec devpilotv1alpha1.DevBoxCommitSpec) bool {
 	return spec.CleanPackageCache == nil || *spec.CleanPackageCache
 }
 
-// envPairs renders the config env overlay as the CLI's NAME=VALUE list.
+// envPairs renders the config env overlay as the CLI's JSON array of
+// NAME=VALUE entries, or "" when there is nothing to set.
 func envPairs(env []devpilotv1alpha1.NameValue) string {
+	if len(env) == 0 {
+		return ""
+	}
 	pairs := make([]string, 0, len(env))
 	for _, entry := range env {
 		pairs = append(pairs, entry.Name+"="+entry.Value)
 	}
-	return strings.Join(pairs, ",")
+	data, err := json.Marshal(pairs)
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }

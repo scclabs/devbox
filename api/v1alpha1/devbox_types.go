@@ -222,9 +222,11 @@ type DevBoxScheduling struct {
 	StickyNodeAffinity *bool `json:"stickyNodeAffinity,omitempty"`
 
 	// prepull controls GPU-free two-phase pre-pulling before claiming GPUs.
-	// Auto enables it when GPUs > 0, no eligible node caches the image, and
-	// the image size meets the operator threshold. Always forces pre-pull on
-	// GPU DevBoxes when not cached; Never disables it.
+	// Auto enables it when spec.resources requests GPUs, no eligible node
+	// caches the image, and the image size meets the operator threshold.
+	// Always forces pre-pull on such GPU DevBoxes when not cached; Never
+	// disables it. GPUs injected at admission by an instance-type webhook are
+	// not visible in spec.resources, so those DevBoxes are not pre-pulled.
 	// +optional
 	// +kubebuilder:default=Auto
 	Prepull PrepullPolicy `json:"prepull,omitempty"`
@@ -526,11 +528,9 @@ type RootDiskStatus struct {
 
 // DevBoxEndpoints is the northbound access surface of a DevBox.
 type DevBoxEndpoints struct {
-	// ssh is the public SSH target in [user@]host[:port] form. It is empty
-	// when SSH is disabled or no public gateway has been assigned.
-	// +optional
 	// ssh is the SSH URI for connecting through the cluster SSH gateway,
 	// formatted as ssh://<user>@<host>:<port> (omitting :22 on the default port).
+	// It is empty when SSH is disabled or no SSH gateway is configured.
 	// +optional
 	SSH string `json:"ssh,omitempty"`
 
