@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | **GPU 算法开发机（主力场景）** | 单/多卡 GPU、Guaranteed QoS、共享存储 PVC、SSH 网关、TensorBoard、抢占模式与运行计量 | [devbox-pytorch.yaml](../deploy/examples/devbox-pytorch.yaml) |
 | **单机多卡模型微调（LoRA / SFT）** | 多卡 GPU（如 4×/8×）、大比例 `/dev/shm`、只读底座模型 + 读写 Checkpoint 卷、`HF_HOME` 重定向、TensorBoard、训练不断线固化 | [devbox-finetune.yaml](../deploy/examples/devbox-finetune.yaml) |
-| **纯 CPU 调试机 / 按需冷创建** | `gpus: 0`、无 NVIDIA 运行时依赖、初始 `desiredState: Stopped` 预分配系统盘、闲置自动关机 | [devbox-cpu-minimal.yaml](../deploy/examples/devbox-cpu-minimal.yaml) |
+| **纯 CPU 调试机 / 按需冷创建** | 不申请 `nvidia.com/gpu`、无 NVIDIA 运行时依赖、初始 `desiredState: Stopped` 预分配系统盘、闲置自动关机 | [devbox-cpu-minimal.yaml](../deploy/examples/devbox-cpu-minimal.yaml) |
 | **模型推理与多端口调试（HTTP + gRPC）** | 只读权重共享盘（`readOnly: true`）、同时暴露 HTTP 与 gRPC 服务、可用区（`zone`）与污点容忍 | [devbox-inference-grpc.yaml](../deploy/examples/devbox-inference-grpc.yaml) |
 | **运行中在线保存镜像（不中断进程）** | `consistency: Sync`、CSI `VolumeSnapshot`、`zstd` 压缩、包缓存清理、路径排除 | [devbox-commit.yaml](../deploy/examples/devbox-commit.yaml) |
 | **停机离线固化并 Rebase 瘦身** | `consistency: OfflineOnly`、`zstd:chunked`、`rebaseDevBox: true`、节点自动预热 `prewarmNode: true` | [devbox-commit-offline-rebase.yaml](../deploy/examples/devbox-commit-offline-rebase.yaml) |
@@ -50,7 +50,7 @@
 
 以 [devbox-pytorch.yaml](../deploy/examples/devbox-pytorch.yaml) 为例：
 
-1. 将文件中的 `spec.access.ssh.authorizedKeys` 替换为你自己的 SSH 公钥，按需调整 `storageClassName`、`gpuModel` 与 `volumes`（若暂无共享 PVC 可先删除 `volumes` 段）。
+1. 将文件中的 `spec.access.ssh.authorizedKeys` 替换为你自己的 SSH 公钥，按需调整 `storageClassName`、`resources.limits`、GPU 型号 `nodeSelector` 与 `volumes`（若暂无共享 PVC 可先删除 `volumes` 段）。
 2. 提交创建：
 
 ```bash
@@ -80,13 +80,15 @@ kubectl get devbox kcs-pytorch-dev -o yaml
 
 ### 3.1 GPU 开发机 vs 纯 CPU 开发机
 
-- **GPU 开发机（`spec.resources.gpus > 0`）**：
-  - Operator 自动为 Pod 注入 `runtimeClassName: nvidia`，请求 `nvidia.com/gpu`，并在 `gpuModel` 非空时添加节点标签选择器（默认键为 `scclabs.dev/gpu`）。
-  - CPU 与内存固定设置 `requests == limits`（Guaranteed QoS），避免训练过程中因节点内存压力被驱逐。
-  - 容器内的 `/dev/shm` 会按 `memory * shmRatio`（默认 `0.5`，即内存的一半）分配为内存盘，防止 PyTorch `DataLoader` 多进程报错。
-- **纯 CPU 开发机（`spec.resources.gpus: 0`）**：
+`spec.resources` 是标准的 `corev1.ResourceRequirements`。通常只填 `limits`，省略 `requests` 时控制器把 `requests` 镜像为 `limits`（Guaranteed QoS），避免训练过程中因节点内存压力被驱逐。`spec.resources` 为空时：若带 `workspace.scclabs.dev/instance-type` 注解/标签，由外部 Pod Mutating Webhook 按规格注入；否则默认 `4 CPU / 8Gi`。
+
+- **GPU 开发机（`limits` 中 `nvidia.com/gpu > 0`）**：
+  - Operator 自动为 Pod 设置 `runtimeClassName: nvidia`。
+  - GPU 型号通过 `spec.nodeSelector`（如 `scclabs.dev/gpu: RTX-4090`）或 `spec.scheduling.affinity`（多型号 `In` 匹配）约束。
+  - 容器内的 `/dev/shm` 是内存 `emptyDir`，默认由 Linux 限制为容器内存上限的 50%；需要固定大小时设置 `spec.shmSize`。
+- **纯 CPU 开发机（不申请 `nvidia.com/gpu`）**：
   - 不要求 GPU 节点，不设置 `nvidia` RuntimeClass，适合代码阅读、数据预处理、CPU 编译测试。
-  - 同样拥有完整的 rootfs 持久化、`/dev/shm` 配比、SSH 与自定义端口。参见 [devbox-cpu-minimal.yaml](../deploy/examples/devbox-cpu-minimal.yaml)。
+  - 同样拥有完整的 rootfs 持久化、`/dev/shm`、SSH 与自定义端口。参见 [devbox-cpu-minimal.yaml](../deploy/examples/devbox-cpu-minimal.yaml)。
 
 ### 3.2 创建时先准备磁盘暂不开机（`desiredState: Stopped`）
 
@@ -133,14 +135,15 @@ v0.8 起 `spec.rootDisk.persistWorkspace` 与默认的根盘 `/workspace` 子路
 - **`spec.env`**：可注入 `HF_ENDPOINT`、`NCCL_DEBUG` 等环境变量（最多 128 项）。注意：**以 `DEVBOX_` 开头的变量名由系统保留**，CRD 与 Webhook 会拒绝用户覆盖。
 - **调度控制**：
   - `spec.zone`：自动映射为 `topology.kubernetes.io/zone`。
-  - `spec.nodeSelector`：与 `gpuModel`、`zone` 合并，冲突时以 `spec.nodeSelector` 优先。
+  - `spec.nodeSelector`：与 `zone` 合并，冲突时以 `spec.nodeSelector` 优先。
+  - `spec.scheduling`：`stickyNodeAffinity`（默认 `true`，优先回到上次节点复用镜像缓存）、`prepull`（`Auto | Always | Never`）与自定义 `affinity`。
   - `spec.tolerations`：透传至 Pod，便于调度到带专用 GPU 污点的节点。
 
 ### 3.5 创建后哪些字段可改、哪些不可变？
 
 | 字段 | 创建后能否修改 | 说明 |
 | --- | --- | --- |
-| `resources`（GPU/CPU/内存/`shmRatio`） | 可改 | 修改后会重建 Pod 生效，rootdisk 内容完整保留 |
+| `resources` / `shmSize` | 可改 | 修改后会重建 Pod 生效，rootdisk 内容完整保留 |
 | `volumes` / `env` / `command` / `nodeSelector` / `tolerations` | 可改 | 修改后重建 Pod 生效 |
 | `access.ssh.authorizedKeys` | 可改 | **热更新**：直接刷新 Secret，不重启运行中的 Pod |
 | `access.ports` | 可改 | 修改端口会同步更新共享 Service 的端口与 `appProtocol`，并按需重建 Pod；北向路由由 `kubeport` 跟随收敛 |
@@ -223,7 +226,7 @@ kubectl patch devbox kcs-pytorch-dev --type=merge -p '{"spec":{"desiredState":"R
 **方式 B：创建一次性 `DevBoxOperation`**（重启容器、重置系统盘等命令式操作；`spec` 不可变，每次操作一个对象，便于审计）：
 
 ```bash
-# 重启容器（删除并重建 Pod，保留全部根盘数据；仅 Running / Failed 状态）
+# 重启容器（删除并重建 Pod，保留全部根盘数据；要求 desiredState=Running）
 kubectl create -f - <<YAML
 apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBoxOperation
@@ -260,9 +263,10 @@ DevBox **没有** `spot` / `preemptible` 字段：是否跑在抢占式容量上
 
 - **闲置自动关机（`spec.lifecycle.idleShutdownMinutes`）**：
   - 设置大于 0 的分钟数后，若自开机或最近一次 `devbox.scclabs.dev/last-active` 活跃时间起超过该阈值未活跃，DevBox 会自动将实例关机并闭合当前计量段（`endReason: IdleTimeout`）。
-- **停机后保留期（`spec.rootDisk.retentionDaysAfterStop`）**：
-  - 默认 `15` 天（`0` 表示永久保留不自动清理）。
-  - 自实例进入 `Stopped`（含被抢占）起累计连续未运行时间（可在 `status.scheduledReleaseTime` 查看预计清理时间）；在到期前 72 小时和 24 小时发送预警（`ShutdownRetentionExpiring` Condition 与 Event）。
+- **停机后保留期（集群统一配置）**：
+  - 由平台管理员通过 Helm `retention.daysAfterStop` 配置，默认 `15` 天（`0` 表示永久保留不自动清理），不再是 DevBox 字段。
+  - 自实例进入 `Stopped`（含被抢占）起累计连续未运行时间（可在 `status.scheduledReleaseTime` 查看预计清理时间）；在到期前 72 小时和 24 小时设置 `RetentionExpiring` Condition 并发送 `ShutdownRetentionExpiring` Warning Event。
+  - 到期后根盘按 Helm `retention.reclaim` 处理：默认 `trash` 移入 voltrash 回收站缓冲期，`delete` 直接删除。
   - 重新开机后会清零停机计时并清除预警。
 
 ### 5.4 查看运行段计量明细
@@ -340,8 +344,8 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
 ### 9.1 推荐实践要点
 
 1. **多卡规格与 `/dev/shm` 配比**：
-   - `spec.resources.gpus` 支持单机 `0..64` 卡；GPU 型 DevBox 自动以 `requests == limits`（Guaranteed QoS）向集群申请 CPU、内存与 `nvidia.com/gpu`，防止微调进程因节点内存压力被驱逐。
-   - PyTorch `DDP` / `FSDP` / `DeepSpeed` 多进程 `DataLoader` 与 NCCL 进程间通信强依赖共享内存。请按显存与并发 `num_workers` 合理配置主机内存与 `shmRatio`（默认 `"0.5"`，例如 `memory: 128Gi` 对应 `/dev/shm` `64Gi`）。
+   - 在 `spec.resources.limits` 中按单机卡数设置 `nvidia.com/gpu`；只填 `limits` 即以 `requests == limits`（Guaranteed QoS）向集群申请 CPU、内存与 GPU，防止微调进程因节点内存压力被驱逐。
+   - PyTorch `DDP` / `FSDP` / `DeepSpeed` 多进程 `DataLoader` 与 NCCL 进程间通信强依赖共享内存。`/dev/shm` 默认为容器内存上限的 50%（例如 `memory: 128Gi` 对应 `64Gi`），不够时用 `spec.shmSize` 显式设置。
 2. **存储分层：避免权重与 Checkpoint 撑爆根盘**：
    - **环境放根盘（rootdisk）**：CUDA 工具链、PyTorch、`deepspeed`、`peft`、`flash-attn` 等系统库与 Python 依赖留在根盘，便于跨机保留与 `DevBoxCommit` 固化。
    - **权重与样本放共享 PVC（`spec.volumes`）**：通过只读卷挂载底座权重（如 `/models`，`readOnly: true`），通过读写卷挂载数据集与 Checkpoint 输出目录（如 `/workspace`，`readOnly: false`，见 3.3.1）。
@@ -364,7 +368,7 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
 
 1. **为什么修改 `spec.image` 时被 Webhook 拒绝？**
    - 当根盘已创建并绑定了 `status.activeImageDigest` 后，强行更换基础镜像会让已有 `upper/` 中的动态库路径与新底层系统错位。
-   - **解决**：如果希望保留当前系统环境并切换基础镜像，请先关机后创建 `rebaseDevBox: true` 的 `DevBoxCommit`；如果不需要旧根盘数据，先关机再执行 `kubectl annotate devbox <name> devbox.scclabs.dev/action="reset-rootdisk=$(date +%s)" --overwrite`，然后再修改 `spec.image` 开机。
+   - **解决**：如果希望保留当前系统环境并切换基础镜像，请先关机后创建 `rebaseDevBox: true` 的 `DevBoxCommit`；如果不需要旧根盘数据，先关机再创建 `type: ResetRootDisk` 的 `DevBoxOperation`（见 5.1），然后再修改 `spec.image` 开机。
 
 2. **执行 `reset-rootdisk` 报错 `reset-rootdisk requires a stopped devbox`？**
    - 仅支持在 `Stopped` 或 `Failed` 阶段重置根盘。请先关机并等待 `status.phase` 变为 `Stopped` 后再重试。

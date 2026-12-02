@@ -259,7 +259,7 @@ loopCSI:
     allowLiveCopy: true      # 配合 DevBox 控制器冻结窗口使用
     deletionPolicy: Delete
 
-# 若需将 shared-loop-vast 设为默认在线快照映射（也可在 DevBox.spec.rootDisk.volumeSnapshotClassName 中逐个指定）
+# 将 shared-loop-vast 映射到其在线快照类（v0.8 起只能在此按 StorageClass 映射，DevBox 上不再有 volumeSnapshotClassName）
 defaults:
   snapshotClassByStorageClass:
     block-nvme: csi-rbdplugin-snapclass
@@ -267,7 +267,7 @@ defaults:
     shared-loop-vast: devbox-loop-snapclass
 ```
 
-用户侧 `DevBox` 资源声明与使用原生块存储完全一致，仅需将 `spec.rootDisk.storageClassName` 设为上述 `shared-loop-vast`（并按需指定 `volumeSnapshotClassName`）。
+用户侧 `DevBox` 资源声明与使用原生块存储完全一致，仅需将 `spec.rootDisk.storageClassName` 设为上述 `shared-loop-vast`；快照类由上面的 `defaults.snapshotClassByStorageClass` 按 PVC 实际 StorageClass 自动选取。
 
 ### 生产 PoC 准入检查清单（开启 `loopCSI.enabled=true` 前必做）
 

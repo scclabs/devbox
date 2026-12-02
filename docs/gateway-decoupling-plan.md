@@ -1,6 +1,8 @@
 # 北向网关解耦与 `kubeport` 组装落地方案
 
 > **状态：已被取代。** `kubeport` 收敛为瘦网关后，北向路由与 `status.endpoints` 改由 `devbox` Operator 依集群级参数自行组装（见 [access-and-security.md](access-and-security.md) 1.3 与 [roadmap.md](roadmap.md) M8）。本文的南向契约（共享 `Service`、`appProtocol`、`<devbox>-hostkey`）仍然有效；由 `kubeport` 投射路由、把网关公钥 SSA 合并进 `spec.access.ssh.authorizedKeys` 的部分不再实施。
+>
+> 文中其余描述也停留在当时的 API：内置 JupyterLab（`<devbox>-jupyter` Secret、`jupyter` 端口）已于 0.5.0 移除，`ssh.enabled` 已于 v0.8 移除（`authorizedKeys` 非空即启用），Pod 名已由 `<devbox>-pod` 改为 `<devbox>`，`retentionDaysAfterStop` 已收敛为 Helm `retention.daysAfterStop`。以 [operator-and-crd.md](operator-and-crd.md) 与 [user-guide.md](user-guide.md) 为准。
 
 ## 1. 背景与定位边界
 
