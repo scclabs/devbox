@@ -186,7 +186,7 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
 
 ### 在线一致性保障
 
-- **默认模式（`consistency: Sync`）**：对于原生块存储 PVC，触发容器内 `/proc/1/exe --flush` 将文件系统页缓存刷盘后立即打 CSI 快照，对开发机内正在运行的 GPU 训练零停顿。对于 **`loop.devbox.scclabs.dev` 根盘 PVC**，[`DevBoxCommitReconciler`](../internal/controller/devboxcommit_freeze.go) 会自动将 `Sync` 提升为 `Freeze`，避免在 `disk.img` 仍被写入时复制出撕裂镜像。
+- **默认模式（`consistency: Sync`）**：对于原生块存储 PVC，触发容器内 `/proc/1/exe --flush` 将文件系统页缓存刷盘后立即打 CSI 快照，对开发机内正在运行的 GPU 训练零停顿。对于 **`--freeze-csi-drivers` 所列驱动（默认 `loop.csi.scclabs.dev`）的根盘 PVC**，[`DevBoxCommitReconciler`](../internal/controller/devboxcommit_freeze.go) 会自动将 `Sync` 提升为 `Freeze`，避免在 `disk.img` 仍被写入时复制出撕裂镜像。
 - **严格冻结模式（`consistency: Freeze`）**：控制器通过 `pods/exec` 调起容器内 `/proc/1/exe --freeze --freeze-timeout=<window+10s>` 执行 `syncfs` + `FIFREEZE`，在窗口 `--commit-freeze-timeout`（默认 `30s`）内创建并确认快照切点（`CreationTime` 或 `ReadyToUse`）后再关闭 stdin 正常解冻；只有确认在全程保持冻结（helper `exit 0`）期间完成切点的快照才会被保留，否则立即销毁快照并标为 `FreezeFailed`。
 - **无 CSI Snapshot 环境降级**：当 StorageClass 未配置对应的 `VolumeSnapshotClass` 时，Operator 提示等待停机后走离线提交（`OfflineOnly` 语义）。
 

@@ -326,7 +326,7 @@ kubectl get devboxcommit commit-pytorch-flashattn-v1 -w
 
 `consistency` 策略说明：
 - **`Sync`（默认推荐）**：在运行中的 Pod 内执行文件系统落盘同步，然后通过 CSI `VolumeSnapshot` 创建临时只读克隆卷交由构建 Job 读取，无需停机。
-- **`Freeze`**：通过 `fsfreeze` 短暂冻结根盘文件系统完成极高一致性快照后立即解冻（使用 `loop.devbox.scclabs.dev` 共享存储根盘时会自动升级为 `Freeze`）。
+- **`Freeze`**：通过 `fsfreeze` 短暂冻结根盘文件系统完成极高一致性快照后立即解冻（根盘使用 `--freeze-csi-drivers` 所列驱动、默认 `loop.csi.scclabs.dev` 共享存储时会自动升级为 `Freeze`）。
 - **`OfflineOnly`**：仅在 DevBox 关机后构建；若创建时 DevBox 仍在运行，`DevBoxCommit` 会停留在 `Pending` 等待关机后自动开始。
 
 ### 6.2 停机离线固化并 Rebase 根盘
