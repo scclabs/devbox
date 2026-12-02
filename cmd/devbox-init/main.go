@@ -79,7 +79,7 @@ func runIOWithContext(ctx context.Context, args []string, stdin io.Reader, stdou
 		thaw        bool
 		freezeLimit time.Duration
 		rebase      bool
-		shmAutoSize bool
+		shmPercent  int
 		noop        bool
 		hold        bool
 		sshListen   string
@@ -101,9 +101,9 @@ func runIOWithContext(ctx context.Context, args []string, stdin io.Reader, stdou
 		"How long the managed command gets to exit after SIGTERM before its process group is killed.")
 	fs.BoolVar(&rebase, "rebase", false,
 		"Discard upper/ and pin the pod's base image as the new lower layer; set by the operator after a rebase commit.")
-	fs.BoolVar(&shmAutoSize, "shm-auto-size", false,
-		"Shrink /dev/shm to half of the container's cgroup memory limit when larger; "+
-			"set by the operator when spec.shmSize is omitted.")
+	fs.IntVar(&shmPercent, "shm-size-percent", 0,
+		"Remount /dev/shm with this percentage (1-100) of the container's cgroup memory limit; "+
+			"set by the operator when a Pod-level webhook injects the memory limit.")
 	fs.BoolVar(&flush, "flush", false,
 		"Flush the root filesystem and exit; used by the operator before taking an online commit snapshot.")
 	fs.BoolVar(&noop, "noop", false,
@@ -210,16 +210,16 @@ func runIOWithContext(ctx context.Context, args []string, stdin io.Reader, stdou
 	}
 
 	code, err := initroot.Boot(initroot.BootOptions{
-		Root:        root,
-		ImageRef:    imageRef,
-		ImageDigest: imageDigest,
-		Lower:       lower,
-		Rebase:      rebase,
-		ShmAutoSize: shmAutoSize,
-		GracePeriod: gracePeriod,
-		Command:     initroot.Command{Path: argv[0], Args: argv[1:]},
-		SSH:         sshOptions,
-		Logf:        logf,
+		Root:           root,
+		ImageRef:       imageRef,
+		ImageDigest:    imageDigest,
+		Lower:          lower,
+		Rebase:         rebase,
+		ShmSizePercent: shmPercent,
+		GracePeriod:    gracePeriod,
+		Command:        initroot.Command{Path: argv[0], Args: argv[1:]},
+		SSH:            sshOptions,
+		Logf:           logf,
 	})
 	if err != nil {
 		logf("Startup failed", "err", err.Error())

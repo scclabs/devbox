@@ -462,7 +462,6 @@ func TestBuildPodArgsShmSizeAndAffinity(t *testing.T) {
 		Scheme: scheme,
 		Config: Config{InitImage: "init:test"},
 	}
-	shm := apiresource.MustParse("16Gi")
 	userAffinity := &corev1.Affinity{
 		NodeAffinity: &corev1.NodeAffinity{
 			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
@@ -479,9 +478,12 @@ func TestBuildPodArgsShmSizeAndAffinity(t *testing.T) {
 	box := &devpilotv1alpha1.DevBox{
 		ObjectMeta: metav1.ObjectMeta{Name: "ai-box", Namespace: "team-a"},
 		Spec: devpilotv1alpha1.DevBoxSpec{
-			Image:   "nvcr.io/nvidia/pytorch:25.08-py3",
-			Args:    []string{"--bind", "0.0.0.0", "8888"},
-			ShmSize: &shm,
+			Image:          "nvcr.io/nvidia/pytorch:25.08-py3",
+			Args:           []string{"--bind", "0.0.0.0", "8888"},
+			ShmSizePercent: new(int32(25)),
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				corev1.ResourceMemory: apiresource.MustParse("64Gi"),
+			}},
 			Scheduling: devpilotv1alpha1.DevBoxScheduling{
 				Affinity: userAffinity,
 			},
@@ -508,7 +510,8 @@ func TestBuildPodArgsShmSizeAndAffinity(t *testing.T) {
 	if len(cmd) < len(wantTail) || !slices.Equal(cmd[len(cmd)-len(wantTail):], wantTail) {
 		t.Fatalf("container command = %v, want tail %v", cmd, wantTail)
 	}
-	// ShmSize should propagate to /dev/shm EmptyDir.SizeLimit.
+	// ShmSizePercent of the memory limit becomes the /dev/shm SizeLimit.
+	shm := apiresource.MustParse("16Gi")
 	var shmVol *corev1.Volume
 	for i := range pod.Spec.Volumes {
 		if pod.Spec.Volumes[i].Name == ShmVolumeName {
@@ -532,7 +535,7 @@ func TestBuildPodArgsShmSizeAndAffinity(t *testing.T) {
 }
 
 // TestSpecHashStableForUnsetNewFields guards the operator upgrade path: a DevBox
-// that sets neither spec.shmSize nor spec.scheduling.affinity must hash exactly
+// that sets neither spec.shmSizePercent nor spec.scheduling.affinity must hash exactly
 // as it did before those fields existed, or every running pod is replaced.
 func TestSpecHashStableForUnsetNewFields(t *testing.T) {
 	box := &devpilotv1alpha1.DevBox{}
@@ -579,17 +582,16 @@ func TestSpecHashStableForUnsetNewFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got != want {
-		t.Fatalf("specHash changed for a DevBox without shmSize/affinity: got %s, want %s", got, want)
+		t.Fatalf("specHash changed for a DevBox without shmSizePercent/affinity: got %s, want %s", got, want)
 	}
 
-	shm := apiresource.MustParse("1Gi")
-	box.Spec.ShmSize = &shm
+	box.Spec.ShmSizePercent = new(int32(80))
 	withShm, err := specHash(box, "pvc", info)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if withShm == want {
-		t.Fatal("expected specHash to change when spec.shmSize is set")
+		t.Fatal("expected specHash to change when spec.shmSizePercent is set")
 	}
 }
 
@@ -706,10 +708,19 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 		}
 		return pod
 	}
-	const autoFlag = "--shm-auto-size"
+	const percentFlag = "--shm-size-percent="
+
+	hasPercentFlag := func(pod *corev1.Pod, want string) bool {
+		return slices.Contains(pod.Spec.Containers[0].Command, percentFlag+want)
+	}
+	anyPercentFlag := func(pod *corev1.Pod) bool {
+		return slices.ContainsFunc(pod.Spec.Containers[0].Command, func(a string) bool {
+			return strings.HasPrefix(a, percentFlag)
+		})
+	}
 
 	// Default 4 CPU / 8Gi: /dev/shm is capped at 4Gi, the init container
-	// carries the same CPU/memory, and devbox-init double-checks the size.
+	// carries the same CPU/memory, and devbox-init leaves the size alone.
 	pod := build(newBox())
 	if got := shmOf(pod).SizeLimit; got == nil || got.Cmp(apiresource.MustParse("4Gi")) != 0 {
 		t.Fatalf("default shm sizeLimit = %v, want 4Gi", got)
@@ -719,8 +730,8 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 		initRes.Requests.Memory().Cmp(apiresource.MustParse("8Gi")) != 0 || initRes.Requests.Cpu().Cmp(apiresource.MustParse("4")) != 0 {
 		t.Fatalf("init container resources = %+v, want the main container's 4 CPU / 8Gi", initRes)
 	}
-	if !slices.Contains(pod.Spec.Containers[0].Command, autoFlag) {
-		t.Fatalf("expected %s without spec.shmSize, got %v", autoFlag, pod.Spec.Containers[0].Command)
+	if anyPercentFlag(pod) {
+		t.Fatalf("unexpected %s with a known memory limit: %v", percentFlag, pod.Spec.Containers[0].Command)
 	}
 
 	// GPUs are not copied onto the init container.
@@ -737,15 +748,15 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 		t.Fatalf("gpu shm sizeLimit = %v, want 50Gi", got)
 	}
 
-	// An explicit spec.shmSize wins and turns the boot-time check off.
+	// An explicit percentage scales the memory limit, up to all of it.
 	bExplicit := newBox()
-	bExplicit.Spec.ShmSize = new(apiresource.MustParse("16Gi"))
+	bExplicit.Spec.ShmSizePercent = new(int32(100))
 	podExplicit := build(bExplicit)
-	if got := shmOf(podExplicit).SizeLimit; got == nil || got.Cmp(apiresource.MustParse("16Gi")) != 0 {
-		t.Fatalf("explicit shm sizeLimit = %v, want 16Gi", got)
+	if got := shmOf(podExplicit).SizeLimit; got == nil || got.Cmp(apiresource.MustParse("8Gi")) != 0 {
+		t.Fatalf("explicit shm sizeLimit = %v, want 8Gi", got)
 	}
-	if slices.Contains(podExplicit.Spec.Containers[0].Command, autoFlag) {
-		t.Fatalf("unexpected %s with explicit spec.shmSize", autoFlag)
+	if anyPercentFlag(podExplicit) {
+		t.Fatalf("unexpected %s with a known memory limit", percentFlag)
 	}
 
 	// Webhook-injected flavor: memory is unknown here, so devbox-init sizes it.
@@ -758,7 +769,27 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 	if len(podFlavor.Spec.InitContainers[0].Resources.Limits) != 0 {
 		t.Fatalf("flavor init container resources = %+v, want empty", podFlavor.Spec.InitContainers[0].Resources)
 	}
-	if !slices.Contains(podFlavor.Spec.Containers[0].Command, autoFlag) {
-		t.Fatalf("expected %s for webhook-injected resources", autoFlag)
+	if !hasPercentFlag(podFlavor, "50") {
+		t.Fatalf("expected %s50 for webhook-injected resources, got %v", percentFlag, podFlavor.Spec.Containers[0].Command)
+	}
+	bFlavor.Spec.ShmSizePercent = new(int32(80))
+	if podFlavor = build(bFlavor); !hasPercentFlag(podFlavor, "80") || shmOf(podFlavor).SizeLimit != nil {
+		t.Fatalf("expected %s80 and no sizeLimit, got %v", percentFlag, podFlavor.Spec.Containers[0].Command)
+	}
+}
+
+// TestInstanceTypeHintPrefersLabel keeps the hashed flavor in line with the
+// workspace Pod webhook, which reads the label before the annotation.
+func TestInstanceTypeHintPrefersLabel(t *testing.T) {
+	box := &devpilotv1alpha1.DevBox{ObjectMeta: metav1.ObjectMeta{
+		Labels:      map[string]string{LabelInstanceType: "from-label"},
+		Annotations: map[string]string{LabelInstanceType: "from-annotation"},
+	}}
+	if got := instanceTypeHint(box); got != "from-label" {
+		t.Fatalf("instanceTypeHint() = %q, want from-label", got)
+	}
+	box.Labels = nil
+	if got := instanceTypeHint(box); got != "from-annotation" {
+		t.Fatalf("instanceTypeHint() = %q, want from-annotation", got)
 	}
 }

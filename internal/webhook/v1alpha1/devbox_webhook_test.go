@@ -153,11 +153,10 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("already used"))
 
 			obj.Spec.Volumes = nil
-			zero := apiresource.MustParse("0")
-			obj.Spec.ShmSize = &zero
+			obj.Spec.ShmSizePercent = new(int32(101))
 			_, err = validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("shmSize"))
+			Expect(err.Error()).To(ContainSubstring("shmSizePercent"))
 		})
 
 		// The shared access Service carries this name, so a spec port that

@@ -27,11 +27,13 @@ import (
 const shmKeptFlags = unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC |
 	unix.MS_SYNCHRONOUS | unix.MS_MANDLOCK | unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME
 
-// AutoSizeShm shrinks the /dev/shm tmpfs to half of the container's cgroup
-// memory limit when it is larger. It returns the old and new sizes in bytes,
-// with resized=false when nothing had to change. It needs CAP_SYS_ADMIN, so
-// it runs before Setup drops it.
-func AutoSizeShm() (current, target int64, resized bool, err error) {
+// SizeShm remounts the /dev/shm tmpfs with percent of the container's cgroup
+// memory limit. The operator only asks for it when the limit was injected by a
+// Pod-level webhook, so the emptyDir carries no sizeLimit and kubelet mounted
+// it at the whole Pod memory limit. It returns the old and new sizes in bytes,
+// with resized=false when nothing had to change. It needs CAP_SYS_ADMIN, so it
+// runs before Setup drops it.
+func SizeShm(percent int) (current, target int64, resized bool, err error) {
 	limit, err := ReadCgroupMemoryLimit(CgroupRoot)
 	if err != nil {
 		return 0, 0, false, err
@@ -44,7 +46,7 @@ func AutoSizeShm() (current, target int64, resized bool, err error) {
 		return 0, 0, false, nil
 	}
 	current = int64(st.Blocks) * int64(st.Bsize) //nolint:unconvert // Bsize is int32 on some arches
-	target = ShmTargetSize(limit, current)
+	target = ShmTargetSize(limit, current, percent)
 	if target == 0 {
 		return current, current, false, nil
 	}

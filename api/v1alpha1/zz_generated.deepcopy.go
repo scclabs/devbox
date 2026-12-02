@@ -502,10 +502,10 @@ func (in *DevBoxSpec) DeepCopyInto(out *DevBoxSpec) {
 		}
 	}
 	in.Resources.DeepCopyInto(&out.Resources)
-	if in.ShmSize != nil {
-		in, out := &in.ShmSize, &out.ShmSize
-		x := (*in).DeepCopy()
-		*out = &x
+	if in.ShmSizePercent != nil {
+		in, out := &in.ShmSizePercent, &out.ShmSizePercent
+		*out = new(int32)
+		**out = **in
 	}
 	in.RootDisk.DeepCopyInto(&out.RootDisk)
 	if in.Volumes != nil {

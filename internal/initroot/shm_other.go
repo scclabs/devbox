@@ -18,7 +18,7 @@ limitations under the License.
 
 package initroot
 
-// AutoSizeShm resizes /dev/shm (Linux only).
-func AutoSizeShm() (current, target int64, resized bool, err error) {
+// SizeShm resizes /dev/shm (Linux only).
+func SizeShm(_ int) (current, target int64, resized bool, err error) {
 	return 0, 0, false, ErrUnsupported
 }

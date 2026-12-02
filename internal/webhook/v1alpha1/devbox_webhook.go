@@ -131,9 +131,9 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
 			"a root disk size is required"))
 	}
-	if spec.ShmSize != nil && spec.ShmSize.Sign() <= 0 {
-		errs = append(errs, field.Invalid(field.NewPath("spec", "shmSize"),
-			spec.ShmSize.String(), "shmSize must be greater than zero"))
+	if p := spec.ShmSizePercent; p != nil && (*p < 1 || *p > 100) {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "shmSizePercent"),
+			*p, "shmSizePercent must be between 1 and 100"))
 	}
 	for i, env := range spec.Env {
 		if strings.HasPrefix(env.Name, reservedEnvPrefix) {

@@ -66,15 +66,15 @@ func ReadCgroupMemoryLimit(root string) (int64, error) {
 	return limit, nil
 }
 
-// ShmTargetSize returns the size /dev/shm must shrink to so it holds at most
-// half of the container's memory limit, or 0 when it already does or no limit
-// is known. It never grows /dev/shm: an explicit smaller sizeLimit wins.
-func ShmTargetSize(memoryLimit, current int64) int64 {
-	if memoryLimit <= 0 {
+// ShmTargetSize returns the size /dev/shm must be remounted with so it holds
+// percent of the container's memory limit, rounded down to whole pages, or 0
+// when it already has that size or no limit is known.
+func ShmTargetSize(memoryLimit, current int64, percent int) int64 {
+	if memoryLimit <= 0 || percent <= 0 || percent > 100 {
 		return 0
 	}
-	target := memoryLimit / 2 / shmPageSize * shmPageSize
-	if target <= 0 || current <= target {
+	target := memoryLimit * int64(percent) / 100 / shmPageSize * shmPageSize
+	if target <= 0 || current == target {
 		return 0
 	}
 	return target

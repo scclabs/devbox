@@ -44,7 +44,7 @@ spec:
       cpu: "8"
       memory: 32Gi
       nvidia.com/gpu: "1"
-  shmSize: 16Gi                          # 可选：/dev/shm（内存型 emptyDir）大小；省略时为容器内存上限的 50%
+  shmSizePercent: 50                     # 可选：/dev/shm（内存型 emptyDir）占容器内存上限的百分比（1-100），默认 50
 
   # 调度约束：GPU 型号通过节点标签选择，无专用 GPU 型号字段
   zone: shandong-1                       # 可选，映射为 topology.kubernetes.io/zone
@@ -218,7 +218,7 @@ status:
 3. **`spec.image` 保护**：当 `DevBox` 已绑定 `status.activeImageDigest` 时，直接修改 `spec.image` 会被 Webhook 拒绝并提示先通过 `DevBoxCommit` 保存镜像，或执行 `DevBoxOperation`（`ResetRootDisk` / `Rebase`）后再切换基础镜像；控制器自身完成的 Rebase（`spec.image` 等于 `status.pendingRebaseImage`）除外。
 4. **保留环境变量名保护**：禁止 `spec.env` 覆盖 `DEVBOX_*` 内部系统变量。
 5. **接入端口与卷校验**：`access.ports[].name` 不得为 `ssh`、端口号唯一，且配置了 `authorizedKeys` 时不得占用 22 端口；`volumes[]` 不得使用保留卷名（`devbox-init`、`rootdisk`、`shm`、`ssh-hostkey`），`mountPath` 须为规范化的非根绝对路径、彼此唯一，且不得遮蔽 `/mnt/.devbox-rootdisk`、`/run/devbox`、`/dev/shm`；只支持 `persistentVolumeClaim` 卷。
-6. **`shmSize` 必须大于 0**（设置时）。
+6. **`shmSizePercent` 取值 1–100**（设置时）。
 
 ---
 
