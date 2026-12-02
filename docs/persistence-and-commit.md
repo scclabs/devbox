@@ -18,6 +18,8 @@
     └── generation.json     # 最近一次挂载时间、Rebase 世代号与 cleanUnmount 标记
 ```
 
+> 根盘 PVC 只挂载在 `/mnt/.devbox-rootdisk`，不再额外子路径挂载 `/workspace`：`/workspace` 与 `/root`、`/opt` 一样落在 `upper/workspace`，随 `DevBoxCommit` 打包、随 Rebase / `ResetRootDisk` 清空。旧版本根盘遗留的 `workspace/` 目录会在下次开机时由 `devbox-init` 迁移到 `upper/workspace`（若其中已有数据则落入 `upper/workspace/rootdisk-workspace`）。
+
 ### `.meta/base-image.json` 结构
 
 ```json
@@ -170,7 +172,7 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
 ## 4. 离线提交 vs 在线热提交（CSI `VolumeSnapshot`）
 
 ```text
-情况 A：DevBox 处于 Stopped（含被抢占，离线提交）
+情况 A：DevBox 处于 Stopped（任意 stopReason，含被抢占；离线提交）
   rootdisk PVC (未挂载) ──(ReadOnlyMany / RWO 只读挂载)──► Commit Job ──► Harbor
 
 情况 B：DevBox 处于 Running（在线热提交，不中断 GPU 进程）
@@ -195,9 +197,10 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
 如果用户在数月内对同一台开发机连续执行了十几次环境大改与 `DevBoxCommit`：
 - 若不清理，`upper/` 会累积历史所有变更；
 - 若开启 `DevBoxCommit.spec.rebaseDevBox: true`：
-  - **数据零丢失安全约束（Invariant）**：`rebaseDevBox: true` **仅允许在离线停机提交（`DevBox` 处于 `Stopped`（含被抢占），此时无并发写入）时生效**！若对运行中的开发机做在线热快照提交，用户在快照时刻之后继续写入 `upper/` 的新文件并未包含在该快照镜像里，一旦重启清空 `upper/` 会导致快照后的增量修改静默丢失，因此控制器显式拒绝在在线热提交时启用 `rebaseDevBox: true`。
+  - **数据零丢失安全约束（Invariant）**：`rebaseDevBox: true` **仅允许在离线停机提交（`DevBox` 处于 `Stopped`，任意 `stopReason`，含被抢占，此时无并发写入）时生效**！若对运行中的开发机做在线热快照提交，用户在快照时刻之后继续写入 `upper/` 的新文件并未包含在该快照镜像里，一旦重启清空 `upper/` 会导致快照后的增量修改静默丢失，因此控制器显式拒绝在在线热提交时启用 `rebaseDevBox: true`。
   - **停机变基流程**：
     1. `devbox-commit` 将静态一致的 `base + upper` 固化推送到 Harbor 得到新镜像 `repo:tag@sha256:new_digest`；
     2. Operator 将 `DevBox` 的 `status.pendingRebaseImage` 记录为该新镜像摘要；
     3. 下次用户开机启动 `DevBox` 时，Operator 以 `new_digest` 拉起 Pod，`devbox-init` 校验新底座镜像就绪后，调用 [`initroot.RebaseUpper`](../internal/initroot/baseimage.go) 原子清理旧 `upper/` + `work/` + `merged/` 并重写 `.meta/base-image.json`（`rebaseCount + 1`）。
-    4. 自此 `upper/` 归零轻装上阵，文件系统状态 100% 连续无损（配合 `bz1-dev1` 已部署的 `spegel` P2P 镜像分发加速节点拉取）。若在共享存储 `disk.img` 且底层不支持 `FITRIM` 打洞的环境上需要彻底归零物理高水位，可在停机态使用 `devbox.scclabs.dev/action: reset-rootdisk` 重建 PVC。
+    4. 自此 `upper/` 归零轻装上阵，文件系统状态 100% 连续无损（配合 `bz1-dev1` 已部署的 `spegel` P2P 镜像分发加速节点拉取）。注意 `/workspace` 属于根文件系统（位于 `upper/` 中），变基时与其他根文件系统改动一并清空（其内容已随本次提交进入新镜像），只有 `spec.volumes` 挂载的目录不受影响。若在共享存储 `disk.img` 且底层不支持 `FITRIM` 打洞的环境上需要彻底归零物理高水位，可在停机态创建 `type: ResetRootDisk` 的 `DevBoxOperation` 重建 PVC。
+  - **不经 Commit 直接变基**：创建 `type: Rebase`（可选 `targetImage`）的 `DevBoxOperation`，同样写入 `status.pendingRebaseImage` 并在下次启动时清空 `upper/`，适用于放弃根盘改动、直接切换到新底座的场景。

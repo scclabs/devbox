@@ -20,7 +20,7 @@
 1. **完整满足内核态 `overlay` 文件系统契约**：上层内核 `overlay` 始终面对标准本地 `ext4`，原生支持 `d_type`、`trusted.overlay.*` 扩展属性、`0:0` 字符设备 whiteout、原子 `RENAME_WHITEOUT` 与 POSIX 硬链接，彻底避开 NFS silly rename（`.nfsXXXX`）或 `EINVAL` 拒挂问题。
 2. **元数据操作本地化收敛**：`apt install`、`conda`、`uv/pip` 解包与构建过程中大量小文件的 inode/dentry 创建与 `stat`/`unlink`/`rename`，全部在计算节点本机内核 `ext4` 页缓存、dcache/icache 与 `jbd2` 中完成，向底层共享存储转化为对单个大文件 `disk.img` 的 4 KiB 对齐块读写（Data I/O），大幅缓解并行存储元数据服务器（MDS / Metanode / CNode）压力。
 3. **天然硬性容量与 Inode 隔离**：固定逻辑大小的 `disk.img` 由内部 `ext4` 超块硬性封顶总容量与 Inode 数量，无需依赖底层共享存储配置目录级 Project Quota 即可防止单实例写爆全局池。
-4. **O(1) 整卷删除清理**：删除根盘或执行停机 `reset-rootdisk` 时，在共享存储侧只需删除单卷目录下的 `disk.img` 等少数文件，无需递归 `unlink` 数十万小文件。
+4. **O(1) 整卷删除清理**：删除根盘或在停机态执行 `DevBoxOperation` `ResetRootDisk` 时，在共享存储侧只需删除单卷目录下的 `disk.img` 等少数文件，无需递归 `unlink` 数十万小文件。
 
 ### 1.3 架构定位：**可选互补后端，而非替代原生块存储**
 
@@ -126,8 +126,8 @@
 - **镜像创建**：[`createImage`](../internal/loopcsi/image.go) 创建稀疏文件并执行 `mkfs.ext4 -F -q -b 4096 -m 0 -O ^orphan_file[,mmp] -E lazy_itable_init=1,lazy_journal_init=1,nodiscard`（在 E2E 中 1 GiB 稀疏镜像初始物理占用约 `668 KiB`，GPFS 4 MiB 块大小下 2 GiB 初始占用约 `32 MiB`）。
 - **禁用实时 `-o discard`**：不在 `ext4` 挂载期开启实时 `discard`，避免用户大量 `rm` 小文件时同步触发海量远端打洞 RPC 拖慢日常交互。
 - **卸载期批量 `FITRIM`**：当 `trimOnUnmount: true`（默认开启）时，[`NodeServer.teardown`](../internal/loopcsi/node.go) 在卸载前先确保 `Thaw`，随后执行 `ioctl(FITRIM)`（默认最小范围 `trimMinLength = 1 MiB`）。若底层共享存储不支持 `FALLOC_FL_PUNCH_HOLE`（如 NFSv3/NFSv4.1）导致失败，仅记录信息日志并继续正常卸载，不影响停机流程；在 GPFS `/fs1` 上实测 `FITRIM` 可正常打洞归还空间（`322961408` 字节 → `50331648` 字节）。
-- **空间回收边界（`rebaseDevBox` vs `reset-rootdisk`）**：
-  - `DevBoxCommit.spec.rebaseDevBox: true` 在下次开机时调用 [`initroot.RebaseUpper`](../internal/initroot/baseimage.go) 清理已有 `disk.img` 内的 `upper/`、`work/`、`merged/`，并未删除原 `disk.img`；因此在**支持打洞的后端**（如 CephFS / GPFS / NFSv4.2）上可通过随后一次卸载 `FITRIM` 回收空间，而在**不支持打洞的后端**（如 NFSv3 / NFSv4.1）上，彻底将高水位物理占用归零需在停机态使用 `devbox.scclabs.dev/action: reset-rootdisk` 注解（控制器直接删除 rootdisk PVC，下次开机重建全新稀疏 `disk.img`）。
+- **空间回收边界（`rebaseDevBox` / `Rebase` vs `ResetRootDisk`）**：
+  - `DevBoxCommit.spec.rebaseDevBox: true`（或 `DevBoxOperation` `Rebase`）在下次开机时调用 [`initroot.RebaseUpper`](../internal/initroot/baseimage.go) 清理已有 `disk.img` 内的 `upper/`、`work/`、`merged/`，并未删除原 `disk.img`；因此在**支持打洞的后端**（如 CephFS / GPFS / NFSv4.2）上可通过随后一次卸载 `FITRIM` 回收空间，而在**不支持打洞的后端**（如 NFSv3 / NFSv4.1）上，彻底将高水位物理占用归零需在停机态创建 `type: ResetRootDisk` 的 `DevBoxOperation`（控制器直接删除 rootdisk PVC，下次开机重建全新稀疏 `disk.img`）。
 
 ---
 
@@ -259,7 +259,7 @@ loopCSI:
     allowLiveCopy: true      # 配合 DevBox 控制器冻结窗口使用
     deletionPolicy: Delete
 
-# 若需将 shared-loop-vast 设为默认在线快照映射（也可在 DevBox.spec.rootDisk.volumeSnapshotClassName 中逐个指定）
+# 将 shared-loop-vast 映射到在线快照类（快照类只能在 Operator 级按 StorageClass 映射，DevBox 上没有对应字段）
 defaults:
   snapshotClassByStorageClass:
     block-nvme: csi-rbdplugin-snapclass
@@ -267,7 +267,7 @@ defaults:
     shared-loop-vast: devbox-loop-snapclass
 ```
 
-用户侧 `DevBox` 资源声明与使用原生块存储完全一致，仅需将 `spec.rootDisk.storageClassName` 设为上述 `shared-loop-vast`（并按需指定 `volumeSnapshotClassName`）。
+用户侧 `DevBox` 资源声明与使用原生块存储完全一致，仅需将 `spec.rootDisk.storageClassName` 设为上述 `shared-loop-vast`；在线快照类由 `defaults.snapshotClassByStorageClass` 按 PVC 实际 StorageClass 自动映射。
 
 ### 生产 PoC 准入检查清单（开启 `loopCSI.enabled=true` 前必做）
 
@@ -275,7 +275,7 @@ defaults:
 1. **Direct I/O 回读与 GPFS 策略核验**：非 GPFS 池在目标节点共享池目录绑定 loop 后确认 `losetup -O NAME,DIO -l` 显示 **`DIO=1`**；若为 IBM Storage Scale（GPFS）池，驱动守卫会拒绝 `directIO: required`，仅可在已确认内核不受 `IJ60020` 影响时设置 `directIO: "off"`（或 `preferred`）。
 2. **跨节点锁与断网接管测试**：在两台节点上用相同池路径测试 `F_OFD_SETLK` 互斥生效；模拟持锁节点宕机/断网，确认在存储协议租约期内旧锁释放且新节点可安全接管，无 `nolock` 或时间不同步问题。
 3. **版本与安全基线**：确认节点 NTP 时钟同步正常；如使用 IBM Storage Scale，确认客户端/服务端与内核版本组合不存在 `IJ60020`（`6.15+` / `6.12.25+` / Ubuntu `6.14.4+` 需 Scale `>=5.2.3.10` / `6.0.1.2`）；确认 CephFS 使用内核态 `ceph.ko`、NFS 使用 `hard`（推荐 `nfsvers=4.1+`）。
-4. **快照与清理验证**：实测目标池上 `CreateSnapshot`（`.snap`、`FICLONE` 或稀疏复制）的实际耗时并据此设置 `--commit-freeze-timeout`，同时验证 `FITRIM` 是否生效（若返回 `EOPNOTSUPP` 或占用不变，提前在运维指引中明确需用 `reset-rootdisk` 回收高水位空间）。
+4. **快照与清理验证**：实测目标池上 `CreateSnapshot`（`.snap`、`FICLONE` 或稀疏复制）的实际耗时并据此设置 `--commit-freeze-timeout`，同时验证 `FITRIM` 是否生效（若返回 `EOPNOTSUPP` 或占用不变，提前在运维指引中明确需用 `DevBoxOperation` `ResetRootDisk` 回收高水位空间）。
 
 ---
 
@@ -289,5 +289,5 @@ defaults:
 | **CSI Node Stage** | 未细化 `NodeStageVolume` 与 `NodePublishVolume` 分工 | **刻意不实现 `NodeStageVolume`（Publish-only）**：Kubelet 不会向 `NodeStageVolume` 传 `readonly`，因此直接在 `NodePublishVolume` 中按请求只读与否分流 `ModeReadWrite`（挂载 ext4）与 `ModeRaw`（只读 bind mount 暴露 `disk.img`）。 |
 | **`ext4` 日志处理能力** | 假设用户态只读解析器要求镜像必须绝对干净、无法处理未重放日志 | 在 [`internal/ext4/journal.go`](../internal/ext4/journal.go) 完整实现了**内存只读 jbd2 日志重放**；同时控制器依然保留 Sync→Freeze 自动提升，保证快照复制窗口内磁盘零并发写入撕裂。 |
 | **在线 Freeze 超时与可信判定** | 仅概略描述 `3s` 硬超时防死锁 | 引入可配置的 `--commit-freeze-timeout`（默认 `30s`，匹配跨节点快照或复制耗时；helper 侧设 `window+10s` 兜底）；且仅当快照切点在冻结窗口内确认且 helper 正常以 `exit 0` 退出时才保留快照，否则立即销毁快照并报错 `FreezeFailed`。 |
-| **Rebase 空间回收行为** | 规划中假设 `rebaseDevBox: true` 直接替换全新空白 `disk.img` | 实际代码中 `rebaseDevBox` 复用现有 PVC 并由 `devbox-init` 清空其中的 `upper/`/`work/`/`merged/`，因此无打洞能力后端的高水位彻底归零需通过停机 `reset-rootdisk` 注解删除重建 PVC 完成。 |
+| **Rebase 空间回收行为** | 规划中假设 `rebaseDevBox: true` 直接替换全新空白 `disk.img` | 实际代码中 `rebaseDevBox` 复用现有 PVC 并由 `devbox-init` 清空其中的 `upper/`/`work/`/`merged/`，因此无打洞能力后端的高水位彻底归零需通过停机态 `DevBoxOperation` `ResetRootDisk` 删除重建 PVC 完成。 |
 | **GPFS `O_DIRECT` 崩溃防护与 Helm YAML 1.1 修复** | 假设所有共享存储均可默认开启 `O_DIRECT + LO_FLAGS_DIRECT_IO` | 实测 IBM Storage Scale `5.2.3-5 + 5.15.0-94` 上 `kworker`（`current->mm == NULL`）异步 `O_DIRECT` 会触发 `mmfs26` `dioRdWr` 空指针 panic；在 [`loopdev`](../internal/loopdev/loopdev_linux.go) 与 [`node.go`](../internal/loopcsi/node.go) 新增 `statfs(0x47504653)` 防护（拒绝 `required`，`preferred` 回退缓冲，禁止对带 `O_DIRECT` 的 GPFS fd 绑定 loop），并修复 [`loop-csi.yaml`](../charts/devbox/templates/loop-csi.yaml) 中 YAML 1.1 将未加引号 `directIO: off` 解析为布尔 `false` 而被 `default "required"` 覆盖的问题。 |
