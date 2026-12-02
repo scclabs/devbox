@@ -151,7 +151,7 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
    - 在 `devbox-init`（本身在容器内拥有受控 `CAP_SYS_ADMIN`）收到快照前 `sync` 指令或优雅停机 `SIGTERM` 时，快速扫描一次 `upper/` 目录树（仅 `readdir` 目录节点，不读文件内容，十万目录毫秒级完成），将所有含 `trusted.overlay.opaque=y` 的相对目录路径写入 `.meta/opaque-dirs.json`。
 2. **`devbox-commit` 读取**：
    - `devbox-commit` 完全以非特权运行（`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]`、`seccompProfile: RuntimeDefault`），结合 `.meta/opaque-dirs.json` 与 `user.overlay.opaque` xattr 生成 `.wh..wh..opq`。
-   - **共享存储 `disk.img` 模式兜底**：当构建 Pod 挂载的是 [`devbox-loop-csi`](shared-storage-disk-img.md) 提供的 `ModeRaw` 只读卷（`/mnt/.devbox-rootdisk` 下无 `upper/` 而存在 `disk.img`）时，`openCommitInput` 直接调用 [`internal/ext4`](../internal/ext4) 纯 Go 只读解析器（支持内存 jbd2 日志重放）并通过 [`commit.Ext4Source`](../internal/commit/ext4source.go) 流式遍历，在非特权状态下即可直接读取原始 `ext4` 扩展属性中的 `trusted.overlay.opaque` 与 `0:0` whiteout，无需挂载块设备。
+   - **共享存储 `disk.img` 模式兜底**：当构建 Pod 挂载的是外部 [`scclabs/loop-csi`](shared-storage-disk-img.md) 以 `readOnlyMode: raw` 发布的只读卷（`/mnt/.devbox-rootdisk` 下无 `upper/` 而存在 `disk.img`）时，`openCommitInput` 直接调用 [`internal/ext4`](../internal/ext4) 纯 Go 只读解析器（支持内存 jbd2 日志重放）并通过 [`commit.Ext4Source`](../internal/commit/ext4source.go) 流式遍历，在非特权状态下即可直接读取原始 `ext4` 扩展属性中的 `trusted.overlay.opaque` 与 `0:0` whiteout，无需挂载块设备。
 
 ### 3.4 默认排除列表（Exclude Rules）
 
@@ -177,7 +177,7 @@ Linux 内核规定 `trusted.*` 命名空间的扩展属性（xattr）只有具�
 
 情况 B：DevBox 处于 Running（在线热提交，不中断 GPU 进程）
   1. Operator 调用 Pod 内 devbox-init 管理接口执行 sync + 刷新 .meta/opaque-dirs.json（Freeze 模式则调用 --freeze）
-  2. 创建 VolumeSnapshot (引用 csi-rbdplugin-snapclass、vast-snapshot-cs 或 devbox-loop-snapclass)
+  2. 创建 VolumeSnapshot (引用 csi-rbdplugin-snapclass、vast-snapshot-cs 或 loop-csi-snapclass)
   3. 等待 VolumeSnapshot 确认切点并变为 readyToUse == true (Freeze 模式在确认切点后立即解冻)
   4. 从 VolumeSnapshot 恢复临时只读 PVC: commit-<name>-ro
   5. 启动 Commit Job (可调度在任意普通 CPU 节点) 流式打包并推送到 Harbor
