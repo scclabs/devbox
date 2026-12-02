@@ -93,7 +93,7 @@
 | **D7** | 镜像提交采用 `go-containerregistry` 远端 Manifest 追加而非本地 `docker/nerdctl commit` | 无需拉取动辄 15–30 GB 的 PyTorch/CUDA 基础镜像层，仅流式上传增量 `upper/` tar 流（通常几百 MB 到数 GB）并重写几 KB 的 Manifest/Config JSON，速度快一个数量级且无需特权 | 若多次反复 Commit 且不压缩，镜像层数会递增（通过可选 `rebase` 与层数阈值提醒控制） |
 | **D8** | Commit Job 在隔离命名空间（`<ns>-build` 或 `devbox-system`）运行 | 沿用 `imgbuild` 的安全模型：开发机用户对项目命名空间有 `pods/exec` 权限，隔离构建命名空间可确保镜像仓库 Push Secret 永不暴露给终端用户 | 跨命名空间访问快照时，由 Operator 在构建命名空间创建绑定只读快照源或临时 PVC |
 | **D9** | `sshd` 运行在切根后的主容器内部，而非独立 Sidecar 容器 | `forgeai` 现有 Sandbox 的 `sshd` Sidecar 只能看到共享 PVC，看不到主容器内的 Python 环境、GPU 和正在运行的进程；开发机的核心诉求是 VS Code Remote-SSH 直连完整开发环境 | `devbox-init` 负责在无 `sshd` 的精简镜像中兜底或按需托管内置轻量 SSH 服务，并将 HostKey 持久化在 K8s Secret 中保证重启不触发客户端 `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED` |
-| **D10** | 显式区分 `Stopped`（主动关机）与 `Interrupted`（抢占回收）两种非运行态 | 抢占式实例被高优任务回收时转入 `Interrupted`，保留 rootdisk PVC 与共享盘，截断计量段并记录回收原因，累计连续停机时长（默认 15 天自动清理） | 状态机比普通 Deployment 多一个终态分支 |
+| **D10** | 抢占回收统一收敛为 `Stopped` + `status.stopReason: Preempted`，不提供 `spot` / `preemptible` 字段 | 是否使用抢占式容量由 Kueue 队列与外部 Webhook 注入的调度约束决定（单一事实来源）；控制器对任意队列的回收都保留 rootdisk PVC 与共享盘、截断计量段并记录回收原因，累计连续停机时长（默认 15 天自动清理） | 不自动拉起被回收实例，恢复需用户或上层平台把 `desiredState` 改回 `Running` |
 | **D11** | 纯计量运行段台账（`status.segments[]` 与 `totalUsageSeconds`），不内置价格或费用计算 | 价格策略、折扣与余额结算属于上层计费平台职责；Operator 只忠实记录每次 `Running` 至停机/中断/释放的起止时间、所在节点、时长秒数与结束原因，供外部平台消费 | CRD Status 需限制历史段最大保留条数（默认 256），防止超过 etcd 1.5MB 限制 |
 | **D12** | 生态松耦合：核心 CRD 零外部强依赖，北向路由由 `kubeport` 组装 | 既可在纯净 K8s 集群一键 Helm 安装使用（不安装 `sshgw` / Ingress Controller 也能 `kubectl port-forward` 直连），也能在部署了 `workspace`、`kubeport` 的多租户智算平台上由投射层自动创建 `SSHRoute` / `HTTPRoute` 并复用 `project-registry` | 控制器只维护 `core/v1` 南向契约（Service / Secret / Pod），不申请 `ingresses` / `sshroutes` 等集群级权限，也不解析外部网关 CRD |
 
@@ -114,15 +114,17 @@
 ### 5.2 主动关机与跨节点再启动
 
 1. 用户将 `spec.desiredState` 设为 `Stopped`（或触发闲置自动关机 `idleShutdownMinutes`）。
-2. `DevBoxReconciler` 将阶段置为 `Stopping`，优雅终止 Pod（默认 `terminationGracePeriodSeconds: 30` 让容器内进程落盘退出），闭合当前计量段（`endReason: UserStopped` 或 `IdleTimeout`）。
+2. `DevBoxReconciler` 将阶段置为 `Stopping`，优雅终止 Pod（Pod 显式设置 `terminationGracePeriodSeconds: 30`；`devbox-init` 收到 SIGTERM 后立即开始 `syncfs`，给用户进程 20 秒退出，再刷新 opaque 索引并做最终落盘，确保在 SIGKILL 之前完成），闭合当前计量段（`endReason: UserStopped` 或 `IdleTimeout`）。
 3. Pod 删除后块存储 PVC 自动 detach，`status.phase` 变为 `Stopped`，记录 `status.stoppedAt`（启动 15 天停机保留倒计时）。
 4. 用户改回 `spec.desiredState: Running`：Operator 使用锁定的 `status.activeImageDigest` 重新创建 Pod，调度器挑选任意空闲 GPU 节点，PVC 重新挂载，`devbox-init` 挂载 `upper/` 恢复全部环境，开启新计量段并清零连续停机计时。
 
-### 5.3 抢占式实例被回收（Preemptible Interruption）
+### 5.3 抢占式（Spot）实例被回收
 
-1. 当抢占式（`preemptible: true`）开发机所在节点被高优任务抢占或触发驱逐（Pod 出现 Eviction / Preemption 或节点打上 `node.kubernetes.io/out-of-service` 污点）且 `spec.desiredState` 仍为 `Running` 时：
-2. Operator 不会盲目原地无限拉起，而是闭合计量段（`endReason: Preempted`），保持状态为 `Interrupted`，记录 `status.interruptedAt` 并发送 `Warning Interrupted` Event（同时保留 `spec.desiredState: Running`）。
-3. rootdisk PVC 与共享盘完整保留；用户后续通过 `devbox.scclabs.dev/action: start=<ts>` 或 `restart=<ts>` 手动重启时，若集群有空闲容量则恢复 `Running`，否则停留在 `Starting` 等待调度。
+1. 开发机通过 Kueue 队列（如 `kueue.x-k8s.io/queue-name: spot`）或注入的调度约束落在抢占式容量上；当 Pod 被抢占或驱逐（`Reason=Preempted|Evicted`、`DisruptionTarget=True`），或节点被打上 `node.kubernetes.io/out-of-service:NoExecute` 污点时：
+2. kubelet 发送 SIGTERM，`devbox-init` 按 5.2 的流程在 30 秒宽限期内完成落盘（回收通知窗口通常也只有约 30 秒，这是宽限期取 30 秒、进程退出窗口取 20 秒的原因）。
+3. Operator 不会原地无限拉起，而是闭合计量段（`endReason: Preempted`），转为 `Stopped` 并记录 `status.stopReason: Preempted`、`Preempted=True` Condition 与 `Warning Preempted` Event，同时通过 `devbox-lifecycle` fieldManager 把 `spec.desiredState` 推进为 `Stopped`。
+4. rootdisk PVC 与共享盘完整保留；用户或上层平台把 `spec.desiredState` 改回 `Running` 时，若集群有空闲容量则恢复 `Running`，否则停留在 `Starting` 等待调度。
+5. 前提：rootdisk 必须是网络块存储（D5）；若使用节点本地盘，节点回收即根盘丢失。
 
 ### 5.4 提交环境为新镜像（Commit & Push）
 

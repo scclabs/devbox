@@ -189,6 +189,7 @@ func Boot(opts BootOptions) (int, error) {
 
 	code, runErr := Run(opts.Command, opts.Starter, ShutdownConfig{
 		GracePeriod: opts.GracePeriod,
+		EarlySync:   opts.SyncFn,
 		Flush:       flush,
 		Logf:        opts.Logf,
 	})

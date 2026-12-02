@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -32,6 +33,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/initroot"
 )
 
 // fakeResolver returns a fixed digest and command without touching a registry.
@@ -204,6 +206,11 @@ var _ = Describe("DevBox Controller", func() {
 
 		main := pod.Spec.Containers[0]
 		Expect(main.Command[0]).To(Equal(InitBinaryPath))
+		Expect(main.Command).To(ContainElement("--grace-period=" + initroot.DefaultGracePeriod.String()))
+		Expect(pod.Spec.TerminationGracePeriodSeconds).NotTo(BeNil())
+		Expect(*pod.Spec.TerminationGracePeriodSeconds).To(Equal(PodTerminationGracePeriodSeconds))
+		Expect(initroot.DefaultGracePeriod).To(BeNumerically("<", time.Duration(PodTerminationGracePeriodSeconds)*time.Second),
+			"devbox-init must stop the command before the kubelet kills the pod so the root disk flush can run")
 		Expect(main.Command).To(ContainElement("--image-digest=" + testDigest))
 		Expect(main.Command[len(main.Command)-1]).To(Equal("torch.distributed.run"))
 		Expect(*pod.Spec.RuntimeClassName).To(Equal(testRuntimeNvidia))

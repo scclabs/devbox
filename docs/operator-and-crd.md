@@ -21,10 +21,10 @@ metadata:
   namespace: forge-demo
   labels:
     workspace.scclabs.dev/project: demo
+    kueue.x-k8s.io/queue-name: spot      # 抢占式容量由 Kueue 队列决定，DevBox 本身没有 spot/preemptible 字段
 spec:
   displayName: "PyTorch 2.4 FlashAttn 开发机"
   desiredState: Running                  # Running | Stopped
-  preemptible: true                      # true 启用抢占模式（默认 false，创建后不可变）
 
   # 基础镜像（首次启动自动锁定 digest 到 status.activeImageDigest）
   image: cr.example.com/public/pytorch:2.4.0-cuda12.4-ubuntu22.04
@@ -80,7 +80,7 @@ spec:
 
 status:
   observedGeneration: 3
-  phase: Running                         # Pending | Starting | Running | Stopping | Stopped | Interrupted | Failed
+  phase: Running                         # Pending | Starting | Running | Stopping | Stopped | Failed（被抢占记为 Stopped + stopReason: Preempted）
   startingStep: ""                       # AllocatingResources | MountingStorage | PullingImage | StartingContainers
   message: ""
 
@@ -107,7 +107,7 @@ status:
   # 停机/中断与保留期倒计时
   stoppedAt: null
   interruptedAt: null
-  scheduledReleaseTime: null             # 进入 Stopped/Interrupted 后 = 时间戳 + retentionDaysAfterStop
+  scheduledReleaseTime: null             # 进入 Stopped 后 = 时间戳 + retentionDaysAfterStop
 
   # 计量台账（纯资源使用时长记录，不含价格或费用）
   totalUsageSeconds: 7200
@@ -144,25 +144,21 @@ status:
                                 │
                                 ▼
                            [Starting] (AllocatingResources → MountingStorage → PullingImage → StartingContainers)
-                           ╱    │    ╲
-      (抢占式被驱逐/回收)  ╱     │     ╲ (镜像拉取失败/切根校验失败)
-                        ▼       ▼      ▼
-               [Interrupted] [Running] [Failed]
-                    ▲         │   ▲
-    (抢占节点回收)   │         │   │ (desiredState=Running 启动)
-                    ├─────────┘   │
-                    │             │
-                    │    (desiredState=Stopped 或闲置超时)
-                    │             │
-                    │             ▼
-                    │        [Stopping] (优雅 SIGTERM + sync 刷盘 + 删 Pod detach PVC)
-                    │             │
-                    │             ▼
-                    └──────► [Stopped]
-                                  │
-                     (连续停机/中断满 15 天自动 GC 或用户主动删除)
-                                  ▼
-                              (Deleted)
+                                │    ╲
+                                ▼     ╲ (镜像拉取失败/切根校验失败)
+                            [Running]  ▼
+                             │  │   [Failed]
+   (Pod 被抢占/驱逐或节点      │  │ (desiredState=Stopped 或闲置超时)
+    out-of-service 回收)      │  ▼
+                             │ [Stopping] (SIGTERM：进程 20s 退出 + syncfs 刷盘，Pod 宽限期 30s；删 Pod detach PVC)
+                             │  │
+                             ▼  ▼
+                           [Stopped] ── stopReason: UserStopped | IdleTimeout | Preempted
+                                │      （闲置超时与抢占由控制器把 spec.desiredState 推进为 Stopped）
+                                │
+                     (连续停机满保留期自动 GC 或用户主动删除)
+                                ▼
+                            (Deleted)
 ```
 
 ### 1.3 快捷操作注解（兼容 CLI 操作习惯）
@@ -171,15 +167,14 @@ status:
 - `devbox.scclabs.dev/action: stop=<timestamp>`：关机（等价于置 `desiredState: Stopped`）
 - `devbox.scclabs.dev/action: start=<timestamp>`：启动（等价于置 `desiredState: Running`）
 - `devbox.scclabs.dev/action: restart=<timestamp>`：优雅重启开发机 Pod（若有 `pendingRebaseImage` 则在本次重启时完成 Rebase 并清空 `upper/`）
-- `devbox.scclabs.dev/action: reset-rootdisk=<timestamp>`：仅允许在 `Stopped` / `Interrupted` / `Failed` 状态下执行，清空 `upper/` 并允许更换 `spec.image`
+- `devbox.scclabs.dev/action: reset-rootdisk=<timestamp>`：仅允许在 `Stopped` / `Failed` 状态下执行，清空 `upper/` 并允许更换 `spec.image`
 
 ### 1.4 准入校验规则（CEL + ValidatingWebhook）
 
 1. **`rootDisk.storageClassName` 不可变**：创建后禁止修改，防止孤儿数据卷。
 2. **`rootDisk.size` 单调不减**：只允许在线扩容（`self.size >= oldSelf.size`），禁止缩容。
 3. **`spec.image` 保护**：当 `DevBox` 已初始化根盘且未同步执行重置时，直接修改 `spec.image` 会被 Webhook 拒绝并提示：「根盘包含基于原镜像的增量修改，请先通过 `DevBoxCommit` 保存镜像，或执行重置系统盘后再切换基础镜像」。
-4. **`preemptible` 不可变**：创建后抢占模式（`true`）与非抢占模式（`false`）不可互转。
-5. **保留环境变量名保护**：禁止 `spec.env` 覆盖 `DEVBOX_*` 内部系统变量。
+4. **保留环境变量名保护**：禁止 `spec.env` 覆盖 `DEVBOX_*` 内部系统变量。
 
 ---
 
@@ -258,7 +253,7 @@ status:
 ## 3. 连续停机超期回收（15 天自动释放）
 
 对齐 `ai-prd` §3.1 与 §6.2 规则：
-1. 每当 `DevBox` 进入 `Stopped` 或 `Interrupted` 状态时，若之前未处于非运行态，记录首次进入时间 `nonRunningSince = min(stoppedAt, interruptedAt)`（即从 `Interrupted` 和 `Stopped` 之间切换不重置累计时长；只有真正恢复到 `Running` 才清零该计时器）。
+1. 每当 `DevBox` 进入 `Stopped` 状态（无论 `stopReason` 是 `UserStopped`、`IdleTimeout` 还是 `Preempted`）时，若之前未处于非运行态，记录首次进入时间 `nonRunningSince`（停机原因之间切换不重置累计时长；只有真正恢复到 `Running` 才清零该计时器）。
 2. 计算 `status.scheduledReleaseTime = nonRunningSince + retentionDaysAfterStop * 24h`（默认 15 天）。
 3. 释放前预警 Event：在距离 `scheduledReleaseTime` 剩余 72h、24h 时发出标准 K8s Warning Event（`ShutdownRetentionExpiring`），供上层平台消费发送站内信或邮件。
 4. 到期回收：到达 `scheduledReleaseTime` 后，Operator 闭合生命周期记录，可按平台配置执行直接删除 `DevBox`（级联回收 rootdisk PVC）或为 rootdisk PVC 打上 `voltrash.scclabs.dev/expire-at` 标签移入 `voltrash` 回收站缓冲期。

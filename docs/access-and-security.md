@@ -27,7 +27,7 @@
 
 北向路由由 `devbox` Operator 按集群级配置自行组装，`kubeport` 只做认证、鉴权与转发，不再投射路由、不写 `status.endpoints`：
 
-1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped` / `Interrupted` 时该 Service 与路由保留，地址不漂移。
+1. **稳定后端锚点**：Operator 在开发机命名空间创建 ClusterIP `Service/<devbox>`，端口 `ssh`（22）与 `spec.access.ports[]` 自定义端口，并分别声明标准 `appProtocol: ssh` / `http` / `grpc`。开发机处于 `Stopped`（含被抢占）时该 Service 与路由保留，地址不漂移。
 2. **路由由 Operator 拥有（默认关闭）**：网关选择是集群策略而非用户意图，因此通过 Manager 参数 / Chart values 配置，不进入 `DevBox` spec：
 
    | 参数 | Chart values | 作用 |
@@ -66,7 +66,7 @@ DevBox Pod 内 TensorBoard / Web 服务
 ```
 
 1. **用户自行托管的 Web 服务**：DevBox 不再内置 JupyterLab 等交互式 Web 服务。镜像或启动命令自行启动的服务（JupyterLab、TensorBoard、Gradio、Code-Server 等）只要监听 `0.0.0.0` 并通过 `spec.access.ports[]` 暴露，即可获得发布的访问 URL；Token / 密码由镜像或用户进程自行管理。
-2. **多端口按需预览**：`spec.access.ports[]` 声明的每个端口都会出现在共享 Service 上，Operator 据此为每个端口生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped` 或 `Interrupted` 时，Service 与伴生路由保留，避免主机名或连接串漂移。
+2. **多端口按需预览**：`spec.access.ports[]` 声明的每个端口都会出现在共享 Service 上，Operator 据此为每个端口生成对应的子域名路由 `<port-name>-<devbox>-<ns>.<domain>:7443`。当开发机处于 `Stopped`（含被抢占）时，Service 与伴生路由保留，避免主机名或连接串漂移。
 3. **WebSSH 终端**：平台控制台或内置看板可通过 K8s `pods/exec` WebSocket（或连接容器内 SSH）提供浏览器一键 WebSSH，同时定期刷新活跃心跳注解 `devbox.scclabs.dev/last-active` 防止触发闲置关机。
 
 ---

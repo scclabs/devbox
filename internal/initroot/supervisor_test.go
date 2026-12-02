@@ -170,6 +170,51 @@ func TestRunKillsProcessGroupAfterGracePeriod(t *testing.T) {
 	}
 }
 
+func TestRunStartsEarlySyncBeforeCommandExits(t *testing.T) {
+	early := make(chan struct{}, 1)
+	result, child, sigs := startSupervisor(t, ShutdownConfig{
+		GracePeriod: 5 * time.Second,
+		EarlySync:   func() error { early <- struct{}{}; return nil },
+	})
+
+	sigs <- syscall.SIGTERM
+	// The child has not exited yet, so the early sync must already be running
+	// inside the grace period rather than waiting for the final flush.
+	select {
+	case <-early:
+	case <-time.After(2 * time.Second):
+		t.Fatal("EarlySync did not start while the command was still exiting")
+	}
+
+	child.exits <- 0
+	if got := waitResult(t, result); got.err != nil || got.code != 0 {
+		t.Errorf("Run() = (%d, %v), want (0, nil)", got.code, got.err)
+	}
+}
+
+func TestRunSkipsEarlySyncWithoutShutdownSignal(t *testing.T) {
+	early := make(chan struct{}, 1)
+	result, child, _ := startSupervisor(t, ShutdownConfig{
+		EarlySync: func() error { early <- struct{}{}; return nil },
+	})
+
+	child.exits <- 0
+	waitResult(t, result)
+	select {
+	case <-early:
+		t.Error("EarlySync ran although the command exited on its own")
+	default:
+	}
+}
+
+func TestDefaultGracePeriodLeavesRoomForFlush(t *testing.T) {
+	// The operator sets terminationGracePeriodSeconds=30 on DevBox pods; the
+	// managed command must be killed early enough for the flush to finish.
+	if DefaultGracePeriod >= 30*time.Second {
+		t.Errorf("DefaultGracePeriod = %s, want it below the 30s pod termination grace period", DefaultGracePeriod)
+	}
+}
+
 func TestRunForwardsSIGHUPWithoutStopping(t *testing.T) {
 	result, child, sigs := startSupervisor(t, ShutdownConfig{})
 
