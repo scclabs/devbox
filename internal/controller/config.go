@@ -74,6 +74,10 @@ type Config struct {
 	// frozen while it waits for the CSI driver to cut the snapshot. Zero means
 	// DefaultCommitFreezeTimeout.
 	CommitFreezeTimeout time.Duration
+	// FreezeCSIDrivers lists CSI driver names whose online commits must
+	// promote Sync consistency to Freeze (e.g. loop-backed ext4 images served
+	// by scclabs/loop-csi). Nil defaults to DefaultFreezeCSIDrivers.
+	FreezeCSIDrivers []string
 
 	// AccessHTTPGateway is the Gateway API Gateway that HTTP and gRPC access
 	// ports attach to. When set, the operator owns one HTTPRoute (or
@@ -136,6 +140,44 @@ func ParseObjectRef(raw string) (types.NamespacedName, error) {
 // choose one: long enough for a COW snapshot, short enough that the DevBox's
 // writers notice no more than a pause.
 const DefaultCommitFreezeTimeout = 30 * time.Second
+
+// DefaultFreezeCSIDrivers are the CSI drivers that store root disks as ext4
+// images and require a filesystem freeze around online snapshots. Includes both
+// the standalone scclabs/loop-csi driver name and the legacy bundled name.
+var DefaultFreezeCSIDrivers = []string{LoopCSIDriverName, LegacyLoopCSIDriverName}
+
+// DefaultFreezeCSIDriversFlag is the comma-separated CLI default for
+// --freeze-csi-drivers.
+const DefaultFreezeCSIDriversFlag = LoopCSIDriverName + "," + LegacyLoopCSIDriverName
+
+// ParseCSIDriverList parses a comma-separated list of CSI driver names.
+func ParseCSIDriverList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []string{}
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if name := strings.TrimSpace(p); name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// RequiresFreeze reports whether online commits on a PV served by driver must
+// promote Sync consistency to Freeze.
+func (c Config) RequiresFreeze(driver string) bool {
+	if driver == "" {
+		return false
+	}
+	drivers := c.FreezeCSIDrivers
+	if drivers == nil {
+		drivers = DefaultFreezeCSIDrivers
+	}
+	return slices.Contains(drivers, driver)
+}
 
 // CommitFreezeWindow returns the effective freeze window.
 func (c Config) CommitFreezeWindow() time.Duration {

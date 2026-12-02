@@ -79,6 +79,7 @@ func main() {
 	var prewarmNamespace string
 	var prepullThreshold string
 	var commitFreezeTimeout time.Duration
+	var freezeCSIDrivers string
 	var accessDomain string
 	var accessScheme string
 	var accessPublicPort int
@@ -136,6 +137,8 @@ func main() {
 		"Longest time an online commit keeps a running DevBox's root disk frozen while the CSI driver cuts "+
 			"the snapshot (consistency Freeze, and Sync on loop-backed root disks). A snapshot not cut in "+
 			"time is discarded and the commit fails.")
+	flag.StringVar(&freezeCSIDrivers, "freeze-csi-drivers", controller.DefaultFreezeCSIDriversFlag,
+		"Comma-separated CSI driver names whose online commits automatically promote Sync consistency to Freeze.")
 	flag.StringVar(&accessHTTPGateway, "access-http-gateway", "",
 		"Gateway API Gateway, as <namespace>/<name>, that DevBox HTTP and gRPC access ports attach to. "+
 			"When set the operator owns one HTTPRoute or GRPCRoute per port and publishes its URL in "+
@@ -202,6 +205,7 @@ func main() {
 		PrewarmNamespace:            prewarmNamespace,
 		PrepullThresholdBytes:       prepullThresholdBytes,
 		CommitFreezeTimeout:         commitFreezeTimeout,
+		FreezeCSIDrivers:            controller.ParseCSIDriverList(freezeCSIDrivers),
 		AccessDomain:                accessDomain,
 		AccessScheme:                accessScheme,
 		AccessPublicPort:            accessPublicPort,

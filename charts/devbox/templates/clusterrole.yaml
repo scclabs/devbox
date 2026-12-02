@@ -98,7 +98,7 @@ rules:
       - watch
   # The preemptible reclaim detector reads node taints, and the commit
   # controller reads the CSI driver of a root disk's PV to promote Sync to
-  # Freeze on loop.devbox.scclabs.dev disks.
+  # Freeze on loop-csi (ext4 disk.img) disks.
   - apiGroups:
       - ""
     resources:

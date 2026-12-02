@@ -365,4 +365,27 @@ var _ = Describe("DevBoxCommit frozen snapshots", func() {
 		Expect(snapshotGone(namespace)).To(BeTrue())
 		Expect(flusher.calls).To(BeZero())
 	})
+
+	It("promotes Sync to Freeze for both legacy and custom FreezeCSIDrivers", func() {
+		const customDriver = "custom.csi.example"
+		Expect(ParseCSIDriverList(" loop.csi.scclabs.dev , " + customDriver + " , loop.csi.scclabs.dev ")).To(
+			Equal([]string{"loop.csi.scclabs.dev", customDriver}))
+		Expect((Config{}).RequiresFreeze(LoopCSIDriverName)).To(BeTrue())
+		Expect((Config{}).RequiresFreeze(LegacyLoopCSIDriverName)).To(BeTrue())
+		Expect((Config{FreezeCSIDrivers: []string{customDriver}}).RequiresFreeze(customDriver)).To(BeTrue())
+		Expect((Config{FreezeCSIDrivers: []string{customDriver}}).RequiresFreeze(LoopCSIDriverName)).To(BeFalse())
+		Expect((Config{FreezeCSIDrivers: []string{}}).RequiresFreeze(LoopCSIDriverName)).To(BeFalse())
+
+		key := newOnlineCommit(namespace)
+		bindRootDiskToVolume(namespace, customDriver)
+		reconciler := newFreezeReconciler(flusher, freezer)
+		reconciler.Config.FreezeCSIDrivers = []string{customDriver}
+		reconciler.snapshotCut = fakeCut(freezer, true)
+
+		commit := reconcileCommit(reconciler, key)
+		Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseSnapshotting))
+		Expect(readyCondition(commit).Message).To(ContainSubstring(customDriver))
+		Expect(freezer.Events()).To(Equal([]string{eventFreeze, eventCut, eventThaw}))
+		Expect(flusher.calls).To(BeZero())
+	})
 })
