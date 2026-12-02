@@ -512,6 +512,9 @@ type DevBoxEndpoints struct {
 	// ssh is the public SSH target in [user@]host[:port] form. It is empty
 	// when SSH is disabled or no public gateway has been assigned.
 	// +optional
+	// ssh is the SSH URI for connecting through the cluster SSH gateway,
+	// formatted as ssh://<user>@<host>:<port> (omitting :22 on the default port).
+	// +optional
 	SSH string `json:"ssh,omitempty"`
 
 	// ports maps an access port name to its public URL, for example
@@ -526,11 +529,12 @@ type DevBoxEndpoints struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=dbox
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`
-// +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.desiredState`
+// +kubebuilder:printcolumn:name="SSH",type=string,JSONPath=`.status.endpoints.ssh`
+// +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.desiredState`,priority=1
 // +kubebuilder:printcolumn:name="StopReason",type=string,JSONPath=`.status.stopReason`,priority=1
-// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.activeImage`,priority=1
 // +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`,priority=1
-// +kubebuilder:printcolumn:name="SSH",type=string,JSONPath=`.status.endpoints.ssh`,priority=1
+// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.activeImage`,priority=1
+// +kubebuilder:printcolumn:name="Ports",type=string,JSONPath=`.status.endpoints.ports.*`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type DevBox struct {
 	metav1.TypeMeta `json:",inline"`

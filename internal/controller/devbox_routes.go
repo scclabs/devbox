@@ -267,7 +267,7 @@ func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv
 	if host == "" {
 		return "", &out, nil
 	}
-	return publishedSSHUsername(box) + "@" + host, &out, nil
+	return publishedSSHEndpoint(publishedSSHUsername(box), host), &out, nil
 }
 
 // routeName names the route for one access port. It matches the name kubeport
