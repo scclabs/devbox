@@ -355,4 +355,4 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
    - 可能原因包括：(a) 同一台 DevBox 上已有更早的 `DevBoxCommit` 正在执行（自动排队互斥）；(b) 设置了 `consistency: OfflineOnly` 但目标 DevBox 尚未关机；(c) 当前节点暂不支持在线 CSI 快照且处于等待中。通过 `kubectl describe devboxcommit <name>` 查看 `status.message` 与 Events 即可确认。
 
 5. **集群只有 GPFS / NFS 等共享文件系统、没有块存储 CSI 怎么办？**
-   - 平台管理员可在部署时评估启用实验性的 `loopCSI` 稀疏 `disk.img` 根盘后端（默认关闭），详见 [共享存储可选 `disk.img` 根盘架构设计与实现说明](shared-storage-disk-img.md)。
+   - 平台管理员可在集群中独立部署 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)（`loop.csi.scclabs.dev`，为 DevBox 根盘 StorageClass 配置 `readOnlyMode: raw`）以承载稀疏 `disk.img` 根盘，详见 [共享存储可选 `disk.img` 根盘架构设计与实现说明](shared-storage-disk-img.md)。

@@ -234,42 +234,61 @@ DevBoxCommit (Running, consistency: "" | Sync | Freeze)
 
 ---
 
-## 8. Helm Chart 与参数契约
+## 8. 独立部署 `scclabs/loop-csi` 与 `devbox` 对接契约
 
-在 [`charts/devbox/values.yaml`](../charts/devbox/values.yaml) 中，`loopCSI` 默认关闭（`enabled: false`）。开启示例：
+CSI 驱动已独立发布在 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)（默认驱动名 `loop.csi.scclabs.dev`）。推荐按两步部署：
+
+### 8.1 安装 `loop-csi`（集群级存储底座）
+
+```bash
+helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
+  --namespace loop-csi-system --create-namespace -f loop-csi-values.yaml
+```
+
+`loop-csi-values.yaml` 示例（为 DevBox 根盘显式启用 `readOnlyMode: raw`，以便非特权 `devbox-commit` 直接解析 `disk.img`）：
 
 ```yaml
-loopCSI:
-  enabled: true
-  pools:
-    - name: vast
-      path: /mnt/vast/devbox-rootdisks   # 所有计算节点与 loop-csi controller 须挂载在相同路径
-  storageClasses:
-    - name: shared-loop-vast
-      pool: vast
-      directIO: required     # required | preferred | "off"（GPFS 池必须设为 "off" 或在安全内核下设为 preferred）
-      trimOnUnmount: true    # 卸载前执行 FITRIM 打洞
-      trimMinLength: "1048576"
-      mmp: true              # 开启 ext4 Multi-Mount Protection
-      reclaimPolicy: Delete
-  snapshotClass:
-    create: true
-    name: devbox-loop-snapclass
-    strategy: auto           # auto | reflink | copy | cephfs-snapdir
-    allowLiveCopy: true      # 配合 DevBox 控制器冻结窗口使用
-    deletionPolicy: Delete
+pools:
+  - name: vast
+    path: /mnt/vast/loop-csi          # 所有计算节点与 loop-csi controller 须挂载在相同路径
 
-# 若需将 shared-loop-vast 设为默认在线快照映射（也可在 DevBox.spec.rootDisk.volumeSnapshotClassName 中逐个指定）
+storageClasses:
+  - name: devbox-loop-vast
+    pool: vast
+    directIO: required                # required | preferred | "off"（GPFS 池必须设为 "off" 或在安全内核下设为 preferred）
+    readOnlyMode: raw                 # DevBox 根盘设为 raw；通用工作负载 StorageClass 默认 mount
+    trimOnUnmount: true               # 卸载前执行 FITRIM 打洞
+    trimMinLength: "1048576"
+    mmp: true                         # 开启 ext4 Multi-Mount Protection
+    reclaimPolicy: Delete
+
+snapshotClass:
+  create: true
+  name: loop-csi-snapclass
+  strategy: auto                      # auto | reflink | copy | cephfs-snapdir
+  allowLiveCopy: true                 # 配合 DevBox 控制器冻结窗口使用
+  deletionPolicy: Delete
+```
+
+### 8.2 在 `devbox` Chart 中配置快照与 Freeze 驱动映射
+
+在 [`charts/devbox/values.yaml`](../charts/devbox/values.yaml) 中：
+
+```yaml
 defaults:
   snapshotClassByStorageClass:
     block-nvme: csi-rbdplugin-snapclass
     block-vast-cs: vast-snapshot-cs
-    shared-loop-vast: devbox-loop-snapclass
+    devbox-loop-vast: loop-csi-snapclass
+  # 默认已同时包含 loop.csi.scclabs.dev 与历史驱动名 loop.devbox.scclabs.dev
+  freezeCSIDrivers:
+    - loop.csi.scclabs.dev
+    - loop.devbox.scclabs.dev
 ```
 
-用户侧 `DevBox` 资源声明与使用原生块存储完全一致，仅需将 `spec.rootDisk.storageClassName` 设为上述 `shared-loop-vast`（并按需指定 `volumeSnapshotClassName`）。
+用户侧 `DevBox` 资源声明与使用原生块存储完全一致，仅需将 `spec.rootDisk.storageClassName` 设为上述 `devbox-loop-vast`（并按需指定 `volumeSnapshotClassName`）。
 
-### 生产 PoC 准入检查清单（开启 `loopCSI.enabled=true` 前必做）
+### 生产 PoC 准入检查清单（生产启用 `loop-csi` 前必做）
 
 在真实共享存储集群打开此特性前，建议按顺序完成以下实测验证：
 1. **Direct I/O 回读与 GPFS 策略核验**：非 GPFS 池在目标节点共享池目录绑定 loop 后确认 `losetup -O NAME,DIO -l` 显示 **`DIO=1`**；若为 IBM Storage Scale（GPFS）池，驱动守卫会拒绝 `directIO: required`，仅可在已确认内核不受 `IJ60020` 影响时设置 `directIO: "off"`（或 `preferred`）。
