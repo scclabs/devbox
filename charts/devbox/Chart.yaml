@@ -4,8 +4,8 @@ description: >-
   Kubernetes 交互式 GPU 开发机（DevBox）算子，支持全根盘 OverlayFS 持久化、
   SSH 与自定义端口访问、镜像预热及流式 OCI 增量镜像提交。
 type: application
-version: 0.6.0
-appVersion: "0.6.0"
+version: 0.7.0
+appVersion: "0.7.0"
 kubeVersion: ">=1.28.0-0"
 keywords:
   - devbox
