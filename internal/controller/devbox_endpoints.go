@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"strings"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -56,6 +57,27 @@ func publishedURL(host string, publicPort int, scheme string) string {
 		return scheme + "://" + host + "/"
 	}
 	return fmt.Sprintf("%s://%s:%d/", scheme, host, publicPort)
+}
+
+// publishedSSHEndpoint formats a standard ssh:// URI for the gateway address,
+// omitting :22 when the gateway listens on the default SSH port.
+func publishedSSHEndpoint(username, addr string) string {
+	username = strings.TrimSpace(username)
+	addr = strings.TrimSpace(addr)
+	if username == "" || addr == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Sprintf("ssh://%s@%s", username, addr)
+	}
+	if port == "" || port == "22" {
+		if strings.Contains(host, ":") {
+			return fmt.Sprintf("ssh://%s@[%s]", username, host)
+		}
+		return fmt.Sprintf("ssh://%s@%s", username, host)
+	}
+	return fmt.Sprintf("ssh://%s@%s", username, net.JoinHostPort(host, port))
 }
 
 // publishedSSHUsername is the gateway login name the operator puts on the

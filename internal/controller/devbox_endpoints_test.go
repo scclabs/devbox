@@ -67,6 +67,15 @@ func TestPublishedURLs(t *testing.T) {
 	if got := publishedURL(host, 443, "http"); got != "http://api-demo-team-a.dev.example.com:443/" {
 		t.Fatalf("non-default port omitted: %q", got)
 	}
+	if got := publishedSSHEndpoint("team-a-demo", "ssh.example.com:2222"); got != "ssh://team-a-demo@ssh.example.com:2222" {
+		t.Fatalf("ssh endpoint = %q", got)
+	}
+	if got := publishedSSHEndpoint("team-a-demo", "ssh.example.com:22"); got != "ssh://team-a-demo@ssh.example.com" {
+		t.Fatalf("ssh default port endpoint = %q", got)
+	}
+	if got := publishedSSHEndpoint("team-a-demo", "ssh.example.com"); got != "ssh://team-a-demo@ssh.example.com" {
+		t.Fatalf("ssh bare host endpoint = %q", got)
+	}
 }
 
 func TestPublishedNamesAreBoundedAndStable(t *testing.T) {
