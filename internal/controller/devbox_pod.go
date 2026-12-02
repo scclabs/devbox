@@ -365,7 +365,7 @@ func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, en
 		Name:            MainContainerName,
 		Image:           info.ImageRef,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info, rebase)...),
+		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info, rebase, resources)...),
 		Env:             env,
 		Resources:       resources,
 		SecurityContext: &corev1.SecurityContext{
@@ -474,7 +474,7 @@ func isBareShell(argv []string) bool {
 // devBoxCommand renders the flags and the user command for devbox-init.
 // --rebase clears upper/ before the overlay is assembled, so it must be a flag
 // rather than anything after "--", which is exec'd as the user process.
-func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []string {
+func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, resources corev1.ResourceRequirements) []string {
 	user := startCommand(box, info)
 	argv := make([]string, 0, 8+len(user))
 	argv = append(argv, "--image-ref="+info.ImageRef, "--image-digest="+info.Digest,
@@ -488,12 +488,11 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool) []
 	if sshEnabled(box) {
 		argv = append(argv, sshCommandFlags()...)
 	}
-	// Without an explicit spec.shmSize, devbox-init enforces the 50% default
-	// against the container's cgroup limit. That covers memory injected by a
-	// Pod-level mutating webhook, which the controller cannot see; when the
-	// sizeLimit below already applies, the check is a no-op.
-	if box.Spec.ShmSize == nil {
-		argv = append(argv, "--shm-auto-size")
+	// When a Pod-level mutating webhook injects the memory limit the
+	// controller cannot size /dev/shm, so devbox-init applies the percentage
+	// to the container's cgroup limit at boot instead.
+	if shmSizeLimit(box, resources) == nil {
+		argv = append(argv, fmt.Sprintf("--shm-size-percent=%d", shmSizePercent(box)))
 	}
 	argv = append(argv, "--")
 	return append(argv, user...)
@@ -644,20 +643,28 @@ func (r *DevBoxReconciler) patchStatus(ctx context.Context, before, after *devpi
 	return nil
 }
 
-// shmSizeLimit returns the /dev/shm emptyDir sizeLimit: spec.shmSize when set,
-// otherwise half of the main container's memory limit. kubelet sizes a
-// memory-backed emptyDir without sizeLimit to the pod memory limit (or the
-// node's allocatable memory when the pod has none), never to 50%, so the
-// default has to be explicit. Nil means the memory limit is unknown here (a
-// Pod-level webhook injects it) and devbox-init applies the 50% at boot.
-func shmSizeLimit(box *devpilotv1alpha1.DevBox, resources corev1.ResourceRequirements) *apiresource.Quantity {
-	if box.Spec.ShmSize != nil {
-		q := box.Spec.ShmSize.DeepCopy()
-		return &q
+// DefaultShmSizePercent is the share of the memory limit /dev/shm may use
+// when spec.shmSizePercent is omitted.
+const DefaultShmSizePercent int32 = 50
+
+// shmSizePercent returns spec.shmSizePercent or the 50% default.
+func shmSizePercent(box *devpilotv1alpha1.DevBox) int32 {
+	if p := box.Spec.ShmSizePercent; p != nil && *p >= 1 && *p <= 100 {
+		return *p
 	}
+	return DefaultShmSizePercent
+}
+
+// shmSizeLimit returns the /dev/shm emptyDir sizeLimit: shmSizePercent of the
+// main container's memory limit. kubelet sizes a memory-backed emptyDir
+// without sizeLimit to the pod memory limit (or the node's allocatable memory
+// when the pod has none), so the percentage has to be explicit. Nil means the
+// memory limit is unknown here (a Pod-level webhook injects it) and
+// devbox-init applies the percentage at boot.
+func shmSizeLimit(box *devpilotv1alpha1.DevBox, resources corev1.ResourceRequirements) *apiresource.Quantity {
 	limit, ok := resources.Limits[corev1.ResourceMemory]
 	if !ok || limit.Sign() <= 0 {
 		return nil
 	}
-	return apiresource.NewQuantity(limit.Value()/2, apiresource.BinarySI)
+	return apiresource.NewQuantity(limit.Value()*int64(shmSizePercent(box))/100, apiresource.BinarySI)
 }

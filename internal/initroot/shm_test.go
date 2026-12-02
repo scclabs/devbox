@@ -79,32 +79,39 @@ func TestShmTargetSize(t *testing.T) {
 	cases := []struct {
 		name           string
 		limit, current int64
+		percent        int
 		want           int64
 	}{
-		{name: "node-sized tmpfs shrinks to half the limit", limit: 8 * gib, current: 1007 * gib, want: 4 * gib},
-		{name: "already half", limit: 8 * gib, current: 4 * gib, want: 0},
-		{name: "explicit smaller size is kept", limit: 8 * gib, current: 1 * gib, want: 0},
-		{name: "no limit", limit: 0, current: 1007 * gib, want: 0},
-		{name: "rounded down to pages", limit: 3*shmPageSize + 2, current: 1 * gib, want: shmPageSize},
+		{name: "pod-limit tmpfs shrinks to the percentage", limit: 8 * gib, current: 8 * gib, percent: 50, want: 4 * gib},
+		{name: "node-sized tmpfs shrinks", limit: 8 * gib, current: 1007 * gib, percent: 25, want: 2 * gib},
+		{name: "already sized", limit: 8 * gib, current: 4 * gib, percent: 50, want: 0},
+		{name: "100 percent of a pod-limit tmpfs is kept", limit: 8 * gib, current: 8 * gib, percent: 100, want: 0},
+		{name: "smaller tmpfs grows to the percentage", limit: 8 * gib, current: 1 * gib, percent: 75, want: 6 * gib},
+		{name: "no limit", limit: 0, current: 1007 * gib, percent: 50, want: 0},
+		{name: "percent out of range", limit: 8 * gib, current: 8 * gib, percent: 0, want: 0},
+		{name: "rounded down to pages", limit: 3*shmPageSize + 2, current: 1 * gib, percent: 50, want: shmPageSize},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ShmTargetSize(tc.limit, tc.current); got != tc.want {
-				t.Fatalf("ShmTargetSize(%d, %d) = %d, want %d", tc.limit, tc.current, got, tc.want)
+			if got := ShmTargetSize(tc.limit, tc.current, tc.percent); got != tc.want {
+				t.Fatalf("ShmTargetSize(%d, %d, %d) = %d, want %d", tc.limit, tc.current, tc.percent, got, tc.want)
 			}
 		})
 	}
 }
 
 func TestBootSizesShmOnlyWhenAsked(t *testing.T) {
-	for _, auto := range []bool{false, true} {
+	for _, percent := range []int{0, 60} {
 		root := newRootDisk(t)
 		h := newBootHarness()
 		opts := h.options(root)
-		opts.ShmAutoSize = auto
+		opts.ShmSizePercent = percent
 		calls := 0
-		opts.ShmFn = func() (int64, int64, bool, error) {
+		opts.ShmFn = func(got int) (int64, int64, bool, error) {
 			calls++
+			if got != percent {
+				t.Errorf("ShmFn(%d), want %d", got, percent)
+			}
 			if len(h.setups) != 0 {
 				t.Error("/dev/shm was sized after Setup dropped CAP_SYS_ADMIN")
 			}
@@ -121,11 +128,11 @@ func TestBootSizesShmOnlyWhenAsked(t *testing.T) {
 			t.Fatalf("Boot() error = %v", got.err)
 		}
 		want := 0
-		if auto {
+		if percent > 0 {
 			want = 1
 		}
 		if calls != want {
-			t.Fatalf("ShmAutoSize=%t: ShmFn called %d times, want %d", auto, calls, want)
+			t.Fatalf("ShmSizePercent=%d: ShmFn called %d times, want %d", percent, calls, want)
 		}
 	}
 }
@@ -134,8 +141,8 @@ func TestBootContinuesWhenShmSizingFails(t *testing.T) {
 	root := newRootDisk(t)
 	h := newBootHarness()
 	opts := h.options(root)
-	opts.ShmAutoSize = true
-	opts.ShmFn = func() (int64, int64, bool, error) { return 0, 0, false, errors.New("EPERM") }
+	opts.ShmSizePercent = 50
+	opts.ShmFn = func(int) (int64, int64, bool, error) { return 0, 0, false, errors.New("EPERM") }
 
 	done := make(chan runResult, 1)
 	go func() {

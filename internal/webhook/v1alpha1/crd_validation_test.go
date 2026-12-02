@@ -225,7 +225,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			}
 			Expect(k8sClient.Create(ctx, dupPortBox)).NotTo(Succeed())
 
-			By("rejecting reserved volume names, duplicate mountPaths, root/traversal paths, and non-positive shmSize")
+			By("rejecting reserved volume names, duplicate mountPaths, root/traversal paths, and out-of-range shmSizePercent")
 			badVolName := newMinimalDevBox("bad-vol-name", namespace)
 			badVolName.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 				Name:                  "shm",
@@ -250,8 +250,9 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			Expect(k8sClient.Create(ctx, traversalPath)).NotTo(Succeed())
 
 			badShm := newMinimalDevBox("bad-shm", namespace)
-			zero := apiresource.MustParse("0")
-			badShm.Spec.ShmSize = &zero
+			badShm.Spec.ShmSizePercent = new(int32(0))
+			Expect(k8sClient.Create(ctx, badShm)).NotTo(Succeed())
+			badShm.Spec.ShmSizePercent = new(int32(101))
 			Expect(k8sClient.Create(ctx, badShm)).NotTo(Succeed())
 		})
 

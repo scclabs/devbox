@@ -65,10 +65,11 @@ type BootOptions struct {
 	// Nil leaves the container without a built-in server, which is right when
 	// the image runs its own sshd or the user asked for no SSH access.
 	SSH *SSHOptions
-	// ShmAutoSize shrinks /dev/shm to half of the container's cgroup memory
-	// limit before the root is assembled. The operator sets it whenever the
-	// DevBox has no explicit spec.shmSize.
-	ShmAutoSize bool
+	// ShmSizePercent remounts /dev/shm with this percentage of the container's
+	// cgroup memory limit before the root is assembled. Zero leaves the
+	// kubelet's size alone, which is right whenever the operator could already
+	// set the emptyDir sizeLimit from a known memory limit.
+	ShmSizePercent int
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
@@ -79,9 +80,9 @@ type BootOptions struct {
 	// SyncFn flushes dirty pages before the checkpoint. Nil means Sync, which
 	// syncs the real root filesystem and therefore never belongs in a test.
 	SyncFn func() error
-	// ShmFn resizes /dev/shm. Nil means AutoSizeShm, which remounts the real
+	// ShmFn resizes /dev/shm. Nil means SizeShm, which remounts the real
 	// /dev/shm and therefore never belongs in a test.
-	ShmFn func() (current, target int64, resized bool, err error)
+	ShmFn func(percent int) (current, target int64, resized bool, err error)
 }
 
 func (o BootOptions) logf(msg string, kv ...any) {
@@ -169,16 +170,16 @@ func Boot(opts BootOptions) (int, error) {
 
 	// Sizing /dev/shm needs CAP_SYS_ADMIN, which Setup drops. A failure only
 	// leaves the kubelet's size in place, so it never blocks the boot.
-	if opts.ShmAutoSize {
+	if opts.ShmSizePercent > 0 {
 		shmFn := opts.ShmFn
 		if shmFn == nil {
-			shmFn = AutoSizeShm
+			shmFn = SizeShm
 		}
-		switch current, target, resized, err := shmFn(); {
+		switch current, target, resized, err := shmFn(opts.ShmSizePercent); {
 		case err != nil:
 			opts.logf("Could not size shared memory", "path", ShmPath, "err", err.Error())
 		case resized:
-			opts.logf("Resized shared memory to half of the memory limit", "path", ShmPath, "from", current, "to", target)
+			opts.logf("Resized shared memory", "path", ShmPath, "percent", opts.ShmSizePercent, "from", current, "to", target)
 		}
 	}
 

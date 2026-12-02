@@ -1424,22 +1424,21 @@ spec:
                       so the node's local containerd layer cache is reused. Defaults to true.
                     type: boolean
                 type: object
-              shmSize:
-                anyOf:
-                - type: integer
-                - type: string
+              shmSizePercent:
                 description: |-
-                  shmSize optionally sets the sizeLimit of the memory-backed /dev/shm emptyDir
-                  volume (useful for PyTorch DataLoader / NCCL workloads). When omitted,
-                  /dev/shm is capped at 50% of the container memory limit: the operator sets
-                  that sizeLimit from resources.limits.memory, and devbox-init enforces it
-                  against the cgroup limit when a Pod-level webhook injects resources.
-                  tmpfs pages count against the container memory limit either way.
-                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                x-kubernetes-int-or-string: true
-                x-kubernetes-validations:
-                - message: shmSize must be greater than zero
-                  rule: quantity(self).compareTo(quantity('0')) > 0
+                  shmSizePercent sizes the memory-backed /dev/shm as a percentage (1-100)
+                  of the main container's memory limit; it defaults to 50. Raise it for
+                  PyTorch DataLoader, NCCL or Ray object store workloads. tmpfs pages count
+                  against the container memory limit, so the percentage is a ceiling on
+                  how much of that limit shared memory may take, never extra memory.
+                  When resources.limits.memory is set the operator writes the resulting
+                  emptyDir sizeLimit; when a Pod-level webhook injects the memory limit
+                  (workspace.scclabs.dev/instance-type), devbox-init applies the same
+                  percentage to the container's cgroup limit at boot.
+                format: int32
+                maximum: 100
+                minimum: 1
+                type: integer
               tolerations:
                 description: tolerations are passed through to the pod.
                 items:

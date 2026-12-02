@@ -98,8 +98,9 @@ spec:
   - Operator 自动为 Pod 设置 `runtimeClassName: nvidia`。
   - GPU 型号没有专用字段：用 `spec.nodeSelector` 匹配节点标签，需要「多个型号任选其一」时用 `spec.scheduling.affinity` 的 `nodeAffinity` `In` 表达式。
 - **`/dev/shm` 共享内存**：始终是内存型 `emptyDir`（`medium: Memory`），防止 PyTorch `DataLoader` 多进程与 NCCL 报错：
-  - 设置 `spec.shmSize`（如 `16Gi`）时按该值限制大小；
-  - 省略时控制器将其 `sizeLimit` 设为 `resources.limits.memory` 的 50%；资源由外部 Pod Mutating Webhook 注入（控制器看不到内存上限）时，由 `devbox-init` 在启动时按容器 cgroup 内存上限的 50% 收紧 `/dev/shm`。
+  - 大小只由工作负载声明：`spec.shmSizePercent` 为容器内存上限的百分比（1–100，默认 50）。tmpfs 页本就计入容器内存上限，该值只是共享内存可占用的上限，不额外申请内存；`InstanceType` 规格不再携带 `/dev/shm` 大小。
+  - 已知 `resources.limits.memory` 时控制器直接写入 `sizeLimit = limits.memory × shmSizePercent%`，Pod YAML 所见即所得；资源由外部 Pod Mutating Webhook 按 `instance-type` 注入（控制器看不到内存上限）时，`devbox-init` 以 `--shm-size-percent` 在启动时按容器 cgroup 内存上限的同一百分比 remount `/dev/shm`。
+  - `instance-type` 同时出现在标签与注解时以标签为准（与 workspace Webhook 一致）。
   - 给出 `limits` 时 `devbox-init` 初始化容器镜像主容器的 CPU/内存规格，Pod 保持 Guaranteed QoS。
 - **纯 CPU 开发机（不申请 `nvidia.com/gpu`）**：
   - 不要求 GPU 节点，不设置 `nvidia` RuntimeClass，适合代码阅读、数据预处理、CPU 编译测试。
@@ -158,7 +159,7 @@ v0.8 起 `spec.rootDisk.persistWorkspace` 与默认的根盘 `/workspace` 子路
 
 | 字段 | 创建后能否修改 | 说明 |
 | --- | --- | --- |
-| `resources` / `shmSize` | 可改 | 修改后会重建 Pod 生效，rootdisk 内容完整保留 |
+| `resources` / `shmSizePercent` | 可改 | 修改后会重建 Pod 生效，rootdisk 内容完整保留 |
 | `volumes` / `env` / `command` / `nodeSelector` / `tolerations` | 可改 | 修改后重建 Pod 生效 |
 | `access.ssh.authorizedKeys` | 可改 | **热更新**：直接刷新 Secret，不重启运行中的 Pod；但从空变为非空（或清空）会开启/关闭 SSH 服务并重建 Pod |
 | `access.ports` | 可改 | 修改端口会同步更新共享 Service 的端口与 `appProtocol`，并按需重建 Pod；配置了接入网关时北向路由跟随收敛 |
@@ -377,7 +378,7 @@ DevBox 提供了两个可被多租户项目体系聚合的标准 `ClusterRole`�
 
 1. **多卡规格与 `/dev/shm` 配比**：
    - 在 `spec.resources.limits` 中按需申请 `nvidia.com/gpu`（如 `"4"` / `"8"`）、CPU 与内存；省略 `requests` 时控制器自动镜像为 `requests == limits`（Guaranteed QoS），防止微调进程因节点内存压力被驱逐。
-   - PyTorch `DDP` / `FSDP` / `DeepSpeed` 多进程 `DataLoader` 与 NCCL 进程间通信强依赖共享内存。`/dev/shm` 默认为容器内存上限的 50%（例如 `memory: 128Gi` 对应 `/dev/shm` `64Gi`）；如需不同大小，请按显存与并发 `num_workers` 设置 `spec.shmSize`。
+   - PyTorch `DDP` / `FSDP` / `DeepSpeed` 多进程 `DataLoader` 与 NCCL 进程间通信强依赖共享内存。`/dev/shm` 默认为容器内存上限的 50%（例如 `memory: 128Gi` 对应 `/dev/shm` `64Gi`）；如需不同大小，请按显存与并发 `num_workers` 设置 `spec.shmSizePercent`（如 `80`）。
 2. **存储分层：避免权重与 Checkpoint 撑爆根盘**：
    - **环境放根盘（rootdisk）**：CUDA 工具链、PyTorch、`deepspeed`、`peft`、`flash-attn` 等系统库与 Python 依赖留在根盘，便于跨机保留与 `DevBoxCommit` 固化。
    - **权重与样本放共享 PVC（`spec.volumes`）**：通过只读卷挂载底座权重（如 `/models`，`readOnly: true`），通过读写卷挂载数据集与 Checkpoint 输出目录（如 `/workspace`，`readOnly: false`，见 3.3.1）。

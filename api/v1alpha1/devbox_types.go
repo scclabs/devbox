@@ -158,15 +158,19 @@ type DevBoxSpec struct {
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 
-	// shmSize optionally sets the sizeLimit of the memory-backed /dev/shm emptyDir
-	// volume (useful for PyTorch DataLoader / NCCL workloads). When omitted,
-	// /dev/shm is capped at 50% of the container memory limit: the operator sets
-	// that sizeLimit from resources.limits.memory, and devbox-init enforces it
-	// against the cgroup limit when a Pod-level webhook injects resources.
-	// tmpfs pages count against the container memory limit either way.
+	// shmSizePercent sizes the memory-backed /dev/shm as a percentage (1-100)
+	// of the main container's memory limit; it defaults to 50. Raise it for
+	// PyTorch DataLoader, NCCL or Ray object store workloads. tmpfs pages count
+	// against the container memory limit, so the percentage is a ceiling on
+	// how much of that limit shared memory may take, never extra memory.
+	// When resources.limits.memory is set the operator writes the resulting
+	// emptyDir sizeLimit; when a Pod-level webhook injects the memory limit
+	// (workspace.scclabs.dev/instance-type), devbox-init applies the same
+	// percentage to the container's cgroup limit at boot.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="quantity(self).compareTo(quantity('0')) > 0",message="shmSize must be greater than zero"
-	ShmSize *resource.Quantity `json:"shmSize,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	ShmSizePercent *int32 `json:"shmSizePercent,omitempty"`
 
 	// zone optionally constrains scheduling to a site/zone label value.
 	// +optional

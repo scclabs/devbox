@@ -129,15 +129,17 @@ func canReset(phase devpilotv1alpha1.DevBoxPhase) bool {
 }
 
 // instanceTypeHint returns the workspace.scclabs.dev/instance-type value set on
-// the DevBox annotations (preferred) or labels, if any.
+// the DevBox labels (preferred) or annotations, if any. Both are copied onto
+// the Pod, and the order matches the Pod webhook that consumes them, so the
+// flavor hashed here is the flavor injected at admission.
 func instanceTypeHint(box *devpilotv1alpha1.DevBox) string {
 	if box == nil {
 		return ""
 	}
-	if v := strings.TrimSpace(box.Annotations[LabelInstanceType]); v != "" {
+	if v := strings.TrimSpace(box.Labels[LabelInstanceType]); v != "" {
 		return v
 	}
-	return strings.TrimSpace(box.Labels[LabelInstanceType])
+	return strings.TrimSpace(box.Annotations[LabelInstanceType])
 }
 
 // hasGPURequest reports whether the ResourceRequirements request a positive GPU count.
@@ -325,17 +327,17 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Env         []corev1.EnvVar
 		PullSecrets []corev1.LocalObjectReference
 		Resources   corev1.ResourceRequirements
-		// ShmSize and Affinity are omitted when unset so adding them does not
-		// change the hash of, and therefore restart, every existing DevBox pod.
-		ShmSize      *apiresource.Quantity `json:",omitempty"`
-		InstanceType string
-		Volumes      []devpilotv1alpha1.DevBoxVolume
-		NodeSelect   map[string]string
-		Zone         string
-		Tolerations  []corev1.Toleration
-		Affinity     *corev1.Affinity `json:",omitempty"`
-		InitImage    string
-		PVC          string
+		// ShmSizePercent and Affinity are omitted when unset so adding them does
+		// not change the hash of, and therefore restart, every existing DevBox pod.
+		ShmSizePercent *int32 `json:",omitempty"`
+		InstanceType   string
+		Volumes        []devpilotv1alpha1.DevBoxVolume
+		NodeSelect     map[string]string
+		Zone           string
+		Tolerations    []corev1.Toleration
+		Affinity       *corev1.Affinity `json:",omitempty"`
+		InitImage      string
+		PVC            string
 		// SSH only records whether the server runs, never the keys themselves:
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
@@ -343,25 +345,25 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
-		Image:        info.ImageRef,
-		Digest:       info.Digest,
-		Entrypoint:   info.Entrypoint,
-		Cmd:          info.Cmd,
-		Command:      box.Spec.Command,
-		Args:         box.Spec.Args,
-		Env:          box.Spec.Env,
-		PullSecrets:  box.Spec.ImagePullSecrets,
-		Resources:    box.Spec.Resources,
-		ShmSize:      box.Spec.ShmSize,
-		InstanceType: instanceTypeHint(box),
-		Volumes:      box.Spec.Volumes,
-		NodeSelect:   box.Spec.NodeSelector,
-		Zone:         box.Spec.Zone,
-		Tolerations:  box.Spec.Tolerations,
-		Affinity:     box.Spec.Scheduling.Affinity,
-		InitImage:    "",
-		PVC:          pvcName,
-		SSH:          sshEnabled(box),
+		Image:          info.ImageRef,
+		Digest:         info.Digest,
+		Entrypoint:     info.Entrypoint,
+		Cmd:            info.Cmd,
+		Command:        box.Spec.Command,
+		Args:           box.Spec.Args,
+		Env:            box.Spec.Env,
+		PullSecrets:    box.Spec.ImagePullSecrets,
+		Resources:      box.Spec.Resources,
+		ShmSizePercent: box.Spec.ShmSizePercent,
+		InstanceType:   instanceTypeHint(box),
+		Volumes:        box.Spec.Volumes,
+		NodeSelect:     box.Spec.NodeSelector,
+		Zone:           box.Spec.Zone,
+		Tolerations:    box.Spec.Tolerations,
+		Affinity:       box.Spec.Scheduling.Affinity,
+		InitImage:      "",
+		PVC:            pvcName,
+		SSH:            sshEnabled(box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
