@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -31,6 +32,7 @@ import (
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -579,5 +581,43 @@ func TestSpecHashStableForUnsetNewFields(t *testing.T) {
 	}
 	if withShm == want {
 		t.Fatal("expected specHash to change when spec.shmSize is set")
+	}
+}
+
+func TestPodHostnameMatchesDevBoxName(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	r := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		Scheme: scheme,
+		Config: Config{InitImage: "ghcr.io/scclabs/devbox-init:latest"},
+	}
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "dev-jupyter", Namespace: "hostname-ns"},
+		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "dev-jupyter-rootdisk", Namespace: "hostname-ns"}}
+	pod, err := r.buildPod(t.Context(), box, pvc, ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Name != "dev-jupyter-pod" {
+		t.Fatalf("pod.Name = %q, want %q", pod.Name, "dev-jupyter-pod")
+	}
+	if pod.Spec.Hostname != "dev-jupyter" {
+		t.Fatalf("pod.Spec.Hostname = %q, want %q", pod.Spec.Hostname, "dev-jupyter")
+	}
+
+	for _, raw := range []string{"dev.with.dots", strings.Repeat("a", 80)} {
+		got := podHostname(raw)
+		if errs := validation.IsDNS1123Label(got); len(errs) != 0 {
+			t.Fatalf("podHostname(%q) = %q is not a valid DNS-1123 label: %v", raw, got, errs)
+		}
 	}
 }

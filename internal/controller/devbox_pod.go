@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -235,6 +236,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			Annotations: annotations,
 		},
 		Spec: corev1.PodSpec{
+			Hostname:                     podHostname(box.Name),
 			RestartPolicy:                corev1.RestartPolicyNever,
 			AutomountServiceAccountToken: new(false),
 			EnableServiceLinks:           new(false),
@@ -263,6 +265,16 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		return nil, fmt.Errorf("set owner reference on pod: %w", err)
 	}
 	return pod, nil
+}
+
+// podHostname returns the Linux hostname for the DevBox container: the DevBox
+// name itself when it is already a valid RFC 1123 label, or a sanitized/bounded
+// DNS label otherwise so Pod creation never fails on dotted or >63-char names.
+func podHostname(name string) string {
+	if len(validation.IsDNS1123Label(name)) == 0 {
+		return name
+	}
+	return publishedDNSLabel(name)
 }
 
 // initContainer copies the helper binary into the shared emptyDir. The user
