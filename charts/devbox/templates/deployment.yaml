@@ -52,6 +52,9 @@ spec:
             - --default-root-disk-storage-class={{ . }}
             {{- end }}
             - {{ printf "--registry-default-snapshot-class=%s" (include "devbox.defaultSnapshotClasses" .) | quote }}
+            {{- if hasKey .Values.defaults "freezeCSIDrivers" }}
+            - {{ printf "--freeze-csi-drivers=%s" (join "," .Values.defaults.freezeCSIDrivers) | quote }}
+            {{- end }}
             - --retention-reclaim={{ .Values.retention.reclaim }}
             - --retention-days-after-stop={{ .Values.retention.daysAfterStop }}
             - {{ printf "--build-namespace-suffix=%s" .Values.build.namespaceSuffix | quote }}

@@ -1,7 +1,6 @@
 # 共享存储承载可选 `disk.img` 根盘架构设计与实现说明
 
-> **状态**：**已实现（实验性可选功能，Helm Chart 中 `loopCSI.enabled` 默认为 `false`）**
-> **关联组件**：[`DevBoxReconciler`](../internal/controller/devbox_controller.go)、[`DevBoxCommitReconciler`](../internal/controller/devboxcommit_controller.go)、`devbox-init`（[`cmd/devbox-init`](../cmd/devbox-init/main.go)）、`devbox-commit`（[`cmd/devbox-commit`](../cmd/devbox-commit/main.go)）、[`devbox-loop-csi`](../cmd/devbox-loop-csi/main.go)、[`internal/loopdev`](../internal/loopdev)、[`internal/loopcsi`](../internal/loopcsi)、[`internal/ext4`](../internal/ext4)
+> **状态**：**CSI 驱动已拆分至独立仓库 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)（默认驱动名 `loop.csi.scclabs.dev`）**；`devbox` 保留非特权用户态 `ext4` 解析器（[`internal/ext4`](../internal/ext4)、[`cmd/devbox-commit`](../cmd/devbox-commit/main.go)）、在线 `FIFREEZE`/`FITHAW` 协议（[`cmd/devbox-init`](../cmd/devbox-init/main.go)）与可配置 `--freeze-csi-drivers` 提升逻辑（[`devboxcommit_freeze.go`](../internal/controller/devboxcommit_freeze.go)）。
 > **目标存储后端**：IBM Storage Scale（GPFS）、VAST Data（NFSv4.1 / NFSv4.2 / RDMA）、CephFS
 
 ---

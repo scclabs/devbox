@@ -33,11 +33,14 @@ import (
 )
 
 const (
-	// LoopCSIDriverName is the CSI driver that keeps each root disk as an
-	// ext4 disk.img on shared storage. The commit build reads its snapshots
-	// with a userspace ext4 reader that cannot replay a journal, so a snapshot
-	// of a mounted loop volume must be taken while the filesystem is frozen.
-	LoopCSIDriverName = "loop.devbox.scclabs.dev"
+	// LoopCSIDriverName is the standalone scclabs/loop-csi driver that keeps
+	// each root disk as an ext4 disk.img on shared storage. Snapshots of a
+	// mounted loop volume must be taken while the filesystem is frozen.
+	LoopCSIDriverName = "loop.csi.scclabs.dev"
+
+	// LegacyLoopCSIDriverName is the former bundled driver name kept in the
+	// default freeze list for backwards compatibility with existing PVs.
+	LegacyLoopCSIDriverName = "loop.devbox.scclabs.dev"
 
 	// CommitReasonFreezeFailed is the Ready condition reason when the freeze
 	// around an online snapshot did not hold.
@@ -51,10 +54,10 @@ const (
 )
 
 // effectiveConsistency resolves how the snapshot of a running root disk is
-// made consistent. Sync is promoted to Freeze for loop-backed root disks: a
-// merely synced ext4 image still has needs_recovery set and an unreplayed
-// journal, which the commit build cannot read. The second result explains a
-// Freeze, for the status message.
+// made consistent. Sync is promoted to Freeze for CSI drivers configured in
+// Config.FreezeCSIDrivers (by default scclabs/loop-csi): a merely synced ext4
+// image still has needs_recovery set and an unreplayed journal. The second
+// result explains a Freeze, for the status message.
 func (r *DevBoxCommitReconciler) effectiveConsistency(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
 ) (devpilotv1alpha1.CommitConsistency, string, error) {
@@ -62,14 +65,14 @@ func (r *DevBoxCommitReconciler) effectiveConsistency(
 	case devpilotv1alpha1.ConsistencyFreeze:
 		return devpilotv1alpha1.ConsistencyFreeze, "requested by spec.consistency", nil
 	case "", devpilotv1alpha1.ConsistencySync:
-		loop, err := r.rootDiskOnLoopDriver(ctx, box)
+		driver, freeze, err := r.rootDiskRequiresFreeze(ctx, box)
 		if err != nil {
 			return "", "", err
 		}
-		if loop {
+		if freeze {
 			return devpilotv1alpha1.ConsistencyFreeze, fmt.Sprintf(
 				"promoted from Sync because the root disk is served by %s, whose snapshots must be clean ext4 images",
-				LoopCSIDriverName), nil
+				driver), nil
 		}
 		return devpilotv1alpha1.ConsistencySync, "", nil
 	default:
@@ -77,30 +80,35 @@ func (r *DevBoxCommitReconciler) effectiveConsistency(
 	}
 }
 
-// rootDiskOnLoopDriver reports whether the root disk claim is bound to a
-// volume of the loop CSI driver. A claim or volume that cannot be found is not
-// a loop volume; any other read error is returned so the reconcile retries
-// instead of guessing the consistency.
-func (r *DevBoxCommitReconciler) rootDiskOnLoopDriver(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
+// rootDiskRequiresFreeze reports whether the root disk claim is bound to a PV
+// whose CSI driver is configured to require Freeze consistency. A claim or
+// volume that cannot be found does not require freeze; any other read error is
+// returned so the reconcile retries instead of guessing the consistency.
+func (r *DevBoxCommitReconciler) rootDiskRequiresFreeze(
+	ctx context.Context, box *devpilotv1alpha1.DevBox,
+) (string, bool, error) {
 	name := rootDiskClaimName(box)
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: name}, pvc); err != nil {
 		if isNotFound(err) {
-			return false, nil
+			return "", false, nil
 		}
-		return false, fmt.Errorf("get root disk claim %s: %w", name, err)
+		return "", false, fmt.Errorf("get root disk claim %s: %w", name, err)
 	}
 	if pvc.Spec.VolumeName == "" {
-		return false, nil
+		return "", false, nil
 	}
 	pv := &corev1.PersistentVolume{}
 	if err := r.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, pv); err != nil {
 		if isNotFound(err) {
-			return false, nil
+			return "", false, nil
 		}
-		return false, fmt.Errorf("get root disk volume %s: %w", pvc.Spec.VolumeName, err)
+		return "", false, fmt.Errorf("get root disk volume %s: %w", pvc.Spec.VolumeName, err)
 	}
-	return pv.Spec.CSI != nil && pv.Spec.CSI.Driver == LoopCSIDriverName, nil
+	if pv.Spec.CSI == nil {
+		return "", false, nil
+	}
+	return pv.Spec.CSI.Driver, r.Config.RequiresFreeze(pv.Spec.CSI.Driver), nil
 }
 
 // snapshotFrozen takes the snapshot of a running root disk inside a freeze:

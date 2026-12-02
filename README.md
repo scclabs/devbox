@@ -7,7 +7,7 @@ DevBox 聚焦解决 K8s 容器开发机的两大核心工程问题：
 1. **关机后全系统修改持久化与跨节点自由调度**：通过块存储 PVC（Ceph RBD / VAST Block）持久化内核态 OverlayFS `upperdir`，由静态注入的 `devbox-init` 完成切根与子挂载迁移。用户通过 `apt`、`conda`、`pip`、源码编译写入 `/usr`、`/etc`、`/opt`、`/root` 的任意变更及文件删除记录（whiteout）在关机或抢占驱逐后完整保留，开机时可调度至任意空闲 GPU 节点秒级恢复。
 2. **零宿主机耦合的流式固化镜像（Commit & Push）**：无需挂载宿主机 `containerd.sock`、无需在构建节点拉取几十 GB 基础 CUDA 镜像，`devbox-commit` 将持久化 `upperdir`（支持停机离线提交与基于 CSI `VolumeSnapshot` 的在线热提交）流式转换为标准 OCI 增量层，直接追加到远端镜像仓库（Harbor / GHCR）的基础镜像 Manifest 上。
 
-> 状态：M1–M5 核心功能已完成并在开发集群完成端到端验证；共享存储可选 `disk.img` 根盘后端（`loopCSI`，默认关闭）已完成编码、单测及容器内真实内核 E2E 验证，待目标共享存储集群 PoC。
+> 状态：M1–M5 核心功能已完成并在开发集群完成端到端验证；共享存储 `disk.img` 根盘 CSI 驱动已拆分至独立仓库 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)（默认驱动名 `loop.csi.scclabs.dev`），DevBox 通过 `--freeze-csi-drivers` 与用户态 `ext4` 解析无缝对接。
 
 ## 核心架构
 
@@ -25,7 +25,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 │       4. pivot_root → 拉起 sshd / CMD  │ └──────────────────────────────────────────────────────┘
 └────────────────────────┬─────────────────────────┘
                          │ ReadWriteOnce 块存储 (block-nvme / block-vast-cs)
-                         │ 或可选共享存储稀疏 disk.img (loop.devbox.scclabs.dev)
+                         │ 或外部 scclabs/loop-csi 共享存储稀疏 disk.img (loop.csi.scclabs.dev)
                          ▼
              rootdisk PVC (upper/ + work/ + .meta/)
 ```
@@ -34,7 +34,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 
 | 能力维度 | 设计机制 | 关联生态契约 |
 | --- | --- | --- |
-| 全盘持久化 | 块存储 PVC 承载 `upper/` + `work/`，内核原生 `overlay` 零 FUSE 元数据损耗；无块存储时可选 `loopCSI` 承载共享盘 `disk.img` | `block-nvme` (Ceph RBD)、`block-vast-cs` (VAST Block)、可选 `loop.devbox.scclabs.dev` |
+| 全盘持久化 | 块存储 PVC 承载 `upper/` + `work/`，内核原生 `overlay` 零 FUSE 元数据损耗；无块存储时可对接独立 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi) 承载共享盘 `disk.img` | `block-nvme` (Ceph RBD)、`block-vast-cs` (VAST Block)、外部 `loop.csi.scclabs.dev` |
 | GPU 驱动兼容 | `pivot_root` 前自动枚举 `/proc/self/mountinfo` 迁移 `nvidia-container-toolkit` 注入的驱动与设备挂载 | `RuntimeClass: nvidia`、HAMi vGPU、RDMA |
 | 开关机与抢占 | 关机删 Pod 释放 GPU/CPU/内存；抢占驱逐转入 `Interrupted` 保留系统盘与共享盘；连续关机/中断超期（默认 15 天）自动回收 | 对齐抢占式中断语义与运行段计量台账 |
 | 在线/离线保存镜像 | 离线直读 PVC；在线通过 CSI `VolumeSnapshot` 秒级 COW 快照克隆临时只读卷，不中断 GPU 训练进程；支持可选 Rebase 清空 `upper/` | `csi-rbdplugin-snapclass`、`vast-snapshot-cs`、可选 `devbox-loop-snapclass`、Harbor `project-registry` |
@@ -54,12 +54,11 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 
 ## 发布与安装
 
-打上 `v*` 标签即触发发布流水线，产出四个多架构镜像（`linux/amd64`、`linux/arm64`）和一个 OCI Helm Chart：
+打上 `v*` 标签即触发发布流水线，产出三个多架构镜像（`linux/amd64`、`linux/arm64`）和一个 OCI Helm Chart：
 
 - `ghcr.io/scclabs/devbox` — 控制器管理器
 - `ghcr.io/scclabs/devbox-init` — 注入 DevBox 的切根 / PID 1 辅助镜像
 - `ghcr.io/scclabs/devbox-commit` — `DevBoxCommit` 构建 Job 运行的流式镜像构建器
-- `ghcr.io/scclabs/devbox-loop-csi` — 可选 `loop.devbox.scclabs.dev` CSI 驱动（共享存储 `disk.img` 根盘）
 - `oci://ghcr.io/scclabs/charts/devbox` — 部署 Chart（镜像 tag 默认跟随 Chart 的 `appVersion`）
 
 ```bash
