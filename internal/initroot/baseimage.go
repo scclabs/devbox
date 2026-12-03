@@ -31,7 +31,7 @@ import (
 	"time"
 )
 
-// Directory layout inside the root disk PVC (see docs/persistence-and-commit.md).
+// Directory layout inside the root disk PVC (see README.md).
 const (
 	UpperDir        = "upper"
 	WorkDir         = "work"
