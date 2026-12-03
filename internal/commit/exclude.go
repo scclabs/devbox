@@ -23,7 +23,7 @@ import (
 )
 
 // defaultExcludeRules carry runtime state and platform injected secrets that
-// must never be frozen into an image (docs/persistence-and-commit.md §3.4).
+// must never be frozen into an image (see README.md).
 //
 // The paths are relative to the layer root, which is the container root after
 // pivot_root, so "etc/hosts" is /etc/hosts inside the devbox.
