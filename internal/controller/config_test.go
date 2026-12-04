@@ -268,3 +268,65 @@ func TestConfigRetentionDays(t *testing.T) {
 		t.Fatal("Validate() accepted negative retentionDaysAfterStop")
 	}
 }
+
+const testRootOnlyPingGroupRange = "0 0"
+
+func TestConfigPingGroupRange(t *testing.T) {
+	t.Parallel()
+
+	if got := (Config{}).EffectivePingGroupRange(); got != DefaultPingGroupRange {
+		t.Fatalf("EffectivePingGroupRange() default = %q, want %q", got, DefaultPingGroupRange)
+	}
+
+	tests := []struct {
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{raw: "", want: ""},
+		{raw: "   ", want: ""},
+		{raw: testRootOnlyPingGroupRange, want: testRootOnlyPingGroupRange},
+		{raw: DisablePingGroupRange, want: DisablePingGroupRange},
+		{raw: "  1   0 ", want: DisablePingGroupRange},
+		{raw: DefaultPingGroupRange, want: DefaultPingGroupRange},
+		{raw: "  0   65534 ", want: "0 65534"},
+		{raw: "1000", wantErr: true},
+		{raw: "0 1 2", wantErr: true},
+		{raw: "-1 0", wantErr: true},
+		{raw: "2 0", wantErr: true},
+		{raw: "100 50", wantErr: true},
+		{raw: "0 2147483648", wantErr: true},
+		{raw: "root wheel", wantErr: true},
+	}
+	for _, tc := range tests {
+		got, err := ParsePingGroupRange(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("ParsePingGroupRange(%q) = %q, want error", tc.raw, got)
+			}
+			raw := tc.raw
+			cfg := Config{InitImage: testInitImage, PingGroupRange: &raw}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() accepted invalid PingGroupRange %q", tc.raw)
+			}
+			if eff := cfg.EffectivePingGroupRange(); eff != "" {
+				t.Fatalf("EffectivePingGroupRange(%q) = %q, want empty fail-safe", tc.raw, eff)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParsePingGroupRange(%q) error = %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParsePingGroupRange(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		raw := tc.raw
+		cfg := Config{InitImage: testInitImage, PingGroupRange: &raw}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() rejected valid PingGroupRange %q: %v", tc.raw, err)
+		}
+		if eff := cfg.EffectivePingGroupRange(); eff != tc.want {
+			t.Fatalf("EffectivePingGroupRange(%q) = %q, want %q", tc.raw, eff, tc.want)
+		}
+	}
+}

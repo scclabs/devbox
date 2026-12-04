@@ -793,3 +793,80 @@ func TestInstanceTypeHintPrefersLabel(t *testing.T) {
 		t.Fatalf("instanceTypeHint() = %q, want from-annotation", got)
 	}
 }
+
+func TestPodSecurityContextPingGroupRange(t *testing.T) {
+	t.Parallel()
+
+	defaultSC := podSecurityContext(Config{})
+	if len(defaultSC.Sysctls) != 1 ||
+		defaultSC.Sysctls[0].Name != PingGroupRangeSysctl ||
+		defaultSC.Sysctls[0].Value != DefaultPingGroupRange {
+		t.Fatalf("default Sysctls = %+v, want %s=%s", defaultSC.Sysctls, PingGroupRangeSysctl, DefaultPingGroupRange)
+	}
+
+	rootOnly := testRootOnlyPingGroupRange
+	narrowSC := podSecurityContext(Config{PingGroupRange: &rootOnly})
+	if len(narrowSC.Sysctls) != 1 ||
+		narrowSC.Sysctls[0].Name != PingGroupRangeSysctl ||
+		narrowSC.Sysctls[0].Value != rootOnly {
+		t.Fatalf("narrow Sysctls = %+v, want %s=%s", narrowSC.Sysctls, PingGroupRangeSysctl, rootOnly)
+	}
+
+	disabled := ""
+	disabledSC := podSecurityContext(Config{PingGroupRange: &disabled})
+	if len(disabledSC.Sysctls) != 0 {
+		t.Fatalf("disabled Sysctls = %+v, want empty", disabledSC.Sysctls)
+	}
+
+	sentinel := DisablePingGroupRange
+	sentinelSC := podSecurityContext(Config{PingGroupRange: &sentinel})
+	if len(sentinelSC.Sysctls) != 1 ||
+		sentinelSC.Sysctls[0].Name != PingGroupRangeSysctl ||
+		sentinelSC.Sysctls[0].Value != DisablePingGroupRange {
+		t.Fatalf("sentinel Sysctls = %+v, want %s=%s", sentinelSC.Sysctls, PingGroupRangeSysctl, DisablePingGroupRange)
+	}
+
+	malformed := "invalid"
+	if malformedSC := podSecurityContext(Config{PingGroupRange: &malformed}); len(malformedSC.Sysctls) != 0 {
+		t.Fatalf("malformed Sysctls = %+v, want empty fail-safe", malformedSC.Sysctls)
+	}
+
+	// Changing PingGroupRange must not alter AnnotationSpecHash so operator
+	// upgrades or sysctl tightening never mass-evict running DevBox pods.
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "ping-hash", Namespace: "default"},
+		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "ping-hash-rootdisk", Namespace: "default"}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	rDefault := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		Scheme: scheme,
+		Config: Config{InitImage: testInitImage},
+	}
+	podDefault, err := rDefault.buildPod(t.Context(), box, pvc, info, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rDisabled := &DevBoxReconciler{
+		Client: rDefault.Client,
+		Scheme: scheme,
+		Config: Config{InitImage: testInitImage, PingGroupRange: &disabled},
+	}
+	podDisabled, err := rDisabled.buildPod(t.Context(), box, pvc, info, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if podDefault.Annotations[AnnotationSpecHash] != podDisabled.Annotations[AnnotationSpecHash] {
+		t.Fatalf("specHash changed across PingGroupRange update: %s vs %s",
+			podDefault.Annotations[AnnotationSpecHash], podDisabled.Annotations[AnnotationSpecHash])
+	}
+}

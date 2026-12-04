@@ -55,6 +55,8 @@ spec:
             {{- if hasKey .Values.defaults "freezeCSIDrivers" }}
             - {{ printf "--freeze-csi-drivers=%s" (join "," .Values.defaults.freezeCSIDrivers) | quote }}
             {{- end }}
+            {{- $pingRange := (.Values.defaults).pingGroupRange }}
+            - {{ printf "--devbox-ping-group-range=%s" (ternary "" (toString $pingRange) (kindIs "invalid" $pingRange)) | quote }}
             - --retention-reclaim={{ .Values.retention.reclaim }}
             - --retention-days-after-stop={{ .Values.retention.daysAfterStop }}
             - {{ printf "--build-namespace-suffix=%s" .Values.build.namespaceSuffix | quote }}

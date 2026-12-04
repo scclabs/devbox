@@ -255,9 +255,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			// and the user entrypoint share this pod, so the profile is lifted
 			// pod-wide; the containers stay non-privileged, keep ALL capabilities
 			// dropped, and devbox-init narrows to its explicit add list.
-			SecurityContext: &corev1.PodSecurityContext{
-				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
-			},
+			SecurityContext:  podSecurityContext(r.Config),
 			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
 			InitContainers:   []corev1.Container{devBoxInitContainer(r.Config.InitImage, resources)},
 			Containers:       []corev1.Container{mainContainer(box, info, rebase, env, resources)},
@@ -274,6 +272,22 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		return nil, fmt.Errorf("set owner reference on pod: %w", err)
 	}
 	return pod, nil
+}
+
+// podSecurityContext builds the pod-level security context for a DevBox pod.
+// When PingGroupRange is enabled, it sets the Kubernetes safe sysctl
+// net.ipv4.ping_group_range so ping uses unprivileged SOCK_DGRAM ICMP sockets
+// without granting CAP_NET_RAW.
+func podSecurityContext(cfg Config) *corev1.PodSecurityContext {
+	sc := &corev1.PodSecurityContext{
+		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
+	}
+	if pingRange := cfg.EffectivePingGroupRange(); pingRange != "" {
+		sc.Sysctls = []corev1.Sysctl{
+			{Name: PingGroupRangeSysctl, Value: pingRange},
+		}
+	}
+	return sc
 }
 
 // podHostname returns the Linux hostname for the DevBox container: the DevBox

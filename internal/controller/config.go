@@ -19,8 +19,10 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,6 +108,13 @@ type Config struct {
 	// SSHGatewayTrustedKeys names a ConfigMap whose authorized_keys entry holds
 	// the public keys the SSH gateway logs in to backends with.
 	SSHGatewayTrustedKeys types.NamespacedName
+
+	// PingGroupRange configures the pod-level net.ipv4.ping_group_range safe
+	// sysctl for DevBox pods so unprivileged ICMP ping works without
+	// CAP_NET_RAW. Nil defaults to DefaultPingGroupRange; pointing to "1 0"
+	// explicitly disables ICMP echo sockets in the pod netns; pointing to ""
+	// omits injecting the sysctl (deferring to node/CRI defaults).
+	PingGroupRange *string
 }
 
 // NorthboundEnabled reports whether the operator owns any northbound route.
@@ -202,6 +211,62 @@ const DefaultPrewarmNamespace = "devbox-system"
 // DefaultPrepullThreshold is the default CLI threshold for automatic two-phase
 // GPU-free pre-pulling.
 const DefaultPrepullThreshold = "20Gi"
+
+// PingGroupRangeSysctl is the Linux network-namespaced safe sysctl that enables
+// unprivileged ICMP echo sockets (SOCK_DGRAM / IPPROTO_ICMP) for processes
+// whose GID falls within the configured inclusive range.
+const PingGroupRangeSysctl = "net.ipv4.ping_group_range"
+
+// DefaultPingGroupRange enables unprivileged ICMP ping for all standard GIDs
+// without granting CAP_NET_RAW.
+const DefaultPingGroupRange = "0 2147483647"
+
+// DisablePingGroupRange is the canonical Linux kernel sentinel ("1 0", see
+// icmp(7)) that disables unprivileged SOCK_DGRAM ICMP echo sockets for every
+// GID, even when the container runtime enables them by default.
+const DisablePingGroupRange = "1 0"
+
+// ParsePingGroupRange parses an inclusive "<min> <max>" GID range for
+// net.ipv4.ping_group_range (plus the kernel's "1 0" disable sentinel). An
+// empty or blank string omits injecting the sysctl and returns "", nil.
+func ParsePingGroupRange(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	fields := strings.Fields(raw)
+	if len(fields) != 2 {
+		return "", fmt.Errorf("invalid ping group range %q: want \"<min> <max>\" or empty", raw)
+	}
+	minGID, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return "", fmt.Errorf("invalid ping group range %q: min GID %q is not an integer", raw, fields[0])
+	}
+	maxGID, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return "", fmt.Errorf("invalid ping group range %q: max GID %q is not an integer", raw, fields[1])
+	}
+	if minGID == 1 && maxGID == 0 {
+		return DisablePingGroupRange, nil
+	}
+	if minGID < 0 || maxGID < 0 || maxGID > math.MaxInt32 || minGID > maxGID {
+		return "", fmt.Errorf("invalid ping group range %q: require 0 <= min <= max <= %d (or %q to disable)", raw, math.MaxInt32, DisablePingGroupRange)
+	}
+	return fmt.Sprintf("%d %d", minGID, maxGID), nil
+}
+
+// EffectivePingGroupRange returns the canonical net.ipv4.ping_group_range value
+// applied to DevBox pods, or empty when sysctl injection is disabled or invalid.
+func (c Config) EffectivePingGroupRange() string {
+	if c.PingGroupRange == nil {
+		return DefaultPingGroupRange
+	}
+	parsed, err := ParsePingGroupRange(*c.PingGroupRange)
+	if err != nil {
+		return ""
+	}
+	return parsed
+}
 
 // RetentionReclaimMode returns the reclaim behaviour for expired root disks,
 // defaulting to the recycler.
@@ -326,6 +391,11 @@ func (c Config) Validate() error {
 		// Route hostnames are <port>-<devbox>-<namespace>.<domain>; without a
 		// domain every route would claim the bare label and collide.
 		errs = append(errs, errors.New("an access HTTP gateway requires an access domain for route hostnames"))
+	}
+	if c.PingGroupRange != nil {
+		if _, err := ParsePingGroupRange(*c.PingGroupRange); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
