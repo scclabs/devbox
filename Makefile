@@ -217,7 +217,9 @@ helm-install: ## Install or upgrade the controller with Helm into the current cl
 	$(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART) \
 		--namespace $(HELM_NAMESPACE) --create-namespace \
 		--set image.repository=$(HELM_IMAGE_REPOSITORY) \
-		--set image.tag=$(VERSION) $(HELM_EXTRA_ARGS)
+		--set image.tag=$(VERSION) \
+		--set init.image.tag=$(VERSION) \
+		--set commit.image.tag=$(VERSION) $(HELM_EXTRA_ARGS)
 
 .PHONY: helm-uninstall
 helm-uninstall: ## Remove the Helm release from the current cluster.

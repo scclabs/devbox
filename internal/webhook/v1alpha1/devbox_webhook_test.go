@@ -114,11 +114,38 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("rootDisk.size"))
 		})
 
-		It("rejects reserved environment variables", func() {
-			obj.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_BASE_IMAGE_DIGEST", Value: "sha256:deadbeef"}}
+		It("rejects reserved and unsafe environment variables", func() {
+			for _, name := range []string{
+				"DEVBOX_BASE_IMAGE_DIGEST",
+				"NVIDIA_VISIBLE_DEVICES",
+				"NVIDIA_DRIVER_CAPABILITIES",
+				crdTestLDPreload,
+				"LD_AUDIT",
+				crdTestLDLibraryPath,
+			} {
+				obj.Spec.Env = []corev1.EnvVar{{Name: name, Value: "evil"}}
+				_, err := validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected %s to be rejected", name)
+			}
+		})
+
+		It("rejects wildcard Exists and control-plane tolerations while allowing GPU tolerations", func() {
+			for _, tol := range []corev1.Toleration{
+				{Operator: corev1.TolerationOpExists},
+				{Key: "", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+				{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists},
+				{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
+			} {
+				obj.Spec.Tolerations = []corev1.Toleration{tol}
+				_, err := validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected toleration %+v to be rejected", tol)
+			}
+
+			obj.Spec.Tolerations = []corev1.Toleration{
+				{Key: crdTestGPUTaintKey, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+			}
 			_, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("reserved for the operator"))
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("accepts a user variable that merely mentions the prefix", func() {
@@ -137,7 +164,7 @@ var _ = Describe("DevBox Webhook", func() {
 		It("rejects reserved volume names, duplicate mountPaths, and invalid shmSize", func() {
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 				Name:                  "rootdisk",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-a"},
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
 				MountPath:             crdTestDataMount,
 			}}
 			_, err := validator.ValidateCreate(ctx, obj)
@@ -145,7 +172,7 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("reserved"))
 
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
-				{Name: "a", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-a"}, MountPath: crdTestDataMount},
+				{Name: "a", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC}, MountPath: crdTestDataMount},
 				{Name: "b", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-b"}, MountPath: crdTestDataMount},
 			}
 			_, err = validator.ValidateCreate(ctx, obj)
@@ -157,6 +184,35 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err = validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("shmSizePercent"))
+
+			obj.Spec.ShmSizePercent = nil
+			for _, badPath := range []string{
+				"/data/",
+				"/run/./devbox",
+				"/run",
+				"/mnt",
+				"/dev",
+				"/proc",
+				"/sys",
+				crdTestSSHMountPath,
+			} {
+				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:                  "vol",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+					MountPath:             badPath,
+				}}
+				_, err = validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected mountPath %q to be rejected", badPath)
+			}
+			for _, okPath := range []string{"/run2", "/dev2", "/mnt/dataset"} {
+				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:                  "vol",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+					MountPath:             okPath,
+				}}
+				_, err = validator.ValidateCreate(ctx, obj)
+				Expect(err).NotTo(HaveOccurred(), "expected mountPath %q to be accepted", okPath)
+			}
 		})
 
 		// The shared access Service carries this name, so a spec port that
@@ -192,7 +248,7 @@ var _ = Describe("DevBox Webhook", func() {
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 				Name:                  "data",
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
-				MountPath:             "/run/devbox-ssh",
+				MountPath:             crdTestSSHMountPath,
 			}}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())

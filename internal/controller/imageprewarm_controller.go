@@ -566,9 +566,11 @@ func (r *ImagePrewarmReconciler) buildPrewarmPod(
 			Tolerations:                  ipw.Spec.Tolerations,
 			ImagePullSecrets:             pullSecrets,
 			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot:   new(true),
+				RunAsUser:      new(helperNonRootUID),
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
-			InitContainers: []corev1.Container{initContainer(r.Config.InitImage)},
+			InitContainers: []corev1.Container{nonRootInitContainer(r.Config.InitImage)},
 			Containers: []corev1.Container{
 				{
 					Name:            "prewarm",
@@ -587,6 +589,8 @@ func (r *ImagePrewarmReconciler) buildPrewarmPod(
 						},
 					},
 					SecurityContext: &corev1.SecurityContext{
+						RunAsNonRoot:             new(true),
+						RunAsUser:                new(helperNonRootUID),
 						AllowPrivilegeEscalation: new(false),
 						ReadOnlyRootFilesystem:   new(true),
 						Capabilities: &corev1.Capabilities{

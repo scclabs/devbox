@@ -17,86 +17,32 @@ limitations under the License.
 package controller
 
 import (
-	"context"
-	"strings"
+	"slices"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-// The flush runs inside the container's own mount namespace, after devbox-init
-// replaced / with the overlay. The emptyDir that holds InitBinaryPath is not
-// part of that overlay, so a flush command that names it fails with
-// "no such file or directory" on every online commit.
-func TestFlushCommandUsesTheRunningHelper(t *testing.T) {
-	argv := flushCommand()
-	if len(argv) != 2 {
-		t.Fatalf("flushCommand() = %v, want a path and --flush", argv)
+func TestFlushCommandUsesSyncOnOverlayNRIPodsAndFlushOnLegacyPods(t *testing.T) {
+	nriPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				devpilotv1alpha1.AnnotationOverlayMount: RootDiskMountPath,
+			},
+		},
 	}
-	if argv[0] != selfExePath {
-		t.Errorf("flushCommand()[0] = %q, want %q", argv[0], selfExePath)
+	if got, want := flushCommand(nriPod), []string{selfExePath, "--sync"}; !slices.Equal(got, want) {
+		t.Fatalf("flushCommand(nriPod) = %v, want %v", got, want)
 	}
-	if argv[0] == InitBinaryPath {
-		t.Errorf("flushCommand()[0] = %q, but that path is gone after pivot_root", argv[0])
-	}
-	if argv[1] != "--flush" {
-		t.Errorf("flushCommand()[1] = %q, want --flush", argv[1])
-	}
-}
 
-func TestFreezeCommandPassesTheHelperTimeout(t *testing.T) {
-	argv := freezeCommand(40 * time.Second)
-	want := []string{selfExePath, "--freeze", "--freeze-timeout=40s"}
-	if strings.Join(argv, " ") != strings.Join(want, " ") {
-		t.Errorf("freezeCommand() = %v, want %v", argv, want)
+	legacyPod := &corev1.Pod{}
+	if got, want := flushCommand(legacyPod), []string{selfExePath, "--flush"}; !slices.Equal(got, want) {
+		t.Fatalf("flushCommand(legacyPod) = %v, want %v", got, want)
 	}
-	if got := thawCommand(); strings.Join(got, " ") != selfExePath+" --thaw" {
-		t.Errorf("thawCommand() = %v", got)
-	}
-}
-
-func TestNewExecFreezerOutlivesTheWindow(t *testing.T) {
-	f := NewExecFreezer(nil, 30*time.Second)
-	if f.HelperTimeout <= 30*time.Second {
-		t.Errorf("HelperTimeout = %s, want more than the 30s window so the controller releases first", f.HelperTimeout)
-	}
-}
-
-func TestLineWatcherSignalsTheFrozenLine(t *testing.T) {
-	w := newLineWatcher(frozenLine)
-	// The line may arrive split across writes, after other output.
-	for _, chunk := range []string{"devbox-init: starting\nfro", "zen", "\nthawed\n"} {
-		if _, err := w.Write([]byte(chunk)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	select {
-	case <-w.seen:
-	default:
-		t.Fatal("the frozen line was not detected")
-	}
-	if !strings.Contains(w.String(), "thawed") {
-		t.Errorf("String() = %q, want the full tail", w.String())
-	}
-}
-
-func TestLineWatcherIgnoresPartialMatches(t *testing.T) {
-	w := newLineWatcher(frozenLine)
-	_, _ = w.Write([]byte("not frozen\nfrozenish\nfrozen"))
-	select {
-	case <-w.seen:
-		t.Fatal("a line that is not exactly \"frozen\" or lacks its newline was accepted")
-	default:
-	}
-}
-
-func TestExecFreezerRequiresConfig(t *testing.T) {
-	var f *ExecFreezer
-	if _, err := f.Freeze(context.Background(), &corev1.Pod{}); err == nil {
-		t.Error("Freeze() without a rest config succeeded")
-	}
-	if err := (&ExecFreezer{}).Thaw(context.Background(), &corev1.Pod{}); err == nil {
-		t.Error("Thaw() without a rest config succeeded")
+	if got, want := flushCommand(nil), []string{selfExePath, "--flush"}; !slices.Equal(got, want) {
+		t.Fatalf("flushCommand(nil) = %v, want %v", got, want)
 	}
 }

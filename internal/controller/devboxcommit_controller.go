@@ -54,20 +54,8 @@ type DevBoxCommitReconciler struct {
 	// Flusher pushes a running DevBox's page cache to its root disk before an
 	// online snapshot. Nil means no flush; production wires the exec one.
 	Flusher RootDiskFlusher
-	// Freezer freezes a running DevBox's root disk around an online snapshot
-	// when the effective consistency is Freeze. Nil fails such commits;
-	// production wires the exec one.
-	Freezer RootDiskFreezer
 	// Recorder publishes warning Events such as large model cache detection.
 	Recorder events.EventRecorder
-
-	// snapshotCut reports whether the CSI driver has cut the snapshot, which
-	// is the moment the freeze may end. Nil polls the API server; tests
-	// replace it because envtest runs no snapshot controller.
-	snapshotCut func(ctx context.Context, key types.NamespacedName) (bool, error)
-	// cutPollInterval spaces the snapshotCut checks. Zero means
-	// defaultCutPollInterval.
-	cutPollInterval time.Duration
 }
 
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits,verbs=get;list;watch;create;update;patch;delete
@@ -132,6 +120,36 @@ type buildResult struct {
 	Error          string     `json:"error"`
 }
 
+func isTerminalCommitPhase(phase devpilotv1alpha1.CommitPhase) bool {
+	return phase == devpilotv1alpha1.CommitPhaseSucceeded ||
+		phase == devpilotv1alpha1.CommitPhaseFailed
+}
+
+// syncFreshTerminalStatus checks the uncached API server when the cached copy
+// looks active past initial creation. Releasing the owned Job/VolumeSnapshot
+// wakes a watch reconcile before the informer cache observes the terminal
+// status patch; checking APIReader at the entry point stops resolveSource or
+// patchCommitStatus from regressing Succeeded/Failed back to Snapshotting.
+func (r *DevBoxCommitReconciler) syncFreshTerminalStatus(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
+) (bool, error) {
+	if r.APIReader == nil || commit.Status.Phase == "" || isTerminalCommitPhase(commit.Status.Phase) {
+		return isTerminalCommitPhase(commit.Status.Phase), nil
+	}
+	fresh := &devpilotv1alpha1.DevBoxCommit{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(commit), fresh); err != nil {
+		if isNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("get fresh commit %s: %w", commit.Name, err)
+	}
+	if isTerminalCommitPhase(fresh.Status.Phase) {
+		commit.Status = fresh.Status
+		return true, nil
+	}
+	return false, nil
+}
+
 // Reconcile drives one DevBoxCommit to a terminal phase.
 func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -143,15 +161,13 @@ func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !commit.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.finalize(ctx, commit)
 	}
-	if commit.Status.Phase == devpilotv1alpha1.CommitPhaseSucceeded ||
-		commit.Status.Phase == devpilotv1alpha1.CommitPhaseFailed {
-		// The terminal phase already released the Job, but that delete wakes a
-		// reconcile whose cached copy may still read Building; it then creates
-		// the Job again, and nothing on the commit's side ever looks at it a
-		// second time. Releasing here is idempotent and closes that race.
-		if err := r.releaseBuildJob(ctx, commit); err != nil {
-			return ctrl.Result{}, err
-		}
+	if terminal, err := r.syncFreshTerminalStatus(ctx, commit); err != nil {
+		return ctrl.Result{}, err
+	} else if terminal {
+		// Terminal commits release their owned Job, clone PVC, and snapshot
+		// idempotently here as well so any stale-cache wakeup or controller
+		// restart after patching status finishes cleanup cleanly.
+		r.releaseEphemeralBestEffort(ctx, commit)
 		return r.reconcileCommitTTL(ctx, commit)
 	}
 	if !controllerutil.ContainsFinalizer(commit, CommitFinalizer) {
@@ -172,8 +188,11 @@ func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if statusErr := r.patchCommitStatus(ctx, original, commit); statusErr != nil {
 		return result, statusErr
 	}
-	if commit.Status.Phase == devpilotv1alpha1.CommitPhaseSucceeded ||
-		commit.Status.Phase == devpilotv1alpha1.CommitPhaseFailed {
+	if isTerminalCommitPhase(commit.Status.Phase) {
+		// Release the build Job, clone claim, and snapshot only AFTER the
+		// terminal status is persisted to etcd so delete watch events never
+		// outrun the status write itself.
+		r.releaseEphemeralBestEffort(ctx, commit)
 		ttlRes, ttlErr := r.reconcileCommitTTL(ctx, commit)
 		if ttlErr != nil {
 			return result, ttlErr
@@ -258,20 +277,20 @@ func (r *DevBoxCommitReconciler) buildJobFor(
 ) (*batchv1.Job, commitSource, bool) {
 	log := logf.FromContext(ctx)
 
+	job := &batchv1.Job{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: buildJobName(commit)}, job); err == nil {
+		return job, commitSource{Mode: commit.Status.Mode}, false
+	} else if !isNotFound(err) {
+		log.Error(err, "Could not read the commit build Job", "commit", commit.Name)
+		return nil, commitSource{}, true
+	}
+
 	source, waiting, err := r.resolveSource(ctx, commit, box)
 	if err != nil {
 		log.Error(err, "Could not prepare the commit source", "commit", commit.Name)
 		return nil, commitSource{}, true
 	}
 	if waiting {
-		return nil, commitSource{}, true
-	}
-
-	job := &batchv1.Job{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: buildJobName(commit)}, job); err == nil {
-		return job, source, false
-	} else if !isNotFound(err) {
-		log.Error(err, "Could not read the commit build Job", "commit", commit.Name)
 		return nil, commitSource{}, true
 	}
 	return nil, source, false
@@ -563,11 +582,6 @@ func (r *DevBoxCommitReconciler) finishBuild(
 			errors.New("the build Job result carries no manifest digest"))
 	}
 
-	// The image is published, so the temporary clone and snapshot are nothing
-	// but wasted storage; releasing them now keeps the namespace prompt even
-	// when the commit stays around as a record.
-	r.releaseEphemeralBestEffort(ctx, commit)
-
 	now := nowUTC()
 	commit.Status.Phase = devpilotv1alpha1.CommitPhaseSucceeded
 	commit.Status.Digest = result.ManifestDigest
@@ -787,8 +801,6 @@ func (r *DevBoxCommitReconciler) commitInProgress(ctx context.Context, commit *d
 func (r *DevBoxCommitReconciler) failCommit(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, reason string, err error,
 ) error {
-	r.releaseEphemeralBestEffort(ctx, commit)
-
 	now := nowUTC()
 	commit.Status.Phase = devpilotv1alpha1.CommitPhaseFailed
 	commit.Status.Message = err.Error()
@@ -829,10 +841,18 @@ func (r *DevBoxCommitReconciler) setCommitCondition(
 }
 
 // patchCommitStatus writes the status subresource against the pre-reconcile
-// status so a concurrent writer's changes survive.
+// status so a concurrent writer's changes survive, and refuses to regress an
+// already-terminal phase on the API server.
 func (r *DevBoxCommitReconciler) patchCommitStatus(
 	ctx context.Context, before, after *devpilotv1alpha1.DevBoxCommit,
 ) error {
+	if !isTerminalCommitPhase(after.Status.Phase) {
+		if terminal, err := r.syncFreshTerminalStatus(ctx, after); err != nil {
+			return err
+		} else if terminal {
+			return nil
+		}
+	}
 	after.Status.ObservedGeneration = after.Generation
 	base := after.DeepCopy()
 	base.Status = before.Status

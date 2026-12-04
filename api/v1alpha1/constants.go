@@ -55,6 +55,23 @@ const (
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.
 	AnnotationPrewarmNode = "devbox.scclabs.dev/prewarm-node"
 
+	// AnnotationOverlayMount opts the devbox container into the host-side
+	// overlay-nri plugin, naming the mountPath carrying the persistent root disk.
+	AnnotationOverlayMount = "overlay.nri.scclabs.dev/mount.devbox"
+	// AnnotationOverlayReset tells overlay-nri to clear upper/ and work/ before
+	// mounting (used on Rebase).
+	AnnotationOverlayReset = "overlay.nri.scclabs.dev/reset.devbox"
+	// AnnotationOverlayShmSizePercent tells overlay-nri to resize /dev/shm to a
+	// percentage of the container's memory limit when injected by a Pod webhook.
+	AnnotationOverlayShmSizePercent = "overlay.nri.scclabs.dev/shm-size-percent.devbox"
+	// AnnotationOverlayBaseImage supplies the base image reference for
+	// overlay-nri metadata pinning (needed on containerd < 2.1 where NRI
+	// Container.Image is not populated).
+	AnnotationOverlayBaseImage = "overlay.nri.scclabs.dev/base-image.devbox"
+	// AnnotationOverlayBaseDigest supplies the immutable base image digest for
+	// overlay-nri metadata pinning.
+	AnnotationOverlayBaseDigest = "overlay.nri.scclabs.dev/base-digest.devbox"
+
 	// ConditionReady summarises whether a DevBox, DevBoxCommit, DevBoxOperation,
 	// or ImagePrewarm has reached its ready/succeeded state.
 	ConditionReady = "Ready"

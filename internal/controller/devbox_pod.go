@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -235,6 +236,18 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 
 	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash)
 	annotations[AnnotationSpecHash] = hash
+	annotations[devpilotv1alpha1.AnnotationOverlayMount] = RootDiskMountPath
+	annotations[devpilotv1alpha1.AnnotationOverlayBaseImage] = info.ImageRef
+	annotations[devpilotv1alpha1.AnnotationOverlayBaseDigest] = info.Digest
+	if rebase {
+		annotations[devpilotv1alpha1.AnnotationOverlayReset] = "true"
+	}
+	// When a Pod-level mutating webhook injects the memory limit the
+	// controller cannot size /dev/shm emptyDir, so overlay-nri resizes
+	// /dev/shm to this percentage of the container's memory limit before start.
+	if shmSizeLimit(box, resources) == nil {
+		annotations[devpilotv1alpha1.AnnotationOverlayShmSizePercent] = strconv.Itoa(int(shmSizePercent(box)))
+	}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -249,16 +262,13 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			TerminationGracePeriodSeconds: new(PodTerminationGracePeriodSeconds),
 			AutomountServiceAccountToken:  new(false),
 			EnableServiceLinks:            new(false),
-			// RuntimeDefault rejects pivot_root with EPERM: the profile only
-			// allows it for CAP_SYS_ADMIN holders when no_new_privs is off, and
-			// allowPrivilegeEscalation=false sets no_new_privs. Both devbox-init
-			// and the user entrypoint share this pod, so the profile is lifted
-			// pod-wide; the containers stay non-privileged, keep ALL capabilities
-			// dropped, and devbox-init narrows to its explicit add list.
+			// overlay-nri assembles the persistent userxattr OverlayFS on the host
+			// before pivot_root, so every container in the Pod runs unprivileged
+			// under RuntimeDefault Seccomp without CAP_SYS_ADMIN or CAP_MKNOD.
 			SecurityContext:  podSecurityContext(r.Config),
 			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
 			InitContainers:   []corev1.Container{devBoxInitContainer(r.Config.InitImage, resources)},
-			Containers:       []corev1.Container{mainContainer(box, info, rebase, env, resources)},
+			Containers:       []corev1.Container{mainContainer(box, info, env, resources)},
 			Volumes:          volumes(box, pvc, resources),
 			NodeSelector:     nodeSelectors(box),
 			Tolerations:      box.Spec.Tolerations,
@@ -280,7 +290,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 // without granting CAP_NET_RAW.
 func podSecurityContext(cfg Config) *corev1.PodSecurityContext {
 	sc := &corev1.PodSecurityContext{
-		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
+		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 	if pingRange := cfg.EffectivePingGroupRange(); pingRange != "" {
 		sc.Sysctls = []corev1.Sysctl{
@@ -358,6 +368,17 @@ func initContainer(image string) corev1.Container {
 	}
 }
 
+const helperNonRootUID int64 = 65532
+
+// nonRootInitContainer copies the helper binary as UID 65532 so zero-GPU
+// ImagePrewarm and prepull helper pods satisfy PodSecurity "restricted".
+func nonRootInitContainer(image string) corev1.Container {
+	c := initContainer(image)
+	c.SecurityContext.RunAsNonRoot = new(true)
+	c.SecurityContext.RunAsUser = new(helperNonRootUID)
+	return c
+}
+
 // devBoxInitContainer is the install init container of a DevBox pod. It
 // carries the main container's CPU and memory shape: an init container without
 // limits leaves the pod Burstable and its memory limit undeclared, which makes
@@ -383,15 +404,16 @@ func devBoxInitContainer(image string, resources corev1.ResourceRequirements) co
 	return c
 }
 
-// mainContainer runs devbox-init as PID 1, which assembles the overlay and
-// supervises the image's own entrypoint.
-func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, env []corev1.EnvVar, resources corev1.ResourceRequirements) corev1.Container {
+// mainContainer runs devbox-init as PID 1, supervising the image's own
+// entrypoint and built-in SSH server inside the overlay rootfs assembled by
+// overlay-nri on the host.
+func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, env []corev1.EnvVar, resources corev1.ResourceRequirements) corev1.Container {
 	return corev1.Container{
 		Name: MainContainerName,
 		// The pod pulls the pinned digest, never a tag that may have moved.
 		Image:           pinnedImageRef(info.ImageRef, info.Digest),
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info, rebase, resources)...),
+		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info)...),
 		Env:             env,
 		Resources:       resources,
 		SecurityContext: &corev1.SecurityContext{
@@ -400,8 +422,8 @@ func mainContainer(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, en
 			ReadOnlyRootFilesystem:   new(false),
 			Capabilities: &corev1.Capabilities{
 				Add: []corev1.Capability{
-					"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD",
-					"NET_BIND_SERVICE", "SETGID", "SETUID", "SYS_ADMIN", "SYS_CHROOT",
+					"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL",
+					"NET_BIND_SERVICE", "SETGID", "SETUID", "SYS_CHROOT",
 				},
 				Drop: []corev1.Capability{capabilityAll},
 			},
@@ -497,28 +519,19 @@ func isBareShell(argv []string) bool {
 	return bare
 }
 
-// devBoxCommand renders the flags and the user command for devbox-init.
-// --rebase clears upper/ before the overlay is assembled, so it must be a flag
-// rather than anything after "--", which is exec'd as the user process.
-func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo, rebase bool, resources corev1.ResourceRequirements) []string {
+// devBoxCommand renders the supervisor flags and the user command for
+// devbox-init. Overlay mount, base-image pinning, rebase reset, and /dev/shm
+// sizing are communicated to host-side overlay-nri via Pod annotations.
+func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo) []string {
 	user := startCommand(box, info)
-	argv := make([]string, 0, 8+len(user))
-	argv = append(argv, "--image-ref="+info.ImageRef, "--image-digest="+info.Digest,
+	argv := make([]string, 0, 6+len(user))
+	argv = append(argv,
 		// Pinned here rather than left to the helper's default so an older
 		// devbox-init image still stops the command before the pod's
 		// termination grace period runs out.
 		"--grace-period="+initroot.DefaultGracePeriod.String())
-	if rebase {
-		argv = append(argv, "--rebase")
-	}
 	if sshEnabled(box) {
 		argv = append(argv, sshCommandFlags()...)
-	}
-	// When a Pod-level mutating webhook injects the memory limit the
-	// controller cannot size /dev/shm, so devbox-init applies the percentage
-	// to the container's cgroup limit at boot instead.
-	if shmSizeLimit(box, resources) == nil {
-		argv = append(argv, fmt.Sprintf("--shm-size-percent=%d", shmSizePercent(box)))
 	}
 	argv = append(argv, "--")
 	return append(argv, user...)

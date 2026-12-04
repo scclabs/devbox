@@ -20,7 +20,15 @@ package commit
 
 import (
 	"os"
+	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	xattrUserOpaque   = "user.overlay.opaque"
+	xattrUserWhiteout = "user.overlay.whiteout"
 )
 
 // osStat is os.Stat, kept behind a wrapper so the scanner's other logic stays
@@ -43,4 +51,22 @@ func inodeOf(info os.FileInfo) (uint64, bool) {
 		return 0, false
 	}
 	return stat.Ino, true
+}
+
+// hasUserOpaqueXattr reports whether path carries user.overlay.opaque=y without
+// following symlinks.
+func hasUserOpaqueXattr(path string) bool {
+	var buf [16]byte
+	n, err := unix.Lgetxattr(path, xattrUserOpaque, buf[:])
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(buf[:n])) == "y"
+}
+
+// hasUserWhiteoutXattr reports whether path carries user.overlay.whiteout
+// without following symlinks.
+func hasUserWhiteoutXattr(path string) bool {
+	_, err := unix.Lgetxattr(path, xattrUserWhiteout, nil)
+	return err == nil
 }

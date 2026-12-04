@@ -18,8 +18,18 @@ limitations under the License.
 
 package initroot
 
+import "os/exec"
+
 // DefaultStarter is only meaningful on Linux; tests substitute their own.
 func DefaultStarter(Command) (Process, error) { return nil, ErrUnsupported }
+
+// PrepareCommandWait falls back to standard exec.Cmd.Wait outside Linux.
+func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error) {
+	if err := start(); err != nil {
+		return nil, err
+	}
+	return cmd.Wait, nil
+}
 
 // startReaper is a no-op outside Linux.
 func startReaper() {}

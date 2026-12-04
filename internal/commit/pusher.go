@@ -77,6 +77,9 @@ type PushRequest struct {
 	Changes Changes
 	// ScratchDir holds the staged layer; defaults to the OS temp dir.
 	ScratchDir string
+	// DryRun stages the layer and computes digests without uploading blobs or
+	// writing destination tags to the remote registry.
+	DryRun bool
 	// Created stamps the config and the new history entry. A zero value means
 	// now. Tests and reproducible rebuilds set it explicitly.
 	Created time.Time
@@ -219,6 +222,17 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 	repo, err := name.NewRepository(req.Repository, req.NameOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("parse destination repository %q: %w", req.Repository, err)
+	}
+	if req.DryRun {
+		for _, tag := range req.Tags {
+			if tag = strings.TrimSpace(tag); tag != "" {
+				result.Images = append(result.Images, repo.Tag(tag).Name()+"@"+manifestDigest.String())
+			}
+		}
+		if len(result.Images) == 0 {
+			return nil, fmt.Errorf("no destination tag was usable")
+		}
+		return result, nil
 	}
 	if req.Uploader != nil {
 		if err := uploadBlobs(ctx, req, image); err != nil {

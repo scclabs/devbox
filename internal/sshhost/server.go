@@ -68,6 +68,10 @@ type Config struct {
 	// Ready, when set, receives the bound address once the listener is up.
 	// Tests use it to connect to port 0 without racing the accept loop.
 	Ready func(addr string)
+	// PrepareWait, when set, starts cmd atomically with PID-1 reaper
+	// registration and returns a wait closure that reads the reaped exit status
+	// instead of racing unix.Wait4(-1) with cmd.Wait().
+	PrepareWait func(cmd *exec.Cmd, start func() error) (func() error, error)
 }
 
 // Load fills the key material from disk. The operator writes both files into a
@@ -341,10 +345,19 @@ func runShell(
 	if !spec.pty && spec.command != "" {
 		// No PTY: a plain command run, where stderr stays separate from stdout.
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = channel, channel, channel.Stderr()
-		return exitCode(cmd.Run(), logf, spec)
+		waitFn, err := prepareCommandWait(cfg, cmd, cmd.Start)
+		if err != nil {
+			return exitCode(err, logf, spec)
+		}
+		return exitCode(waitFn(), logf, spec)
 	}
 
-	ptmx, err := pty.Start(cmd)
+	var ptmx *os.File
+	waitFn, err := prepareCommandWait(cfg, cmd, func() error {
+		var startErr error
+		ptmx, startErr = pty.Start(cmd)
+		return startErr
+	})
 	if err != nil {
 		logf("Could not start a PTY", "user", spec.user, "err", err.Error())
 		return 1
@@ -372,7 +385,17 @@ func runShell(
 	}()
 	_, _ = io.Copy(channel, ptmx)
 
-	return exitCode(cmd.Wait(), logf, spec)
+	return exitCode(waitFn(), logf, spec)
+}
+
+func prepareCommandWait(cfg Config, cmd *exec.Cmd, start func() error) (func() error, error) {
+	if cfg.PrepareWait != nil {
+		return cfg.PrepareWait(cmd, start)
+	}
+	if err := start(); err != nil {
+		return nil, err
+	}
+	return cmd.Wait, nil
 }
 
 // sessionCommand constructs the session's exec.Cmd, allocating a fresh slice
@@ -453,6 +476,13 @@ func logger(cfg Config) func(string, ...any) {
 func exitCode(err error, logf func(string, ...any), spec sessionSpec) int {
 	if err == nil {
 		return 0
+	}
+	var statusErr interface{ ExitStatus() int }
+	if errors.As(err, &statusErr) {
+		if code := statusErr.ExitStatus(); code > 0 {
+			return code
+		}
+		return 1
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		if code := exitErr.ExitCode(); code > 0 {

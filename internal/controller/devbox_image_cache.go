@@ -441,10 +441,12 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 			AutomountServiceAccountToken: new(false),
 			EnableServiceLinks:           new(false),
 			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot:   new(true),
+				RunAsUser:      new(helperNonRootUID),
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
 			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
-			InitContainers:   []corev1.Container{initContainer(r.Config.InitImage)},
+			InitContainers:   []corev1.Container{nonRootInitContainer(r.Config.InitImage)},
 			Containers: []corev1.Container{
 				{
 					Name:            "prepull",
@@ -463,6 +465,8 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 						},
 					},
 					SecurityContext: &corev1.SecurityContext{
+						RunAsNonRoot:             new(true),
+						RunAsUser:                new(helperNonRootUID),
 						AllowPrivilegeEscalation: new(false),
 						ReadOnlyRootFilesystem:   new(true),
 						Capabilities: &corev1.Capabilities{

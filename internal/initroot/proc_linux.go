@@ -40,27 +40,25 @@ var (
 	reapOnce    sync.Once
 )
 
-// DefaultStarter spawns the managed command in its own process group through
-// the --exec-trimmed wrapper so it never inherits PID 1's CAP_SYS_ADMIN.
+// DefaultStarter spawns the managed command directly in its own process group.
+// The container already runs without CAP_SYS_ADMIN (overlay-nri assembles the
+// rootfs on the host), so no capability-trimming exec wrapper is needed.
 func DefaultStarter(cmd Command) (Process, error) {
 	if cmd.Path == "" {
 		return nil, errors.New("managed command path is empty")
 	}
-	// Resolve here, not only inside the wrapper: the parent must report a
-	// missing command synchronously, and an absolute path keeps the parent's
-	// PATH lookup and the wrapper's lookup from disagreeing.
 	path, err := exec.LookPath(cmd.Path)
 	if err != nil {
 		return nil, err
 	}
-	argv := make([]string, 0, 4+len(cmd.Args))
-	argv = append(argv, SelfExePath, ExecTrimmedFlag, "--", path)
+	argv := make([]string, 0, 1+len(cmd.Args))
+	argv = append(argv, path)
 	argv = append(argv, cmd.Args...)
 
 	reapMu.Lock()
 	defer reapMu.Unlock()
 
-	proc, err := os.StartProcess(SelfExePath, argv, &os.ProcAttr{
+	proc, err := os.StartProcess(path, argv, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Env:   cmd.Env,
 		Sys:   &syscall.SysProcAttr{Setpgid: true},
@@ -112,6 +110,40 @@ func waitStatusExitCode(status unix.WaitStatus) int {
 		return 128 + int(status.Signal())
 	}
 	return status.ExitStatus()
+}
+
+type reapedExitError int
+
+func (e reapedExitError) Error() string   { return fmt.Sprintf("exit status %d", int(e)) }
+func (e reapedExitError) ExitStatus() int { return int(e) }
+
+// PrepareCommandWait starts cmd while holding reapMu and registers its PID in
+// reapWaiters so PID 1's wait4(-1) orphan reaper never steals the exit status
+// from built-in SSH sessions (avoiding spurious ECHILD errors).
+func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error) {
+	startReaper()
+	reapMu.Lock()
+	if err := start(); err != nil {
+		reapMu.Unlock()
+		return nil, err
+	}
+	pid := cmd.Process.Pid
+	ch := make(chan unix.WaitStatus, 1)
+	reapWaiters[pid] = ch
+	reapMu.Unlock()
+
+	return func() error {
+		status, ok := <-ch
+		_ = cmd.Process.Release()
+		if !ok {
+			return errors.New("reaped child status was lost")
+		}
+		code := waitStatusExitCode(status)
+		if code == 0 {
+			return nil
+		}
+		return reapedExitError(code)
+	}, nil
 }
 
 // startReaper drains children reparented to PID 1 so the container never

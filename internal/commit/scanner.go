@@ -185,7 +185,7 @@ func writeEntry(tw *tar.Writer, src Source, e entry, opaque map[string]struct{},
 	// A 0:0 character device is OverlayFS's way of recording a deletion.
 	// Writing it through would make the layer carry a bogus device node, and
 	// unpackers without CAP_MKNOD would fail.
-	if src.IsWhiteout(e.info) {
+	if src.IsWhiteout(e.rel, e.info) {
 		if err := tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeReg,
 			Name:     path.Join(path.Dir(e.rel), WhiteoutPrefix+path.Base(e.rel)),
@@ -204,7 +204,7 @@ func writeEntry(tw *tar.Writer, src Source, e entry, opaque map[string]struct{},
 		if err := tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeDir,
 			Name:     e.rel + "/",
-			Mode:     int64(mode.Perm()),
+			Mode:     tarMode(mode),
 			ModTime:  e.info.ModTime(),
 			Format:   tar.FormatPAX,
 		}); err != nil {
@@ -262,7 +262,7 @@ func writeRegular(tw *tar.Writer, src Source, e entry, hardlinks map[uint64]stri
 				Typeflag: tar.TypeLink,
 				Name:     e.rel,
 				Linkname: first,
-				Mode:     int64(e.info.Mode().Perm()),
+				Mode:     tarMode(e.info.Mode()),
 				ModTime:  e.info.ModTime(),
 				Format:   tar.FormatPAX,
 			}); err != nil {
@@ -285,7 +285,7 @@ func writeRegular(tw *tar.Writer, src Source, e entry, hardlinks map[uint64]stri
 	if err := tw.WriteHeader(&tar.Header{
 		Typeflag:   tar.TypeReg,
 		Name:       e.rel,
-		Mode:       int64(e.info.Mode().Perm()),
+		Mode:       tarMode(e.info.Mode()),
 		Size:       e.info.Size(),
 		ModTime:    e.info.ModTime(),
 		AccessTime: e.info.ModTime(),
@@ -395,4 +395,21 @@ func normalizeOpaqueDirs(dirs []string) (map[string]struct{}, error) {
 		out[clean] = struct{}{}
 	}
 	return out, nil
+}
+
+// tarMode maps io/fs FileMode permissions and special bits (setuid, setgid,
+// sticky) to POSIX tar header mode bits so setuid binaries (e.g. sudo) and
+// sticky directories keep their mode in committed layers.
+func tarMode(mode fs.FileMode) int64 {
+	m := int64(mode.Perm())
+	if mode&fs.ModeSetuid != 0 {
+		m |= 0o4000
+	}
+	if mode&fs.ModeSetgid != 0 {
+		m |= 0o2000
+	}
+	if mode&fs.ModeSticky != 0 {
+		m |= 0o1000
+	}
+	return m
 }

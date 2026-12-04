@@ -231,6 +231,7 @@ func run(args []string, stdout, stderr *os.File) int {
 		Compression:       compression,
 		Changes:           changes,
 		ScratchDir:        scratchDir,
+		DryRun:            dryRun,
 		Options:           options,
 		NameOptions:       nameOptions(plainHTTP),
 		Uploader:          uploader,
@@ -304,7 +305,11 @@ func openCommitInput(rootDisk, upperDir string, logf func(string, ...any)) (*com
 					}
 				}
 				meta, metaErr := readExt4BaseImageMeta(img)
-				opaque, opaqueErr := readExt4OpaqueIndex(img)
+				var opaque []string
+				var opaqueErr error
+				if meta == nil || meta.XattrNamespace != "user" {
+					opaque, opaqueErr = readExt4OpaqueIndex(img)
+				}
 				return &commitInput{
 					source:    &commit.Ext4Source{Img: img, Root: initroot.UpperDir},
 					meta:      meta,
@@ -318,7 +323,14 @@ func openCommitInput(rootDisk, upperDir string, logf func(string, ...any)) (*com
 	}
 
 	meta, metaErr := initroot.ReadBaseImageMeta(rootDisk)
-	opaque, opaqueErr := initroot.ReadOpaqueIndex(rootDisk)
+	var opaque []string
+	var opaqueErr error
+	if meta == nil || meta.XattrNamespace != "user" {
+		opaque, opaqueErr = initroot.ReadOpaqueIndex(rootDisk)
+		if errors.Is(opaqueErr, fs.ErrNotExist) {
+			opaqueErr = nil
+		}
+	}
 	return &commitInput{
 		upperDir:  upperDir,
 		meta:      meta,

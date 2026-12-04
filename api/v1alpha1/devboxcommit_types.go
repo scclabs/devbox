@@ -151,12 +151,13 @@ type CommitChanges struct {
 	// +optional
 	Comment string `json:"comment,omitempty"`
 
-	// env entries are appended. DEVBOX_* names are reserved.
+	// env entries are appended. DEVBOX_*, NVIDIA_*, and dynamic loader override
+	// variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH) are forbidden.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_'))",message="changes.env must not override reserved DEVBOX_* variables"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))",message="changes.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)"
 	Env []NameValue `json:"env,omitempty"`
 
 	// workingDir replaces the config working directory.

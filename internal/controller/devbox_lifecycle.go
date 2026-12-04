@@ -294,6 +294,9 @@ func podHasRebaseFlag(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
 	}
+	if pod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] == "true" {
+		return true
+	}
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
 		if c.Name != MainContainerName {

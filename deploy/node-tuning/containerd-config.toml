@@ -21,6 +21,19 @@ version = 3
 [plugins."io.containerd.cri.v1.images".registry]
   config_path = "/etc/containerd/certs.d"
 
+# Required for scclabs/overlay-nri: enables the containerd NRI socket so
+# host-side OverlayFS assembly runs before pivot_root and DevBox pods never
+# need CAP_SYS_ADMIN, CAP_MKNOD, or SeccompProfile=Unconfined.
+[plugins."io.containerd.nri.v1.nri"]
+  disable = false
+  socket_path = "/var/run/nri/nri.sock"
+  plugin_registration_timeout = "5s"
+  plugin_request_timeout = "2s"
+
+# GPU runtime security note: keep the default OCI runtime as runc and assign
+# nvidia-container-runtime ONLY via a dedicated RuntimeClass ("nvidia"), so
+# non-GPU workloads cannot invoke NVIDIA hooks.
+
 # Optional (P2): remote stargz snapshotter proxy for zstd:chunked lazy pulling.
 # [proxy_plugins]
 #   [proxy_plugins.stargz]

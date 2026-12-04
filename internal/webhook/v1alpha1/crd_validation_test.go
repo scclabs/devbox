@@ -35,13 +35,17 @@ import (
 )
 
 const (
-	crdTestStorageNVMe = "block-nvme"
-	crdTestStorageVast = "block-vast-cs"
-	crdTestBoxName     = "some-box"
-	crdTestImage       = "nvcr.io/nvidia/pytorch:25.08-py3"
-	crdTestRepo        = "registry.example.com/team/devbox"
-	crdTestDataMount   = "/data"
-	crdTestPVC         = "pvc-1"
+	crdTestStorageNVMe   = "block-nvme"
+	crdTestStorageVast   = "block-vast-cs"
+	crdTestBoxName       = "some-box"
+	crdTestImage         = "nvcr.io/nvidia/pytorch:25.08-py3"
+	crdTestRepo          = "registry.example.com/team/devbox"
+	crdTestDataMount     = "/data"
+	crdTestPVC           = "pvc-1"
+	crdTestGPUTaintKey   = "nvidia.com/gpu"
+	crdTestLDPreload     = "LD_PRELOAD"
+	crdTestLDLibraryPath = "LD_LIBRARY_PATH"
+	crdTestSSHMountPath  = "/run/devbox-ssh"
 )
 
 var crdTestCounter int
@@ -208,10 +212,31 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 		})
 
 		It("rejects invalid user inputs via OpenAPI and CEL rules", func() {
-			By("rejecting reserved DEVBOX_* env variables")
-			envBox := newMinimalDevBox("bad-env", namespace)
-			envBox.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_ROOT_DISK", Value: "/bad"}}
-			Expect(k8sClient.Create(ctx, envBox)).NotTo(Succeed())
+			By("rejecting reserved DEVBOX_*, NVIDIA_*, and LD_* env variables")
+			for i, name := range []string{
+				"DEVBOX_ROOT_DISK", "NVIDIA_VISIBLE_DEVICES", crdTestLDPreload, "LD_AUDIT", crdTestLDLibraryPath,
+			} {
+				envBox := newMinimalDevBox(fmt.Sprintf("bad-env-%d", i), namespace)
+				envBox.Spec.Env = []corev1.EnvVar{{Name: name, Value: "/bad"}}
+				Expect(k8sClient.Create(ctx, envBox)).NotTo(Succeed(), "expected env %s to be rejected by CRD CEL/webhook", name)
+			}
+
+			By("rejecting wildcard Exists and control-plane tolerations while allowing GPU tolerations")
+			for i, tol := range []corev1.Toleration{
+				{Operator: corev1.TolerationOpExists},
+				{Key: "", Operator: corev1.TolerationOpExists},
+				{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists},
+				{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
+			} {
+				tolBox := newMinimalDevBox(fmt.Sprintf("bad-tol-%d", i), namespace)
+				tolBox.Spec.Tolerations = []corev1.Toleration{tol}
+				Expect(k8sClient.Create(ctx, tolBox)).NotTo(Succeed(), "expected toleration %+v to be rejected", tol)
+			}
+			okTolBox := newMinimalDevBox("ok-gpu-tol", namespace)
+			okTolBox.Spec.Tolerations = []corev1.Toleration{
+				{Key: crdTestGPUTaintKey, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+			}
+			Expect(k8sClient.Create(ctx, okTolBox)).To(Succeed())
 
 			By("rejecting reserved port names and duplicate port numbers")
 			reservedPortBox := newMinimalDevBox("bad-port-name", namespace)
@@ -242,12 +267,24 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			Expect(k8sClient.Create(ctx, dupVolPath)).NotTo(Succeed())
 
 			traversalPath := newMinimalDevBox("bad-vol-traversal", namespace)
-			traversalPath.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
-				Name:                  "a",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
-				MountPath:             "/data/../dev/shm",
-			}}
-			Expect(k8sClient.Create(ctx, traversalPath)).NotTo(Succeed())
+			for _, badPath := range []string{
+				"/data/../dev/shm", "/run/./devbox", "/data/", "/run", "/mnt", "/dev", "/proc", "/sys", crdTestSSHMountPath,
+			} {
+				traversalPath.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:                  "a",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+					MountPath:             badPath,
+				}}
+				Expect(k8sClient.Create(ctx, traversalPath)).NotTo(Succeed(), "expected mountPath %q to be rejected", badPath)
+			}
+
+			for i, envName := range []string{"NVIDIA_DRIVER_CAPABILITIES", crdTestLDPreload, crdTestLDLibraryPath} {
+				badCommitEnv := newMinimalCommit(fmt.Sprintf("bad-commit-env-%d", i), namespace)
+				badCommitEnv.Spec.Changes = &devpilotv1alpha1.CommitChanges{
+					Env: []devpilotv1alpha1.NameValue{{Name: envName, Value: "evil"}},
+				}
+				Expect(k8sClient.Create(ctx, badCommitEnv)).NotTo(Succeed(), "expected CommitChanges.Env %s to be rejected", envName)
+			}
 
 			badShm := newMinimalDevBox("bad-shm", namespace)
 			badShm.Spec.ShmSizePercent = new(int32(0))

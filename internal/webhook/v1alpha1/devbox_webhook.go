@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -36,11 +37,24 @@ import (
 // log is for logging in this package.
 var devboxlog = logf.Log.WithName("devbox-resource")
 
-// reservedEnvPrefix is the namespace devbox-init owns; the CEL rule rejects
-// it too, but a webhook gives a far better message.
+// Reserved environment prefixes and variables blocked for security isolation.
+// The CRD CEL rule enforces the same policy so admission stays consistent even
+// when webhooks are disabled.
 const (
 	reservedEnvPrefix = "DEVBOX_"
+	nvidiaEnvPrefix   = "NVIDIA_"
 )
+
+var forbiddenEnvNames = map[string]struct{}{
+	"LD_PRELOAD":      {},
+	"LD_AUDIT":        {},
+	"LD_LIBRARY_PATH": {},
+}
+
+var forbiddenTolerationKeys = map[string]struct{}{
+	"node-role.kubernetes.io/control-plane": {},
+	"node-role.kubernetes.io/master":        {},
+}
 
 // SetupDevBoxWebhookWithManager registers the webhook for DevBox in the manager.
 func SetupDevBoxWebhookWithManager(mgr ctrl.Manager) error {
@@ -136,14 +150,41 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 			*p, "shmSizePercent must be between 1 and 100"))
 	}
 	for i, env := range spec.Env {
-		if strings.HasPrefix(env.Name, reservedEnvPrefix) {
+		switch {
+		case strings.HasPrefix(env.Name, reservedEnvPrefix):
 			errs = append(errs, field.Forbidden(
 				field.NewPath("spec", "env").Index(i).Child("name"),
 				fmt.Sprintf("%s* names are reserved for the operator", reservedEnvPrefix)))
+		case strings.HasPrefix(env.Name, nvidiaEnvPrefix):
+			errs = append(errs, field.Forbidden(
+				field.NewPath("spec", "env").Index(i).Child("name"),
+				fmt.Sprintf("%s* variables are managed by the runtime and cannot be overridden", nvidiaEnvPrefix)))
+		default:
+			if _, blocked := forbiddenEnvNames[env.Name]; blocked {
+				errs = append(errs, field.Forbidden(
+					field.NewPath("spec", "env").Index(i).Child("name"),
+					fmt.Sprintf("%s is forbidden in spec.env", env.Name)))
+			}
 		}
 	}
+	errs = append(errs, validateTolerations(spec.Tolerations)...)
 	errs = append(errs, validateVolumes(spec.Volumes)...)
 	errs = append(errs, validateAccessPorts(spec.Access)...)
+	return errs
+}
+
+func validateTolerations(tolerations []corev1.Toleration) field.ErrorList {
+	var errs field.ErrorList
+	base := field.NewPath("spec", "tolerations")
+	for i, t := range tolerations {
+		if t.Key == "" && t.Operator == corev1.TolerationOpExists {
+			errs = append(errs, field.Forbidden(base.Index(i),
+				"wildcard Exists toleration without a key is forbidden"))
+		} else if _, blocked := forbiddenTolerationKeys[t.Key]; blocked {
+			errs = append(errs, field.Forbidden(base.Index(i).Child("key"),
+				fmt.Sprintf("tolerating %q is forbidden", t.Key)))
+		}
+	}
 	return errs
 }
 
@@ -173,12 +214,12 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 		if !strings.HasPrefix(mp, "/") || mp == "/" {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				"mountPath must be a non-root absolute path"))
-		} else if strings.Contains(mp, "//") || hasParentDirSegment(mp) {
+		} else if strings.HasSuffix(mp, "/") || strings.Contains(mp, "//") || hasDotSegment(mp) {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
-				"mountPath must be a clean normalized path without '//' or '..'"))
-		} else if owned := operatorOwnedMountPath(mp); owned != "" {
+				"mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"))
+		} else if owned := forbiddenVolumeMountTarget(mp); owned != "" {
 			errs = append(errs, field.Forbidden(idxPath.Child("mountPath"),
-				fmt.Sprintf("mountPath must not shadow %s, a path the operator owns", owned)))
+				fmt.Sprintf("mountPath must not shadow or mount inside %s, a path the operator owns", owned)))
 		} else if prev, dup := seenMountPaths[mp]; dup {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				fmt.Sprintf("mountPath %q is already used by volume %q", mp, prev)))
@@ -189,22 +230,30 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 	return errs
 }
 
-// operatorOwnedMountPaths mirror the CEL prefix rule on volumes[].mountPath.
-var operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/dev/shm"}
+// operatorOwnedMountPaths and kernelPseudoMountPaths mirror the CEL rule on volumes[].mountPath.
+var (
+	operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/run/devbox-ssh", "/dev/shm"}
+	kernelPseudoMountPaths  = []string{"/proc", "/sys", "/dev"}
+)
 
-// operatorOwnedMountPath returns the operator path p would shadow, or "".
-func operatorOwnedMountPath(p string) string {
-	for _, prefix := range operatorOwnedMountPaths {
-		if strings.HasPrefix(p, prefix) {
-			return prefix
+// forbiddenVolumeMountTarget returns the operator or pseudo-fs path p conflicts with, or "".
+func forbiddenVolumeMountTarget(p string) string {
+	for _, owned := range operatorOwnedMountPaths {
+		if p == owned || strings.HasPrefix(p, owned+"/") || strings.HasPrefix(owned, p+"/") {
+			return owned
+		}
+	}
+	for _, sys := range kernelPseudoMountPaths {
+		if p == sys || strings.HasPrefix(p, sys+"/") {
+			return sys
 		}
 	}
 	return ""
 }
 
-func hasParentDirSegment(p string) bool {
+func hasDotSegment(p string) bool {
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg == ".." {
+		if seg == "." || seg == ".." {
 			return true
 		}
 	}

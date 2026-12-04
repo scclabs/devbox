@@ -54,6 +54,26 @@ func (f *fakeFlusher) Flush(_ context.Context, _ *corev1.Pod) error {
 	return f.err
 }
 
+// staleBuildingCommitClient mimics an informer cache that has not yet observed
+// the Succeeded status patch when an owned VolumeSnapshot/Job delete wakes
+// Reconcile.
+type staleBuildingCommitClient struct {
+	client.Client
+	target types.NamespacedName
+}
+
+func (c *staleBuildingCommitClient) Get(
+	ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if commit, ok := obj.(*devpilotv1alpha1.DevBoxCommit); ok && key == c.target {
+		commit.Status.Phase = devpilotv1alpha1.CommitPhaseBuilding
+	}
+	return nil
+}
+
 // newOnlineCommit creates a DevBox whose pod exists and a commit that targets
 // it, so the reconciler takes the snapshot path.
 func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCommitSpec)) types.NamespacedName {
@@ -302,6 +322,17 @@ var _ = Describe("DevBoxCommit online snapshots", func() {
 		Eventually(func() bool {
 			return snapshotGone(namespace)
 		}).Should(BeTrue(), "the snapshot must be released after a successful build")
+
+		// Simulate a watch wakeup from VolumeSnapshot/Job deletion arriving
+		// while the informer cache still serves the pre-patch Building status.
+		staleReconciler := newSnapshotReconciler(flusher)
+		staleReconciler.Client = &staleBuildingCommitClient{Client: k8sClient, target: key}
+		staleReconciler.APIReader = k8sClient
+		afterStale := reconcileCommit(staleReconciler, key)
+		Expect(afterStale.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseSucceeded),
+			"a stale-cache wakeup after Succeeded must never regress the commit phase")
+		Expect(snapshotGone(namespace)).To(BeTrue(),
+			"a stale-cache wakeup must not recreate the released VolumeSnapshot")
 	})
 
 	It("releases the clone and snapshot when the build fails", func() {

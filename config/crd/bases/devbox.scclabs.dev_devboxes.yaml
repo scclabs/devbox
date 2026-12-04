@@ -173,8 +173,10 @@ spec:
                 maxLength: 128
                 type: string
               env:
-                description: env is appended to the container environment. DEVBOX_*
-                  names are reserved.
+                description: |-
+                  env is appended to the container environment. DEVBOX_*, NVIDIA_*, and
+                  dynamic loader override variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)
+                  are forbidden.
                 items:
                   description: EnvVar represents an environment variable present in
                     a Container.
@@ -337,8 +339,10 @@ spec:
                 - name
                 x-kubernetes-list-type: map
                 x-kubernetes-validations:
-                - message: spec.env must not override reserved DEVBOX_* variables
-                  rule: self.all(e, !e.name.startsWith('DEVBOX_'))
+                - message: spec.env must not override reserved DEVBOX_*, NVIDIA_*,
+                    or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)
+                  rule: self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_')
+                    && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))
               image:
                 description: |-
                   image is the base image. The resolved immutable digest is pinned on first
@@ -1435,14 +1439,16 @@ spec:
                   how much of that limit shared memory may take, never extra memory.
                   When resources.limits.memory is set the operator writes the resulting
                   emptyDir sizeLimit; when a Pod-level webhook injects the memory limit
-                  (workspace.scclabs.dev/instance-type), devbox-init applies the same
-                  percentage to the container's cgroup limit at boot.
+                  (workspace.scclabs.dev/instance-type), overlay-nri applies the same
+                  percentage to the container's memory limit before start.
                 format: int32
                 maximum: 100
                 minimum: 1
                 type: integer
               tolerations:
-                description: tolerations are passed through to the pod.
+                description: |-
+                  tolerations are passed through to the pod. Wildcard Exists tolerations
+                  and control-plane node tolerations are forbidden.
                 items:
                   description: |-
                     The pod this Toleration is attached to tolerates any taint that matches
@@ -1482,6 +1488,12 @@ spec:
                   type: object
                 maxItems: 64
                 type: array
+                x-kubernetes-validations:
+                - message: spec.tolerations must not use wildcard Exists tolerations
+                    or tolerate control-plane nodes
+                  rule: self.all(t, !((!has(t.key) || t.key == '') && has(t.operator)
+                    && t.operator == 'Exists') && !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane',
+                    'node-role.kubernetes.io/master']))
               volumes:
                 description: volumes are extra shared data mounts; they are never
                   captured by a commit.
@@ -1539,13 +1551,18 @@ spec:
                   - message: volumes[].mountPath must be a non-root absolute path
                     rule: self.mountPath.startsWith('/') && self.mountPath != '/'
                   - message: volumes[].mountPath must be a clean normalized path without
-                      '//' or '..'
-                    rule: '!self.mountPath.contains(''//'') && !self.mountPath.split(''/'').exists(seg,
+                      trailing '/', '//', '.' or '..'
+                    rule: '!self.mountPath.endsWith(''/'') && !self.mountPath.contains(''//'')
+                      && !self.mountPath.split(''/'').exists(seg, seg == ''.'' ||
                       seg == ''..'')'
-                  - message: volumes[].mountPath must not shadow a path the operator
-                      owns (/mnt/.devbox-rootdisk, /run/devbox, /dev/shm)
-                    rule: '!self.mountPath.startsWith(''/mnt/.devbox-rootdisk'') &&
-                      !self.mountPath.startsWith(''/run/devbox'') && !self.mountPath.startsWith(''/dev/shm'')'
+                  - message: volumes[].mountPath must not shadow or mount inside operator-owned
+                      or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /run/devbox,
+                      /run/devbox-ssh, /dev/shm, /proc, /sys, /dev)
+                    rule: '![''/mnt/.devbox-rootdisk'', ''/run/devbox'', ''/run/devbox-ssh'',
+                      ''/dev/shm''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
+                      + ''/'') || p.startsWith(self.mountPath + ''/'')) && ![''/proc'',
+                      ''/sys'', ''/dev''].exists(s, self.mountPath == s || self.mountPath.startsWith(s
+                      + ''/''))'
                 maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:
