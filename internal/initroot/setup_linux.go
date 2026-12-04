@@ -22,8 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -42,8 +45,9 @@ func lgetxattr(path, attr string) ([]byte, error) {
 const BaseLower = "/run/devbox/base-lower"
 
 // Setup assembles the overlay root, migrates the container's submounts and
-// pivots into it. When it returns the process runs inside the persistent
-// root and holds no capability beyond what the user image was granted.
+// pivots into it. PID 1 retains CAP_SYS_ADMIN so boot, online --flush/--freeze
+// and shutdown refreshes can read trusted.overlay.opaque; every supervised
+// command and SSH session drops CAP_SYS_ADMIN through TrimAndExec.
 func Setup(p Paths) error {
 	if err := CheckOverlaySupport(p); err != nil {
 		return err
@@ -82,10 +86,7 @@ func Setup(p Paths) error {
 	if err := migrateSubmounts(p); err != nil {
 		return err
 	}
-	if err := pivotRoot(p); err != nil {
-		return err
-	}
-	return DropCapabilities()
+	return pivotRoot(p)
 }
 
 // migrateSubmounts re-binds every mount that lived on the initial root into
@@ -170,36 +171,47 @@ func pivotRoot(p Paths) error {
 	return nil
 }
 
-// DropCapabilities removes the capabilities devbox-init needed for mounting
-// so the long-running PID 1 (and everything it spawns) cannot remount or
-// bypass the new root. Failures are advisory: without CAP_SETPCAP in the
-// bounding set the drops are already impossible to regain.
-func DropCapabilities() error {
-	var errs []error
-	for _, capability := range []int{unix.CAP_SYS_ADMIN, unix.CAP_SYS_MODULE, unix.CAP_SYS_PTRACE, unix.CAP_SYS_CHROOT, unix.CAP_SETUID, unix.CAP_SETGID} {
-		if err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(capability), 0, 0, 0); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.EPERM) {
-			errs = append(errs, fmt.Errorf("drop capability %d from bounding set: %w", capability, err))
-		}
+// TrimAndExec locks the calling OS thread, enforces no_new_privs, removes
+// CAP_SYS_ADMIN from the process capability sets while keeping all userland
+// package-management capabilities (SETUID, SETGID, SYS_CHROOT, etc.), and
+// replaces the process image with argv.
+//
+// LockOSThread is load-bearing: capset(2) and PR_SET_NO_NEW_PRIVS are
+// per-thread, and execve() derives the new credentials from the calling
+// thread. Every syscall below must run on that same thread.
+func TrimAndExec(argv []string) error {
+	if len(argv) == 0 || argv[0] == "" {
+		return errors.New("trimmed exec command is empty")
+	}
+	binPath, err := exec.LookPath(argv[0])
+	if err != nil {
+		return err
 	}
 
-	caps := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
-	data := [2]unix.CapUserData{}
-	if err := unix.Capget(&caps, &data[0]); err != nil {
-		return errors.Join(append(errs, fmt.Errorf("read capabilities: %w", err))...)
-	}
-	mask := uint32(1)<<unix.CAP_SYS_ADMIN | uint32(1)<<unix.CAP_SYS_MODULE | uint32(1)<<unix.CAP_SYS_PTRACE | uint32(1)<<unix.CAP_SYS_CHROOT | uint32(1)<<unix.CAP_SETUID | uint32(1)<<unix.CAP_SETGID
-	for i := range data {
-		data[i].Effective &^= mask
-		data[i].Permitted &^= mask
-		data[i].Inheritable &^= mask
-	}
-	if err := unix.Capset(&caps, &data[0]); err != nil && !errors.Is(err, unix.EPERM) {
-		errs = append(errs, fmt.Errorf("clear capabilities: %w", err))
+	runtime.LockOSThread()
+
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("set no_new_privs: %w", err)
 	}
 	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil && !errors.Is(err, unix.EINVAL) {
-		errs = append(errs, fmt.Errorf("clear ambient capabilities: %w", err))
+		return fmt.Errorf("clear ambient capabilities: %w", err)
 	}
-	return errors.Join(errs...)
+
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("read capabilities: %w", err)
+	}
+	sysAdminMask := uint32(1) << unix.CAP_SYS_ADMIN // 0x00200000
+	data[0].Effective &^= sysAdminMask
+	data[0].Permitted &^= sysAdminMask
+	data[0].Inheritable = 0
+	data[1].Inheritable = 0
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("set trimmed capabilities: %w", err)
+	}
+
+	return syscall.Exec(binPath, argv, os.Environ())
 }
 
 // Sync flushes dirty pages to the root disk before a snapshot or shutdown.

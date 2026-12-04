@@ -84,6 +84,7 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 	cfg := sshhost.Config{
 		Addr:               o.Listen,
 		Shell:              o.Shell,
+		Wrapper:            []string{SelfExePath, ExecTrimmedFlag, "--"},
 		Env:                o.Env,
 		Logf:               logf,
 		AuthorizedKeysPath: o.AuthorizedKeysPath,

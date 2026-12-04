@@ -158,9 +158,9 @@ type ExecFreezer struct {
 }
 
 const (
-	// defaultFreezeStartTimeout covers the exec round trip, the syncfs before
-	// the freeze and FIFREEZE itself.
-	defaultFreezeStartTimeout = 15 * time.Second
+	// defaultFreezeStartTimeout covers the exec round trip, the opaque
+	// directory scan, the syncfs before the freeze and FIFREEZE itself.
+	defaultFreezeStartTimeout = 30 * time.Second
 	// defaultFreezeHelperTimeout matches the helper's own default.
 	defaultFreezeHelperTimeout = 60 * time.Second
 	// defaultFreezeThawTimeout bounds how long a release may take to land.

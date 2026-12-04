@@ -328,6 +328,12 @@ func initContainer(image string) corev1.Container {
 			RunAsUser:                new(int64(0)),
 			AllowPrivilegeEscalation: new(false),
 			ReadOnlyRootFilesystem:   new(true),
+			// The pod-wide profile is Unconfined because pivot_root needs it
+			// for the main container; this container only runs "--install" (a
+			// file copy), so it keeps RuntimeDefault as defense in depth.
+			SeccompProfile: &corev1.SeccompProfile{
+				Type: corev1.SeccompProfileTypeRuntimeDefault,
+			},
 			Capabilities: &corev1.Capabilities{
 				Drop: []corev1.Capability{capabilityAll},
 			},

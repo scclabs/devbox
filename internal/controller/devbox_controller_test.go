@@ -251,8 +251,12 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(pod.Spec.SecurityContext.SeccompProfile).NotTo(BeNil())
 		Expect(pod.Spec.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeUnconfined))
 
-		By("never overriding it per container")
-		for _, container := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+		By("tightening the install init container to RuntimeDefault while letting the main container inherit Unconfined")
+		Expect(pod.Spec.InitContainers).To(HaveLen(1))
+		Expect(pod.Spec.InitContainers[0].SecurityContext).NotTo(BeNil())
+		Expect(pod.Spec.InitContainers[0].SecurityContext.SeccompProfile).NotTo(BeNil())
+		Expect(pod.Spec.InitContainers[0].SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeRuntimeDefault))
+		for _, container := range pod.Spec.Containers {
 			if container.SecurityContext != nil {
 				Expect(container.SecurityContext.SeccompProfile).To(BeNil())
 			}
@@ -265,8 +269,9 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(main.SecurityContext.Privileged).To(BeNil())
 		Expect(*main.SecurityContext.AllowPrivilegeEscalation).To(BeFalse())
 		Expect(main.SecurityContext.Capabilities.Drop).To(ConsistOf(capabilityAll))
-		// SYS_ADMIN is only needed while the overlay is mounted; devbox-init
-		// drops it from the bounding set once the root disk is in place.
+		// SYS_ADMIN is needed while assembling the overlay and scanning
+		// trusted.overlay.opaque; devbox-init trims it from every supervised
+		// process and SSH session via --exec-trimmed under no_new_privs.
 		Expect(main.SecurityContext.Capabilities.Add).To(ConsistOf(
 			corev1.Capability("CHOWN"), corev1.Capability("DAC_OVERRIDE"),
 			corev1.Capability("FOWNER"), corev1.Capability("FSETID"),

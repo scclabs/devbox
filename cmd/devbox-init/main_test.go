@@ -20,9 +20,12 @@ import (
 	"context"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scclabs/devbox/internal/initroot"
 )
 
 // captureStderr runs run() with stderr redirected to a pipe and returns its
@@ -177,5 +180,70 @@ func TestRunAcceptsDeprecatedShmAutoSize(t *testing.T) {
 	code, out := captureStderr(t, []string{"--shm-auto-size", "--noop"})
 	if code != 0 {
 		t.Errorf("run(--shm-auto-size --noop) = %d, want 0 (out=%q)", code, out)
+	}
+}
+
+func TestParseExecTrimmed(t *testing.T) {
+	cases := []struct {
+		name   string
+		args   []string
+		want   []string
+		wantOK bool
+	}{
+		{name: "no flag", args: []string{"--hold"}, wantOK: false},
+		{name: "empty args", args: nil, wantOK: false},
+		{
+			name:   "with separator",
+			args:   []string{initroot.ExecTrimmedFlag, "--", "/bin/sh", "-c", "id"},
+			want:   []string{"/bin/sh", "-c", "id"},
+			wantOK: true,
+		},
+		{
+			name:   "without separator",
+			args:   []string{initroot.ExecTrimmedFlag, "/bin/sleep", "infinity"},
+			want:   []string{"/bin/sleep", "infinity"},
+			wantOK: true,
+		},
+		{name: "flag only", args: []string{initroot.ExecTrimmedFlag}, want: []string{}, wantOK: true},
+		{name: "separator only", args: []string{initroot.ExecTrimmedFlag, "--"}, want: []string{}, wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseExecTrimmed(tc.args)
+			if ok != tc.wantOK {
+				t.Fatalf("parseExecTrimmed(%v) ok = %v, want %v", tc.args, ok, tc.wantOK)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("parseExecTrimmed(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunExecTrimmedRejectsEmptyCommand(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := run([]string{initroot.ExecTrimmedFlag, "--"}, w)
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	_ = r.Close()
+
+	if code != 126 {
+		t.Errorf("run(--exec-trimmed --) = %d, want 126 (out=%q)", code, string(out))
+	}
+	if len(out) == 0 {
+		t.Error("expected an error message on stderr for empty --exec-trimmed command")
+	}
+}
+
+func TestRunFlushWithoutRootDiskFails(t *testing.T) {
+	code, out := captureStderr(t, []string{"--flush"})
+	if code != 1 {
+		t.Errorf("run(--flush) = %d, want 1", code)
+	}
+	if !strings.Contains(out, "Could not flush") {
+		t.Errorf("stderr = %q, want the flush failure message", out)
 	}
 }

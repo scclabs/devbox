@@ -40,21 +40,27 @@ var (
 	reapOnce    sync.Once
 )
 
-// DefaultStarter spawns the managed command in its own process group.
+// DefaultStarter spawns the managed command in its own process group through
+// the --exec-trimmed wrapper so it never inherits PID 1's CAP_SYS_ADMIN.
 func DefaultStarter(cmd Command) (Process, error) {
 	if cmd.Path == "" {
 		return nil, errors.New("managed command path is empty")
 	}
+	// Resolve here, not only inside the wrapper: the parent must report a
+	// missing command synchronously, and an absolute path keeps the parent's
+	// PATH lookup and the wrapper's lookup from disagreeing.
 	path, err := exec.LookPath(cmd.Path)
 	if err != nil {
 		return nil, err
 	}
-	argv := append([]string{cmd.Path}, cmd.Args...)
+	argv := make([]string, 0, 4+len(cmd.Args))
+	argv = append(argv, SelfExePath, ExecTrimmedFlag, "--", path)
+	argv = append(argv, cmd.Args...)
 
 	reapMu.Lock()
 	defer reapMu.Unlock()
 
-	proc, err := os.StartProcess(path, argv, &os.ProcAttr{
+	proc, err := os.StartProcess(SelfExePath, argv, &os.ProcAttr{
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Env:   cmd.Env,
 		Sys:   &syscall.SysProcAttr{Setpgid: true},

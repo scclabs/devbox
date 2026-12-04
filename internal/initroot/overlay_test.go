@@ -30,13 +30,15 @@ func TestOverlayOptionsDisablesMetadataOnlyFeatures(t *testing.T) {
 		"workdir=/mnt/root/work",
 		"metacopy=off",
 		"index=off",
+		"redirect_dir=off",
 	} {
 		if !strings.Contains(opts, want) {
 			t.Errorf("options %q missing %q", opts, want)
 		}
 	}
-	// metacopy=on would archive zero-byte stubs in the commit builder.
-	if strings.Contains(opts, "metacopy=on") || strings.Contains(opts, "index=on") {
+	// metacopy=on would archive zero-byte stubs in the commit builder, and
+	// redirect_dir=on would leave renamed lower directories empty in upper/.
+	if strings.Contains(opts, "metacopy=on") || strings.Contains(opts, "index=on") || strings.Contains(opts, "redirect_dir=on") {
 		t.Errorf("options %q enable a mode the commit builder cannot handle", opts)
 	}
 }

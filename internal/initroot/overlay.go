@@ -21,6 +21,16 @@ import (
 	"strings"
 )
 
+const (
+	// SelfExePath points to the running devbox-init binary via procfs; unlike
+	// /run/devbox/devbox-init it remains reachable after pivot_root detaches
+	// the old root, and unlike /proc/1/exe it also works when devbox-init is
+	// exercised outside PID 1 in tests.
+	SelfExePath = "/proc/self/exe"
+	// ExecTrimmedFlag runs the capability-trimming child wrapper before execve.
+	ExecTrimmedFlag = "--exec-trimmed"
+)
+
 // Paths describes where the overlay layers live for one mount attempt.
 type Paths struct {
 	// Root is the root disk PVC mount, e.g. /mnt/.devbox-rootdisk.
@@ -39,6 +49,13 @@ type Paths struct {
 // index=off is mandatory: index=on validates origin file handles, and the root
 // disk is re-mounted on a different node whose containerd has unpacked the
 // same image into different inodes, which fails with ESTALE.
+//
+// redirect_dir=off is mandatory: with redirect_dir enabled, renaming a lower
+// directory records trusted.overlay.redirect in upper/ without copying its
+// children up, so the commit builder (which archives upper/ alone) would drop
+// the directory's contents. Disabling it makes rename(2)/link(2) on lower
+// directories return EXDEV (coreutils mv and Python shutil.move fall back to a
+// copy-up + whiteout, preserving commit correctness).
 func OverlayOptions(lower, upper, work string) string {
 	opts := []string{
 		"lowerdir=" + lower,
@@ -46,6 +63,7 @@ func OverlayOptions(lower, upper, work string) string {
 		"workdir=" + work,
 		"metacopy=off",
 		"index=off",
+		"redirect_dir=off",
 	}
 	return strings.Join(opts, ",")
 }

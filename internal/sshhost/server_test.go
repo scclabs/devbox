@@ -22,6 +22,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -376,5 +378,84 @@ func TestLoopbackHost(t *testing.T) {
 		if got := loopbackHost(host); got != want {
 			t.Errorf("loopbackHost(%q) = %v, want %v", host, got, want)
 		}
+	}
+}
+
+func TestServeRunsWrappedSessionsConcurrently(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	// Give wrapper extra spare capacity so a buggy append(wrapper[1:], ...)
+	// would overwrite sibling goroutines' commands.
+	wrapper := make([]string, 2, 8)
+	wrapper[0] = "/usr/bin/env"
+	wrapper[1] = "--"
+
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+		Wrapper:            wrapper,
+	})
+
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Concurrent non-PTY exec sessions must not corrupt each other's argv.
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Go(func() {
+			sess, sessErr := conn.NewSession()
+			if sessErr != nil {
+				t.Errorf("session %d: %v", i, sessErr)
+				return
+			}
+			defer func() { _ = sess.Close() }()
+			want := fmt.Sprintf("wrapped-%d", i)
+			out, runErr := sess.Output("echo " + want)
+			if runErr != nil {
+				t.Errorf("session %d run: %v", i, runErr)
+				return
+			}
+			if got := strings.TrimSpace(string(out)); got != want {
+				t.Errorf("session %d output = %q, want %q", i, got, want)
+			}
+		})
+	}
+	wg.Wait()
+
+	// Exit status must propagate through the wrapper.
+	exitSess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("exit session: %v", err)
+	}
+	defer func() { _ = exitSess.Close() }()
+	err = exitSess.Run("exit 7")
+	var exitErr *ssh.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitStatus() != 7 {
+		t.Errorf("wrapped exit error = %v, want exit status 7", err)
+	}
+
+	// PTY sessions must keep working through the wrapper.
+	ptySess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("pty session: %v", err)
+	}
+	defer func() { _ = ptySess.Close() }()
+	if err := ptySess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatalf("request pty: %v", err)
+	}
+	out, err := ptySess.Output("tty; echo pty-wrapped-ok")
+	if err != nil {
+		t.Fatalf("pty output: %v (%q)", err, out)
+	}
+	if !strings.Contains(string(out), "/dev/") || !strings.Contains(string(out), "pty-wrapped-ok") {
+		t.Errorf("pty output = %q, want tty and marker", string(out))
 	}
 }

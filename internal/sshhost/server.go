@@ -55,6 +55,11 @@ type Config struct {
 	AuthorizedKeysPath string
 	// Shell is the interactive login shell, /bin/bash by default.
 	Shell string
+	// Wrapper, when non-empty, prefixes every spawned shell or exec command
+	// (e.g. []string{"/proc/self/exe", "--exec-trimmed", "--"}). It is how the
+	// built-in server hands sessions the same trimmed capability set the
+	// supervised entrypoint gets.
+	Wrapper []string
 	// Env is the environment handed to sessions. Callers pass the init
 	// process's own environment so the image's PATH is inherited.
 	Env []string
@@ -321,7 +326,7 @@ func runShell(
 		shell, args = "/bin/sh", []string{"-c", spec.command}
 	}
 
-	cmd := exec.CommandContext(ctx, shell, args...)
+	cmd := sessionCommand(ctx, cfg.Wrapper, shell, args)
 	cmd.Env = append([]string{
 		"TERM=" + termOrDefault(spec.term),
 		"USER=" + spec.user,
@@ -368,6 +373,20 @@ func runShell(
 	_, _ = io.Copy(channel, ptmx)
 
 	return exitCode(cmd.Wait(), logf, spec)
+}
+
+// sessionCommand constructs the session's exec.Cmd, allocating a fresh slice
+// when Wrapper is configured so concurrent sessions never mutate shared
+// backing arrays.
+func sessionCommand(ctx context.Context, wrapper []string, shell string, args []string) *exec.Cmd {
+	if len(wrapper) == 0 {
+		return exec.CommandContext(ctx, shell, args...)
+	}
+	wrappedArgs := make([]string, 0, len(wrapper)+len(args))
+	wrappedArgs = append(wrappedArgs, wrapper[1:]...)
+	wrappedArgs = append(wrappedArgs, shell)
+	wrappedArgs = append(wrappedArgs, args...)
+	return exec.CommandContext(ctx, wrapper[0], wrappedArgs...)
 }
 
 // terminal owns the PTY of a running session so a window-change that arrives

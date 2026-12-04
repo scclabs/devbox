@@ -408,13 +408,14 @@ kubectl get devbox pytorch-dev -o jsonpath='{range .status.segments[*]}{.id}{"\t
 1. Operator 注入 `devbox-init` initContainer，把静态二进制拷到内存卷 `/run/devbox/devbox-init`，并把主容器 `command` 改写为 `["/run/devbox/devbox-init", "--", <原 entrypoint 与 cmd>]`。
 2. 校验 `.meta/base-image.json`：当 `upper/` 非空时，Pod 的实际基础镜像摘要必须与锁定摘要一致，否则拒绝挂载。这防止底层 `lowerdir` inode 变化破坏 `upper/` 中的硬链接与动态库符号。
 3. 创建私有挂载传播（`MS_PRIVATE|MS_REC`），把容器初始 `/` 只读 bind 到 `/run/devbox/base-lower`。
-4. 挂载 overlay：`lowerdir=/run/devbox/base-lower,upperdir=<rootdisk>/upper,workdir=<rootdisk>/work,index=off,metacopy=off`。
+4. 挂载 overlay：`lowerdir=/run/devbox/base-lower,upperdir=<rootdisk>/upper,workdir=<rootdisk>/work,metacopy=off,index=off,redirect_dir=off`。
    - `metacopy=off`：`chmod` / `chown` 会把完整文件内容落进 `upper/`，保证后续非特权 `devbox-commit` 打包到的是完整数据而不是 0 字节空壳。
    - `index=off`：允许同一块 PVC 在不同节点间迁移，避免跨节点 `ESTALE`。
+   - `redirect_dir=off`：显式禁止目录重定向，避免重命名底层目录时只在 `upper/` 写 `trusted.overlay.redirect` 而丢掉目录内容；代价是对底层目录调用 `rename(2)` / `link(2)` 会返回 `EXDEV`（`mv`、Python `shutil.move` 等会自动回退为拷贝+删除）。
 5. 解析 `/proc/self/mountinfo`，把初始 `/` 下、不属于 `/mnt/.devbox-rootdisk` 与 `/run/devbox` 的子挂载按路径深度升序 `MS_BIND|MS_REC` 迁入 `merged`。这一步覆盖 `nvidia-container-toolkit` 注入的 `nvidia-smi`、`libcuda.so.*`、`/dev/nvidia*`、`/proc/driver/nvidia`，以及 `/dev/shm`、`/etc/hosts`、ServiceAccount 与共享存储 PVC。OverlayFS 的 `lowerdir` 不会穿透子挂载，缺少这一步会导致容器内找不到 GPU 驱动。
 6. `pivot_root` 到 `merged`，懒卸载旧根并删除 `/.old_root`。此后用户无法直接访问 `upper/` 裸目录，避免误删 `.meta/` 或篡改 `workdir`。
 7. `devbox-init` 继续作为 PID 1：启动受管进程（内置 SSH、用户命令），回收僵尸进程，转发信号。
-8. 切根后通过 `prctl(PR_CAPBSET_DROP)` 永久移除业务进程的 `CAP_SYS_ADMIN`；`apt`、`conda`、CUDA 训练不受影响，但用户无法再挂载文件系统。
+8. 业务入口与内置 SSH 会话经 `devbox-init --exec-trimmed`，在 `no_new_privs` 下清除 `CAP_SYS_ADMIN`（保留 `SETUID`、`SETGID`、`SYS_CHROOT` 等包管理能力；bounding set 未收敛），业务进程既无法挂载文件系统，也无法通过 `/proc/1/fd` 读取裸盘；PID 1 保留 `CAP_SYS_ADMIN`，仅用于异常重启后的启动、在线 `--flush` / `--freeze` 与停机时刷新 `.meta/opaque-dirs.json`。
 
 ### 优雅停机与刷盘
 
@@ -454,7 +455,7 @@ B（OnlineSnapshot）：DevBox Running
 | 删除底层目录并重建 | 目录带 `trusted.overlay.opaque=y` 或 `user.overlay.opaque=y` | 目录条目 + `.wh..wh..opq` |
 | 硬链接 | 相同 `(dev, ino)` 且 `nlink > 1` | 首个路径写文件，其余写硬链接条目 |
 
-`trusted.overlay.opaque` 只有持 `CAP_SYS_ADMIN` 的进程能读，因此 `devbox-init` 在刷盘 / 停机时生成 `.meta/opaque-dirs.json`，非特权的 `devbox-commit` 结合该清单与 `user.overlay.opaque` 判断。共享存储 `disk.img` 模式下，Commit Job 直接以用户态只读解析器读取 ext4（含内存中 jbd2 日志重放），不需要挂载块设备。
+`trusted.overlay.opaque` 只有持 `CAP_SYS_ADMIN` 的进程能读，因此 `devbox-init` 在异常恢复启动、在线 `--flush` / `--freeze` 刷盘与优雅停机时刷新 `.meta/opaque-dirs.json`，非特权的 `devbox-commit` 结合该清单与 `user.overlay.opaque` 判断。共享存储 `disk.img` 模式下，Commit Job 直接以用户态只读解析器读取 ext4（含内存中 jbd2 日志重放），不需要挂载块设备。
 
 ### 默认排除
 
@@ -522,8 +523,8 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `hostPath` 卷 | 零使用 | 只挂载受管 PVC、emptyDir、Secret/ConfigMap |
 | `capabilities.drop` | `["ALL"]` | 清空默认能力集 |
 | `capabilities.add` | `CHOWN`、`DAC_OVERRIDE`、`FOWNER`、`FSETID`、`KILL`、`SETGID`、`SETUID`、`NET_BIND_SERVICE`、`SYS_ADMIN`、`SYS_CHROOT`、`MKNOD` | 支持 overlay 挂载、`pivot_root` 与包管理 |
-| 切根后能力裁剪 | `PR_CAPBSET_DROP` 移除 `CAP_SYS_ADMIN` | 用户会话与子进程无法再挂载文件系统 |
-| `seccompProfile` | Pod 级 `Unconfined` | `RuntimeDefault` 会以 `EPERM` 拒绝 `pivot_root`（`allowPrivilegeEscalation: false` 设置了 `no_new_privs`）；安全由能力收口承担。Commit Job 不切根，保持 `RuntimeDefault` |
+| 切根后能力裁剪 | 业务入口与 SSH 会话经 `--exec-trimmed` 在 `no_new_privs` 下清除 `CAP_SYS_ADMIN`（保留 `SETUID`、`SETGID`、`SYS_CHROOT`；bounding set 未收敛） | 用户会话与业务子进程无法再挂载文件系统或经 `/proc/1/fd` 访问裸盘；PID 1 与 `kubectl exec` 进程仍保留容器级 `CAP_SYS_ADMIN` |
+| `seccompProfile` | Pod 级 `Unconfined`、`initContainer` 单独 `RuntimeDefault` | `RuntimeDefault` 会以 `EPERM` 拒绝 `pivot_root`（`allowPrivilegeEscalation: false` 设置了 `no_new_privs`）；安全由能力收口承担。`initContainer` 与 Commit Job 不切根，保持 `RuntimeDefault` |
 | `automountServiceAccountToken` | `false` | 容器内无 ServiceAccount Token |
 
 Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`seccompProfile: RuntimeDefault`、只读挂载源卷，不接触 `containerd.sock`，也不执行 `pivot_root`。
@@ -781,7 +782,7 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 
 - 推送凭证只应存在于 `<project>-build` 或项目命名空间；构建结束临时副本会自动删除。
 - 删除 `<name>-hostkey` Secret 会轮换 SSH HostKey，客户端需要清理 `known_hosts`。
-- `devbox-init` 切根后用户无 `CAP_SYS_ADMIN`；不要在容器内依赖 `mount`。
+- `devbox-init` 切根后业务进程与 SSH 会话无 `CAP_SYS_ADMIN`；不要在容器内依赖 `mount`（`kubectl exec` 进程不受此限制）。
 
 ## 开发、测试与发布
 

@@ -19,8 +19,11 @@ limitations under the License.
 package initroot
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -68,5 +71,101 @@ func TestFindRootDiskMetaThroughProcfs(t *testing.T) {
 	}
 	if got.Dev != want.Dev || got.Ino != want.Ino {
 		t.Errorf("FindRootDiskMeta() opened %s, want the held .meta directory", f.Name())
+	}
+}
+
+func TestRefreshOpaqueIndexAtThroughMetaFD(t *testing.T) {
+	base := t.TempDir()
+	upper := filepath.Join(base, UpperDir)
+	meta := filepath.Join(base, MetaDir)
+	opaqueDir := filepath.Join(upper, "etc", "replaced")
+	plainDir := filepath.Join(upper, "opt", "plain")
+	mustMkdir(t, opaqueDir)
+	mustMkdir(t, plainDir)
+	mustMkdir(t, meta)
+
+	if err := unix.Setxattr(opaqueDir, "user.overlay.opaque", []byte("y"), 0); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) {
+			t.Skipf("filesystem does not support user xattrs: %v", err)
+		}
+		t.Fatalf("set user.overlay.opaque: %v", err)
+	}
+
+	metaFD, err := unix.Open(meta, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open meta dir: %v", err)
+	}
+	defer func() { _ = unix.Close(metaFD) }()
+
+	dirs, err := RefreshOpaqueIndexAt(metaFD)
+	if err != nil {
+		t.Fatalf("RefreshOpaqueIndexAt() error = %v", err)
+	}
+	want := []string{"etc/replaced"}
+	if !slices.Equal(dirs, want) {
+		t.Fatalf("RefreshOpaqueIndexAt() = %v, want %v", dirs, want)
+	}
+
+	stored, err := ReadOpaqueIndex(base)
+	if err != nil {
+		t.Fatalf("ReadOpaqueIndex() error = %v", err)
+	}
+	if !slices.Equal(stored, want) {
+		t.Errorf("ReadOpaqueIndex() = %v, want %v", stored, want)
+	}
+
+	entries, err := os.ReadDir(meta)
+	if err != nil {
+		t.Fatalf("read meta dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Errorf("leftover staging file in .meta: %s", entry.Name())
+		}
+	}
+}
+
+// A single OpaqueSnapshot handle is reused across boot and shutdown refreshes.
+// Rewinding UpperFD on every scan ensures the second Refresh does not read at
+// EOF and wipe opaque-dirs.json back to [].
+func TestOpaqueSnapshotRefreshCanBeCalledRepeatedly(t *testing.T) {
+	base := t.TempDir()
+	mustMkdir(t, filepath.Join(base, UpperDir, "etc", "first"))
+	mustMkdir(t, filepath.Join(base, MetaDir))
+
+	if err := unix.Setxattr(filepath.Join(base, UpperDir, "etc", "first"), "user.overlay.opaque", []byte("y"), 0); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) {
+			t.Skipf("filesystem does not support user xattrs: %v", err)
+		}
+		t.Fatalf("set user.overlay.opaque: %v", err)
+	}
+
+	snap, err := OpenOpaqueSnapshot(base)
+	if err != nil {
+		t.Fatalf("OpenOpaqueSnapshot() error = %v", err)
+	}
+	defer func() { _ = snap.Close() }()
+
+	first, err := snap.Refresh()
+	if err != nil {
+		t.Fatalf("first Refresh() error = %v", err)
+	}
+	if !slices.Equal(first, []string{"etc/first"}) {
+		t.Fatalf("first Refresh() = %v, want [etc/first]", first)
+	}
+
+	secondDir := filepath.Join(base, UpperDir, "opt", "second")
+	mustMkdir(t, secondDir)
+	if err := unix.Setxattr(secondDir, "user.overlay.opaque", []byte("y"), 0); err != nil {
+		t.Fatalf("set second user.overlay.opaque: %v", err)
+	}
+
+	second, err := snap.Refresh()
+	if err != nil {
+		t.Fatalf("second Refresh() error = %v", err)
+	}
+	want := []string{"etc/first", "opt/second"}
+	if !slices.Equal(second, want) {
+		t.Fatalf("second Refresh() = %v, want %v", second, want)
 	}
 }
