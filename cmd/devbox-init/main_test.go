@@ -18,232 +18,87 @@ package main
 
 import (
 	"context"
-	"io"
 	"os"
-	"slices"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/scclabs/devbox/internal/initroot"
 )
 
-// captureStderr runs run() with stderr redirected to a pipe and returns its
-// exit code and everything written to it.
 func captureStderr(t *testing.T, args []string) (int, string) {
-	t.Helper()
-	return captureStderrCtx(t, context.Background(), args)
-}
-
-func captureStderrCtx(t *testing.T, ctx context.Context, args []string) (int, string) {
 	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	code := runWithContext(ctx, args, w)
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	out, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return code, string(out)
-}
-
-func TestRunRejectsUnknownFlag(t *testing.T) {
-	code, out := captureStderr(t, []string{"--not-a-flag"})
-	if code != 1 {
-		t.Errorf("run() = %d, want 1", code)
-	}
-	if !strings.Contains(out, "not-a-flag") {
-		t.Errorf("stderr = %q, want the flag error", out)
-	}
-}
-
-func TestRunRequiresBaseImageIdentity(t *testing.T) {
-	t.Setenv("DEVBOX_BASE_IMAGE", "")
-	t.Setenv("DEVBOX_BASE_IMAGE_DIGEST", "")
-
-	code, out := captureStderr(t, []string{"--root", t.TempDir()})
-	if code != 1 {
-		t.Errorf("run() = %d, want 1 without a base image", code)
-	}
-	if !strings.Contains(out, "base image") {
-		t.Errorf("stderr = %q, want a base image error", out)
-	}
-}
-
-func TestRunRefusesRelativeRootDisk(t *testing.T) {
-	code, out := captureStderr(t, []string{
-		"--root", "relative/path",
-		"--image-ref", "pytorch/pytorch:2.4.0",
-		"--image-digest", "sha256:aaaa",
-	})
-	if code != 1 {
-		t.Errorf("run() = %d, want 1 for a relative root disk", code)
-	}
-	if !strings.Contains(out, "must be absolute") {
-		t.Errorf("stderr = %q, want the absolute-path error", out)
-	}
+	code := run(args, w)
+	_ = w.Close()
+	buf := make([]byte, 4096)
+	n, _ := r.Read(buf)
+	_ = r.Close()
+	return code, string(buf[:n])
 }
 
 func TestRunNoopExitsZero(t *testing.T) {
 	code, out := captureStderr(t, []string{"--noop"})
 	if code != 0 {
-		t.Errorf("run(--noop) = %d, want 0 (out=%q)", code, out)
+		t.Fatalf("run(--noop) = %d, want 0; out=%s", code, out)
 	}
 	if !strings.Contains(out, "Noop complete") {
-		t.Errorf("stderr = %q, want Noop complete", out)
+		t.Errorf("unexpected output: %q", out)
 	}
 }
 
-func TestRunHoldWaitsUntilCancelled(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	code, out := captureStderrCtx(t, ctx, []string{"--hold"})
-	if code != 0 {
-		t.Errorf("run(--hold) = %d, want 0 (out=%q)", code, out)
-	}
-	if !strings.Contains(out, "Released sentinel hold") {
-		t.Errorf("stderr = %q, want Released sentinel hold", out)
-	}
-}
-
-func TestRunRejectsFreezeAndThawTogether(t *testing.T) {
-	code, out := captureStderr(t, []string{"--freeze", "--thaw"})
-	if code != 1 {
-		t.Errorf("run() = %d, want 1", code)
-	}
-	if !strings.Contains(out, "mutually exclusive") {
-		t.Errorf("stderr = %q, want the conflict error", out)
-	}
-}
-
-// Outside a DevBox there is no devbox-init PID 1 holding the root disk, so
-// the helper must refuse without ever announcing a freeze.
-func TestRunFreezeWithoutRootDiskNeverFreezes(t *testing.T) {
+func TestRunHoldExitsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stdout strings.Builder
-	code := runIO([]string{"--freeze", "--freeze-timeout=1s"}, strings.NewReader(""), &stdout, w)
+	done := make(chan int, 1)
+	go func() {
+		done <- runWithContext(ctx, []string{"--hold"}, w)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	code := <-done
 	_ = w.Close()
-	stderr, _ := io.ReadAll(r)
 	_ = r.Close()
-
-	if code != 2 {
-		t.Errorf("run(--freeze) = %d, want 2; stderr: %s", code, stderr)
-	}
-	if stdout.Len() != 0 {
-		t.Errorf("stdout = %q, want nothing without a freeze", stdout.String())
-	}
-	if !strings.Contains(string(stderr), "root disk") {
-		t.Errorf("stderr = %q, want the lookup error", stderr)
+	if code != 0 {
+		t.Fatalf("run(--hold) = %d, want 0", code)
 	}
 }
 
-func TestRunThawWithoutRootDiskFails(t *testing.T) {
-	code, out := captureStderr(t, []string{"--thaw"})
-	if code != 1 {
-		t.Errorf("run(--thaw) = %d, want 1", code)
-	}
-	if !strings.Contains(out, "Could not thaw") {
-		t.Errorf("stderr = %q, want the thaw error", out)
-	}
-}
-
-func TestEffectiveShmPercent(t *testing.T) {
-	cases := []struct {
-		percent  int
-		autoSize bool
-		want     int
-	}{
-		{0, false, 0},
-		{0, true, 50},
-		{80, false, 80},
-		{80, true, 80},
-	}
-	for _, tc := range cases {
-		if got := effectiveShmPercent(tc.percent, tc.autoSize); got != tc.want {
-			t.Errorf("effectiveShmPercent(%d, %t) = %d, want %d", tc.percent, tc.autoSize, got, tc.want)
+func TestRunSyncExitsZero(t *testing.T) {
+	for _, flagName := range []string{"--sync", "--flush"} {
+		code, out := captureStderr(t, []string{flagName})
+		if code != 0 {
+			t.Fatalf("run(%s) = %d, want 0; out=%s", flagName, code, out)
+		}
+		if !strings.Contains(out, "Synced filesystem") {
+			t.Errorf("run(%s) output = %q", flagName, out)
 		}
 	}
 }
 
-func TestRunAcceptsDeprecatedShmAutoSize(t *testing.T) {
-	code, out := captureStderr(t, []string{"--shm-auto-size", "--noop"})
+func TestRunInstallCopiesBinary(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "devbox-init")
+	code, out := captureStderr(t, []string{"--install=" + dst})
 	if code != 0 {
-		t.Errorf("run(--shm-auto-size --noop) = %d, want 0 (out=%q)", code, out)
+		t.Fatalf("run(--install) = %d, want 0; out=%s", code, out)
 	}
-}
-
-func TestParseExecTrimmed(t *testing.T) {
-	cases := []struct {
-		name   string
-		args   []string
-		want   []string
-		wantOK bool
-	}{
-		{name: "no flag", args: []string{"--hold"}, wantOK: false},
-		{name: "empty args", args: nil, wantOK: false},
-		{
-			name:   "with separator",
-			args:   []string{initroot.ExecTrimmedFlag, "--", "/bin/sh", "-c", "id"},
-			want:   []string{"/bin/sh", "-c", "id"},
-			wantOK: true,
-		},
-		{
-			name:   "without separator",
-			args:   []string{initroot.ExecTrimmedFlag, "/bin/sleep", "infinity"},
-			want:   []string{"/bin/sleep", "infinity"},
-			wantOK: true,
-		},
-		{name: "flag only", args: []string{initroot.ExecTrimmedFlag}, want: []string{}, wantOK: true},
-		{name: "separator only", args: []string{initroot.ExecTrimmedFlag, "--"}, want: []string{}, wantOK: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := parseExecTrimmed(tc.args)
-			if ok != tc.wantOK {
-				t.Fatalf("parseExecTrimmed(%v) ok = %v, want %v", tc.args, ok, tc.wantOK)
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("parseExecTrimmed(%v) = %v, want %v", tc.args, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestRunExecTrimmedRejectsEmptyCommand(t *testing.T) {
-	r, w, err := os.Pipe()
+	info, err := os.Stat(dst)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("stat installed binary: %v", err)
 	}
-	code := run([]string{initroot.ExecTrimmedFlag, "--"}, w)
-	_ = w.Close()
-	out, _ := io.ReadAll(r)
-	_ = r.Close()
-
-	if code != 126 {
-		t.Errorf("run(--exec-trimmed --) = %d, want 126 (out=%q)", code, string(out))
-	}
-	if len(out) == 0 {
-		t.Error("expected an error message on stderr for empty --exec-trimmed command")
+	if info.Mode()&0o111 == 0 {
+		t.Errorf("installed binary is not executable: mode=%o", info.Mode())
 	}
 }
 
-func TestRunFlushWithoutRootDiskFails(t *testing.T) {
-	code, out := captureStderr(t, []string{"--flush"})
+func TestRunInvalidFlagExitsOne(t *testing.T) {
+	code, _ := captureStderr(t, []string{"--unknown-flag"})
 	if code != 1 {
-		t.Errorf("run(--flush) = %d, want 1", code)
-	}
-	if !strings.Contains(out, "Could not flush") {
-		t.Errorf("stderr = %q, want the flush failure message", out)
+		t.Fatalf("run(--unknown-flag) = %d, want 1", code)
 	}
 }

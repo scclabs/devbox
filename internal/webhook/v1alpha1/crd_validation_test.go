@@ -42,6 +42,7 @@ const (
 	crdTestRepo        = "registry.example.com/team/devbox"
 	crdTestDataMount   = "/data"
 	crdTestPVC         = "pvc-1"
+	crdTestGPUTaintKey = "nvidia.com/gpu"
 )
 
 var crdTestCounter int
@@ -208,10 +209,29 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 		})
 
 		It("rejects invalid user inputs via OpenAPI and CEL rules", func() {
-			By("rejecting reserved DEVBOX_* env variables")
-			envBox := newMinimalDevBox("bad-env", namespace)
-			envBox.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_ROOT_DISK", Value: "/bad"}}
-			Expect(k8sClient.Create(ctx, envBox)).NotTo(Succeed())
+			By("rejecting reserved DEVBOX_*, NVIDIA_*, and LD_* env variables")
+			for i, name := range []string{"DEVBOX_ROOT_DISK", "NVIDIA_VISIBLE_DEVICES", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"} {
+				envBox := newMinimalDevBox(fmt.Sprintf("bad-env-%d", i), namespace)
+				envBox.Spec.Env = []corev1.EnvVar{{Name: name, Value: "/bad"}}
+				Expect(k8sClient.Create(ctx, envBox)).NotTo(Succeed(), "expected env %s to be rejected by CRD CEL/webhook", name)
+			}
+
+			By("rejecting wildcard Exists and control-plane tolerations while allowing GPU tolerations")
+			for i, tol := range []corev1.Toleration{
+				{Operator: corev1.TolerationOpExists},
+				{Key: "", Operator: corev1.TolerationOpExists},
+				{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists},
+				{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
+			} {
+				tolBox := newMinimalDevBox(fmt.Sprintf("bad-tol-%d", i), namespace)
+				tolBox.Spec.Tolerations = []corev1.Toleration{tol}
+				Expect(k8sClient.Create(ctx, tolBox)).NotTo(Succeed(), "expected toleration %+v to be rejected", tol)
+			}
+			okTolBox := newMinimalDevBox("ok-gpu-tol", namespace)
+			okTolBox.Spec.Tolerations = []corev1.Toleration{
+				{Key: crdTestGPUTaintKey, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+			}
+			Expect(k8sClient.Create(ctx, okTolBox)).To(Succeed())
 
 			By("rejecting reserved port names and duplicate port numbers")
 			reservedPortBox := newMinimalDevBox("bad-port-name", namespace)

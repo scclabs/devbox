@@ -219,7 +219,8 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(*pod.Spec.TerminationGracePeriodSeconds).To(Equal(PodTerminationGracePeriodSeconds))
 		Expect(initroot.DefaultGracePeriod).To(BeNumerically("<", time.Duration(PodTerminationGracePeriodSeconds)*time.Second),
 			"devbox-init must stop the command before the kubelet kills the pod so the root disk flush can run")
-		Expect(main.Command).To(ContainElement("--image-digest=" + testDigest))
+		Expect(pod.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationOverlayMount, RootDiskMountPath))
+		Expect(pod.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationOverlayBaseDigest, testDigest))
 		Expect(main.Command[len(main.Command)-1]).To(Equal("torch.distributed.run"))
 		Expect(*pod.Spec.RuntimeClassName).To(Equal(testRuntimeNvidia))
 		Expect(pod.Spec.NodeSelector).To(HaveKeyWithValue(testGPUNodeLabel, testGPUModelA100))
@@ -230,11 +231,10 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
 	})
 
-	// pivot_root is denied with EPERM under RuntimeDefault: the profile only
-	// allows it for CAP_SYS_ADMIN holders while no_new_privs is off, and
-	// allowPrivilegeEscalation=false sets no_new_privs. Losing that assertion
-	// would only surface on a real cluster, as a DevBox stuck in Starting.
-	It("lifts the seccomp profile pod-wide and keeps capabilities minimal", func() {
+	// overlay-nri performs the persistent OverlayFS assembly on the host before
+	// runc runs pivot_root, so every DevBox pod runs with RuntimeDefault Seccomp
+	// and without CAP_SYS_ADMIN or CAP_MKNOD.
+	It("enforces RuntimeDefault seccomp pod-wide and keeps capabilities minimal", func() {
 		box := newTestDevBox("seccomp", namespace)
 		key := create(box)
 		_, err := reconcileOnce(r, key)
@@ -246,16 +246,16 @@ var _ = Describe("DevBox Controller", func() {
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 
-		By("setting the profile and ping sysctl at pod level")
+		By("setting RuntimeDefault seccomp and ping sysctl at pod level")
 		Expect(pod.Spec.SecurityContext).NotTo(BeNil())
 		Expect(pod.Spec.SecurityContext.SeccompProfile).NotTo(BeNil())
-		Expect(pod.Spec.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeUnconfined))
+		Expect(pod.Spec.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeRuntimeDefault))
 		Expect(pod.Spec.SecurityContext.Sysctls).To(ConsistOf(corev1.Sysctl{
 			Name:  PingGroupRangeSysctl,
 			Value: DefaultPingGroupRange,
 		}))
 
-		By("tightening the install init container to RuntimeDefault while letting the main container inherit Unconfined")
+		By("ensuring init and main containers inherit RuntimeDefault seccomp")
 		Expect(pod.Spec.InitContainers).To(HaveLen(1))
 		Expect(pod.Spec.InitContainers[0].SecurityContext).NotTo(BeNil())
 		Expect(pod.Spec.InitContainers[0].SecurityContext.SeccompProfile).NotTo(BeNil())
@@ -266,22 +266,19 @@ var _ = Describe("DevBox Controller", func() {
 			}
 		}
 
-		By("keeping the compensating capability restrictions")
+		By("dropping ALL capabilities and excluding SYS_ADMIN and MKNOD")
 		Expect(*pod.Spec.AutomountServiceAccountToken).To(BeFalse())
 		main := pod.Spec.Containers[0]
 		Expect(main.SecurityContext).NotTo(BeNil())
 		Expect(main.SecurityContext.Privileged).To(BeNil())
 		Expect(*main.SecurityContext.AllowPrivilegeEscalation).To(BeFalse())
 		Expect(main.SecurityContext.Capabilities.Drop).To(ConsistOf(capabilityAll))
-		// SYS_ADMIN is needed while assembling the overlay and scanning
-		// trusted.overlay.opaque; devbox-init trims it from every supervised
-		// process and SSH session via --exec-trimmed under no_new_privs.
 		Expect(main.SecurityContext.Capabilities.Add).To(ConsistOf(
 			corev1.Capability("CHOWN"), corev1.Capability("DAC_OVERRIDE"),
 			corev1.Capability("FOWNER"), corev1.Capability("FSETID"),
-			corev1.Capability("KILL"), corev1.Capability("MKNOD"),
+			corev1.Capability("KILL"),
 			corev1.Capability("NET_BIND_SERVICE"), corev1.Capability("SETGID"),
-			corev1.Capability("SETUID"), corev1.Capability("SYS_ADMIN"),
+			corev1.Capability("SETUID"),
 			corev1.Capability("SYS_CHROOT"),
 		))
 	})
@@ -322,7 +319,7 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.Message).To(ContainSubstring("commit it or reset the root disk"))
 	})
 
-	It("starts from the pending image with --rebase", func() {
+	It("starts from the pending image with overlay reset annotation", func() {
 		box := newTestDevBox("rebase-start", namespace)
 		key := create(box)
 		_, err := reconcileOnce(r, key)
@@ -342,7 +339,9 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 		main := pod.Spec.Containers[0]
 		Expect(main.Image).To(Equal(pending))
-		Expect(main.Command).To(ContainElements("--image-ref="+pending, "--image-digest="+testCommitDigest, "--rebase"))
+		Expect(pod.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationOverlayReset, testBoolTrue))
+		Expect(pod.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationOverlayBaseImage, pending))
+		Expect(pod.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationOverlayBaseDigest, testCommitDigest))
 		Expect(main.Env).To(ContainElement(corev1.EnvVar{Name: "DEVBOX_BASE_IMAGE", Value: pending}))
 
 		By("keeping the pin until the rebase actually ran")

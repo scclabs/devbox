@@ -40,10 +40,10 @@ type Source interface {
 	// Inode identifies the file for hardlink detection.
 	Inode(info fs.FileInfo) (uint64, bool)
 	// IsWhiteout reports an OverlayFS deletion marker.
-	IsWhiteout(info fs.FileInfo) bool
+	IsWhiteout(rel string, info fs.FileInfo) bool
 	// Opaque reports whether a directory carries the overlay.opaque xattr.
-	// Sources that cannot read trusted.* xattrs return false and rely on
-	// Options.OpaqueDirs.
+	// DirSource reads user.overlay.opaque directly (unprivileged); legacy
+	// volumes may also supply Options.OpaqueDirs.
 	Opaque(rel string, info fs.FileInfo) bool
 }
 
@@ -115,11 +115,24 @@ func (d DirSource) Inode(info fs.FileInfo) (uint64, bool) {
 	return inodeOf(info)
 }
 
-// IsWhiteout reports a 0:0 character device.
-func (d DirSource) IsWhiteout(info fs.FileInfo) bool {
-	return info.Mode()&fs.ModeCharDevice != 0 && isZeroDevice(info)
+// IsWhiteout reports a 0:0 character device or a zero-byte regular file with
+// the user.overlay.whiteout extended attribute (OverlayFS userxattr mode).
+func (d DirSource) IsWhiteout(rel string, info fs.FileInfo) bool {
+	if info.Mode()&fs.ModeCharDevice != 0 && isZeroDevice(info) {
+		return true
+	}
+	if info.Mode().IsRegular() && info.Size() == 0 {
+		return hasUserWhiteoutXattr(filepath.Join(d.Root, filepath.FromSlash(rel)))
+	}
+	return false
 }
 
-// Opaque is always false: an unprivileged process cannot read
-// trusted.overlay.opaque, so the index devbox-init wrote is used instead.
-func (d DirSource) Opaque(string, fs.FileInfo) bool { return false }
+// Opaque reports whether the directory carries user.overlay.opaque=y.
+// Under OverlayFS userxattr mode, unprivileged processes can read user.*
+// xattrs directly without CAP_SYS_ADMIN.
+func (d DirSource) Opaque(rel string, info fs.FileInfo) bool {
+	if !info.IsDir() {
+		return false
+	}
+	return hasUserOpaqueXattr(filepath.Join(d.Root, filepath.FromSlash(rel)))
+}

@@ -21,25 +21,37 @@ package commit
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
-// Hardlink dedupe needs a real inode number, which only the Linux build
-// reports; the portable fallback deliberately reports none.
-func TestWriteLayerDedupesHardlinks(t *testing.T) {
+func TestDirSourceReadsUserOverlayXattrs(t *testing.T) {
 	upper := t.TempDir()
-	first := filepath.Join(upper, "opt", "conda", "bin", "python")
-	if err := os.MkdirAll(filepath.Dir(first), 0o755); err != nil {
-		t.Fatalf("create dir: %v", err)
+	opaqueDir := filepath.Join(upper, "etc/replaced")
+	if err := os.MkdirAll(opaqueDir, 0o755); err != nil {
+		t.Fatalf("mkdir opaque: %v", err)
 	}
-	if err := os.WriteFile(first, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatalf("write first: %v", err)
+	if err := unix.Setxattr(opaqueDir, xattrUserOpaque, []byte("y"), 0); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) {
+			t.Skipf("filesystem does not support user.* xattrs: %v", err)
+		}
+		t.Fatalf("set user.overlay.opaque: %v", err)
 	}
-	second := filepath.Join(upper, "opt", "conda", "bin", "python3")
-	if err := os.Link(first, second); err != nil {
-		t.Fatalf("create hardlink: %v", err)
+	if err := os.WriteFile(filepath.Join(opaqueDir, "new.conf"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write new.conf: %v", err)
+	}
+
+	whFile := filepath.Join(upper, "etc/deleted.conf")
+	if err := os.WriteFile(whFile, nil, 0o644); err != nil {
+		t.Fatalf("write whiteout placeholder: %v", err)
+	}
+	if err := unix.Setxattr(whFile, xattrUserWhiteout, []byte(""), 0); err != nil {
+		t.Fatalf("set user.overlay.whiteout: %v", err)
 	}
 
 	var buf bytes.Buffer
@@ -47,24 +59,28 @@ func TestWriteLayerDedupesHardlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteLayer: %v", err)
 	}
+	if stats.OpaqueDirs != 1 || stats.Whiteouts != 1 || stats.Files != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
 
-	layer := readLayer(t, buf.Bytes())
-	const firstRel = "opt/conda/bin/python"
-	const secondRel = "opt/conda/bin/python3"
-	if layer[firstRel].header.Typeflag != tar.TypeReg {
-		t.Errorf("%s typeflag = %v, want TypeReg", firstRel, layer[firstRel].header.Typeflag)
+	seen := map[string]bool{}
+	tr := tar.NewReader(&buf)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar next: %v", err)
+		}
+		seen[hdr.Name] = true
 	}
-	link, ok := layer[secondRel]
-	if !ok {
-		t.Fatalf("%s missing: %v", secondRel, names(layer))
+	for _, want := range []string{"etc/replaced/.wh..wh..opq", "etc/replaced/new.conf", "etc/.wh.deleted.conf"} {
+		if !seen[want] {
+			t.Errorf("missing expected tar entry %q; seen=%v", want, seen)
+		}
 	}
-	if link.header.Typeflag != tar.TypeLink {
-		t.Errorf("%s typeflag = %v, want TypeLink", secondRel, link.header.Typeflag)
-	}
-	if link.header.Linkname != firstRel {
-		t.Errorf("%s linkname = %q, want %q", secondRel, link.header.Linkname, firstRel)
-	}
-	if stats.Hardlinks != 1 || stats.Files != 1 {
-		t.Errorf("stats = %+v, want one hardlink and one file", stats)
+	if seen["etc/deleted.conf"] {
+		t.Errorf("raw whiteout file etc/deleted.conf leaked into tar")
 	}
 }

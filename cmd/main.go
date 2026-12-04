@@ -135,11 +135,9 @@ func main() {
 		"Minimum base image manifest size that triggers automatic two-phase GPU-free pre-pulling "+
 			"(e.g. 20Gi). Set to 0 to disable automatic pre-pulling.")
 	flag.DurationVar(&commitFreezeTimeout, "commit-freeze-timeout", controller.DefaultCommitFreezeTimeout,
-		"Longest time an online commit keeps a running DevBox's root disk frozen while the CSI driver cuts "+
-			"the snapshot (consistency Freeze, and Sync on loop-backed root disks). A snapshot not cut in "+
-			"time is discarded and the commit fails.")
+		"Deprecated no-op flag kept for compatibility; host-side snapshot freeze is now owned by the CSI driver.")
 	flag.StringVar(&freezeCSIDrivers, "freeze-csi-drivers", controller.DefaultFreezeCSIDriversFlag,
-		"Comma-separated CSI driver names whose online commits automatically promote Sync consistency to Freeze.")
+		"Deprecated no-op flag kept for compatibility; host-side snapshot freeze is now owned by the CSI driver.")
 	flag.StringVar(&accessHTTPGateway, "access-http-gateway", "",
 		"Gateway API Gateway, as <namespace>/<name>, that DevBox HTTP and gRPC access ports attach to. "+
 			"When set the operator owns one HTTPRoute or GRPCRoute per port and publishes its URL in "+
@@ -357,7 +355,6 @@ func main() {
 		Scheme:    mgr.GetScheme(),
 		Config:    operatorConfig,
 		Flusher:   &controller.ExecFlusher{Config: mgr.GetConfig()},
-		Freezer:   controller.NewExecFreezer(mgr.GetConfig(), operatorConfig.CommitFreezeWindow()),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devboxcommit")
 		os.Exit(1)

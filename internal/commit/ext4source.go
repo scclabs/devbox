@@ -97,7 +97,7 @@ func (s *Ext4Source) Inode(info fs.FileInfo) (uint64, bool) {
 
 // IsWhiteout reports an OverlayFS deletion marker: a 0:0 character device or
 // a zero-byte regular file carrying an overlay.whiteout extended attribute.
-func (s *Ext4Source) IsWhiteout(info fs.FileInfo) bool {
+func (s *Ext4Source) IsWhiteout(_ string, info fs.FileInfo) bool {
 	if info == nil {
 		return false
 	}

@@ -142,12 +142,14 @@ type DevBoxSpec struct {
 	// +kubebuilder:validation:MaxItems=128
 	Args []string `json:"args,omitempty"`
 
-	// env is appended to the container environment. DEVBOX_* names are reserved.
+	// env is appended to the container environment. DEVBOX_*, NVIDIA_*, and
+	// dynamic loader override variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)
+	// are forbidden.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_'))",message="spec.env must not override reserved DEVBOX_* variables"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))",message="spec.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)"
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
 	// resources follows the standard Pod container ResourceRequirements schema.
@@ -165,8 +167,8 @@ type DevBoxSpec struct {
 	// how much of that limit shared memory may take, never extra memory.
 	// When resources.limits.memory is set the operator writes the resulting
 	// emptyDir sizeLimit; when a Pod-level webhook injects the memory limit
-	// (workspace.scclabs.dev/instance-type), devbox-init applies the same
-	// percentage to the container's cgroup limit at boot.
+	// (workspace.scclabs.dev/instance-type), overlay-nri applies the same
+	// percentage to the container's memory limit before start.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100
@@ -202,9 +204,11 @@ type DevBoxSpec struct {
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
-	// tolerations are passed through to the pod.
+	// tolerations are passed through to the pod. Wildcard Exists tolerations
+	// and control-plane node tolerations are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:XValidation:rule="self.all(t, !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') && !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master']))",message="spec.tolerations must not use wildcard Exists tolerations or tolerate control-plane nodes"
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// scheduling configures sticky node cache affinity, custom pod/node affinity,

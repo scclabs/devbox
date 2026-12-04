@@ -185,7 +185,7 @@ func writeEntry(tw *tar.Writer, src Source, e entry, opaque map[string]struct{},
 	// A 0:0 character device is OverlayFS's way of recording a deletion.
 	// Writing it through would make the layer carry a bogus device node, and
 	// unpackers without CAP_MKNOD would fail.
-	if src.IsWhiteout(e.info) {
+	if src.IsWhiteout(e.rel, e.info) {
 		if err := tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeReg,
 			Name:     path.Join(path.Dir(e.rel), WhiteoutPrefix+path.Base(e.rel)),

@@ -708,19 +708,12 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 		}
 		return pod
 	}
-	const percentFlag = "--shm-size-percent="
-
-	hasPercentFlag := func(pod *corev1.Pod, want string) bool {
-		return slices.Contains(pod.Spec.Containers[0].Command, percentFlag+want)
-	}
-	anyPercentFlag := func(pod *corev1.Pod) bool {
-		return slices.ContainsFunc(pod.Spec.Containers[0].Command, func(a string) bool {
-			return strings.HasPrefix(a, percentFlag)
-		})
+	shmPercentAnnotation := func(pod *corev1.Pod) string {
+		return pod.Annotations[devpilotv1alpha1.AnnotationOverlayShmSizePercent]
 	}
 
 	// Default 4 CPU / 8Gi: /dev/shm is capped at 4Gi, the init container
-	// carries the same CPU/memory, and devbox-init leaves the size alone.
+	// carries the same CPU/memory, and overlay-nri leaves the size alone.
 	pod := build(newBox())
 	if got := shmOf(pod).SizeLimit; got == nil || got.Cmp(apiresource.MustParse("4Gi")) != 0 {
 		t.Fatalf("default shm sizeLimit = %v, want 4Gi", got)
@@ -730,8 +723,11 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 		initRes.Requests.Memory().Cmp(apiresource.MustParse("8Gi")) != 0 || initRes.Requests.Cpu().Cmp(apiresource.MustParse("4")) != 0 {
 		t.Fatalf("init container resources = %+v, want the main container's 4 CPU / 8Gi", initRes)
 	}
-	if anyPercentFlag(pod) {
-		t.Fatalf("unexpected %s with a known memory limit: %v", percentFlag, pod.Spec.Containers[0].Command)
+	if got := shmPercentAnnotation(pod); got != "" {
+		t.Fatalf("unexpected %s=%q with a known memory limit", devpilotv1alpha1.AnnotationOverlayShmSizePercent, got)
+	}
+	if got := pod.Annotations[devpilotv1alpha1.AnnotationOverlayMount]; got != RootDiskMountPath {
+		t.Fatalf("%s = %q, want %q", devpilotv1alpha1.AnnotationOverlayMount, got, RootDiskMountPath)
 	}
 
 	// GPUs are not copied onto the init container.
@@ -755,13 +751,18 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 	if got := shmOf(podExplicit).SizeLimit; got == nil || got.Cmp(apiresource.MustParse("8Gi")) != 0 {
 		t.Fatalf("explicit shm sizeLimit = %v, want 8Gi", got)
 	}
-	if anyPercentFlag(podExplicit) {
-		t.Fatalf("unexpected %s with a known memory limit", percentFlag)
+	if got := shmPercentAnnotation(podExplicit); got != "" {
+		t.Fatalf("unexpected %s=%q with a known memory limit", devpilotv1alpha1.AnnotationOverlayShmSizePercent, got)
 	}
 
-	// Webhook-injected flavor: memory is unknown here, so devbox-init sizes it.
+	// Webhook-injected flavor: memory is unknown here, so overlay-nri sizes it.
+	// Also verify user-supplied overlay.nri.scclabs.dev/* annotations are never propagated.
 	bFlavor := newBox()
-	bFlavor.Annotations = map[string]string{LabelInstanceType: testInstanceTypeA100}
+	bFlavor.Annotations = map[string]string{
+		LabelInstanceType:                       testInstanceTypeA100,
+		devpilotv1alpha1.AnnotationOverlayReset: testBoolTrue,
+		"overlay.nri.scclabs.dev/mount.evil":    "/etc",
+	}
 	podFlavor := build(bFlavor)
 	if got := shmOf(podFlavor).SizeLimit; got != nil {
 		t.Fatalf("flavor shm sizeLimit = %v, want nil", got)
@@ -769,12 +770,18 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 	if len(podFlavor.Spec.InitContainers[0].Resources.Limits) != 0 {
 		t.Fatalf("flavor init container resources = %+v, want empty", podFlavor.Spec.InitContainers[0].Resources)
 	}
-	if !hasPercentFlag(podFlavor, "50") {
-		t.Fatalf("expected %s50 for webhook-injected resources, got %v", percentFlag, podFlavor.Spec.Containers[0].Command)
+	if got := shmPercentAnnotation(podFlavor); got != "50" {
+		t.Fatalf("expected %s=50 for webhook-injected resources, got %q", devpilotv1alpha1.AnnotationOverlayShmSizePercent, got)
+	}
+	if _, leaked := podFlavor.Annotations[devpilotv1alpha1.AnnotationOverlayReset]; leaked {
+		t.Fatalf("user-supplied %s must not propagate to pod", devpilotv1alpha1.AnnotationOverlayReset)
+	}
+	if _, leaked := podFlavor.Annotations["overlay.nri.scclabs.dev/mount.evil"]; leaked {
+		t.Fatalf("user-supplied overlay.nri.scclabs.dev/* annotation must not propagate to pod")
 	}
 	bFlavor.Spec.ShmSizePercent = new(int32(80))
-	if podFlavor = build(bFlavor); !hasPercentFlag(podFlavor, "80") || shmOf(podFlavor).SizeLimit != nil {
-		t.Fatalf("expected %s80 and no sizeLimit, got %v", percentFlag, podFlavor.Spec.Containers[0].Command)
+	if podFlavor = build(bFlavor); shmPercentAnnotation(podFlavor) != "80" || shmOf(podFlavor).SizeLimit != nil {
+		t.Fatalf("expected %s=80 and no sizeLimit, got %q", devpilotv1alpha1.AnnotationOverlayShmSizePercent, shmPercentAnnotation(podFlavor))
 	}
 }
 

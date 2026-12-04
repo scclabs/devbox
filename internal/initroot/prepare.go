@@ -18,71 +18,41 @@ package initroot
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 )
 
-// DefaultRootDisk is where the kubelet mounts the root disk PVC in the
-// devbox-init container.
+// DefaultRootDisk is the container mountPath the operator attaches the root
+// disk PVC to. Host-side overlay-nri intercepts and removes this mount before
+// the container starts; if it is still mounted when devbox-init boots, Boot
+// fails closed so the workload never writes silently to an ephemeral rootfs.
 const DefaultRootDisk = "/mnt/.devbox-rootdisk"
 
 // DefaultCommand keeps the container alive when the image has no long running
 // entrypoint of its own.
 var DefaultCommand = []string{"sleep", "infinity"}
 
-// OpaqueFlusher publishes overlay metadata the unprivileged commit builder
-// cannot read itself. The descriptors it holds stay valid after pivot_root,
-// which is why it is opened before the root swap.
-type OpaqueFlusher interface {
-	Refresh() ([]string, error)
-	WriteGeneration(GenerationMeta) error
-	Close() error
-}
-
-// BootOptions is the fully resolved configuration for one container start.
+// BootOptions is the configuration for one unprivileged container start.
 type BootOptions struct {
-	// Root is the root disk mount.
+	// Root is the raw root disk mountPath used for the fail-closed check
+	// (defaults to DefaultRootDisk).
 	Root string
-	// ImageRef and ImageDigest identify the base image the pod was started
-	// from; they are pinned into .meta/base-image.json.
-	ImageRef    string
-	ImageDigest string
-	// Lower is where the initial / is bound read-only.
-	Lower string
-	// Rebase clears the writable state of the previous base image before the
-	// overlay is assembled, so the pod starts on the new digest with an empty
-	// upper layer. The operator only sets it on a stopped DevBox whose commit
-	// was taken offline; anything else would drop writes made after the commit.
-	Rebase bool
 	// GracePeriod bounds the shutdown wait for the managed command.
 	GracePeriod time.Duration
 	// Command is the user process to supervise.
 	Command Command
-	// SSH serves interactive sessions once the persistent root is in place.
-	// Nil leaves the container without a built-in server, which is right when
-	// the image runs its own sshd or the user asked for no SSH access.
+	// SSH serves interactive sessions once the container is up. Nil leaves
+	// the container without a built-in server.
 	SSH *SSHOptions
-	// ShmSizePercent remounts /dev/shm with this percentage of the container's
-	// cgroup memory limit before the root is assembled. Zero leaves the
-	// kubelet's size alone, which is right whenever the operator could already
-	// set the emptyDir sizeLimit from a known memory limit.
-	ShmSizePercent int
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
-	// SetupFn, Starter, OpenSnapshot and SyncFn are injectable for tests.
-	SetupFn      func(Paths) error
+	// VerifyRootFn, Starter, and SyncFn are injectable for tests.
+	VerifyRootFn func(root string) error
 	Starter      Starter
-	OpenSnapshot func(string) (OpaqueFlusher, error)
-	// SyncFn flushes dirty pages before the checkpoint. Nil means Sync, which
-	// syncs the real root filesystem and therefore never belongs in a test.
-	SyncFn func() error
-	// ShmFn resizes /dev/shm. Nil means SizeShm, which remounts the real
-	// /dev/shm and therefore never belongs in a test.
-	ShmFn func(percent int) (current, target int64, resized bool, err error)
+	SyncFn       func() error
 }
 
 func (o BootOptions) logf(msg string, kv ...any) {
@@ -91,24 +61,22 @@ func (o BootOptions) logf(msg string, kv ...any) {
 	}
 }
 
-// Boot runs the init sequence: pin the base image, assemble the overlay,
-// pivot into it, supervise the user command and checkpoint on exit.
-//
-// It returns the exit code of the managed command.
+// Boot verifies that host-side overlay-nri intercepted the container (failing
+// closed if the raw rootdisk mount is still exposed), starts the built-in SSH
+// server if configured, supervises the user command, and syncs dirty pages on
+// shutdown.
 func Boot(opts BootOptions) (int, error) {
-	if err := validateBootOptions(opts); err != nil {
-		return 1, err
+	if opts.Root == "" {
+		opts.Root = DefaultRootDisk
 	}
-	if opts.SetupFn == nil {
-		opts.SetupFn = Setup
+	if !filepath.IsAbs(opts.Root) {
+		return 1, fmt.Errorf("root disk path %q must be absolute", opts.Root)
+	}
+	if opts.VerifyRootFn == nil {
+		opts.VerifyRootFn = VerifyOverlayRoot
 	}
 	if opts.Starter == nil {
 		opts.Starter = DefaultStarter
-	}
-	if opts.OpenSnapshot == nil {
-		opts.OpenSnapshot = func(root string) (OpaqueFlusher, error) {
-			return OpenOpaqueSnapshot(root)
-		}
 	}
 	if opts.SyncFn == nil {
 		opts.SyncFn = Sync
@@ -117,175 +85,20 @@ func Boot(opts BootOptions) (int, error) {
 		opts.Command.Env = os.Environ()
 	}
 
-	// The digest invariant is checked before anything is mounted: if this pod
-	// started from a different base image than the one upper/ was created on,
-	// mounting would corrupt every hardlink and .so path inside upper/. A rebase
-	// is the sanctioned exception: it discards upper/ and pins the new digest.
-	pin := PinBaseImage
-	if opts.Rebase {
-		pin = RebaseUpper
-	}
-	meta, err := pin(opts.Root, opts.ImageRef, opts.ImageDigest)
-	if err != nil {
-		return 1, err
-	}
-	if err := WriteBaseImageMeta(opts.Root, meta); err != nil {
-		return 1, fmt.Errorf("persist base image meta: %w", err)
-	}
-	opts.logf("Pinned base image", "imageRef", meta.ImageRef, "imageDigest", meta.ImageDigest, "rebaseCount", meta.RebaseCount)
-
-	// The layout has to exist before the snapshot: a fresh root disk has no
-	// upper/ or .meta/ yet, and both are opened before any mount happens.
-	// Setup creates the same tree again, which is harmless for MkdirAll.
-	if err := EnsureLayout(opts.Root); err != nil {
+	if err := opts.VerifyRootFn(opts.Root); err != nil {
 		return 1, err
 	}
 
-	// Operators that mounted a persistent /workspace subPath left the user's
-	// data beside upper/. It runs after the pin so a pending rebase cannot
-	// discard it, and before the mount so upper/ is still offline.
-	switch moved, err := MigrateLegacyWorkspace(opts.Root); {
-	case errors.Is(err, ErrLegacyWorkspaceConflict):
-		opts.logf("Kept legacy workspace in place", "path", LegacyWorkspaceDir, "err", err.Error())
-	case err != nil:
-		return 1, err
-	case moved != "":
-		opts.logf("Migrated legacy workspace into the overlay root", "from", LegacyWorkspaceDir, "to", moved)
-	}
-
-	generation, prevClean, err := nextGeneration(opts.Root)
-	if err != nil {
-		return 1, err
-	}
-
-	snapshot, err := opts.OpenSnapshot(opts.Root)
-	if err != nil {
-		return 1, err
-	}
-	defer func() { _ = snapshot.Close() }()
-
-	if err := snapshot.WriteGeneration(generation); err != nil {
-		return 1, err
-	}
-
-	// A clean previous unmount means the shutdown flush already published a
-	// fresh index, so the boot scan can be skipped; walking a large upper tree
-	// would otherwise sit on every container start. Anything else (SIGKILL,
-	// node power loss, missing index) rebuilds it before the overlay mounts.
-	if !prevClean || !opaqueIndexPresent(opts.Root) {
-		dirs, err := snapshot.Refresh()
-		if err != nil {
-			return 1, fmt.Errorf("refresh opaque index on boot: %w", err)
-		}
-		opts.logf("Refreshed opaque directory index", "opaqueDirs", len(dirs))
-	}
-
-	// Sizing /dev/shm runs before Setup bind-mounts it into the overlay root. A
-	// failure only leaves the kubelet's size in place, so it never blocks boot.
-	if opts.ShmSizePercent > 0 {
-		shmFn := opts.ShmFn
-		if shmFn == nil {
-			shmFn = SizeShm
-		}
-		switch current, target, resized, err := shmFn(opts.ShmSizePercent); {
-		case err != nil:
-			opts.logf("Could not size shared memory", "path", ShmPath, "err", err.Error())
-		case resized:
-			opts.logf("Resized shared memory", "path", ShmPath, "percent", opts.ShmSizePercent, "from", current, "to", target)
-		}
-	}
-
-	paths := Paths{Root: opts.Root, Lower: opts.Lower}
-	if err := opts.SetupFn(paths); err != nil {
-		return 1, err
-	}
-	opts.logf("Root filesystem assembled", "upper", paths.Upper(), "merged", paths.Merged())
-
-	// After pivot_root the overlay is /, so the opaque scan goes through the
-	// descriptor opened above rather than through the (now hidden) root disk.
-	//
-	// flushed is what the next start gates its boot scan on: only a shutdown
-	// that actually republished the index and pushed the writes may be
-	// recorded as clean. Marking a failed flush clean would make the following
-	// start skip its rebuild and commit a stale opaque-dir index, which drops
-	// directory deletions from the image.
-	flushed := false
-	flush := func() error {
-		dirs, err := snapshot.Refresh()
-		if err != nil {
-			return fmt.Errorf("refresh opaque index: %w", err)
-		}
-		opts.logf("Refreshed opaque directory index", "opaqueDirs", len(dirs))
-		if err := opts.SyncFn(); err != nil {
-			return err
-		}
-		flushed = true
-		return nil
-	}
-
-	// SSH comes up before the managed command: a session started in the first
-	// seconds after the pod is ready must find the persistent root, not the
-	// image's empty one. Cancelling on return closes the listener without
-	// waiting for sessions to finish.
 	accessCtx, stopAccess := context.WithCancel(context.Background())
 	defer stopAccess()
 	if opts.SSH != nil {
 		startSSH(accessCtx, *opts.SSH, opts.logf)
 	}
 
-	code, runErr := Run(opts.Command, opts.Starter, ShutdownConfig{
+	return Run(opts.Command, opts.Starter, ShutdownConfig{
 		GracePeriod: opts.GracePeriod,
 		EarlySync:   opts.SyncFn,
-		Flush:       flush,
+		Flush:       opts.SyncFn,
 		Logf:        opts.Logf,
 	})
-
-	generation.CleanUnmount = flushed
-	if !flushed {
-		opts.logf("Recorded unclean shutdown so the next start rebuilds the opaque index")
-	}
-	if err := snapshot.WriteGeneration(generation); err != nil {
-		opts.logf("Could not record the shutdown checkpoint", "err", err.Error())
-	}
-	return code, runErr
-}
-
-func validateBootOptions(opts BootOptions) error {
-	var errs []error
-	if !filepath.IsAbs(opts.Root) {
-		errs = append(errs, fmt.Errorf("root disk path %q must be absolute", opts.Root))
-	}
-	if opts.ImageRef == "" {
-		errs = append(errs, errors.New("base image reference is required"))
-	}
-	if opts.ImageDigest == "" {
-		errs = append(errs, errors.New("base image digest is required"))
-	}
-	if opts.Lower == "" {
-		errs = append(errs, errors.New("lower mount path is required"))
-	}
-	return errors.Join(errs...)
-}
-
-// nextGeneration reads the previous checkpoint and returns the incremented
-// one along with whether the prior run ended cleanly. A missing or unreadable
-// file starts a new sequence rather than failing: the checkpoint is
-// diagnostics and boot-scan gating, not a correctness requirement.
-func nextGeneration(root string) (GenerationMeta, bool, error) {
-	current, err := ReadGenerationMeta(root)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return GenerationMeta{}, false, err
-	}
-	next := GenerationMeta{MountedAt: time.Now().UTC(), CleanUnmount: false}
-	prevClean := false
-	if current != nil {
-		next.Generation = current.Generation + 1
-		prevClean = current.CleanUnmount
-	}
-	return next, prevClean, nil
-}
-
-func opaqueIndexPresent(root string) bool {
-	info, err := os.Lstat(filepath.Join(root, MetaDir, OpaqueIndexFile))
-	return err == nil && info.Mode().IsRegular()
 }

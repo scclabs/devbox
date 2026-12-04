@@ -33,3 +33,7 @@ func readlink(name string) (string, error) { return os.Readlink(name) }
 func openRegular(name string) (*os.File, error) { return os.Open(name) }
 
 func inodeOf(os.FileInfo) (uint64, bool) { return 0, false }
+
+func hasUserOpaqueXattr(string) bool { return false }
+
+func hasUserWhiteoutXattr(string) bool { return false }

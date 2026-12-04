@@ -114,11 +114,38 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("rootDisk.size"))
 		})
 
-		It("rejects reserved environment variables", func() {
-			obj.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_BASE_IMAGE_DIGEST", Value: "sha256:deadbeef"}}
+		It("rejects reserved and unsafe environment variables", func() {
+			for _, name := range []string{
+				"DEVBOX_BASE_IMAGE_DIGEST",
+				"NVIDIA_VISIBLE_DEVICES",
+				"NVIDIA_DRIVER_CAPABILITIES",
+				"LD_PRELOAD",
+				"LD_AUDIT",
+				"LD_LIBRARY_PATH",
+			} {
+				obj.Spec.Env = []corev1.EnvVar{{Name: name, Value: "evil"}}
+				_, err := validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected %s to be rejected", name)
+			}
+		})
+
+		It("rejects wildcard Exists and control-plane tolerations while allowing GPU tolerations", func() {
+			for _, tol := range []corev1.Toleration{
+				{Operator: corev1.TolerationOpExists},
+				{Key: "", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+				{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists},
+				{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
+			} {
+				obj.Spec.Tolerations = []corev1.Toleration{tol}
+				_, err := validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected toleration %+v to be rejected", tol)
+			}
+
+			obj.Spec.Tolerations = []corev1.Toleration{
+				{Key: crdTestGPUTaintKey, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+			}
 			_, err := validator.ValidateCreate(ctx, obj)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("reserved for the operator"))
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("accepts a user variable that merely mentions the prefix", func() {

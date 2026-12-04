@@ -145,10 +145,18 @@ func ParseObjectRef(raw string) (types.NamespacedName, error) {
 	return types.NamespacedName{Namespace: namespace, Name: name}, nil
 }
 
-// DefaultCommitFreezeTimeout is the freeze window when the operator does not
-// choose one: long enough for a COW snapshot, short enough that the DevBox's
-// writers notice no more than a pause.
-const DefaultCommitFreezeTimeout = 30 * time.Second
+// Deprecated CSI freeze compatibility constants kept so existing operator CLI
+// flags (--freeze-csi-drivers, --commit-freeze-timeout) continue parsing cleanly.
+// Host-side filesystem freeze is now owned natively by the CSI driver (e.g. loop-csi).
+const (
+	// LoopCSIDriverName is the standalone scclabs/loop-csi driver name.
+	LoopCSIDriverName = "loop.csi.scclabs.dev"
+	// LegacyLoopCSIDriverName is the former bundled loop CSI driver name.
+	LegacyLoopCSIDriverName = "loop.devbox.scclabs.dev"
+
+	// DefaultCommitFreezeTimeout is kept for CLI flag compatibility.
+	DefaultCommitFreezeTimeout = 30 * time.Second
+)
 
 // DefaultFreezeCSIDrivers are the CSI drivers that store root disks as ext4
 // images and require a filesystem freeze around online snapshots. Includes both
