@@ -525,6 +525,7 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `capabilities.add` | `CHOWN`、`DAC_OVERRIDE`、`FOWNER`、`FSETID`、`KILL`、`SETGID`、`SETUID`、`NET_BIND_SERVICE`、`SYS_ADMIN`、`SYS_CHROOT`、`MKNOD` | 支持 overlay 挂载、`pivot_root` 与包管理 |
 | 切根后能力裁剪 | 业务入口与 SSH 会话经 `--exec-trimmed` 在 `no_new_privs` 下清除 `CAP_SYS_ADMIN`（保留 `SETUID`、`SETGID`、`SYS_CHROOT`；bounding set 未收敛） | 用户会话与业务子进程无法再挂载文件系统或经 `/proc/1/fd` 访问裸盘；PID 1 与 `kubectl exec` 进程仍保留容器级 `CAP_SYS_ADMIN` |
 | `seccompProfile` | Pod 级 `Unconfined`、`initContainer` 单独 `RuntimeDefault` | `RuntimeDefault` 会以 `EPERM` 拒绝 `pivot_root`（`allowPrivilegeEscalation: false` 设置了 `no_new_privs`）；安全由能力收口承担。`initContainer` 与 Commit Job 不切根，保持 `RuntimeDefault` |
+| `sysctls` | `net.ipv4.ping_group_range: "0 2147483647"`（可由 `--devbox-ping-group-range` 收敛为 `"0 0"`、设为 `"1 0"` 显式禁用或置空不注入） | Kubernetes Safe Sysctl，允许容器内通过无特权 `SOCK_DGRAM` ICMP 套接字执行 `ping`，无需授予 `CAP_NET_RAW` |
 | `automountServiceAccountToken` | `false` | 容器内无 ServiceAccount Token |
 
 Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`seccompProfile: RuntimeDefault`、只读挂载源卷，不接触 `containerd.sock`，也不执行 `pivot_root`。
@@ -638,6 +639,7 @@ make docker-build-commit IMG_COMMIT=<img>
 | `defaults.rootDiskStorageClass` | `""` | `--default-root-disk-storage-class`；**建议必填** |
 | `defaults.snapshotClassByStorageClass` | `block-nvme: csi-rbdplugin-snapclass`、`block-vast-cs: vast-snapshot-cs` | `--registry-default-snapshot-class` |
 | `defaults.freezeCSIDrivers` | `loop.csi.scclabs.dev`、`loop.devbox.scclabs.dev` | `--freeze-csi-drivers` |
+| `defaults.pingGroupRange` | `"0 2147483647"` | `--devbox-ping-group-range`（`"0 0"` 仅 root，`"1 0"` 显式禁用，`""`/`null` 不注入；仅对新建/重启 Pod 生效） |
 | `access.httpGateway` | `""` | `--access-http-gateway` |
 | `access.httpSection` | `""` | `--access-http-section` |
 | `access.sshGateway` | `""` | `--access-ssh-gateway` |
@@ -693,6 +695,7 @@ extraArgs:
 | `--prepull-threshold` | `20Gi` | `0` 关闭自动预拉取 |
 | `--commit-freeze-timeout` | `30s` | 在线冻结窗口 |
 | `--freeze-csi-drivers` | `loop.csi.scclabs.dev,loop.devbox.scclabs.dev` | 需要冻结的 CSI 驱动 |
+| `--devbox-ping-group-range` | `"0 2147483647"` | DevBox Pod 的 `net.ipv4.ping_group_range` 安全 sysctl（`"0 0"` 仅 root，`"1 0"` 禁用，`""` 不注入） |
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |
 | `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址 |
 | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由与网关公钥 |

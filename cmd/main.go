@@ -88,6 +88,7 @@ func main() {
 	var accessHTTPSection string
 	var accessSSHGateway string
 	var sshGatewayTrustedKeys string
+	var pingGroupRange string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -161,6 +162,10 @@ func main() {
 	flag.StringVar(&accessSSHHost, "access-ssh-host", "",
 		"Public SSH gateway address, optionally with port (for example gw.example.com:2222), "+
 			"published in status.endpoints.ssh. Empty uses the first address the SSHGateway reports.")
+	flag.StringVar(&pingGroupRange, "devbox-ping-group-range", controller.DefaultPingGroupRange,
+		"Inclusive GID range (\"<min> <max>\") set on DevBox pods via the net.ipv4.ping_group_range safe sysctl "+
+			"so ping works without CAP_NET_RAW. Narrow to \"0 0\" for root-only ping, \"1 0\" to explicitly "+
+			"disable ICMP echo sockets, or empty to omit injecting the sysctl.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -192,6 +197,11 @@ func main() {
 		}
 		gatewayRefs[i] = parsed
 	}
+	parsedPingGroupRange, err := controller.ParsePingGroupRange(pingGroupRange)
+	if err != nil {
+		setupLog.Error(err, "Failed to parse --devbox-ping-group-range")
+		os.Exit(1)
+	}
 	retentionDays := int32(retentionDaysAfterStop)
 	operatorConfig := controller.Config{
 		InitImage:                   initImage,
@@ -214,6 +224,7 @@ func main() {
 		AccessHTTPSection:           accessHTTPSection,
 		AccessSSHGateway:            gatewayRefs[1],
 		SSHGatewayTrustedKeys:       gatewayRefs[2],
+		PingGroupRange:              &parsedPingGroupRange,
 	}
 	if err := operatorConfig.Validate(); err != nil {
 		setupLog.Error(err, "Invalid operator configuration")
@@ -233,7 +244,8 @@ func main() {
 		"accessPublicPort", operatorConfig.AccessPublicPort,
 		"accessHTTPGateway", operatorConfig.AccessHTTPGateway.String(),
 		"accessSSHGateway", operatorConfig.AccessSSHGateway.String(),
-		"sshGatewayTrustedKeys", operatorConfig.SSHGatewayTrustedKeys.String())
+		"sshGatewayTrustedKeys", operatorConfig.SSHGatewayTrustedKeys.String(),
+		"pingGroupRange", operatorConfig.EffectivePingGroupRange())
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will

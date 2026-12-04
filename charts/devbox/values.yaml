@@ -196,3 +196,10 @@ defaults:
   freezeCSIDrivers:
     - loop.csi.scclabs.dev
     - loop.devbox.scclabs.dev
+  # Inclusive GID range applied via the pod-level net.ipv4.ping_group_range
+  # safe sysctl so DevBox containers can run ping without CAP_NET_RAW.
+  # Narrow to "0 0" for root-only ping, set to "1 0" to explicitly disable ICMP
+  # echo sockets in the pod netns, or set to "" / null to omit the sysctl.
+  # Applies to newly created or restarted DevBox pods; running pods keep their
+  # existing sysctl until restarted.
+  pingGroupRange: "0 2147483647"

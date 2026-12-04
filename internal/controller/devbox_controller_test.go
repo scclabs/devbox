@@ -246,10 +246,14 @@ var _ = Describe("DevBox Controller", func() {
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 
-		By("setting the profile at pod level")
+		By("setting the profile and ping sysctl at pod level")
 		Expect(pod.Spec.SecurityContext).NotTo(BeNil())
 		Expect(pod.Spec.SecurityContext.SeccompProfile).NotTo(BeNil())
 		Expect(pod.Spec.SecurityContext.SeccompProfile.Type).To(Equal(corev1.SeccompProfileTypeUnconfined))
+		Expect(pod.Spec.SecurityContext.Sysctls).To(ConsistOf(corev1.Sysctl{
+			Name:  PingGroupRangeSysctl,
+			Value: DefaultPingGroupRange,
+		}))
 
 		By("tightening the install init container to RuntimeDefault while letting the main container inherit Unconfined")
 		Expect(pod.Spec.InitContainers).To(HaveLen(1))
