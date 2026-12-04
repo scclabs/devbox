@@ -17,21 +17,32 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-func TestFlushCommandUsesTheRunningHelper(t *testing.T) {
-	argv := flushCommand()
-	if len(argv) != 2 {
-		t.Fatalf("flushCommand() = %v, want a path and --sync", argv)
+func TestFlushCommandUsesSyncOnOverlayNRIPodsAndFlushOnLegacyPods(t *testing.T) {
+	nriPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				devpilotv1alpha1.AnnotationOverlayMount: RootDiskMountPath,
+			},
+		},
 	}
-	if argv[0] != selfExePath {
-		t.Errorf("flushCommand()[0] = %q, want %q", argv[0], selfExePath)
+	if got, want := flushCommand(nriPod), []string{selfExePath, "--sync"}; !slices.Equal(got, want) {
+		t.Fatalf("flushCommand(nriPod) = %v, want %v", got, want)
 	}
-	if argv[0] == InitBinaryPath {
-		t.Errorf("flushCommand()[0] = %q, want %q", argv[0], selfExePath)
+
+	legacyPod := &corev1.Pod{}
+	if got, want := flushCommand(legacyPod), []string{selfExePath, "--flush"}; !slices.Equal(got, want) {
+		t.Fatalf("flushCommand(legacyPod) = %v, want %v", got, want)
 	}
-	if argv[1] != "--sync" {
-		t.Errorf("flushCommand()[1] = %q, want --sync", argv[1])
+	if got, want := flushCommand(nil), []string{selfExePath, "--flush"}; !slices.Equal(got, want) {
+		t.Fatalf("flushCommand(nil) = %v, want %v", got, want)
 	}
 }

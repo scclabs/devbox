@@ -275,8 +275,8 @@ type RootDiskSpec struct {
 // +kubebuilder:validation:XValidation:rule="!['devbox-init', 'rootdisk', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
 // +kubebuilder:validation:XValidation:rule="has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
-// +kubebuilder:validation:XValidation:rule="!self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '..')",message="volumes[].mountPath must be a clean normalized path without '//' or '..'"
-// +kubebuilder:validation:XValidation:rule="!self.mountPath.startsWith('/mnt/.devbox-rootdisk') && !self.mountPath.startsWith('/run/devbox') && !self.mountPath.startsWith('/dev/shm')",message="volumes[].mountPath must not shadow a path the operator owns (/mnt/.devbox-rootdisk, /run/devbox, /dev/shm)"
+// +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
+// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/run/devbox', '/run/devbox-ssh', '/dev/shm'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /run/devbox, /run/devbox-ssh, /dev/shm, /proc, /sys, /dev)"
 type DevBoxVolume struct {
 	// name identifies the volume and must follow DNS-1123 label rules.
 	// +kubebuilder:validation:MinLength=1

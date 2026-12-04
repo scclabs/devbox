@@ -293,3 +293,34 @@ func TestOpenCommitInputRejectsCorruptDiskImg(t *testing.T) {
 		t.Fatal("expected error for corrupt disk.img")
 	}
 }
+
+func TestOpenCommitInputIgnoresStaleOpaqueIndexOnUserXattrVolume(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, initroot.UpperDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	metaDir := filepath.Join(root, initroot.MetaDir)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"imageRef":"ubuntu:24.04","imageDigest":"sha256:1234","xattrNamespace":"user"}`
+	if err := os.WriteFile(filepath.Join(metaDir, initroot.BaseImageFile), []byte(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metaDir, initroot.OpaqueIndexFile), []byte(`["stale/dir"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	input, closeFn, err := openCommitInput(root, "", nil)
+	if err != nil {
+		t.Fatalf("openCommitInput: %v", err)
+	}
+	defer closeFn()
+
+	if len(input.opaque) != 0 || input.opaqueErr != nil {
+		t.Fatalf(
+			"expected stale opaque-dirs.json to be ignored on userxattr volume, got opaque=%v err=%v",
+			input.opaque, input.opaqueErr,
+		)
+	}
+}

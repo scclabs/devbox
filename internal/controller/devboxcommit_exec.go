@@ -28,6 +28,8 @@ import (
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 // ExecFlusher reaches the devbox-init that runs as PID 1 of the DevBox pod.
@@ -43,15 +45,20 @@ type ExecFlusher struct {
 }
 
 // flushCommand is the argv handed to the DevBox container.
-// /proc/1/exe is always the running devbox-init binary.
-func flushCommand() []string {
-	return []string{selfExePath, "--sync"}
+// Pods assembled by overlay-nri use --sync (unprivileged syncfs); pre-existing
+// v0.7.x pods created before rolling upgrade have no overlay-nri annotation and
+// continue using --flush so their .meta/opaque-dirs.json is refreshed too.
+func flushCommand(pod *corev1.Pod) []string {
+	if pod != nil && pod.Annotations[devpilotv1alpha1.AnnotationOverlayMount] != "" {
+		return []string{selfExePath, "--sync"}
+	}
+	return []string{selfExePath, "--flush"}
 }
 
 // selfExePath is PID 1 of the main container, which is always devbox-init.
 const selfExePath = "/proc/1/exe"
 
-// Flush runs the unprivileged sync in the main container of the pod. Anything
+// Flush runs the sync/flush helper in the main container of the pod. Anything
 // other than a zero exit is reported so the commit fails instead of
 // snapshotting a disk with unpublished writes.
 func (f *ExecFlusher) Flush(ctx context.Context, pod *corev1.Pod) error {
@@ -65,7 +72,7 @@ func (f *ExecFlusher) Flush(ctx context.Context, pod *corev1.Pod) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	exec, err := podExecutor(f.Config, pod, flushCommand(), false)
+	exec, err := podExecutor(f.Config, pod, flushCommand(pod), false)
 	if err != nil {
 		return fmt.Errorf("open the flush exec: %w", err)
 	}

@@ -1551,13 +1551,18 @@ spec:
                   - message: volumes[].mountPath must be a non-root absolute path
                     rule: self.mountPath.startsWith('/') && self.mountPath != '/'
                   - message: volumes[].mountPath must be a clean normalized path without
-                      '//' or '..'
-                    rule: '!self.mountPath.contains(''//'') && !self.mountPath.split(''/'').exists(seg,
+                      trailing '/', '//', '.' or '..'
+                    rule: '!self.mountPath.endsWith(''/'') && !self.mountPath.contains(''//'')
+                      && !self.mountPath.split(''/'').exists(seg, seg == ''.'' ||
                       seg == ''..'')'
-                  - message: volumes[].mountPath must not shadow a path the operator
-                      owns (/mnt/.devbox-rootdisk, /run/devbox, /dev/shm)
-                    rule: '!self.mountPath.startsWith(''/mnt/.devbox-rootdisk'') &&
-                      !self.mountPath.startsWith(''/run/devbox'') && !self.mountPath.startsWith(''/dev/shm'')'
+                  - message: volumes[].mountPath must not shadow or mount inside operator-owned
+                      or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /run/devbox,
+                      /run/devbox-ssh, /dev/shm, /proc, /sys, /dev)
+                    rule: '![''/mnt/.devbox-rootdisk'', ''/run/devbox'', ''/run/devbox-ssh'',
+                      ''/dev/shm''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
+                      + ''/'') || p.startsWith(self.mountPath + ''/'')) && ![''/proc'',
+                      ''/sys'', ''/dev''].exists(s, self.mountPath == s || self.mountPath.startsWith(s
+                      + ''/''))'
                 maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:

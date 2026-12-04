@@ -189,6 +189,19 @@ func (r *DevBoxCommitReconciler) ensureSnapshotSource(
 	snapKey := types.NamespacedName{Namespace: commit.Namespace, Name: commitSnapshotName(commit)}
 	switch err := r.Get(ctx, snapKey, snap); {
 	case isNotFound(err):
+		if commit.Spec.Consistency == devpilotv1alpha1.ConsistencyFreeze {
+			driver, supported, chkErr := r.rootDiskSupportsHostFreeze(ctx, box)
+			if chkErr != nil {
+				return "", false, chkErr
+			}
+			if !supported {
+				_ = r.failCommit(ctx, commit, "FreezeUnsupported",
+					fmt.Errorf("consistency Freeze requires a CSI driver with host-side snapshot freeze (e.g. %s), "+
+						"but the root disk of %s uses %q; use consistency Sync or OfflineOnly",
+						LoopCSIDriverName, box.Name, driver))
+				return "", true, errors.New(commit.Status.Message)
+			}
+		}
 		if err := r.flushRootDisk(ctx, pod); err != nil {
 			_ = r.failCommit(ctx, commit, "FlushFailed",
 				fmt.Errorf("flush the root disk of %s before snapshotting: %w", box.Name, err))
@@ -248,6 +261,36 @@ func (r *DevBoxCommitReconciler) flushRootDisk(ctx context.Context, pod *corev1.
 		return nil
 	}
 	return r.Flusher.Flush(ctx, pod)
+}
+
+// rootDiskSupportsHostFreeze checks whether the root disk PV is served by a
+// CSI driver configured in Config.FreezeCSIDrivers (such as scclabs/loop-csi,
+// which freezes its host ext4 mount during CreateSnapshot).
+func (r *DevBoxCommitReconciler) rootDiskSupportsHostFreeze(
+	ctx context.Context, box *devpilotv1alpha1.DevBox,
+) (string, bool, error) {
+	name := rootDiskClaimName(box)
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: name}, pvc); err != nil {
+		if isNotFound(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("get root disk claim %s: %w", name, err)
+	}
+	if pvc.Spec.VolumeName == "" {
+		return "", false, nil
+	}
+	pv := &corev1.PersistentVolume{}
+	if err := r.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, pv); err != nil {
+		if isNotFound(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("get root disk volume %s: %w", pvc.Spec.VolumeName, err)
+	}
+	if pv.Spec.CSI == nil {
+		return "non-csi", false, nil
+	}
+	return pv.Spec.CSI.Driver, r.Config.RequiresFreeze(pv.Spec.CSI.Driver), nil
 }
 
 // createSnapshot records the point in time copied into the clone claim.

@@ -76,7 +76,9 @@ spec:
                     description: comment sets the config comment.
                     type: string
                   env:
-                    description: env entries are appended. DEVBOX_* names are reserved.
+                    description: |-
+                      env entries are appended. DEVBOX_*, NVIDIA_*, and dynamic loader override
+                      variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH) are forbidden.
                     items:
                       description: NameValue is an environment entry.
                       properties:
@@ -94,8 +96,10 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                     x-kubernetes-validations:
-                    - message: changes.env must not override reserved DEVBOX_* variables
-                      rule: self.all(e, !e.name.startsWith('DEVBOX_'))
+                    - message: changes.env must not override reserved DEVBOX_*, NVIDIA_*,
+                        or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)
+                      rule: self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_')
+                        && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))
                   workingDir:
                     description: workingDir replaces the config working directory.
                     type: string

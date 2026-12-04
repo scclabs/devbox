@@ -552,12 +552,16 @@ func (r *DevBoxReconciler) resolvePinnedImage(ctx context.Context, box *devpilot
 // makes the two writes durable in one reconcile.
 func (r *DevBoxReconciler) consumeRebase(ctx context.Context, box *devpilotv1alpha1.DevBox, info ImageInfo) error {
 	pending := box.Status.PendingRebaseImage
-	box.Spec.Image = pending
-	// A spec write bumps the generation, so the old object is the right base
-	// for the merge patch.
-	if err := r.Update(ctx, box); err != nil {
+	specCopy := box.DeepCopy()
+	specCopy.Spec.Image = pending
+	// Update on a copy so controller-runtime's response unmarshal does not
+	// overwrite the in-memory box.Status mutations made earlier in reconcile.
+	if err := r.Update(ctx, specCopy); err != nil {
 		return fmt.Errorf("adopt the rebased base image %s: %w", pending, err)
 	}
+	box.Spec.Image = specCopy.Spec.Image
+	box.Generation = specCopy.Generation
+	box.ResourceVersion = specCopy.ResourceVersion
 	box.Status.ActiveImage = info.ImageRef
 	box.Status.ActiveImageDigest = info.Digest
 	box.Status.RebaseCount++

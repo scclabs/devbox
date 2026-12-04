@@ -97,8 +97,12 @@ func Boot(opts BootOptions) (int, error) {
 
 	return Run(opts.Command, opts.Starter, ShutdownConfig{
 		GracePeriod: opts.GracePeriod,
-		EarlySync:   opts.SyncFn,
-		Flush:       opts.SyncFn,
-		Logf:        opts.Logf,
+		EarlySync: func() error {
+			// Stop accepting new SSH connections as soon as shutdown starts.
+			stopAccess()
+			return opts.SyncFn()
+		},
+		Flush: opts.SyncFn,
+		Logf:  opts.Logf,
 	})
 }

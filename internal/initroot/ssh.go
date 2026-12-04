@@ -87,6 +87,7 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 		Env:                o.Env,
 		Logf:               logf,
 		AuthorizedKeysPath: o.AuthorizedKeysPath,
+		PrepareWait:        PrepareCommandWait,
 	}
 	if err := cfg.Load(o.HostKeyPath, o.AuthorizedKeysPath); err != nil {
 		logf("Could not load SSH key material; the built-in server stays off", "err", err.Error())

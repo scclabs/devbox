@@ -28,11 +28,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Sync flushes dirty filesystem pages to backing storage. It is an
-// unprivileged syscall and is called on graceful shutdown and by --sync
-// before an online CSI VolumeSnapshot.
+// Sync flushes dirty filesystem pages of the container's root OverlayFS
+// (upperdir) via syncfs(2), avoiding a host-wide sync(2) that could stall on
+// unrelated tenant mounts. Falls back to sync(2) only if syncfs fails.
 func Sync() error {
-	unix.Sync()
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		unix.Sync()
+		return nil
+	}
+	syncErr := unix.Syncfs(fd)
+	_ = unix.Close(fd)
+	if syncErr != nil {
+		unix.Sync()
+	}
 	return nil
 }
 

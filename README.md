@@ -233,11 +233,11 @@ kubectl get devbox pytorch-dev -o yaml   # 查看 status.endpoints / status.serv
 | `devBoxName` | string，必填 | — | 同命名空间源 DevBox |
 | `destination.repository` | string，必填 | — | `registry/project/repo`，不得带 tag 或 digest |
 | `destination.tags` | []string，1–16 | — | 推送标签，匹配 `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$` |
-| `consistency` | `Sync` \| `Freeze` \| `OfflineOnly` | `Sync` | `Sync`：容器内刷盘后打 CSI 快照；`Freeze`：`FIFREEZE` 后打快照；`OfflineOnly`：等 DevBox 停机后离线构建 |
+| `consistency` | `Sync` \| `Freeze` \| `OfflineOnly` | `Sync` | `Sync`：容器内 `syncfs` 刷盘后打 CSI 快照；`Freeze`：仅限支持宿主机侧快照冻结的 CSI 驱动（如 `loop.csi.scclabs.dev`）；`OfflineOnly`：等 DevBox 停机后离线构建 |
 | `compression` | `zstd` \| `gzip` \| `zstd:chunked` | `zstd` | docker 基础镜像只接受 `gzip` |
 | `cleanPackageCache` | *bool | `true` | 剔除 apt archives 与 pip / uv / npm 缓存 |
 | `excludePaths` | []string，≤128 | — | 追加的 upper 相对 glob |
-| `changes` | object | — | 覆盖 OCI config：`author`、`comment`、`env`、`workingDir`、`cmd`；`DEVBOX_*` 为保留名 |
+| `changes` | object | — | 覆盖 OCI config：`author`、`comment`、`env`、`workingDir`、`cmd`；禁配 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH` |
 | `rebaseDevBox` | bool | `false` | 推送成功后清空 `upper/` 并切换底座；仅允许离线提交，且不能与 `consistency: Freeze` 组合 |
 | `prewarmNode` | *bool | 随 `rebaseDevBox` | 推送成功后为源 DevBox 上次所在节点创建一次短期 `ImagePrewarm` |
 | `ttlSecondsAfterFinished` | *int32，≥0 | — | 终态后自动删除本对象 |
@@ -249,7 +249,7 @@ kubectl get devbox pytorch-dev -o yaml   # 查看 status.endpoints / status.serv
 - 同一 DevBox 的提交串行执行；已有 `Snapshotting` / `Building` 的提交时，新的提交停留在 `Pending`。
 - Finalizer `devbox.scclabs.dev/commit` 保证临时 `VolumeSnapshot`（`<commit>-snapshot`）、克隆 PVC（`<commit>-ro`）与临时凭证（`<commit>-registry`）在成功、失败或被删除时都被清理。
 - 在线提交需要根盘 StorageClass 在 `defaults.snapshotClassByStorageClass` 中有映射；没有映射时提交流程会等待 DevBox 停机后走离线路径。
-- 根盘 CSI 驱动出现在 `--freeze-csi-drivers` 中时，在线 `Sync` 会自动升级为 `Freeze`，冻结窗口由 `--commit-freeze-timeout`（默认 30s）限定；窗口内未确认切点的快照被丢弃，提交以 `FreezeFailed` 失败。
+- 当显式指定 `consistency: Freeze` 时，若根盘 CSI 驱动不在 `--freeze-csi-drivers`（默认 `loop.csi.scclabs.dev`）中，提交会以 `FreezeUnsupported` 失败，避免在无宿主机侧冻结的块存储上静默降级。
 - `upper/` 中检测到的模型缓存（如 `~/.cache/huggingface`）≥ 5 GiB 时发出 `LargeModelCache` Warning 事件，提示把权重移到共享 PVC。
 - 离线提交期间请勿开机：构建 Job 正在只读挂载源 PVC，重新开机会因 RWO 卷 Multi-Attach 限制卡在 `Starting`。
 
@@ -458,8 +458,8 @@ B（OnlineSnapshot）：DevBox Running
 ### 默认排除
 
 - 运行时与临时目录：`tmp/**`、`var/tmp/**`、`run/**`、`var/run/**`、`proc/**`、`sys/**`、`dev/**`、`.old_root/**`
-- 子挂载占位文件：`etc/hosts`、`etc/hostname`、`etc/resolv.conf`，以及 `nvidia-container-toolkit` 注入产生的 0 字节驱动占位文件
-- 平台凭证：`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`，以及 `root/.ssh/authorized_keys` 中带 `# managed-by:devbox` 标记的行
+- 子挂载占位文件：`etc/hosts`、`etc/hostname`、`etc/resolv.conf`
+- 平台凭证：`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`（内置 SSH 密钥挂载于 `/run/devbox-ssh` 只读卷，本身不落入 `upper/`）
 - `cleanPackageCache: true` 时：`var/cache/apt/archives/*.deb` 及 pip / uv / npm 缓存
 
 用户可通过 `excludePaths` 追加。

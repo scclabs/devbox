@@ -214,12 +214,12 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 		if !strings.HasPrefix(mp, "/") || mp == "/" {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				"mountPath must be a non-root absolute path"))
-		} else if strings.Contains(mp, "//") || hasParentDirSegment(mp) {
+		} else if strings.HasSuffix(mp, "/") || strings.Contains(mp, "//") || hasDotSegment(mp) {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
-				"mountPath must be a clean normalized path without '//' or '..'"))
-		} else if owned := operatorOwnedMountPath(mp); owned != "" {
+				"mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"))
+		} else if owned := forbiddenVolumeMountTarget(mp); owned != "" {
 			errs = append(errs, field.Forbidden(idxPath.Child("mountPath"),
-				fmt.Sprintf("mountPath must not shadow %s, a path the operator owns", owned)))
+				fmt.Sprintf("mountPath must not shadow or mount inside %s, a path the operator owns", owned)))
 		} else if prev, dup := seenMountPaths[mp]; dup {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				fmt.Sprintf("mountPath %q is already used by volume %q", mp, prev)))
@@ -230,22 +230,30 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 	return errs
 }
 
-// operatorOwnedMountPaths mirror the CEL prefix rule on volumes[].mountPath.
-var operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/dev/shm"}
+// operatorOwnedMountPaths and kernelPseudoMountPaths mirror the CEL rule on volumes[].mountPath.
+var (
+	operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/run/devbox-ssh", "/dev/shm"}
+	kernelPseudoMountPaths  = []string{"/proc", "/sys", "/dev"}
+)
 
-// operatorOwnedMountPath returns the operator path p would shadow, or "".
-func operatorOwnedMountPath(p string) string {
-	for _, prefix := range operatorOwnedMountPaths {
-		if strings.HasPrefix(p, prefix) {
-			return prefix
+// forbiddenVolumeMountTarget returns the operator or pseudo-fs path p conflicts with, or "".
+func forbiddenVolumeMountTarget(p string) string {
+	for _, owned := range operatorOwnedMountPaths {
+		if p == owned || strings.HasPrefix(p, owned+"/") || strings.HasPrefix(owned, p+"/") {
+			return owned
+		}
+	}
+	for _, sys := range kernelPseudoMountPaths {
+		if p == sys || strings.HasPrefix(p, sys+"/") {
+			return sys
 		}
 	}
 	return ""
 }
 
-func hasParentDirSegment(p string) bool {
+func hasDotSegment(p string) bool {
 	for seg := range strings.SplitSeq(p, "/") {
-		if seg == ".." {
+		if seg == "." || seg == ".." {
 			return true
 		}
 	}

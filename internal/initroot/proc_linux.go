@@ -112,6 +112,40 @@ func waitStatusExitCode(status unix.WaitStatus) int {
 	return status.ExitStatus()
 }
 
+type reapedExitError int
+
+func (e reapedExitError) Error() string   { return fmt.Sprintf("exit status %d", int(e)) }
+func (e reapedExitError) ExitStatus() int { return int(e) }
+
+// PrepareCommandWait starts cmd while holding reapMu and registers its PID in
+// reapWaiters so PID 1's wait4(-1) orphan reaper never steals the exit status
+// from built-in SSH sessions (avoiding spurious ECHILD errors).
+func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error) {
+	startReaper()
+	reapMu.Lock()
+	if err := start(); err != nil {
+		reapMu.Unlock()
+		return nil, err
+	}
+	pid := cmd.Process.Pid
+	ch := make(chan unix.WaitStatus, 1)
+	reapWaiters[pid] = ch
+	reapMu.Unlock()
+
+	return func() error {
+		status, ok := <-ch
+		_ = cmd.Process.Release()
+		if !ok {
+			return errors.New("reaped child status was lost")
+		}
+		code := waitStatusExitCode(status)
+		if code == 0 {
+			return nil
+		}
+		return reapedExitError(code)
+	}, nil
+}
+
 // startReaper drains children reparented to PID 1 so the container never
 // accumulates zombies. It runs once per process lifetime.
 func startReaper() {

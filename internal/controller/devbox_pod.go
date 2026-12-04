@@ -368,6 +368,17 @@ func initContainer(image string) corev1.Container {
 	}
 }
 
+const helperNonRootUID int64 = 65532
+
+// nonRootInitContainer copies the helper binary as UID 65532 so zero-GPU
+// ImagePrewarm and prepull helper pods satisfy PodSecurity "restricted".
+func nonRootInitContainer(image string) corev1.Container {
+	c := initContainer(image)
+	c.SecurityContext.RunAsNonRoot = new(true)
+	c.SecurityContext.RunAsUser = new(helperNonRootUID)
+	return c
+}
+
 // devBoxInitContainer is the install init container of a DevBox pod. It
 // carries the main container's CPU and memory shape: an init container without
 // limits leaves the pod Burstable and its memory limit undeclared, which makes

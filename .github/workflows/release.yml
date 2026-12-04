@@ -4,7 +4,6 @@ name: Release
 # only trigger: releases are cut from main, and a dispatch could otherwise push
 # a chart whose CRDs do not match the images it points at.
 on:
-  workflow_dispatch:
   push:
     tags:
       - "v*"

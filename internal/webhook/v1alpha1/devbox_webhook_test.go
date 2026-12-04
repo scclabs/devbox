@@ -119,9 +119,9 @@ var _ = Describe("DevBox Webhook", func() {
 				"DEVBOX_BASE_IMAGE_DIGEST",
 				"NVIDIA_VISIBLE_DEVICES",
 				"NVIDIA_DRIVER_CAPABILITIES",
-				"LD_PRELOAD",
+				crdTestLDPreload,
 				"LD_AUDIT",
-				"LD_LIBRARY_PATH",
+				crdTestLDLibraryPath,
 			} {
 				obj.Spec.Env = []corev1.EnvVar{{Name: name, Value: "evil"}}
 				_, err := validator.ValidateCreate(ctx, obj)
@@ -164,7 +164,7 @@ var _ = Describe("DevBox Webhook", func() {
 		It("rejects reserved volume names, duplicate mountPaths, and invalid shmSize", func() {
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 				Name:                  "rootdisk",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-a"},
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
 				MountPath:             crdTestDataMount,
 			}}
 			_, err := validator.ValidateCreate(ctx, obj)
@@ -172,7 +172,7 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("reserved"))
 
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
-				{Name: "a", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-a"}, MountPath: crdTestDataMount},
+				{Name: "a", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC}, MountPath: crdTestDataMount},
 				{Name: "b", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-b"}, MountPath: crdTestDataMount},
 			}
 			_, err = validator.ValidateCreate(ctx, obj)
@@ -184,6 +184,35 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err = validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("shmSizePercent"))
+
+			obj.Spec.ShmSizePercent = nil
+			for _, badPath := range []string{
+				"/data/",
+				"/run/./devbox",
+				"/run",
+				"/mnt",
+				"/dev",
+				"/proc",
+				"/sys",
+				crdTestSSHMountPath,
+			} {
+				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:                  "vol",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+					MountPath:             badPath,
+				}}
+				_, err = validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected mountPath %q to be rejected", badPath)
+			}
+			for _, okPath := range []string{"/run2", "/dev2", "/mnt/dataset"} {
+				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:                  "vol",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+					MountPath:             okPath,
+				}}
+				_, err = validator.ValidateCreate(ctx, obj)
+				Expect(err).NotTo(HaveOccurred(), "expected mountPath %q to be accepted", okPath)
+			}
 		})
 
 		// The shared access Service carries this name, so a spec port that
@@ -219,7 +248,7 @@ var _ = Describe("DevBox Webhook", func() {
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 				Name:                  "data",
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
-				MountPath:             "/run/devbox-ssh",
+				MountPath:             crdTestSSHMountPath,
 			}}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
