@@ -113,7 +113,7 @@ func TestBootSizesShmOnlyWhenAsked(t *testing.T) {
 				t.Errorf("ShmFn(%d), want %d", got, percent)
 			}
 			if len(h.setups) != 0 {
-				t.Error("/dev/shm was sized after Setup dropped CAP_SYS_ADMIN")
+				t.Error("/dev/shm was sized after Setup pivoted into the overlay")
 			}
 			return 1007 * gib, 4 * gib, true, nil
 		}

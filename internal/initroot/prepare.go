@@ -153,7 +153,7 @@ func Boot(opts BootOptions) (int, error) {
 		opts.logf("Migrated legacy workspace into the overlay root", "from", LegacyWorkspaceDir, "to", moved)
 	}
 
-	generation, err := nextGeneration(opts.Root)
+	generation, prevClean, err := nextGeneration(opts.Root)
 	if err != nil {
 		return 1, err
 	}
@@ -168,8 +168,20 @@ func Boot(opts BootOptions) (int, error) {
 		return 1, err
 	}
 
-	// Sizing /dev/shm needs CAP_SYS_ADMIN, which Setup drops. A failure only
-	// leaves the kubelet's size in place, so it never blocks the boot.
+	// A clean previous unmount means the shutdown flush already published a
+	// fresh index, so the boot scan can be skipped; walking a large upper tree
+	// would otherwise sit on every container start. Anything else (SIGKILL,
+	// node power loss, missing index) rebuilds it before the overlay mounts.
+	if !prevClean || !opaqueIndexPresent(opts.Root) {
+		dirs, err := snapshot.Refresh()
+		if err != nil {
+			return 1, fmt.Errorf("refresh opaque index on boot: %w", err)
+		}
+		opts.logf("Refreshed opaque directory index", "opaqueDirs", len(dirs))
+	}
+
+	// Sizing /dev/shm runs before Setup bind-mounts it into the overlay root. A
+	// failure only leaves the kubelet's size in place, so it never blocks boot.
 	if opts.ShmSizePercent > 0 {
 		shmFn := opts.ShmFn
 		if shmFn == nil {
@@ -191,13 +203,24 @@ func Boot(opts BootOptions) (int, error) {
 
 	// After pivot_root the overlay is /, so the opaque scan goes through the
 	// descriptor opened above rather than through the (now hidden) root disk.
+	//
+	// flushed is what the next start gates its boot scan on: only a shutdown
+	// that actually republished the index and pushed the writes may be
+	// recorded as clean. Marking a failed flush clean would make the following
+	// start skip its rebuild and commit a stale opaque-dir index, which drops
+	// directory deletions from the image.
+	flushed := false
 	flush := func() error {
 		dirs, err := snapshot.Refresh()
 		if err != nil {
 			return fmt.Errorf("refresh opaque index: %w", err)
 		}
 		opts.logf("Refreshed opaque directory index", "opaqueDirs", len(dirs))
-		return opts.SyncFn()
+		if err := opts.SyncFn(); err != nil {
+			return err
+		}
+		flushed = true
+		return nil
 	}
 
 	// SSH comes up before the managed command: a session started in the first
@@ -217,9 +240,12 @@ func Boot(opts BootOptions) (int, error) {
 		Logf:        opts.Logf,
 	})
 
-	generation.CleanUnmount = true
+	generation.CleanUnmount = flushed
+	if !flushed {
+		opts.logf("Recorded unclean shutdown so the next start rebuilds the opaque index")
+	}
 	if err := snapshot.WriteGeneration(generation); err != nil {
-		opts.logf("Could not mark clean unmount", "err", err.Error())
+		opts.logf("Could not record the shutdown checkpoint", "err", err.Error())
 	}
 	return code, runErr
 }
@@ -242,16 +268,24 @@ func validateBootOptions(opts BootOptions) error {
 }
 
 // nextGeneration reads the previous checkpoint and returns the incremented
-// one. A missing or unreadable file starts a new sequence rather than failing:
-// the checkpoint is diagnostics, not a correctness requirement.
-func nextGeneration(root string) (GenerationMeta, error) {
+// one along with whether the prior run ended cleanly. A missing or unreadable
+// file starts a new sequence rather than failing: the checkpoint is
+// diagnostics and boot-scan gating, not a correctness requirement.
+func nextGeneration(root string) (GenerationMeta, bool, error) {
 	current, err := ReadGenerationMeta(root)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return GenerationMeta{}, err
+		return GenerationMeta{}, false, err
 	}
 	next := GenerationMeta{MountedAt: time.Now().UTC(), CleanUnmount: false}
+	prevClean := false
 	if current != nil {
 		next.Generation = current.Generation + 1
+		prevClean = current.CleanUnmount
 	}
-	return next, nil
+	return next, prevClean, nil
+}
+
+func opaqueIndexPresent(root string) bool {
+	info, err := os.Lstat(filepath.Join(root, MetaDir, OpaqueIndexFile))
+	return err == nil && info.Mode().IsRegular()
 }

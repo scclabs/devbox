@@ -66,15 +66,28 @@ var linuxRootDiskInspector = rootDiskInspector{
 	},
 }
 
-// freezeFS flushes the filesystem behind dir and freezes it. FIFREEZE syncs
-// as well, but the explicit syncfs moves the bulk of the writeback out of the
-// frozen window, where every writer in the DevBox blocks.
-func freezeFS(dir *os.File) error {
+// flushFS publishes a fresh opaque index and pushes dirty pages of the root
+// disk to the block device. The index write is fsynced by writeFileAt, and
+// syncfs covers everything else, so a global sync(2) would only add latency.
+func flushFS(dir *os.File) error {
 	fd := int(dir.Fd())
+	if _, err := RefreshOpaqueIndexAt(fd); err != nil {
+		return fmt.Errorf("refresh opaque index: %w", err)
+	}
 	if err := unix.Syncfs(fd); err != nil {
 		return fmt.Errorf("syncfs root disk: %w", err)
 	}
-	if err := unix.IoctlSetInt(fd, ioctlFIFREEZE, 0); err != nil {
+	return nil
+}
+
+// freezeFS flushes and freezes the filesystem behind dir. FIFREEZE syncs as
+// well, but doing the opaque refresh and writeback first keeps the frozen
+// window — where every writer in the DevBox blocks — as short as possible.
+func freezeFS(dir *os.File) error {
+	if err := flushFS(dir); err != nil {
+		return err
+	}
+	if err := unix.IoctlSetInt(int(dir.Fd()), ioctlFIFREEZE, 0); err != nil {
 		return fmt.Errorf("FIFREEZE root disk: %w", err)
 	}
 	return nil

@@ -72,11 +72,33 @@ func (s *OpaqueSnapshot) Refresh() ([]string, error) {
 	return dirs, nil
 }
 
+// RefreshOpaqueIndexAt opens ../upper relative to metaFD, scans for
+// directories carrying overlay.opaque=y, and atomically updates
+// opaque-dirs.json inside metaFD. It is the second-process counterpart of
+// OpaqueSnapshot.Refresh: --flush and --freeze reach the root disk through
+// PID 1's descriptors, not through their own.
+func RefreshOpaqueIndexAt(metaFD int) ([]string, error) {
+	upperFD, err := unix.Openat(metaFD, "../"+UpperDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open upper dir from meta: %w", err)
+	}
+	defer func() { _ = unix.Close(upperFD) }()
+
+	dirs, err := ScanOpaqueDirsAt(upperFD, "")
+	if err != nil {
+		return nil, err
+	}
+	if err := WriteOpaqueIndexAt(metaFD, dirs); err != nil {
+		return nil, err
+	}
+	return dirs, nil
+}
+
 // ScanOpaqueDirsAt walks the directory tree below dirFD and returns the paths
 // (relative, slash separated) of directories with overlay.opaque=y.
 //
-// It runs before pivot_root, while CAP_SYS_ADMIN still allows reading
-// trusted.overlay.opaque; the commit job later runs without it.
+// It requires CAP_SYS_ADMIN to read trusted.overlay.opaque; PID 1 and the
+// --flush/--freeze helpers retain it while the commit job later runs without it.
 func ScanOpaqueDirsAt(dirFD int, prefix string) ([]string, error) {
 	names, err := readDirNames(dirFD)
 	if err != nil {
@@ -113,6 +135,13 @@ func ScanOpaqueDirsAt(dirFD int, prefix string) ([]string, error) {
 func readDirNames(fd int) ([]string, error) {
 	dup, err := unix.Dup(fd)
 	if err != nil {
+		return nil, err
+	}
+	// Dup shares the open file description (and directory offset) with fd.
+	// Rewind to the start so repeated Refresh calls on the same UpperFD (boot
+	// scan followed by shutdown flush) see the full directory instead of EOF.
+	if _, err := unix.Seek(dup, 0, io.SeekStart); err != nil {
+		_ = unix.Close(dup)
 		return nil, err
 	}
 	dir := os.NewFile(uintptr(dup), "upper")
@@ -158,24 +187,36 @@ func (s *OpaqueSnapshot) WriteGeneration(meta GenerationMeta) error {
 
 // writeFileAt writes data to name inside dirFD via a staged rename.
 func writeFileAt(dirFD int, name string, data []byte) error {
-	tmpName := name + ".tmp"
+	// The PID suffix keeps a concurrent --flush or --freeze process from
+	// racing PID 1's shutdown refresh over the same staging file.
+	tmpName := fmt.Sprintf("%s.%d.tmp", name, os.Getpid())
 	fd, err := unix.Openat(dirFD, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", tmpName, err)
 	}
+	cleanup := func() { _ = unix.Unlinkat(dirFD, tmpName, 0) }
 	if _, err := unix.Write(fd, data); err != nil {
 		_ = unix.Close(fd)
+		cleanup()
 		return fmt.Errorf("write %s: %w", tmpName, err)
 	}
 	if err := unix.Fsync(fd); err != nil {
 		_ = unix.Close(fd)
+		cleanup()
 		return fmt.Errorf("sync %s: %w", tmpName, err)
 	}
 	if err := unix.Close(fd); err != nil {
+		cleanup()
 		return fmt.Errorf("close %s: %w", tmpName, err)
 	}
 	if err := unix.Renameat(dirFD, tmpName, dirFD, name); err != nil {
+		cleanup()
 		return fmt.Errorf("rename %s: %w", tmpName, err)
+	}
+	// Persist the rename itself; EINVAL means the filesystem cannot fsync a
+	// directory, which is not a failure worth aborting a commit over.
+	if err := unix.Fsync(dirFD); err != nil && !errors.Is(err, unix.EINVAL) {
+		return fmt.Errorf("sync %s: %w", name, err)
 	}
 	return nil
 }
@@ -190,26 +231,5 @@ func WriteOpaqueIndexAt(metaFD int, dirs []string) error {
 	if err != nil {
 		return fmt.Errorf("encode opaque index: %w", err)
 	}
-	data = append(data, '\n')
-
-	tmpName := OpaqueIndexFile + ".tmp"
-	fd, err := unix.Openat(metaFD, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", tmpName, err)
-	}
-	if _, err := unix.Write(fd, data); err != nil {
-		_ = unix.Close(fd)
-		return fmt.Errorf("write %s: %w", tmpName, err)
-	}
-	if err := unix.Fsync(fd); err != nil {
-		_ = unix.Close(fd)
-		return fmt.Errorf("sync %s: %w", tmpName, err)
-	}
-	if err := unix.Close(fd); err != nil {
-		return fmt.Errorf("close %s: %w", tmpName, err)
-	}
-	if err := unix.Renameat(metaFD, tmpName, metaFD, OpaqueIndexFile); err != nil {
-		return fmt.Errorf("rename %s: %w", tmpName, err)
-	}
-	return nil
+	return writeFileAt(metaFD, OpaqueIndexFile, append(data, '\n'))
 }

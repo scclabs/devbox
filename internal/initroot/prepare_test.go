@@ -33,12 +33,19 @@ type fakeSnapshot struct {
 	refreshes   int
 	generations []GenerationMeta
 	closed      bool
+	// failRefreshAt makes the n-th Refresh (1-based) fail, so a test can break
+	// only the shutdown flush while leaving the boot scan working.
+	failRefreshAt int
+	refreshErr    error
 }
 
 func (s *fakeSnapshot) Refresh() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refreshes++
+	if s.failRefreshAt > 0 && s.refreshes == s.failRefreshAt {
+		return nil, s.refreshErr
+	}
 	return []string{testOpaqueDir}, nil
 }
 
@@ -361,5 +368,154 @@ func TestBootDefaultsCommandEnvironment(t *testing.T) {
 
 	if !slices.Equal(started.Env, []string{"PATH=/usr/bin"}) {
 		t.Errorf("command env = %v, want the configured environment", started.Env)
+	}
+}
+
+func TestBootGatesOpaqueRefreshOnPreviousCleanUnmount(t *testing.T) {
+	cases := []struct {
+		name              string
+		setupRoot         func(t *testing.T, root string)
+		wantBootRefreshes int
+		wantEndRefreshes  int
+	}{
+		{
+			name:              "fresh root without index refreshes on boot and shutdown",
+			setupRoot:         func(*testing.T, string) {},
+			wantBootRefreshes: 1,
+			wantEndRefreshes:  2,
+		},
+		{
+			name: "clean unmount with existing index skips boot scan",
+			setupRoot: func(t *testing.T, root string) {
+				if err := WriteGenerationMeta(root, GenerationMeta{Generation: 1, CleanUnmount: true}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, MetaDir, OpaqueIndexFile), []byte("[]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBootRefreshes: 0,
+			wantEndRefreshes:  1,
+		},
+		{
+			name: "unclean previous run rebuilds index on boot even when index file exists",
+			setupRoot: func(t *testing.T, root string) {
+				if err := WriteGenerationMeta(root, GenerationMeta{Generation: 1, CleanUnmount: false}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, MetaDir, OpaqueIndexFile), []byte("[]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBootRefreshes: 1,
+			wantEndRefreshes:  2,
+		},
+		{
+			name: "clean unmount with missing index file still rebuilds on boot",
+			setupRoot: func(t *testing.T, root string) {
+				if err := WriteGenerationMeta(root, GenerationMeta{Generation: 1, CleanUnmount: true}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBootRefreshes: 1,
+			wantEndRefreshes:  2,
+		},
+		{
+			name: "clean unmount with non-regular index entry still rebuilds on boot",
+			setupRoot: func(t *testing.T, root string) {
+				if err := WriteGenerationMeta(root, GenerationMeta{Generation: 1, CleanUnmount: true}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(filepath.Join(root, MetaDir, OpaqueIndexFile), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBootRefreshes: 1,
+			wantEndRefreshes:  2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRootDisk(t)
+			tc.setupRoot(t, root)
+
+			h := newBootHarness()
+			opts := h.options(root)
+			refreshesAtStart := -1
+			opts.Starter = func(Command) (Process, error) {
+				h.snapshot.mu.Lock()
+				refreshesAtStart = h.snapshot.refreshes
+				h.snapshot.mu.Unlock()
+				return h.child, nil
+			}
+
+			done := make(chan runResult, 1)
+			go func() {
+				code, err := Boot(opts)
+				done <- runResult{code: code, err: err}
+			}()
+			h.child.exits <- 0
+			if got := waitResult(t, done); got.err != nil || got.code != 0 {
+				t.Fatalf("Boot() = (%d, %v), want (0, nil)", got.code, got.err)
+			}
+			if refreshesAtStart != tc.wantBootRefreshes {
+				t.Errorf("refreshes before Starter = %d, want %d", refreshesAtStart, tc.wantBootRefreshes)
+			}
+			if h.snapshot.refreshes != tc.wantEndRefreshes {
+				t.Errorf("total refreshes = %d, want %d", h.snapshot.refreshes, tc.wantEndRefreshes)
+			}
+		})
+	}
+}
+
+// The clean-unmount marker is now what gates the next start's boot scan, so it
+// may only be recorded when the shutdown flush really republished the index and
+// pushed the writes. A failed flush has to leave the marker false, otherwise
+// the following start trusts a stale index and the commit drops every opaque
+// directory deletion made since the last successful flush.
+func TestBootRecordsUncleanShutdownWhenFlushFails(t *testing.T) {
+	cases := map[string]struct {
+		failRefreshAt int
+		refreshErr    error
+		syncErr       error
+	}{
+		"index refresh fails": {failRefreshAt: 2, refreshErr: errors.New("upper vanished")},
+		"sync fails":          {syncErr: errors.New("syncfs denied")},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			root := newRootDisk(t)
+			h := newBootHarness()
+			// A fresh root scans on boot (refresh 1); refresh 2 is the
+			// shutdown flush this test breaks.
+			h.snapshot.failRefreshAt = tc.failRefreshAt
+			h.snapshot.refreshErr = tc.refreshErr
+
+			opts := h.options(root)
+			if tc.syncErr != nil {
+				opts.SyncFn = func() error { return tc.syncErr }
+			}
+			opts.Logf = t.Logf
+
+			done := make(chan runResult, 1)
+			go func() {
+				code, err := Boot(opts)
+				done <- runResult{code: code, err: err}
+			}()
+			h.child.exits <- 0
+			if got := waitResult(t, done); got.err != nil || got.code != 0 {
+				t.Fatalf("Boot() = (%d, %v), want (0, nil)", got.code, got.err)
+			}
+
+			last, ok := h.snapshot.lastGeneration()
+			if !ok {
+				t.Fatal("no generation was ever written")
+			}
+			if last.CleanUnmount {
+				t.Error("a failed shutdown flush was recorded as a clean unmount")
+			}
+		})
 	}
 }

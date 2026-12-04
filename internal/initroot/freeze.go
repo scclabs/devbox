@@ -293,6 +293,19 @@ func FreezeRootDisk(opts FreezeOptions) int {
 	return RunFreeze(opts)
 }
 
+// FlushRootDisk is the "--flush" entry point: it refreshes the opaque directory
+// index and syncs the root disk through PID 1's descriptors. Unlike Sync it
+// fails when the root disk cannot be located, which is the right fail-closed
+// behavior for an online commit so deletions are never silently lost.
+func FlushRootDisk() error {
+	dir, err := FindRootDiskMeta(DefaultProcRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return flushFS(dir)
+}
+
 // ThawRootDisk is the "--thaw" entry point. A filesystem that is not frozen
 // counts as thawed, so it is safe as an unconditional recovery step.
 func ThawRootDisk() error {

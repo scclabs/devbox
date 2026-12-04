@@ -23,6 +23,8 @@ import "os"
 // FindRootDiskMeta is only meaningful on Linux.
 func FindRootDiskMeta(string) (*os.File, error) { return nil, ErrUnsupported }
 
+func flushFS(*os.File) error { return ErrUnsupported }
+
 func freezeFS(*os.File) error { return ErrUnsupported }
 
 func thawFS(*os.File) error { return ErrUnsupported }

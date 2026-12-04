@@ -38,6 +38,19 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
+// parseExecTrimmed splits "--exec-trimmed [--] cmd args..." into the wrapped
+// command. Anything else returns ok=false so the normal flag path runs.
+func parseExecTrimmed(args []string) ([]string, bool) {
+	if len(args) == 0 || args[0] != initroot.ExecTrimmedFlag {
+		return nil, false
+	}
+	rest := args[1:]
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	return rest, true
+}
+
 // run parses the command line and boots the container. It returns the exit
 // code to hand to the kubelet: the managed command's own code, or 1 when the
 // root could not be assembled.
@@ -45,6 +58,16 @@ func main() {
 // Flags must precede "--"; everything after it is the user's command, which is
 // how the operator passes the base image's original entrypoint and args.
 func run(args []string, stderr *os.File) int {
+	// Intercepted before signal.NotifyContext: the wrapper must not have the
+	// Go runtime install signal handlers only to be replaced by execve a
+	// moment later, or an early SIGTERM could be absorbed and lost.
+	if target, ok := parseExecTrimmed(args); ok {
+		if err := initroot.TrimAndExec(target); err != nil {
+			_, _ = fmt.Fprintf(stderr, "devbox-init: %v\n", err)
+		}
+		return 126
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	return runWithContext(ctx, args, stderr)
@@ -153,8 +176,8 @@ func runIOWithContext(ctx context.Context, args []string, stdin io.Reader, stdou
 
 	// A strict online commit freezes the root disk around the snapshot. Like
 	// --flush this runs as an exec'd second instance: it reaches the root disk
-	// through the descriptors PID 1 opened before pivot_root, and it carries
-	// the container's CAP_SYS_ADMIN, which PID 1 itself dropped.
+	// through the descriptors PID 1 opened before pivot_root and inherits the
+	// container's OCI CAP_SYS_ADMIN.
 	if freeze {
 		return initroot.FreezeRootDisk(initroot.FreezeOptions{
 			Timeout: freezeLimit,
@@ -173,11 +196,11 @@ func runIOWithContext(ctx context.Context, args []string, stdin io.Reader, stdou
 	}
 
 	// An online commit snapshots the root disk while the pod keeps running, so
-	// the writes still in the page cache have to reach the block device first.
-	// This runs as a second invocation of the same binary: /proc/1/exe is the
-	// only stable path to it after pivot_root.
+	// the opaque directory index and dirty pages have to reach the block device
+	// first. This runs as a second invocation of the same binary: /proc/1/exe
+	// is the only stable path to it after pivot_root.
 	if flush {
-		if err := initroot.Sync(); err != nil {
+		if err := initroot.FlushRootDisk(); err != nil {
 			logf("Could not flush the root filesystem", "err", err.Error())
 			return 1
 		}

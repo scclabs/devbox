@@ -35,8 +35,8 @@ func lgetxattr(string, string) ([]byte, error) { return nil, ErrUnsupported }
 // Setup assembles the overlay root and pivots into it (Linux only).
 func Setup(Paths) error { return ErrUnsupported }
 
-// DropCapabilities removes the mount-related capabilities (Linux only).
-func DropCapabilities() error { return ErrUnsupported }
+// TrimAndExec drops CAP_SYS_ADMIN and execs argv (Linux only).
+func TrimAndExec([]string) error { return ErrUnsupported }
 
 // Sync flushes dirty pages to the root disk (Linux only).
 func Sync() error { return ErrUnsupported }
