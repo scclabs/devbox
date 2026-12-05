@@ -72,6 +72,13 @@ const (
 	// overlay-nri metadata pinning.
 	AnnotationOverlayBaseDigest = "overlay.nri.scclabs.dev/base-digest.devbox"
 
+	// AnnotationDockerMount opts the devbox container into the host-side
+	// docker-broker NRI plugin, naming the mountPath carrying docker.sock and CLI binaries.
+	AnnotationDockerMount = "docker.nri.scclabs.dev/mount.devbox"
+	// AnnotationDockerStorageLimit bounds per-DevBox writable container/image storage
+	// enforced by docker-broker.
+	AnnotationDockerStorageLimit = "docker.nri.scclabs.dev/storage-limit.devbox"
+
 	// ConditionReady summarises whether a DevBox, DevBoxCommit, DevBoxOperation,
 	// or ImagePrewarm has reached its ready/succeeded state.
 	ConditionReady = "Ready"

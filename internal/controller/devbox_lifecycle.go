@@ -82,6 +82,8 @@ const (
 	InitBinaryPath = InitMountPath + "/devbox-init"
 	// RootDiskMountPath must match initroot.DefaultRootDisk.
 	RootDiskMountPath = "/mnt/.devbox-rootdisk"
+	// DockerMountPath must match initroot.DefaultDockerMount.
+	DockerMountPath = "/run/devbox-docker"
 
 	// PodTerminationGracePeriodSeconds is set explicitly on every DevBox pod
 	// so a later change to the cluster default cannot shrink it below the
@@ -247,6 +249,24 @@ func containerResources(box *devpilotv1alpha1.DevBox) corev1.ResourceRequirement
 	}
 }
 
+// dockerEnabled reports whether the DevBox opts into in-container Docker support.
+func dockerEnabled(box *devpilotv1alpha1.DevBox) bool {
+	return box != nil && box.Spec.Docker != nil && box.Spec.Docker.Enabled
+}
+
+// effectiveNodeSelectors merges operator-configured DockerNodeSelector with the
+// DevBox's own nodeSelectors when Docker is enabled; user entries win on conflict.
+func (r *DevBoxReconciler) effectiveNodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
+	base := nodeSelectors(box)
+	if !dockerEnabled(box) || len(r.Config.DockerNodeSelector) == 0 {
+		return base
+	}
+	out := map[string]string{}
+	maps.Copy(out, r.Config.DockerNodeSelector)
+	maps.Copy(out, base)
+	return out
+}
+
 // nodeSelectors merges the user's selector with the zone constraint implied by
 // the spec. User entries win on conflict.
 func nodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
@@ -346,7 +366,8 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		// SSH only records whether the server runs, never the keys themselves:
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
-		SSH bool
+		SSH    bool
+		Docker bool `json:",omitempty"`
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
@@ -369,6 +390,7 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		InitImage:      "",
 		PVC:            pvcName,
 		SSH:            sshEnabled(box),
+		Docker:         dockerEnabled(box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

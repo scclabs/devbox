@@ -89,6 +89,9 @@ func main() {
 	var accessSSHGateway string
 	var sshGatewayTrustedKeys string
 	var pingGroupRange string
+	var enableDocker bool
+	var dockerStorageLimit string
+	var dockerNodeSelector string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -164,6 +167,13 @@ func main() {
 		"Inclusive GID range (\"<min> <max>\") set on DevBox pods via the net.ipv4.ping_group_range safe sysctl "+
 			"so ping works without CAP_NET_RAW. Narrow to \"0 0\" for root-only ping, \"1 0\" to explicitly "+
 			"disable ICMP echo sockets, or empty to omit injecting the sysctl.")
+	flag.BoolVar(&enableDocker, "enable-docker", false,
+		"Allow DevBoxes with spec.docker.enabled=true to opt into the host-side docker-broker NRI daemon.")
+	flag.StringVar(&dockerStorageLimit, "docker-storage-limit", controller.DefaultDockerStorageLimit,
+		"Per-DevBox writable Docker container and image storage limit advertised to docker-broker (e.g. 50Gi).")
+	flag.StringVar(&dockerNodeSelector, "docker-node-selector", "",
+		"Optional node selector (key=value[,key=value...]) merged onto Docker-enabled DevBox pods "+
+			"during staged docker-broker rollout.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -200,6 +210,11 @@ func main() {
 		setupLog.Error(err, "Failed to parse --devbox-ping-group-range")
 		os.Exit(1)
 	}
+	parsedDockerNodeSelector, err := controller.ParseNodeSelector(dockerNodeSelector)
+	if err != nil {
+		setupLog.Error(err, "Failed to parse --docker-node-selector")
+		os.Exit(1)
+	}
 	retentionDays := int32(retentionDaysAfterStop)
 	operatorConfig := controller.Config{
 		InitImage:                   initImage,
@@ -223,6 +238,9 @@ func main() {
 		AccessSSHGateway:            gatewayRefs[1],
 		SSHGatewayTrustedKeys:       gatewayRefs[2],
 		PingGroupRange:              &parsedPingGroupRange,
+		EnableDocker:                enableDocker,
+		DockerStorageLimit:          dockerStorageLimit,
+		DockerNodeSelector:          parsedDockerNodeSelector,
 	}
 	if err := operatorConfig.Validate(); err != nil {
 		setupLog.Error(err, "Invalid operator configuration")
@@ -243,7 +261,9 @@ func main() {
 		"accessHTTPGateway", operatorConfig.AccessHTTPGateway.String(),
 		"accessSSHGateway", operatorConfig.AccessSSHGateway.String(),
 		"sshGatewayTrustedKeys", operatorConfig.SSHGatewayTrustedKeys.String(),
-		"pingGroupRange", operatorConfig.EffectivePingGroupRange())
+		"pingGroupRange", operatorConfig.EffectivePingGroupRange(),
+		"enableDocker", operatorConfig.EnableDocker,
+		"dockerStorageLimit", operatorConfig.EffectiveDockerStorageLimit())
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will

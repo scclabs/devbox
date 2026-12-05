@@ -62,6 +62,8 @@ func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
 		sshHostKey  string
 		sshAuthKeys string
 		sshShell    string
+		docker      bool
+		dockerMount string
 	)
 	fs.StringVar(&installPath, "install", "",
 		"Copy this binary to the given path and exit; used by the init container that populates the shared volume.")
@@ -85,6 +87,10 @@ func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
 		"Path to the authorized_keys file; defaults to <ssh-dir>/authorized_keys.")
 	fs.StringVar(&sshShell, "ssh-shell", "",
 		"Login shell for SSH sessions; empty means /bin/bash.")
+	fs.BoolVar(&docker, "docker", false,
+		"Verify host-side docker-broker socket mount and configure Docker CLI login-shell paths.")
+	fs.StringVar(&dockerMount, "docker-mount", initroot.DefaultDockerMount,
+		"Mount path populated by host-side docker-broker when --docker is set.")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -134,11 +140,19 @@ func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
 		}
 	}
 
+	var dockerOptions *initroot.DockerOptions
+	if docker {
+		dockerOptions = &initroot.DockerOptions{
+			MountDir: dockerMount,
+		}
+	}
+
 	code, err := initroot.Boot(initroot.BootOptions{
 		Root:        root,
 		GracePeriod: gracePeriod,
 		Command:     initroot.Command{Path: argv[0], Args: argv[1:]},
 		SSH:         sshOptions,
+		Docker:      dockerOptions,
 		Logf:        logf,
 	})
 	if err != nil {

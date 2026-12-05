@@ -195,6 +195,8 @@ var _ = Describe("DevBox Webhook", func() {
 				"/proc",
 				"/sys",
 				crdTestSSHMountPath,
+				"/run/devbox-docker",
+				"/run/devbox-docker/bin",
 			} {
 				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 					Name:                  "vol",

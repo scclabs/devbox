@@ -1,0 +1,125 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package initroot
+
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSetupDockerFailsClosedWhenSocketMissingOrNotSocket(t *testing.T) {
+	dir := t.TempDir()
+	if err := SetupDocker(DockerOptions{
+		MountDir:         filepath.Join(dir, "missing"),
+		ProfilePath:      filepath.Join(dir, "profile.sh"),
+		LegacySocketPath: filepath.Join(dir, "docker.sock"),
+	}); err == nil || !strings.Contains(err.Error(), "did not mount") {
+		t.Fatalf("SetupDocker(missing) = %v, want fail-closed missing socket error", err)
+	}
+
+	regFileDir := filepath.Join(dir, "not-a-sock")
+	if err := os.MkdirAll(regFileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(regFileDir, "docker.sock"), []byte("plain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetupDocker(DockerOptions{
+		MountDir:         regFileDir,
+		ProfilePath:      filepath.Join(dir, "profile.sh"),
+		LegacySocketPath: filepath.Join(dir, "docker.sock"),
+	}); err == nil || !strings.Contains(err.Error(), "not a unix socket") {
+		t.Fatalf("SetupDocker(regular file) = %v, want non-socket error", err)
+	}
+}
+
+func TestSetupDockerWritesProfileAndLegacySymlink(t *testing.T) {
+	// Short /tmp prefix stays well within Darwin's 104-byte sockaddr_un limit.
+	shortDir, err := os.MkdirTemp("/tmp", "dbx-sock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	mountDir := filepath.Join(shortDir, "m")
+	if err := os.MkdirAll(filepath.Join(mountDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(mountDir, "docker.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	profilePath := filepath.Join(shortDir, "etc", "profile.d", "zz-devbox-docker.sh")
+	legacySock := filepath.Join(shortDir, "var", "run", "docker.sock")
+	if err := SetupDocker(DockerOptions{
+		MountDir:         mountDir,
+		ProfilePath:      profilePath,
+		LegacySocketPath: legacySock,
+	}); err != nil {
+		t.Fatalf("SetupDocker() error = %v", err)
+	}
+
+	rawProfile, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatalf("read profile script: %v", err)
+	}
+	script := string(rawProfile)
+	if !strings.Contains(script, "if [ -S") || !strings.Contains(script, "DOCKER_HOST=") {
+		t.Fatalf("profile script missing guarded DOCKER_HOST export:\n%s", script)
+	}
+
+	dest, err := os.Readlink(legacySock)
+	if err != nil {
+		t.Fatalf("readlink %s: %v", legacySock, err)
+	}
+	if dest != sockPath {
+		t.Fatalf("legacy symlink = %q, want %q", dest, sockPath)
+	}
+}
+
+func TestBootFailsClosedWhenDockerSocketMissing(t *testing.T) {
+	started := false
+	code, err := Boot(BootOptions{
+		Root:         DefaultRootDisk,
+		VerifyRootFn: func(string) error { return nil },
+		Docker: &DockerOptions{
+			MountDir: filepath.Join(t.TempDir(), "unmounted-docker"),
+		},
+		Starter: func(Command) (Process, error) {
+			started = true
+			p := newFakeProcess()
+			p.exits <- 0
+			return p, nil
+		},
+		SyncFn: func() error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "docker-broker") {
+		t.Fatalf("Boot() err = %v, want docker-broker fail-closed error", err)
+	}
+	if code != 1 {
+		t.Fatalf("Boot() code = %d, want 1", code)
+	}
+	if started {
+		t.Fatal("managed command must not start when Docker fail-closed check fails")
+	}
+}

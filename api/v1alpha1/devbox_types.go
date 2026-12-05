@@ -196,6 +196,11 @@ type DevBoxSpec struct {
 	// +optional
 	Access DevBoxAccess `json:"access,omitempty"`
 
+	// docker configures optional in-container Docker support backed by the
+	// host-side docker-broker NRI daemon.
+	// +optional
+	Docker *DockerSpec `json:"docker,omitempty"`
+
 	// lifecycle configures idle shutdown and runtime limits.
 	// +optional
 	Lifecycle DevBoxLifecycle `json:"lifecycle,omitempty"`
@@ -276,7 +281,7 @@ type RootDiskSpec struct {
 // +kubebuilder:validation:XValidation:rule="has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
-// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/run/devbox', '/run/devbox-ssh', '/dev/shm'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /run/devbox, /run/devbox-ssh, /dev/shm, /proc, /sys, /dev)"
+// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/dev/shm'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /dev/shm, /proc, /sys, /dev)"
 type DevBoxVolume struct {
 	// name identifies the volume and must follow DNS-1123 label rules.
 	// +kubebuilder:validation:MinLength=1
@@ -360,6 +365,15 @@ type DevBoxLifecycle struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	IdleShutdownMinutes int32 `json:"idleShutdownMinutes,omitempty"`
+}
+
+// DockerSpec configures the optional in-container Docker support backed by the
+// host-side docker-broker NRI daemon.
+type DockerSpec struct {
+	// enabled exposes an isolated Docker daemon inside the DevBox with GPU and
+	// volume mount support while keeping the Pod baseline-compliant.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 // UsageSegment is one running interval recorded for resource metering.

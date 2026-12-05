@@ -46,6 +46,9 @@ type BootOptions struct {
 	// SSH serves interactive sessions once the container is up. Nil leaves
 	// the container without a built-in server.
 	SSH *SSHOptions
+	// Docker verifies fail-closed that host-side docker-broker mounted the
+	// per-Pod socket and sets up login-shell conveniences when non-nil.
+	Docker *DockerOptions
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
@@ -87,6 +90,11 @@ func Boot(opts BootOptions) (int, error) {
 
 	if err := opts.VerifyRootFn(opts.Root); err != nil {
 		return 1, err
+	}
+	if opts.Docker != nil {
+		if err := SetupDocker(*opts.Docker); err != nil {
+			return 1, err
+		}
 	}
 
 	accessCtx, stopAccess := context.WithCancel(context.Background())

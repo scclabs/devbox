@@ -102,3 +102,21 @@ func TestRunInvalidFlagExitsOne(t *testing.T) {
 		t.Fatalf("run(--unknown-flag) = %d, want 1", code)
 	}
 }
+
+func TestRunDockerFailsClosedWhenSocketMissing(t *testing.T) {
+	missingRoot := filepath.Join(t.TempDir(), "rootdisk")
+	missingDocker := filepath.Join(t.TempDir(), "docker")
+	code, out := captureStderr(t, []string{
+		"--root=" + missingRoot,
+		"--docker",
+		"--docker-mount=" + missingDocker,
+		"--",
+		"true",
+	})
+	if code != 1 {
+		t.Fatalf("run(--docker with missing socket) = %d, want 1; out=%s", code, out)
+	}
+	if !strings.Contains(out, "docker-broker") {
+		t.Fatalf("expected docker-broker error in stderr, got: %s", out)
+	}
+}

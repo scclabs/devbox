@@ -5,7 +5,8 @@
 1. Kubernetes ≥ 1.28，节点 containerd 开启 NRI（`/var/run/nri/nri.sock`）并部署 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) DaemonSet。
 2. 一个 `ReadWriteOnce` 块存储 StorageClass（如 Ceph RBD `block-nvme`、VAST Block `block-vast-cs`；或使用 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)）。根盘**不能**使用节点本地盘，否则节点回收即数据丢失。
 3. 如需在线提交，StorageClass 对应的 `VolumeSnapshotClass`（如 `csi-rbdplugin-snapclass`、`vast-snapshot-cs`）。
-4. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
+4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-broker`](https://github.com/scclabs/docker-broker) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
+5. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
 
 ## Helm 安装
 
@@ -35,6 +36,9 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `defaults.snapshotClassByStorageClass` | `block-nvme: csi-rbdplugin-snapclass`、`block-vast-cs: vast-snapshot-cs` | `--registry-default-snapshot-class` |
 | `defaults.freezeCSIDrivers` | `loop.csi.scclabs.dev`、`loop.devbox.scclabs.dev` | `--freeze-csi-drivers` |
 | `defaults.pingGroupRange` | `"0 2147483647"` | `--devbox-ping-group-range`（`"0 0"` 仅 root，`"1 0"` 显式禁用，`""`/`null` 不注入；仅对新建/重启 Pod 生效） |
+| `docker.enabled` | `false` | `--enable-docker`（需集群已部署 `scclabs/docker-broker`） |
+| `docker.storageLimit` | `50Gi` | `--docker-storage-limit`（单 Pod 默认内置 Docker 存储配额） |
+| `docker.nodeSelector` | `{}` | `--docker-node-selector`（仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器，用户显式 `spec.nodeSelector` 优先） |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |
 | `access.sshGateway` / `sshTrustedKeys` | `""` / `""` | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` |
 | `access.domain` / `scheme` / `publicPort` / `sshHost` | `""` / `""` / `0` / `""` | `--access-domain` / `--access-scheme` / `--access-public-port` / `--access-ssh-host` |
@@ -86,6 +90,9 @@ extraArgs:
 | `--freeze-csi-drivers` | `loop.csi.scclabs.dev,loop.devbox.scclabs.dev` | 支持 `consistency: Freeze` 宿主机冻结的 CSI 驱动 |
 | `--commit-freeze-timeout` | `30s` | 兼容保留参数（实际冻结由 CSI 驱动控制） |
 | `--devbox-ping-group-range` | `"0 2147483647"` | DevBox Pod 的 `net.ipv4.ping_group_range` 安全 sysctl |
+| `--enable-docker` | `false` | 允许创建 `spec.docker.enabled: true` 的 DevBox Pod |
+| `--docker-storage-limit` | `50Gi` | `spec.docker.storageLimit` 未指定时的默认单 Pod Docker 存储配额 |
+| `--docker-node-selector` | 空 | `key=value,...`，仅对启用内置 Docker 的 DevBox Pod 注入 |
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |
 | `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址 |
 | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由与网关公钥 |
@@ -108,6 +115,7 @@ extraArgs:
 | `--hold` | `false` | 阻塞到 SIGTERM（ImagePrewarm 哨兵） |
 | `--ssh-listen` | 空 | 内置 SSH 监听地址，如 `:22` |
 | `--ssh-host-key` / `--ssh-authorized-keys` / `--ssh-shell` | `<ssh-dir>/…` / `<ssh-dir>/authorized_keys` / `/bin/bash` | SSH 配置 |
+| `--docker` | `false` | 创建 `/var/run/docker.sock -> /run/devbox-docker/docker.sock` 与 `/etc/profile.d/zz-devbox-docker.sh` |
 | `--` | — | 其后为受管的用户命令 |
 
 ### `devbox-commit` 参数

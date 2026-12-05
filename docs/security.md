@@ -48,6 +48,8 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 
 Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities.add: ["DAC_OVERRIDE"]`、`seccompProfile: RuntimeDefault`、只读挂载源卷，不接触 `containerd.sock`，也不执行 `pivot_root`。
 
+启用 `spec.docker.enabled: true` 时，DevBox Pod 本身仍完全满足 PSA `baseline`（零 `privileged`、零 `hostPath`、零 `CAP_SYS_ADMIN`）；内层容器由宿主机 [`scclabs/docker-broker`](https://github.com/scclabs/docker-broker) 通过 API 重写与强制 `devbox-runc` OCI Wrapper 双重收敛在所属 Pod 的 Cgroup、网络/PID/IPC 命名空间、白名单 GPU 设备及 `openat2(RESOLVE_IN_ROOT)` 容器内视图之内。
+
 ## RBAC
 
 Chart 创建：

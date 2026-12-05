@@ -115,6 +115,19 @@ type Config struct {
 	// explicitly disables ICMP echo sockets in the pod netns; pointing to ""
 	// omits injecting the sysctl (deferring to node/CRI defaults).
 	PingGroupRange *string
+
+	// EnableDocker permits DevBox resources with spec.docker.enabled=true to
+	// opt into the host-side docker-broker NRI daemon. False rejects such
+	// DevBoxes with Reason=DockerDisabled.
+	EnableDocker bool
+	// DockerStorageLimit is the per-DevBox writable Docker container/image
+	// storage cap advertised to docker-broker (e.g. "50Gi"). Empty defaults to
+	// DefaultDockerStorageLimit.
+	DockerStorageLimit string
+	// DockerNodeSelector optionally constrains Docker-enabled DevBox pods (and
+	// their GPU-free prepull pods) to nodes carrying these labels during a
+	// staged docker-broker rollout.
+	DockerNodeSelector map[string]string
 }
 
 // NorthboundEnabled reports whether the operator owns any northbound route.
@@ -219,6 +232,10 @@ const DefaultPrewarmNamespace = "devbox-system"
 // DefaultPrepullThreshold is the default CLI threshold for automatic two-phase
 // GPU-free pre-pulling.
 const DefaultPrepullThreshold = "20Gi"
+
+// DefaultDockerStorageLimit is the default per-DevBox Docker storage quota
+// enforced by docker-broker when --docker-storage-limit is omitted.
+const DefaultDockerStorageLimit = "50Gi"
 
 // PingGroupRangeSysctl is the Linux network-namespaced safe sysctl that enables
 // unprivileged ICMP echo sockets (SOCK_DGRAM / IPPROTO_ICMP) for processes
@@ -405,7 +422,58 @@ func (c Config) Validate() error {
 			errs = append(errs, err)
 		}
 	}
+	if raw := strings.TrimSpace(c.DockerStorageLimit); raw != "" {
+		q, err := apiresource.ParseQuantity(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid docker storage limit %q: %w", raw, err))
+		} else if q.Sign() <= 0 {
+			errs = append(errs, fmt.Errorf("docker storage limit %q must be greater than zero", raw))
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// EffectiveDockerStorageLimit returns the canonical quantity string advertised
+// on docker.nri.scclabs.dev/storage-limit.devbox.
+func (c Config) EffectiveDockerStorageLimit() string {
+	raw := strings.TrimSpace(c.DockerStorageLimit)
+	if raw == "" {
+		return DefaultDockerStorageLimit
+	}
+	q, err := apiresource.ParseQuantity(raw)
+	if err != nil || q.Sign() <= 0 {
+		return DefaultDockerStorageLimit
+	}
+	return q.String()
+}
+
+// ParseNodeSelector parses "k=v[,k=v...]" into a label map. Empty returns nil.
+func ParseNodeSelector(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := map[string]string{}
+	for pair := range strings.SplitSeq(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
+			return nil, fmt.Errorf("invalid node selector %q: want <key>=<value>", pair)
+		}
+		if prev, dup := out[k]; dup && prev != v {
+			return nil, fmt.Errorf("conflicting values for node selector key %q: %q and %q", k, prev, v)
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 // ParsePrepullThreshold parses a Kubernetes byte quantity string (e.g. "20Gi"

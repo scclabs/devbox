@@ -64,6 +64,14 @@ spec:
             - --prewarm-namespace={{ . }}
             {{- end }}
             - --prepull-threshold={{ .Values.prepull.threshold }}
+            {{- $docker := .Values.docker | default dict }}
+            - --enable-docker={{ ternary true false (eq (toString $docker.enabled) "true") }}
+            {{- with $docker.storageLimit }}
+            - --docker-storage-limit={{ . }}
+            {{- end }}
+            {{- with $docker.nodeSelector }}
+            - --docker-node-selector={{ . | quote }}
+            {{- end }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
             {{- with $httpGateway }}
             - --access-http-gateway={{ . }}

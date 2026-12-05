@@ -172,6 +172,17 @@ spec:
                 description: displayName is a human readable name shown in consoles.
                 maxLength: 128
                 type: string
+              docker:
+                description: |-
+                  docker configures optional in-container Docker support backed by the
+                  host-side docker-broker NRI daemon.
+                properties:
+                  enabled:
+                    description: |-
+                      enabled exposes an isolated Docker daemon inside the DevBox with GPU and
+                      volume mount support while keeping the Pod baseline-compliant.
+                    type: boolean
+                type: object
               env:
                 description: |-
                   env is appended to the container environment. DEVBOX_*, NVIDIA_*, and
@@ -1557,12 +1568,13 @@ spec:
                       seg == ''..'')'
                   - message: volumes[].mountPath must not shadow or mount inside operator-owned
                       or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /run/devbox,
-                      /run/devbox-ssh, /dev/shm, /proc, /sys, /dev)
+                      /run/devbox-ssh, /run/devbox-docker, /dev/shm, /proc, /sys,
+                      /dev)
                     rule: '![''/mnt/.devbox-rootdisk'', ''/run/devbox'', ''/run/devbox-ssh'',
-                      ''/dev/shm''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
-                      + ''/'') || p.startsWith(self.mountPath + ''/'')) && ![''/proc'',
-                      ''/sys'', ''/dev''].exists(s, self.mountPath == s || self.mountPath.startsWith(s
-                      + ''/''))'
+                      ''/run/devbox-docker'', ''/dev/shm''].exists(p, self.mountPath
+                      == p || self.mountPath.startsWith(p + ''/'') || p.startsWith(self.mountPath
+                      + ''/'')) && ![''/proc'', ''/sys'', ''/dev''].exists(s, self.mountPath
+                      == s || self.mountPath.startsWith(s + ''/''))'
                 maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:

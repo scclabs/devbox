@@ -249,7 +249,7 @@ func (r *DevBoxReconciler) inspectImageCache(
 	if err := r.List(ctx, nodes); err != nil {
 		return imageCacheSummary{}, fmt.Errorf("list nodes for image cache check: %w", err)
 	}
-	selector := nodeSelectors(box)
+	selector := r.effectiveNodeSelectors(box)
 	var summary imageCacheSummary
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
@@ -424,7 +424,7 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 		target = box.Status.LastNodeName
 	}
 	affinity := mergeHostnameAffinity(box.Spec.Scheduling.Affinity, target, stickyNodeAffinityWeight)
-	selectors := maps.Clone(nodeSelectors(box))
+	selectors := maps.Clone(r.effectiveNodeSelectors(box))
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      box.Name + PrepullPodSuffix,
