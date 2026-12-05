@@ -1,6 +1,6 @@
 # devbox — Agent 研发红线
 
-完整架构、CRD 参考、部署配置与开发指南见 [README.md](./README.md)。本文件仅列出必须遵守的红线与常用校验命令。
+完整架构、CRD 参考、部署配置与开发指南见 [README.md](./README.md) 与 [docs/](./docs/)。本文件仅列出必须遵守的红线与常用校验命令。
 
 ## 核心规则
 
