@@ -95,7 +95,7 @@ func (r *DevBoxCommitReconciler) syncRegistryCredential(
 		LabelProjectNS:  commit.Namespace,
 		LabelCredential: source.Name,
 	}, nil)
-	if err := r.upsertCredential(ctx, durable); err != nil {
+	if err := r.upsertCredential(ctx, durable, false); err != nil {
 		return "", err
 	}
 
@@ -112,7 +112,7 @@ func (r *DevBoxCommitReconciler) syncRegistryCredential(
 	if err := controllerutil.SetOwnerReference(commit, transient, r.Scheme); err != nil {
 		return "", fmt.Errorf("set owner reference on credential copy %s: %w", name, err)
 	}
-	if err := r.upsertCredential(ctx, transient); err != nil {
+	if err := r.upsertCredential(ctx, transient, true); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -193,7 +193,11 @@ func (r *DevBoxCommitReconciler) ensureBuildNamespace(ctx context.Context, name,
 // upsertCredential writes the copy, replacing an existing one whose payload or
 // type drifted from the source. Immutability is cleared because a rotated
 // docker config has to land in place.
-func (r *DevBoxCommitReconciler) upsertCredential(ctx context.Context, desired *corev1.Secret) error {
+// upsertCredential writes a credential copy. requireOwned guards the
+// per-commit copy that lives in a tenant-writable namespace: if a tenant
+// squatted the name, devbox must fail rather than hand them the real
+// credential by overwriting it.
+func (r *DevBoxCommitReconciler) upsertCredential(ctx context.Context, desired *corev1.Secret, requireOwned bool) error {
 	existing := &corev1.Secret{}
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	switch {
@@ -204,6 +208,13 @@ func (r *DevBoxCommitReconciler) upsertCredential(ctx context.Context, desired *
 		return nil
 	case err != nil:
 		return fmt.Errorf("get credential copy %s/%s: %w", desired.Namespace, desired.Name, err)
+	}
+
+	if requireOwned && existing.Labels[LabelManagedBy] != ValueManagedBy {
+		// Overwriting would hand the real push credential to whoever squatted
+		// the name; the copy is only ever refreshed when devbox created it.
+		return fmt.Errorf("secret %s/%s already exists and is not managed by devbox; delete or rename it and retry the commit",
+			desired.Namespace, desired.Name)
 	}
 
 	if existing.Type == desired.Type && sameSecretData(existing.Data, desired.Data) &&
@@ -234,7 +245,19 @@ func (r *DevBoxCommitReconciler) releaseRegistryCredential(ctx context.Context, 
 		Namespace: commit.Namespace,
 		Name:      commit.Name + CommitRegistrySuffix,
 	}}
-	if err := r.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+	existing := &corev1.Secret{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(secret), existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("get credential copy %s/%s: %w", secret.Namespace, secret.Name, err)
+	}
+	if existing.Labels[LabelManagedBy] != ValueManagedBy {
+		// A squatting secret that made the commit fail is the tenant's to keep.
+		return nil
+	}
+	if err := r.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete credential copy %s/%s: %w", secret.Namespace, secret.Name, err)
 	}
 	return nil

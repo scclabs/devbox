@@ -118,6 +118,13 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 		return nil, fmt.Errorf("get secret %s: %w", name, err)
 	}
 
+	if secret.Labels[LabelManagedBy] != ValueManagedBy {
+		// A tenant that pre-created this name must not have its key served as
+		// the platform host key; refuse instead of reusing or overwriting.
+		return nil, fmt.Errorf("secret %s already exists and is not managed by devbox; delete or rename it to let devbox create the host key",
+			name)
+	}
+
 	if _, ok := secret.Data[SSHHostKeyKey]; !ok {
 		// Overwriting would invalidate every known_hosts entry the user has
 		// accumulated. Deleting the secret is the deliberate way to rotate.

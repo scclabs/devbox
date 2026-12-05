@@ -201,6 +201,23 @@ var _ = Describe("DevBox SSH hosting", func() {
 		Expect(err).To(MatchError(ContainSubstring("delete it to regenerate the host key")))
 	})
 
+	It("refuses a pre-created host key secret it does not manage", func() {
+		box := newSSHDevBox("ssh-squat", namespace, testClientKey())
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: box.Name + SSHSecretSuffix, Namespace: namespace},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{SSHHostKeyKey: []byte("planted")},
+		})).To(Succeed())
+
+		_, err := r.ensureSSHSecret(ctx, box)
+		Expect(err).To(MatchError(ContainSubstring("is not managed by devbox")))
+
+		planted := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + SSHSecretSuffix}, planted)).To(Succeed())
+		Expect(planted.Data).To(HaveKeyWithValue(SSHHostKeyKey, []byte("planted")))
+	})
+
 	It("creates no secret when SSH is off", func() {
 		box := newTestDevBox("ssh-off", namespace)
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())

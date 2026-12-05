@@ -113,9 +113,11 @@ const (
 
 	// capabilityAll is the capability set that drops every Linux capability.
 	capabilityAll corev1.Capability = "ALL"
-	// capabilityDACReadSearch bypasses read and search permission checks
-	// without granting any write access to the files it unlocks.
-	capabilityDACReadSearch corev1.Capability = "DAC_READ_SEARCH"
+	// capabilityDACOverride bypasses file read/write permission checks. It is
+	// the DAC capability Pod Security Admission baseline permits (DAC_READ_SEARCH
+	// is not), and the only object the commit Job writes is the separate output
+	// volume, so the source claim stays read-only.
+	capabilityDACOverride corev1.Capability = "DAC_OVERRIDE"
 )
 
 // canReset reports whether the lifecycle allows wiping the root disk.

@@ -87,7 +87,7 @@ kubelet ──► containerd 2.x ──► NRI Socket (/var/run/nri/nri.sock)
              loop-csi Node 在 CreateSnapshot 内部本地执行 syncfs + FIFREEZE ──► 稀疏快照/reflink ──► FITHAW
 
 [3. 非特权流式构层与推仓 (0-GPU CPU 节点运行 Job/<commit>-build)]
-  devbox-commit (RuntimeDefault, Drop ALL + Add DAC_READ_SEARCH, 只读挂载源卷):
+  devbox-commit (RuntimeDefault, Drop ALL + Add DAC_OVERRIDE, 只读挂载源卷):
    ├─ 读取 .meta/base-image.json 获取开机锁定的底座 repo@sha256:...
    ├─ DirSource (lgetxattr 直读 user.overlay.*) 或 Ext4Source (用户态解析 disk.img + jbd2 重放) 单遍扫描 upper/
    ├─ 流式转为标准 OCI Tar (.wh.* / .wh..wh..opq) ──► zstd / gzip / zstd:chunked 压缩暂存 /scratch
