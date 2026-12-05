@@ -50,7 +50,6 @@ rules:
       - devboxes
       - devboxcommits
       - devboxoperations
-      - imageprewarms
     verbs:
       - get
       - list
@@ -61,7 +60,6 @@ rules:
       - devboxes/status
       - devboxcommits/status
       - devboxoperations/status
-      - imageprewarms/status
     verbs:
       - get
 {{- end }}
