@@ -269,7 +269,12 @@ func TestConfigRetentionDays(t *testing.T) {
 	}
 }
 
-const testRootOnlyPingGroupRange = "0 0"
+const (
+	testRootOnlyPingGroupRange = "0 0"
+	testDockerLabelKey         = "devbox.scclabs.dev/docker"
+	testDockerLabelVal         = "enabled"
+	testGPUModelVal            = "a100"
+)
 
 func TestConfigPingGroupRange(t *testing.T) {
 	t.Parallel()
@@ -327,6 +332,39 @@ func TestConfigPingGroupRange(t *testing.T) {
 		}
 		if eff := cfg.EffectivePingGroupRange(); eff != tc.want {
 			t.Fatalf("EffectivePingGroupRange(%q) = %q, want %q", tc.raw, eff, tc.want)
+		}
+	}
+}
+
+func TestConfigDockerOptions(t *testing.T) {
+	t.Parallel()
+
+	if got := (Config{}).EffectiveDockerStorageLimit(); got != DefaultDockerStorageLimit {
+		t.Fatalf("EffectiveDockerStorageLimit() default = %q, want %q", got, DefaultDockerStorageLimit)
+	}
+	if got := (Config{DockerStorageLimit: " 80Gi "}).EffectiveDockerStorageLimit(); got != "80Gi" {
+		t.Fatalf("EffectiveDockerStorageLimit(80Gi) = %q, want 80Gi", got)
+	}
+	for _, bad := range []string{"not-a-quantity", "0", "-10Gi"} {
+		if err := (Config{InitImage: testInitImage, DockerStorageLimit: bad}).Validate(); err == nil {
+			t.Fatalf("Validate() accepted invalid DockerStorageLimit %q", bad)
+		}
+	}
+
+	sel, err := ParseNodeSelector(" " + testDockerLabelKey + " = " + testDockerLabelVal + " , gpu=" + testGPUModelVal + " ")
+	if err != nil {
+		t.Fatalf("ParseNodeSelector() error = %v", err)
+	}
+	want := map[string]string{testDockerLabelKey: testDockerLabelVal, "gpu": testGPUModelVal}
+	if !reflect.DeepEqual(sel, want) {
+		t.Fatalf("ParseNodeSelector() = %v, want %v", sel, want)
+	}
+	if empty, err := ParseNodeSelector("   "); err != nil || empty != nil {
+		t.Fatalf("ParseNodeSelector(blank) = (%v, %v), want (nil, nil)", empty, err)
+	}
+	for _, bad := range []string{"missing-equals", "=val", "key=", "a=1,a=2"} {
+		if _, err := ParseNodeSelector(bad); err == nil {
+			t.Fatalf("ParseNodeSelector(%q) succeeded, want error", bad)
 		}
 	}
 }

@@ -53,6 +53,19 @@ prepull:
   # GPU-free pre-pulling before allocating a GPU node. Set to "0" to disable.
   threshold: "20Gi"
 
+# Optional in-DevBox Docker Engine integration (requires the host-side
+# scclabs/docker-broker NRI DaemonSet on eligible worker nodes).
+docker:
+  # Permit DevBox resources with spec.docker.enabled=true. When false, such
+  # DevBoxes fail fast with Reason=DockerDisabled.
+  enabled: false
+  # Per-DevBox writable Docker container and image storage limit enforced by
+  # docker-broker.
+  storageLimit: "50Gi"
+  # Optional node selector ("key=value[,key=value...]") merged onto
+  # Docker-enabled DevBox pods during staged docker-broker rollout.
+  nodeSelector: ""
+
 # Northbound access. With a gateway set, the operator owns the routes for
 # every DevBox and is the only writer of status.endpoints; with none set,
 # routing and status.endpoints are left to another component. Off by default.

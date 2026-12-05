@@ -26,7 +26,9 @@
 | `zone` | string | — | 映射为 `topology.kubernetes.io/zone`，与 `nodeSelector` 合并，冲突以 `nodeSelector` 为准 |
 | `rootDisk.size` | Quantity | `100Gi` | 根盘大小；只允许扩容（CEL） |
 | `rootDisk.storageClassName` | string | Operator 默认值 | 必须为 RWO 块存储；根盘 PVC 存在期间不可变（需 Webhook） |
-| `volumes` | []DevBoxVolume，≤32 | — | 额外 PVC 挂载，**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`shm`、`ssh-hostkey`；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/run/devbox`、`/dev/shm` |
+| `volumes` | []DevBoxVolume，≤32 | — | 额外 PVC 挂载，**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`shm`、`ssh-hostkey`；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/run/devbox`、`/run/devbox-docker`、`/dev/shm` |
+| `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-broker` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)` |
+| `docker.storageLimit` | *Quantity，`> 0` 且 `≤ 1Ti` | Operator 默认值（`50Gi`） | 单 Pod 内置 Docker 解包快照层与可写层配额；超限返回 HTTP `507 Insufficient Storage`，不触发 kubelet 驱逐 |
 | `access.ssh.authorizedKeys` | []string，≤64 | — | 非空即启用内置 SSH（22 端口）；留空关闭 |
 | `access.ports` | []DevBoxPort，≤16 | — | 额外 HTTP/gRPC 端口；`name` ≤15 字符且不得为 `ssh`，端口号唯一，`protocol` 为 `HTTP`（默认）或 `GRPC` |
 | `lifecycle.idleShutdownMinutes` | int，≥0 | `0` | 超过该时长无活跃心跳则自动关机；`0` 关闭 |
@@ -66,7 +68,7 @@
 | 字段 | 可变性 | 说明 |
 | --- | --- | --- |
 | `resources` / `shmSizePercent` / `env` / `command` / `args` | 可改 | 重建 Pod 生效，根盘保留 |
-| `volumes` / `nodeSelector` / `tolerations` / `scheduling` / `zone` | 可改 | 重建 Pod 生效 |
+| `volumes` / `docker` / `nodeSelector` / `tolerations` / `scheduling` / `zone` | 可改 | 重建 Pod 生效 |
 | `access.ssh.authorizedKeys` | 可改 | 热更新 Secret；从空到非空（或反向）会重建 Pod |
 | `access.ports` | 可改 | 同步更新 Service 与路由，必要时重建 Pod |
 | `rootDisk.size` | 仅扩容 | CEL 拒绝缩容；需 StorageClass `allowVolumeExpansion` |
@@ -111,7 +113,7 @@
 | 删除底层目录并重建 | 目录带 `user.overlay.opaque=y`（或旧卷 `trusted.overlay.opaque=y`） | 目录条目 + `.wh..wh..opq` |
 | 硬链接 | 相同 `(dev, ino)` 且 `nlink > 1` | 首个路径写文件，其余写硬链接条目 |
 
-- **默认排除**：`tmp/**`、`var/tmp/**`、`run/**`、`var/run/**`、`proc/**`、`sys/**`、`dev/**`、`.old_root/**`、`etc/hosts`、`etc/hostname`、`etc/resolv.conf`、`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`，以及 `cleanPackageCache: true` 时的 `var/cache/apt/archives/*.deb` 及 pip / uv / npm 缓存。
+- **默认排除**：`tmp/**`、`var/tmp/**`、`run/**`、`var/run/**`、`proc/**`、`sys/**`、`dev/**`、`.old_root/**`、`etc/hosts`、`etc/hostname`、`etc/resolv.conf`、`etc/profile.d/zz-devbox-docker.sh`、`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`，以及 `cleanPackageCache: true` 时的 `var/cache/apt/archives/*.deb` 及 pip / uv / npm 缓存。
 - **Rebase 与并发约束**：同一 DevBox 串行提交；Rebase 仅离线允许（在线提交若有 Pod 持有根盘以 `RebaseOnLiveCommit` 失败）；`consistency: Freeze` 遇到不在 `--freeze-csi-drivers` 的驱动以 `FreezeUnsupported` 失败；模型缓存 ≥ 5 GiB 发出 `LargeModelCache` Warning 事件；离线提交期间请勿开机，以免 RWO Multi-Attach 阻塞。
 - **推送凭证隔离**：持久副本保存在 `<project>-build`（`--build-namespace-suffix`，默认 `-build`），成员无读取权限；构建时临时复制到同命名空间 `<commit>-registry`，结束即删除。
 

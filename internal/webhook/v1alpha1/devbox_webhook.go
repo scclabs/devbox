@@ -232,7 +232,7 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 
 // operatorOwnedMountPaths and kernelPseudoMountPaths mirror the CEL rule on volumes[].mountPath.
 var (
-	operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/run/devbox-ssh", "/dev/shm"}
+	operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/run/devbox-ssh", "/run/devbox-docker", "/dev/shm"}
 	kernelPseudoMountPaths  = []string{"/proc", "/sys", "/dev"}
 )
 

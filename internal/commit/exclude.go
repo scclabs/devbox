@@ -39,6 +39,7 @@ var defaultExcludeRules = []string{
 
 	// platform injected credentials and per-instance state
 	"etc/ssh/ssh_host_*_key", "etc/ssh/ssh_host_*_key.pub",
+	"etc/profile.d/zz-devbox-docker.sh",
 	"run/secrets/**", "var/run/secrets/**",
 }
 

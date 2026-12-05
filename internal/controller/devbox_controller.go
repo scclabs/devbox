@@ -257,6 +257,32 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 	return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 }
 
+// handlePreemption transitions a reclaimed DevBox to Stopped via SSA and cleans
+// up its pods. It returns handled=true when preemption took place.
+func (r *DevBoxReconciler) handlePreemption(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (bool, error) {
+	message, reclaimed := r.reclaim(ctx, box, pod)
+	if !reclaimed {
+		return false, nil
+	}
+	if err := r.setDesiredStateStopped(ctx, box); err != nil {
+		return true, err
+	}
+	podName := box.Status.PodName
+	if pod != nil {
+		podName = pod.Name
+	}
+	nodeName := box.Status.NodeName
+	r.markPreempted(box, "Preempted", message)
+	if err := r.deletePod(ctx, podName, box.Namespace); err != nil {
+		return true, err
+	}
+	if err := r.deletePrepullPod(ctx, box); err != nil {
+		return true, err
+	}
+	logf.FromContext(ctx).Info("DevBox preempted", "pod", podName, "node", nodeName, "reason", message)
+	return true, nil
+}
+
 // reconcileRunning starts the pod or reflects its progress into status.
 func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, pod *corev1.Pod) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -265,29 +291,21 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	// would fight the scheduler for the capacity that just went away. Transition
 	// spec.desiredState to Stopped via SSA and mark stopReason=Preempted so the
 	// user explicitly decides when to start it again.
-	if message, reclaimed := r.reclaim(ctx, box, pod); reclaimed {
-		if err := r.setDesiredStateStopped(ctx, box); err != nil {
-			return ctrl.Result{}, err
-		}
-		podName := box.Status.PodName
-		if pod != nil {
-			podName = pod.Name
-		}
-		nodeName := box.Status.NodeName
-		r.markPreempted(box, "Preempted", message)
-		if err := r.deletePod(ctx, podName, box.Namespace); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.deletePrepullPod(ctx, box); err != nil {
-			return ctrl.Result{}, err
-		}
-		log.Info("DevBox preempted", "pod", podName, "node", nodeName, "reason", message)
-		return ctrl.Result{}, nil
+	if handled, err := r.handlePreemption(ctx, box, pod); handled {
+		return ctrl.Result{}, err
 	}
 	// Starting (or resuming) clears any previous stop reason and preemption
 	// condition so a later manual stop is recorded as UserStopped.
 	box.Status.StopReason = devpilotv1alpha1.StopReasonNone
 	r.clearCondition(box, ConditionPreempted)
+
+	if dockerEnabled(box) && !r.Config.EnableDocker {
+		if err := r.deletePrepullPod(ctx, box); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.setFailed(ctx, box, "DockerDisabled", errDockerDisabled)
+		return ctrl.Result{}, nil
+	}
 
 	if pvc.Status.Phase != corev1.ClaimBound {
 		// startingStep only describes a Starting devbox; the message and the

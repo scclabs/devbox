@@ -798,6 +798,37 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
 		Expect(box.Status.PodName).To(Equal(box.Name + PodSuffix))
 	})
+
+	It("fails fast with DockerDisabled when EnableDocker is false and starts cleanly when EnableDocker is true", func() {
+		box := newTestDevBox("docker-toggle-box", namespace)
+		box.Spec.Docker = &devpilotv1alpha1.DockerSpec{Enabled: true}
+		key := create(box)
+
+		_, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
+		readyCond := conditionOf(box, ConditionReady)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Reason).To(Equal("DockerDisabled"))
+
+		r.Config.EnableDocker = true
+		DeferCleanup(func() { r.Config.EnableDocker = false })
+
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
+
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
+
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
+		Expect(pod.Annotations[devpilotv1alpha1.AnnotationDockerMount]).To(Equal(DockerMountPath))
+		Expect(pod.Annotations[devpilotv1alpha1.AnnotationDockerStorageLimit]).To(Equal(DefaultDockerStorageLimit))
+	})
 })
 
 // metaConditionStatus reads one condition's status, failing if it is absent.

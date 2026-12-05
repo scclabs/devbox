@@ -2,7 +2,7 @@
 
 面向机器学习平台的 Kubernetes 交互式开发机 Operator（API Group：`devbox.scclabs.dev/v1alpha1`，目标版本 `0.8.2`）。
 
-DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) 在容器 `pivot_root` 与 `RuntimeDefault` Seccomp 前完成 OverlayFS 持久化叠层组装，结合无特权 `devbox-init` 与流式增量镜像构建 `devbox-commit`，实现**关机/抢占后全系统盘保留、跨节点自由调度**以及**无需 `containerd.sock` 的非特权 OCI 镜像固化**。
+DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) 在容器 `pivot_root` 与 `RuntimeDefault` Seccomp 前完成 OverlayFS 持久化叠层组装，结合无特权 `devbox-init`、可选 Pod 级平级容器沙箱 [`scclabs/docker-broker`](https://github.com/scclabs/docker-broker)（在 PSA `baseline` 下提供原生 `docker` / `buildx` / `compose` 与 `--gpus`）与流式增量镜像构建 `devbox-commit`，实现**关机/抢占后全系统盘保留、跨节点自由调度**以及**无需 `containerd.sock` 的非特权 OCI 镜像固化**。
 
 ## 核心组件与 CRD
 

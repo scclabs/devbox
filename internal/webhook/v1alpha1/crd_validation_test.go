@@ -268,7 +268,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 
 			traversalPath := newMinimalDevBox("bad-vol-traversal", namespace)
 			for _, badPath := range []string{
-				"/data/../dev/shm", "/run/./devbox", "/data/", "/run", "/mnt", "/dev", "/proc", "/sys", crdTestSSHMountPath,
+				"/data/../dev/shm", "/run/./devbox", "/data/", "/run", "/mnt", "/dev", "/proc", "/sys", crdTestSSHMountPath, "/run/devbox-docker", "/run/devbox-docker/bin",
 			} {
 				traversalPath.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 					Name:                  "a",

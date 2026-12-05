@@ -42,6 +42,10 @@ import (
 // upperdir requires an RWO block storage class.
 var errRootDiskStorageClassRequired = errors.New("rootDisk.storageClassName is required when no operator default (--default-root-disk-storage-class) is configured")
 
+// errDockerDisabled is returned when a DevBox sets spec.docker.enabled=true
+// while the operator was started without --enable-docker.
+var errDockerDisabled = errors.New("spec.docker.enabled requires Docker support to be enabled on the operator (--enable-docker)")
+
 // deletePod removes the named pod, tolerating absence.
 func (r *DevBoxReconciler) deletePod(ctx context.Context, name, namespace string) error {
 	if name == "" {
@@ -212,6 +216,9 @@ func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *d
 }
 
 func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, info ImageInfo, rebase bool) (*corev1.Pod, error) {
+	if dockerEnabled(box) && !r.Config.EnableDocker {
+		return nil, errDockerDisabled
+	}
 	resources := containerResources(box)
 	hash, err := specHash(box, pvc.Name, info)
 	if err != nil {
@@ -248,6 +255,10 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	if shmSizeLimit(box, resources) == nil {
 		annotations[devpilotv1alpha1.AnnotationOverlayShmSizePercent] = strconv.Itoa(int(shmSizePercent(box)))
 	}
+	if dockerEnabled(box) {
+		annotations[devpilotv1alpha1.AnnotationDockerMount] = DockerMountPath
+		annotations[devpilotv1alpha1.AnnotationDockerStorageLimit] = r.Config.EffectiveDockerStorageLimit()
+	}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -270,7 +281,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			InitContainers:   []corev1.Container{devBoxInitContainer(r.Config.InitImage, resources)},
 			Containers:       []corev1.Container{mainContainer(box, info, env, resources)},
 			Volumes:          volumes(box, pvc, resources),
-			NodeSelector:     nodeSelectors(box),
+			NodeSelector:     r.effectiveNodeSelectors(box),
 			Tolerations:      box.Spec.Tolerations,
 			Affinity:         nodeAffinityForBox(box),
 		},
@@ -532,6 +543,9 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo) []string {
 		"--grace-period="+initroot.DefaultGracePeriod.String())
 	if sshEnabled(box) {
 		argv = append(argv, sshCommandFlags()...)
+	}
+	if dockerEnabled(box) {
+		argv = append(argv, "--docker")
 	}
 	argv = append(argv, "--")
 	return append(argv, user...)

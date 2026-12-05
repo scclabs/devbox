@@ -380,7 +380,16 @@ func TestCompileExcludesMatchesSubtreePatterns(t *testing.T) {
 		t.Fatalf("compileExcludes: %v", err)
 	}
 
-	excluded := []string{"tmp", "tmp/a/b", "workspace/scratch", "workspace/scratch/x.log", "data", "etc/ssh/ssh_host_ed25519_key"}
+	excluded := []string{
+		"tmp",
+		"tmp/a/b",
+		"workspace/scratch",
+		"workspace/scratch/x.log",
+		"data",
+		"etc/ssh/ssh_host_ed25519_key",
+		"etc/profile.d/zz-devbox-docker.sh",
+		"var/run/docker.sock",
+	}
 	kept := []string{"tmpfile", "workspace/scratchpad/x", testProfileSh, "data2"}
 	for _, p := range excluded {
 		if !excludesMatched(rules, p) {

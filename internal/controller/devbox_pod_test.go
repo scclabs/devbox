@@ -847,11 +847,12 @@ func TestPodSecurityContextPingGroupRange(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	const testPodNamespace = "default"
 	box := &devpilotv1alpha1.DevBox{
-		ObjectMeta: metav1.ObjectMeta{Name: "ping-hash", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ping-hash", Namespace: testPodNamespace},
 		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
 	}
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "ping-hash-rootdisk", Namespace: "default"}}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "ping-hash-rootdisk", Namespace: testPodNamespace}}
 	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
 
 	rDefault := &DevBoxReconciler{
@@ -875,5 +876,109 @@ func TestPodSecurityContextPingGroupRange(t *testing.T) {
 	if podDefault.Annotations[AnnotationSpecHash] != podDisabled.Annotations[AnnotationSpecHash] {
 		t.Fatalf("specHash changed across PingGroupRange update: %s vs %s",
 			podDefault.Annotations[AnnotationSpecHash], podDisabled.Annotations[AnnotationSpecHash])
+	}
+}
+
+func TestBuildPodDockerIntegrationAndSpecHashInvariance(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const testDockerNS = "ns-docker"
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "docker-box-rootdisk", Namespace: testDockerNS}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	plainBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "docker-box", Namespace: testDockerNS},
+		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+	}
+	falseDockerBox := plainBox.DeepCopy()
+	falseDockerBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{Enabled: false}
+
+	rDisabled := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		Scheme: scheme,
+		Config: Config{InitImage: testInitImage},
+	}
+	podPlain, err := rDisabled.buildPod(t.Context(), plainBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(plain) error = %v", err)
+	}
+	podFalse, err := rDisabled.buildPod(t.Context(), falseDockerBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(docker.enabled=false) error = %v", err)
+	}
+	if podPlain.Annotations[AnnotationSpecHash] != podFalse.Annotations[AnnotationSpecHash] {
+		t.Fatalf("specHash changed between nil and false DockerSpec: %s vs %s",
+			podPlain.Annotations[AnnotationSpecHash], podFalse.Annotations[AnnotationSpecHash])
+	}
+	if _, has := podPlain.Annotations[devpilotv1alpha1.AnnotationDockerMount]; has {
+		t.Fatalf("unexpected docker mount annotation on non-Docker pod: %v", podPlain.Annotations)
+	}
+
+	dockerBox := plainBox.DeepCopy()
+	dockerBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{Enabled: true}
+	dockerBox.Spec.NodeSelector = map[string]string{"gpu": testGPUModelVal}
+
+	if _, err := rDisabled.buildPod(t.Context(), dockerBox, pvc, info, false); err == nil {
+		t.Fatal("buildPod(docker.enabled=true) succeeded with EnableDocker=false, want error")
+	}
+
+	rEnabled := &DevBoxReconciler{
+		Client: rDisabled.Client,
+		Scheme: scheme,
+		Config: Config{
+			InitImage:          testInitImage,
+			EnableDocker:       true,
+			DockerStorageLimit: "60Gi",
+			DockerNodeSelector: map[string]string{testDockerLabelKey: testDockerLabelVal},
+		},
+	}
+	// Plain DevBox hash must remain identical even when operator enables Docker globally.
+	podPlainWhenEnabled, err := rEnabled.buildPod(t.Context(), plainBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(plain with EnableDocker=true) error = %v", err)
+	}
+	if podPlain.Annotations[AnnotationSpecHash] != podPlainWhenEnabled.Annotations[AnnotationSpecHash] {
+		t.Fatalf("plain DevBox specHash changed when EnableDocker flipped on: %s vs %s",
+			podPlain.Annotations[AnnotationSpecHash], podPlainWhenEnabled.Annotations[AnnotationSpecHash])
+	}
+
+	podDocker, err := rEnabled.buildPod(t.Context(), dockerBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(docker.enabled=true) error = %v", err)
+	}
+	if got := podDocker.Annotations[devpilotv1alpha1.AnnotationDockerMount]; got != DockerMountPath {
+		t.Fatalf("AnnotationDockerMount = %q, want %q", got, DockerMountPath)
+	}
+	if got := podDocker.Annotations[devpilotv1alpha1.AnnotationDockerStorageLimit]; got != "60Gi" {
+		t.Fatalf("AnnotationDockerStorageLimit = %q, want 60Gi", got)
+	}
+	if !slices.Contains(podDocker.Spec.Containers[0].Command, "--docker") {
+		t.Fatalf("devbox container command %v missing --docker", podDocker.Spec.Containers[0].Command)
+	}
+	if podDocker.Spec.NodeSelector[testDockerLabelKey] != testDockerLabelVal || podDocker.Spec.NodeSelector["gpu"] != testGPUModelVal {
+		t.Fatalf("pod NodeSelector = %v, want merged docker + spec selectors", podDocker.Spec.NodeSelector)
+	}
+	sc := podDocker.Spec.Containers[0].SecurityContext
+	if sc == nil || (sc.Privileged != nil && *sc.Privileged) || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Fatalf("Docker-enabled DevBox must stay unprivileged, got %+v", sc)
+	}
+	if podDocker.Spec.SecurityContext == nil || podDocker.Spec.SecurityContext.SeccompProfile == nil ||
+		podDocker.Spec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("Docker-enabled DevBox must keep RuntimeDefault seccomp, got %+v", podDocker.Spec.SecurityContext)
+	}
+
+	prepullPod, err := rEnabled.buildPrepullPod(t.Context(), dockerBox, info)
+	if err != nil {
+		t.Fatalf("buildPrepullPod() error = %v", err)
+	}
+	if prepullPod.Spec.NodeSelector[testDockerLabelKey] != testDockerLabelVal {
+		t.Fatalf("prepull Pod NodeSelector = %v, missing DockerNodeSelector", prepullPod.Spec.NodeSelector)
 	}
 }
