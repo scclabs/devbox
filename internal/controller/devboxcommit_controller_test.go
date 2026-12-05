@@ -252,9 +252,9 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(pod.SecurityContext.RunAsNonRoot).To(HaveValue(BeFalse()))
 			Expect(pod.SecurityContext.RunAsUser).To(HaveValue(BeEquivalentTo(0)))
 			Expect(container.SecurityContext.Capabilities.Drop).To(Equal([]corev1.Capability{capabilityAll}))
-			// Dropping every capability also denies root the read bypass the
+			// Dropping every capability also denies root the DAC bypass the
 			// scan needs for private directories such as apt's 0700 lists/.
-			Expect(container.SecurityContext.Capabilities.Add).To(Equal([]corev1.Capability{capabilityDACReadSearch}))
+			Expect(container.SecurityContext.Capabilities.Add).To(Equal([]corev1.Capability{capabilityDACOverride}))
 			Expect(container.SecurityContext.ReadOnlyRootFilesystem).To(HaveValue(BeTrue()))
 		})
 
@@ -347,6 +347,37 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			durable := &corev1.Secret{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: secretName}, durable)).
 				To(Succeed(), "the durable copy stays for the next build")
+		})
+
+		It("refuses a squatting per-commit secret instead of overwriting it", func() {
+			Expect(k8sClient.Create(ctx, dockerConfigSecret(namespace, `{"auths":{}}`))).To(Succeed())
+			buildNS := namespace + BuildNamespaceSuffixDefault
+			defer func() {
+				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}})
+			}()
+			squat := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: testCommitName + CommitRegistrySuffix, Namespace: namespace},
+				Type:       corev1.SecretTypeOpaque,
+				Data:       map[string][]byte{"planted": []byte("1")},
+			}
+			Expect(k8sClient.Create(ctx, squat)).To(Succeed())
+			defer func() {
+				_ = k8sClient.Delete(ctx, squat)
+			}()
+
+			key := newOfflineCommit(namespace, "devbox-squat")
+			reconcileCommit(newIsolatingReconciler(), key)
+
+			commit := &devpilotv1alpha1.DevBoxCommit{}
+			Expect(k8sClient.Get(ctx, key, commit)).To(Succeed())
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
+			Expect(commit.Status.Message).To(ContainSubstring("is not managed by devbox"))
+
+			// The platform credential must not have been written into it.
+			planted := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(squat), planted)).To(Succeed())
+			Expect(planted.Data).To(HaveKeyWithValue("planted", []byte("1")))
+			Expect(planted.Data).NotTo(HaveKey(corev1.DockerConfigJsonKey))
 		})
 
 		It("refreshes the durable copy when the source credential rotates", func() {

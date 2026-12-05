@@ -526,10 +526,10 @@ func (r *DevBoxCommitReconciler) commitContainer(
 				// The scan must read files the user's own processes made
 				// private, such as apt's 0700 lists/partial directory. Without
 				// this, root is refused like any other user and the build
-				// fails with "walk upper dir: permission denied". Read and
-				// search only, so writing stays impossible; the source claim
-				// is mounted read-only regardless.
-				Add: []corev1.Capability{capabilityDACReadSearch},
+				// fails with "walk upper dir: permission denied". DAC_OVERRIDE
+				// is the baseline-permitted equivalent of DAC_READ_SEARCH, and
+				// the source claim is mounted read-only regardless.
+				Add: []corev1.Capability{capabilityDACOverride},
 			},
 		},
 		VolumeMounts: mounts,
