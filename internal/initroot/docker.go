@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -54,6 +55,8 @@ type DockerOptions struct {
 	ProfilePath string
 	// LegacySocketPath overrides /var/run/docker.sock in tests.
 	LegacySocketPath string
+	// ExpectedSocketUID overrides the required socket owner UID (defaults to 0 when euid == 0).
+	ExpectedSocketUID *uint32
 }
 
 // SetupDocker verifies fail-closed that docker-nri mounted docker.sock into
@@ -85,8 +88,12 @@ func SetupDocker(opts DockerOptions) error {
 	if fi.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("docker-nri path %s is not a unix socket (mode %s)", sockPath, fi.Mode())
 	}
-	if fi.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("docker-nri socket %s is world-writable (mode %#o); refusing to start", sockPath, fi.Mode().Perm())
+	perm := fi.Mode().Perm()
+	if perm != 0o600 && perm != 0o660 {
+		return fmt.Errorf("docker-nri socket %s has unsafe mode %#o (require 0600 or 0660); refusing to start", sockPath, perm)
+	}
+	if err := verifySocketOwner(sockPath, fi, opts.ExpectedSocketUID); err != nil {
+		return err
 	}
 
 	profilePath := opts.ProfilePath
@@ -193,6 +200,29 @@ func deepestCoveringMount(mounts []mountRecord, target string) (mountRecord, boo
 		}
 	}
 	return best, found
+}
+
+func verifySocketOwner(sockPath string, fi os.FileInfo, expectedUIDOverride *uint32) error {
+	var wantUID uint32
+	checkUID := false
+	if expectedUIDOverride != nil {
+		wantUID = *expectedUIDOverride
+		checkUID = true
+	} else if os.Geteuid() == 0 {
+		wantUID = 0
+		checkUID = true
+	}
+	if !checkUID {
+		return nil
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	if st.Uid != wantUID {
+		return fmt.Errorf("docker-nri socket %s is owned by uid %d (want %d); refusing to start", sockPath, st.Uid, wantUID)
+	}
+	return nil
 }
 
 func ensureDockerSocketSymlink(targetSock, linkPath string) {

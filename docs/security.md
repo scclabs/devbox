@@ -48,7 +48,7 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 
 Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities.add: ["DAC_OVERRIDE"]`、`seccompProfile: RuntimeDefault`、只读挂载源卷，不接触 `containerd.sock`，也不执行 `pivot_root`。
 
-启用 `spec.docker.enabled: true` 时，DevBox Pod 本身仍完全满足 PSA `baseline`（零 `privileged`、零 `hostPath`、零 `CAP_SYS_ADMIN`）；内层容器由宿主机 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) 通过 API 重写（含封禁带 `DriverOpts`/异构挂载的 volume）与强制 `docker-nri-runc` OCI Wrapper（内置 `runc v1.6+`）双重收敛在所属 Pod 的 Cgroup 配额（含叶子节点 Memory/CPU/PIDs 上限与 Burstable 单倍预算）、父容器 `CapBnd` 能力子集、网络/PID/IPC 命名空间、白名单 GPU 设备及 `openat2(RESOLVE_IN_ROOT)` 容器内视图之内；客户端二进制目录以只读（`ro`）挂载、`docker.sock` 收紧为 `0660`，并由 `devbox-init` 启动时做 fail-closed 校验。
+启用 `spec.docker.enabled: true` 时，DevBox Pod 本身仍完全满足 PSA `baseline`（零 `privileged`、零 `hostPath`、零 `CAP_SYS_ADMIN`）；内层容器由宿主机 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) 通过 API 重写（含封禁带 `DriverOpts`/异构挂载的 volume、`--device-cgroup-rule` 与非本地日志驱动 `syslog`/`fluentd`/`journald` 等，拦截 `docker update` 超限扩容，以及将 `docker info` 硬件指标虚拟化为本 Pod 配额）与强制 `docker-nri-runc` OCI Wrapper（内置 `runc v1.6+`）双重收敛在所属 Pod 的 Cgroup 配额（含叶子节点 Memory/CPU/PIDs 上限与 Burstable 单倍预算）、父容器 `CapBnd` 能力子集、父容器硬 `rlimit`（`--ulimit` 不得越过 Pod 硬限，`nofile <= 65535`）与 OOM 优先级下限（`--oom-score-adj` 钳制为 `>= max(0, PodOomScoreAdj)`）、网络/PID/IPC 命名空间、白名单 GPU 设备及 `openat2(RESOLVE_IN_ROOT)` 容器内视图之内；客户端二进制目录以只读（`ro`）挂载、`docker.sock` 严格限制为 `root` 属主且仅允许 `0600`/`0660`，并由 `devbox-init` 启动时做 fail-closed 校验。
 
 ## RBAC
 

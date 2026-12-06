@@ -27,7 +27,7 @@
 | `rootDisk.size` | Quantity | `100Gi` | 根盘大小；只允许扩容（CEL） |
 | `rootDisk.storageClassName` | string | Operator 默认值 | 必须为 RWO 块存储；根盘 PVC 存在期间不可变（需 Webhook） |
 | `volumes` | []DevBoxVolume，≤32 | — | 额外 PVC 挂载，**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`docker-data`、`shm`、`ssh-hostkey`；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/mnt/.devbox-docker`、`/run/devbox`、`/run/devbox-docker`、`/dev/shm` |
-| `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-nri` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)` |
+| `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-nri` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)`。内层容器禁用 `--device-cgroup-rule`、带 `DriverOpts` 的 volume 与外部日志驱动（仅支持 `json-file`/`local`/`none`），`--oom-score-adj < 0`、`--ulimit`、`--shm-size` 与 `docker update` 自动钳制在当前 Pod 边界内 |
 | `docker.dataDisk.size` | Quantity | `50Gi`（声明 `dataDisk` 时） | 可选持久化 Docker 数据块盘（`<name>-docker` PVC，采用 `overlay2` 驱动，跨关机与跨节点持久保留镜像、容器 `upperdir` 与 Volume）；仅允许扩容（CEL）。省略整段 `dataDisk` 时走无状态宿主机 `containerd` 极速模式 |
 | `docker.dataDisk.storageClassName` | string | 继承根盘 StorageClass | 必须为 RWO 块存储；`<name>-docker` PVC 存在期间不可变（需 Webhook） |
 | `access.ssh.authorizedKeys` | []string，≤64 | — | 非空即启用内置 SSH（22 端口）；留空关闭 |
