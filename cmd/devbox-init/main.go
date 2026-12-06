@@ -88,9 +88,9 @@ func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
 	fs.StringVar(&sshShell, "ssh-shell", "",
 		"Login shell for SSH sessions; empty means /bin/bash.")
 	fs.BoolVar(&docker, "docker", false,
-		"Verify host-side docker-broker socket mount and configure Docker CLI login-shell paths.")
+		"Verify host-side docker-nri socket mount and configure Docker CLI login-shell paths.")
 	fs.StringVar(&dockerMount, "docker-mount", initroot.DefaultDockerMount,
-		"Mount path populated by host-side docker-broker when --docker is set.")
+		"Mount path populated by host-side docker-nri when --docker is set.")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}

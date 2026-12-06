@@ -5,7 +5,7 @@
 1. Kubernetes ≥ 1.28，节点 containerd 开启 NRI（`/var/run/nri/nri.sock`）并部署 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) DaemonSet。
 2. 一个 `ReadWriteOnce` 块存储 StorageClass（如 Ceph RBD `block-nvme`、VAST Block `block-vast-cs`；或使用 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)）。根盘**不能**使用节点本地盘，否则节点回收即数据丢失。
 3. 如需在线提交，StorageClass 对应的 `VolumeSnapshotClass`（如 `csi-rbdplugin-snapclass`、`vast-snapshot-cs`）。
-4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-broker`](https://github.com/scclabs/docker-broker) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
+4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
 5. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
 
 ## Helm 安装
@@ -36,7 +36,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `defaults.snapshotClassByStorageClass` | `block-nvme: csi-rbdplugin-snapclass`、`block-vast-cs: vast-snapshot-cs` | `--registry-default-snapshot-class` |
 | `defaults.freezeCSIDrivers` | `loop.csi.scclabs.dev`、`loop.devbox.scclabs.dev` | `--freeze-csi-drivers` |
 | `defaults.pingGroupRange` | `"0 2147483647"` | `--devbox-ping-group-range`（`"0 0"` 仅 root，`"1 0"` 显式禁用，`""`/`null` 不注入；仅对新建/重启 Pod 生效） |
-| `docker.enabled` | `false` | `--enable-docker`（需集群已部署 `scclabs/docker-broker`） |
+| `docker.enabled` | `false` | `--enable-docker`（需集群已部署 `scclabs/docker-nri`） |
 | `docker.storageLimit` | `50Gi` | `--docker-storage-limit`（单 Pod 默认内置 Docker 存储配额） |
 | `docker.nodeSelector` | `{}` | `--docker-node-selector`（仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器，用户显式 `spec.nodeSelector` 优先） |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |

@@ -268,7 +268,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 
 			traversalPath := newMinimalDevBox("bad-vol-traversal", namespace)
 			for _, badPath := range []string{
-				"/data/../dev/shm", "/run/./devbox", "/data/", "/run", "/mnt", "/dev", "/proc", "/sys", crdTestSSHMountPath, "/run/devbox-docker", "/run/devbox-docker/bin",
+				"/data/../dev/shm", "/run/./devbox", "/data/", "/run", "/mnt", "/dev", "/proc", "/sys", crdTestSSHMountPath, "/run/devbox-docker", "/run/devbox-docker/bin", "/mnt/.devbox-docker", "/mnt/.devbox-docker/overlay2",
 			} {
 				traversalPath.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 					Name:                  "a",
@@ -340,6 +340,24 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			err := k8sClient.Update(ctx, updated)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("DevBoxOperation"))
+
+			By("enforcing docker.dataDisk default size and monotonic growth via CEL")
+			dockerPersistBox := newMinimalDevBox("docker-persist-cel", namespace)
+			dockerPersistBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+			}
+			Expect(k8sClient.Create(ctx, dockerPersistBox)).To(Succeed())
+			Expect(dockerPersistBox.Spec.Docker.DataDisk.Size.Cmp(apiresource.MustParse("50Gi"))).To(Equal(0))
+
+			dockerPersistKey := client.ObjectKeyFromObject(dockerPersistBox)
+			Expect(k8sClient.Get(ctx, dockerPersistKey, dockerPersistBox)).To(Succeed())
+			dockerPersistBox.Spec.Docker.DataDisk.Size = apiresource.MustParse("20Gi")
+			Expect(k8sClient.Update(ctx, dockerPersistBox)).NotTo(Succeed())
+
+			Expect(k8sClient.Get(ctx, dockerPersistKey, dockerPersistBox)).To(Succeed())
+			dockerPersistBox.Spec.Docker.DataDisk.Size = apiresource.MustParse("80Gi")
+			Expect(k8sClient.Update(ctx, dockerPersistBox)).To(Succeed())
 		})
 	})
 

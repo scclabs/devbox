@@ -197,7 +197,7 @@ type DevBoxSpec struct {
 	Access DevBoxAccess `json:"access,omitempty"`
 
 	// docker configures optional in-container Docker support backed by the
-	// host-side docker-broker NRI daemon.
+	// host-side docker-nri daemon.
 	// +optional
 	Docker *DockerSpec `json:"docker,omitempty"`
 
@@ -277,11 +277,11 @@ type RootDiskSpec struct {
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
-// +kubebuilder:validation:XValidation:rule="!['devbox-init', 'rootdisk', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
+// +kubebuilder:validation:XValidation:rule="!['devbox-init', 'rootdisk', 'docker-data', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
 // +kubebuilder:validation:XValidation:rule="has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
-// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/dev/shm'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /dev/shm, /proc, /sys, /dev)"
+// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/mnt/.devbox-docker', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/dev/shm'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /dev/shm, /proc, /sys, /dev)"
 type DevBoxVolume struct {
 	// name identifies the volume and must follow DNS-1123 label rules.
 	// +kubebuilder:validation:MinLength=1
@@ -367,13 +367,39 @@ type DevBoxLifecycle struct {
 	IdleShutdownMinutes int32 `json:"idleShutdownMinutes,omitempty"`
 }
 
+// DefaultDockerDiskSize is the default size for spec.docker.dataDisk.size when omitted.
+const DefaultDockerDiskSize = "50Gi"
+
 // DockerSpec configures the optional in-container Docker support backed by the
-// host-side docker-broker NRI daemon.
+// host-side docker-nri daemon.
 type DockerSpec struct {
 	// enabled exposes an isolated Docker daemon inside the DevBox with GPU and
 	// volume mount support while keeping the Pod baseline-compliant.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
+
+	// dataDisk provisions a dedicated RWO block PVC (<name>-docker) so Docker
+	// images, containers, volumes, and build cache persist across stops and
+	// cross-node scheduling. Omit to use fast ephemeral host-cached storage.
+	// +optional
+	DataDisk *DockerDiskSpec `json:"dataDisk,omitempty"`
+}
+
+// DockerDiskSpec configures the optional persistent Docker data block volume.
+// +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity('0')) > 0",message="docker.dataDisk.size must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="docker.dataDisk.size may only grow"
+type DockerDiskSpec struct {
+	// size is the volume size; online expansion is supported, shrinking is not.
+	// Defaults to 50Gi when omitted.
+	// +optional
+	// +kubebuilder:default="50Gi"
+	// +kubebuilder:validation:XIntOrString
+	Size resource.Quantity `json:"size,omitempty"`
+
+	// storageClassName must be an RWO block storage class such as block-nvme.
+	// When omitted, the operator inherits the DevBox rootDisk StorageClass.
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // UsageSegment is one running interval recorded for resource metering.
@@ -450,6 +476,16 @@ type DevBoxStatus struct {
 	// the effective storageClassName applied at creation time.
 	// +optional
 	RootDisk *RootDiskStatus `json:"rootDisk,omitempty"`
+
+	// dockerDiskPVC is the generated persistent Docker data disk claim name
+	// (<name>-docker) when spec.docker.dataDisk is configured.
+	// +optional
+	DockerDiskPVC string `json:"dockerDiskPVC,omitempty"`
+
+	// dockerDisk reports observed details of the bound persistent Docker data
+	// disk claim, such as the effective storageClassName applied at creation time.
+	// +optional
+	DockerDisk *RootDiskStatus `json:"dockerDisk,omitempty"`
 
 	// rebaseCount counts completed rebases.
 	// +optional

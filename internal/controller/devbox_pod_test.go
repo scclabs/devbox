@@ -982,3 +982,83 @@ func TestBuildPodDockerIntegrationAndSpecHashInvariance(t *testing.T) {
 		t.Fatalf("prepull Pod NodeSelector = %v, missing DockerNodeSelector", prepullPod.Spec.NodeSelector)
 	}
 }
+
+func TestBuildPodPersistentDockerDataDisk(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const testDockerNS = "ns-docker-persist"
+	scName := testStorageClassNVMe
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "docker-box-rootdisk", Namespace: testDockerNS},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: &scName},
+	}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+	rEnabled := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		Scheme: scheme,
+		Config: Config{InitImage: testInitImage, EnableDocker: true, DockerStorageLimit: "70Gi"},
+	}
+
+	ephemeralBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "docker-box", Namespace: testDockerNS},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:  testUbuntuImage,
+			Docker: &devpilotv1alpha1.DockerSpec{Enabled: true},
+		},
+	}
+	podEphemeral, err := rEnabled.buildPod(t.Context(), ephemeralBox, pvc, info, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	persistBox := ephemeralBox.DeepCopy()
+	persistBox.Spec.Docker.DataDisk = &devpilotv1alpha1.DockerDiskSpec{
+		Size: apiresource.MustParse("30Gi"),
+	}
+	dockerClaim, err := rEnabled.ensureDockerDisk(t.Context(), persistBox, pvc)
+	if err != nil {
+		t.Fatalf("ensureDockerDisk(create) error = %v", err)
+	}
+	if dockerClaim.Name != "docker-box-docker" || dockerClaim.Spec.StorageClassName == nil || *dockerClaim.Spec.StorageClassName != scName {
+		t.Fatalf("unexpected Docker claim: %+v", dockerClaim)
+	}
+	persistBox.Spec.Docker.DataDisk.Size = apiresource.MustParse("45Gi")
+	grownClaim, err := rEnabled.ensureDockerDisk(t.Context(), persistBox, pvc)
+	if err != nil {
+		t.Fatalf("ensureDockerDisk(grow) error = %v", err)
+	}
+	if got := grownClaim.Spec.Resources.Requests[corev1.ResourceStorage]; got.Cmp(apiresource.MustParse("45Gi")) != 0 {
+		t.Fatalf("grown Docker claim size = %s, want 45Gi", got.String())
+	}
+
+	podPersist, err := rEnabled.buildPod(t.Context(), persistBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(persistent docker) error = %v", err)
+	}
+	if got := podPersist.Annotations[devpilotv1alpha1.AnnotationDockerDataMount]; got != DockerDataMountPath {
+		t.Fatalf("AnnotationDockerDataMount = %q, want %q", got, DockerDataMountPath)
+	}
+	if _, hasLimit := podPersist.Annotations[devpilotv1alpha1.AnnotationDockerStorageLimit]; hasLimit {
+		t.Fatalf("persistent Docker Pod must not set storage-limit annotation: %v", podPersist.Annotations)
+	}
+	if podPersist.Annotations[AnnotationSpecHash] == podEphemeral.Annotations[AnnotationSpecHash] {
+		t.Fatal("enabling docker.dataDisk must change specHash so Pod mounts the persistent PVC")
+	}
+	if !slices.ContainsFunc(podPersist.Spec.Volumes, func(v corev1.Volume) bool {
+		return v.Name == DockerDiskVolumeName && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "docker-box-docker"
+	}) {
+		t.Fatalf("missing %s volume in %+v", DockerDiskVolumeName, podPersist.Spec.Volumes)
+	}
+	if !slices.ContainsFunc(podPersist.Spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool {
+		return m.Name == DockerDiskVolumeName && m.MountPath == DockerDataMountPath
+	}) {
+		t.Fatalf("missing %s mount in %+v", DockerDataMountPath, podPersist.Spec.Containers[0].VolumeMounts)
+	}
+}

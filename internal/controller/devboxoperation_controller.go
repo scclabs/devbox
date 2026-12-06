@@ -245,12 +245,20 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 		return ctrl.Result{}, fmt.Errorf("delete root disk %s: %w", pvcName, err)
 	}
 
+	dockerPVCName := dockerDiskClaimName(box)
+	dockerPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: dockerPVCName, Namespace: box.Namespace}}
+	if err := r.Delete(ctx, dockerPVC); err != nil && !isNotFound(err) {
+		return ctrl.Result{}, fmt.Errorf("delete Docker disk %s: %w", dockerPVCName, err)
+	}
+
 	before := box.DeepCopy()
 	box.Status.ActiveImage = ""
 	box.Status.ActiveImageDigest = ""
 	box.Status.PendingRebaseImage = ""
 	box.Status.RootDiskPVC = ""
 	box.Status.RootDisk = nil
+	box.Status.DockerDiskPVC = ""
+	box.Status.DockerDisk = nil
 	box.Status.PodName = ""
 	box.Status.NodeName = ""
 	box.Status.LastNodeName = ""

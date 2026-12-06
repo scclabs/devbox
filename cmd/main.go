@@ -168,12 +168,12 @@ func main() {
 			"so ping works without CAP_NET_RAW. Narrow to \"0 0\" for root-only ping, \"1 0\" to explicitly "+
 			"disable ICMP echo sockets, or empty to omit injecting the sysctl.")
 	flag.BoolVar(&enableDocker, "enable-docker", false,
-		"Allow DevBoxes with spec.docker.enabled=true to opt into the host-side docker-broker NRI daemon.")
+		"Allow DevBoxes with spec.docker.enabled=true to opt into the host-side docker-nri NRI daemon.")
 	flag.StringVar(&dockerStorageLimit, "docker-storage-limit", controller.DefaultDockerStorageLimit,
-		"Per-DevBox writable Docker container and image storage limit advertised to docker-broker (e.g. 50Gi).")
+		"Per-DevBox writable Docker container and image storage limit advertised to docker-nri (e.g. 50Gi).")
 	flag.StringVar(&dockerNodeSelector, "docker-node-selector", "",
 		"Optional node selector (key=value[,key=value...]) merged onto Docker-enabled DevBox pods "+
-			"during staged docker-broker rollout.")
+			"during staged docker-nri rollout.")
 	opts := zap.Options{
 		Development: true,
 	}
