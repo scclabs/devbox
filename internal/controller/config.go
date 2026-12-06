@@ -130,6 +130,11 @@ type Config struct {
 	// staged docker-nri rollout.
 	DockerNodeSelector map[string]string
 
+	// EnableResourceView opts DevBox pods into the host-side resview-nri NRI
+	// daemon so free, lscpu, iostat, top, and uptime report container-scoped
+	// Cgroup v2 resources instead of host hardware.
+	EnableResourceView bool
+
 	// RootDiskAccessMode sets the PVC access mode for newly created root disk
 	// and persistent Docker disk claims: ReadWriteOnce (default) or
 	// ReadWriteOncePod (for CSI drivers supporting SINGLE_NODE_SINGLE_WRITER).

@@ -94,6 +94,7 @@ func main() {
 	var enableDocker bool
 	var dockerStorageLimit string
 	var dockerNodeSelector string
+	var enableResourceView bool
 	var rootDiskAccessMode string
 	var commitAllowedRepositories string
 	var commitCPURequest string
@@ -183,6 +184,8 @@ func main() {
 	flag.StringVar(&dockerNodeSelector, "docker-node-selector", "",
 		"Optional node selector (key=value[,key=value...]) merged onto Docker-enabled DevBox pods "+
 			"during staged docker-nri rollout.")
+	flag.BoolVar(&enableResourceView, "enable-resource-view", false,
+		"Opt DevBox pods into host-side resview-nri for container-scoped free/lscpu/iostat resource views.")
 	flag.StringVar(&rootDiskAccessMode, "root-disk-access-mode", string(corev1.ReadWriteOnce),
 		"PVC access mode for newly created DevBox root disk and persistent Docker claims: ReadWriteOnce or ReadWriteOncePod.")
 	flag.StringVar(&commitAllowedRepositories, "commit-allowed-repositories", "",
@@ -265,6 +268,7 @@ func main() {
 		EnableDocker:                enableDocker,
 		DockerStorageLimit:          dockerStorageLimit,
 		DockerNodeSelector:          parsedDockerNodeSelector,
+		EnableResourceView:          enableResourceView,
 		RootDiskAccessMode:          corev1.PersistentVolumeAccessMode(rootDiskAccessMode),
 		CommitAllowedRepositories:   controller.ParseStringList(commitAllowedRepositories),
 		CommitCPURequest:            commitCPURequest,
@@ -294,7 +298,8 @@ func main() {
 		"sshGatewayTrustedKeys", operatorConfig.SSHGatewayTrustedKeys.String(),
 		"pingGroupRange", operatorConfig.EffectivePingGroupRange(),
 		"enableDocker", operatorConfig.EnableDocker,
-		"dockerStorageLimit", operatorConfig.EffectiveDockerStorageLimit())
+		"dockerStorageLimit", operatorConfig.EffectiveDockerStorageLimit(),
+		"enableResourceView", operatorConfig.EnableResourceView)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -402,9 +407,10 @@ func main() {
 	}
 
 	if err := (&controller.DevBoxReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Config: operatorConfig,
+		Client:      mgr.GetClient(),
+		Scheme:      mgr.GetScheme(),
+		Config:      operatorConfig,
+		IdleChecker: &controller.ExecIdleChecker{Config: mgr.GetConfig()},
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devbox")
 		os.Exit(1)
@@ -438,6 +444,7 @@ func main() {
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),
+		Config:    operatorConfig,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devboxoperation")
 		os.Exit(1)

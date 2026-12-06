@@ -6,7 +6,8 @@
 2. 一个 `ReadWriteOnce` 块存储 StorageClass（如 Ceph RBD `block-nvme`、VAST Block `block-vast-cs`；或使用 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)）。根盘**不能**使用节点本地盘，否则节点回收即数据丢失。
 3. 如需在线提交，StorageClass 对应的 `VolumeSnapshotClass`（如 `csi-rbdplugin-snapclass`、`vast-snapshot-cs`）。
 4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
-5. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
+5. 如需让开发机内 `free` / `lscpu` / `iostat` / `top` / `uptime` 仅展示本 Pod Cgroup v2 配额与归属块盘，在节点部署 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri) DaemonSet 并在 Operator 开启 `resourceView.enabled: true`（`--enable-resource-view`）。
+6. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
 
 ## Helm 安装
 
@@ -39,6 +40,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `docker.enabled` | `false` | `--enable-docker`（需集群已部署 `scclabs/docker-nri`） |
 | `docker.storageLimit` | `50Gi` | `--docker-storage-limit`（单 Pod 默认内置 Docker 存储配额） |
 | `docker.nodeSelector` | `{}` | `--docker-node-selector`（仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器，用户显式 `spec.nodeSelector` 优先） |
+| `resourceView.enabled` | `false` | `--enable-resource-view`（需集群已部署 `scclabs/resview-nri`，使 `free`/`lscpu`/`iostat` 只看本 Pod 资源） |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |
 | `access.sshGateway` / `sshTrustedKeys` | `""` / `""` | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` |
 | `access.domain` / `scheme` / `publicPort` / `sshHost` | `""` / `""` / `0` / `""` | `--access-domain` / `--access-scheme` / `--access-public-port` / `--access-ssh-host` |
@@ -93,6 +95,7 @@ extraArgs:
 | `--enable-docker` | `false` | 允许创建 `spec.docker.enabled: true` 的 DevBox Pod |
 | `--docker-storage-limit` | `50Gi` | `spec.docker.storageLimit` 未指定时的默认单 Pod Docker 存储配额 |
 | `--docker-node-selector` | 空 | `key=value,...`，仅对启用内置 Docker 的 DevBox Pod 注入 |
+| `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"` 与 `resview.nri.scclabs.dev/single-process-oom.devbox: "true"`（需节点部署 `scclabs/resview-nri`） |
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |
 | `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址 |
 | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由与网关公钥 |
@@ -116,6 +119,7 @@ extraArgs:
 | `--ssh-listen` | 空 | 内置 SSH 监听地址，如 `:22` |
 | `--ssh-host-key` / `--ssh-authorized-keys` / `--ssh-shell` | `<ssh-dir>/…` / `<ssh-dir>/authorized_keys` / `/bin/bash` | SSH 配置 |
 | `--docker` | `false` | 创建 `/var/run/docker.sock -> /run/devbox-docker/docker.sock` 与 `/etc/profile.d/zz-devbox-docker.sh` |
+| `--check-idle <duration>` | `0` | 检查容器内活跃度（GPU/CPU/IO/SSH）并在 stdout 输出 JSON 后退出 |
 | `--` | — | 其后为受管的用户命令 |
 
 ### `devbox-commit` 参数

@@ -2,7 +2,7 @@
 
 面向机器学习平台的 Kubernetes 交互式开发机 Operator（API Group：`devbox.scclabs.dev/v1alpha1`，目标版本 `0.8.2`）。
 
-DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) 在容器 `pivot_root` 与 `RuntimeDefault` Seccomp 前完成 OverlayFS 持久化叠层组装，结合无特权 `devbox-init`、可选 Pod 级平级容器沙箱 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri)（在 PSA `baseline` 下提供原生 `docker` / `buildx` / `compose` 与 `--gpus`）与流式增量镜像构建 `devbox-commit`，实现**关机/抢占后全系统盘保留、跨节点自由调度**以及**无需 `containerd.sock` 的非特权 OCI 镜像固化**。
+DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) 在容器 `pivot_root` 与 `RuntimeDefault` Seccomp 前完成 OverlayFS 持久化叠层组装，结合无特权 `devbox-init`（内置 SSH/SFTP、CPU 线程收敛、防误杀闲置探针与 OOM/满盘自诊断）、可选 Pod 级平级容器沙箱 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri)（在 PSA `baseline` 下提供原生 `docker` / `buildx` / `compose` 与 `--gpus`）、可选资源视图虚拟化 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri)（使 `free` / `lscpu` / `iostat` 仅展示本 Pod 配额与归属块盘）与流式增量镜像构建 `devbox-commit`，实现**关机/抢占后全系统盘保留、跨节点自由调度**以及**无需 `containerd.sock` 的非特权 OCI 镜像固化**。
 
 ## 核心组件与 CRD
 
@@ -16,7 +16,7 @@ DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://githu
 | --- | --- | --- | --- |
 | `DevBox` | Namespaced | `dbox` | 一台持久化交互式开发机（支持开关机、闲置回收、抢占恢复与计量台账） |
 | `DevBoxCommit` | Namespaced | `dcommit` | 一次不可变的镜像固化任务（离线直读或 CSI 快照在线提交） |
-| `DevBoxOperation` | Namespaced | `dboxop` | 一次不可变的运维操作（`Restart` / `ResetRootDisk` / `Rebase`） |
+| `DevBoxOperation` | Namespaced | `dboxop` | 一次不可变的运维操作（`Restart` / `ResetRootDisk` / `Rebase` / `RestoreRootDisk`） |
 | `ImagePrewarm` | Cluster | `ipw` | 集群级 0-GPU 镜像预热与哨兵固定 |
 
 ## 快速开始

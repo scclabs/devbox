@@ -214,12 +214,33 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 			errs = append(errs, field.Forbidden(idxPath.Child("name"),
 				fmt.Sprintf("%q is reserved for an operator-managed volume", volume.Name)))
 		}
-		if volume.PersistentVolumeClaim == nil || strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName) == "" {
-			errs = append(errs, field.Required(idxPath.Child("persistentVolumeClaim"),
-				"only persistentVolumeClaim volumes are supported"))
-		} else if claim := strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName); strings.HasSuffix(claim, "-rootdisk") || strings.HasSuffix(claim, "-docker") {
-			errs = append(errs, field.Forbidden(idxPath.Child("persistentVolumeClaim", "claimName"),
-				fmt.Sprintf("claimName %q must not reference a managed DevBox rootdisk or docker PVC", claim)))
+		hasPVC := volume.PersistentVolumeClaim != nil
+		hasSecret := volume.Secret != nil
+		switch {
+		case hasPVC && hasSecret:
+			errs = append(errs, field.Invalid(idxPath, volume.Name,
+				"volumes[] must specify exactly one of persistentVolumeClaim or secret"))
+		case hasPVC:
+			claim := strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName)
+			if claim == "" {
+				errs = append(errs, field.Required(idxPath.Child("persistentVolumeClaim", "claimName"),
+					"claimName is required"))
+			} else if strings.HasSuffix(claim, "-rootdisk") || strings.HasSuffix(claim, "-docker") {
+				errs = append(errs, field.Forbidden(idxPath.Child("persistentVolumeClaim", "claimName"),
+					fmt.Sprintf("claimName %q must not reference a managed DevBox rootdisk or docker PVC", claim)))
+			}
+		case hasSecret:
+			secName := strings.TrimSpace(volume.Secret.SecretName)
+			if secName == "" {
+				errs = append(errs, field.Required(idxPath.Child("secret", "secretName"),
+					"secretName is required"))
+			} else if strings.HasSuffix(secName, "-hostkey") || strings.HasSuffix(secName, "-registry") {
+				errs = append(errs, field.Forbidden(idxPath.Child("secret", "secretName"),
+					fmt.Sprintf("secretName %q must not reference a managed DevBox hostkey or registry Secret", secName)))
+			}
+		default:
+			errs = append(errs, field.Required(idxPath,
+				"volumes[] must specify either persistentVolumeClaim or secret"))
 		}
 		mp := volume.MountPath
 		if !strings.HasPrefix(mp, "/") || mp == "/" {

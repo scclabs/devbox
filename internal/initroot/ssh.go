@@ -47,6 +47,10 @@ type SSHOptions struct {
 	Shell string
 	// Env is the environment sessions inherit. Nil inherits this process's.
 	Env []string
+	// OnActivity is called on authenticated SSH/SFTP/forward traffic.
+	OnActivity func()
+	// Banner returns an optional diagnostic warning printed to interactive PTY logins.
+	Banner func() string
 	// Serve is injectable for tests; nil means sshhost.Serve.
 	Serve func(ctx context.Context, cfg sshhost.Config) error
 }
@@ -88,6 +92,8 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 		Logf:               logf,
 		AuthorizedKeysPath: o.AuthorizedKeysPath,
 		PrepareWait:        PrepareCommandWait,
+		OnActivity:         o.OnActivity,
+		Banner:             o.Banner,
 	}
 	if err := cfg.Load(o.HostKeyPath, o.AuthorizedKeysPath); err != nil {
 		logf("Could not load SSH key material; the built-in server stays off", "err", err.Error())

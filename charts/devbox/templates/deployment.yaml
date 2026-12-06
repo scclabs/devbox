@@ -93,6 +93,8 @@ spec:
             {{- with $docker.nodeSelector }}
             - --docker-node-selector={{ . | quote }}
             {{- end }}
+            {{- $resView := .Values.resourceView | default dict }}
+            - --enable-resource-view={{ ternary true false (eq (toString $resView.enabled) "true") }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
             {{- with $httpGateway }}
             - --access-http-gateway={{ . }}

@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -64,6 +65,8 @@ func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
 		sshShell    string
 		docker      bool
 		dockerMount string
+		checkIdle   time.Duration
+		statePath   string
 	)
 	fs.StringVar(&installPath, "install", "",
 		"Copy this binary to the given path and exit; used by the init container that populates the shared volume.")
@@ -91,8 +94,23 @@ func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
 		"Verify host-side docker-nri socket mount and configure Docker CLI login-shell paths.")
 	fs.StringVar(&dockerMount, "docker-mount", initroot.DefaultDockerMount,
 		"Mount path populated by host-side docker-nri when --docker is set.")
+	fs.DurationVar(&checkIdle, "check-idle", 0,
+		"Inspect in-container activity within this duration, emit JSON on stdout, and exit 0.")
+	fs.StringVar(&statePath, "state-path", initroot.DefaultRuntimeStatePath,
+		"Path to the tmpfs activity/diagnostics state file.")
 	if err := fs.Parse(args); err != nil {
 		return 1
+	}
+
+	if checkIdle > 0 {
+		res := initroot.CheckIdle(statePath, checkIdle)
+		raw, err := json.Marshal(res)
+		if err != nil {
+			logf("Could not encode idle status", "err", err.Error())
+			return 1
+		}
+		_, _ = fmt.Fprintln(os.Stdout, string(raw))
+		return 0
 	}
 
 	if noop {
@@ -153,6 +171,7 @@ func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
 		Command:     initroot.Command{Path: argv[0], Args: argv[1:]},
 		SSH:         sshOptions,
 		Docker:      dockerOptions,
+		StatePath:   statePath,
 		Logf:        logf,
 	})
 	if err != nil {

@@ -26,7 +26,8 @@
 | `zone` | string | — | 映射为 `topology.kubernetes.io/zone`，与 `nodeSelector` 合并，冲突以 `nodeSelector` 为准 |
 | `rootDisk.size` | Quantity | `100Gi` | 根盘大小；只允许扩容（CEL） |
 | `rootDisk.storageClassName` | string | Operator 默认值 | 必须为 RWO 块存储；根盘 PVC 存在期间不可变（需 Webhook） |
-| `volumes` | []DevBoxVolume，≤32 | — | 额外 PVC 挂载，**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`docker-data`、`shm`、`ssh-hostkey`；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/mnt/.devbox-docker`、`/run/devbox`、`/run/devbox-docker`、`/dev/shm` |
+| `rootDisk.fromSnapshot` | string | — | 可选：首次创建根盘 PVC 时从同命名空间已就绪的 `VolumeSnapshot` 秒级 CoW 克隆 |
+| `volumes` | []DevBoxVolume，≤32 | — | 额外挂载（`persistentVolumeClaim` 或只读内存 `secret` 二选一），**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`docker-data`、`shm`、`ssh-hostkey`；禁止引用受管 PVC（`*-rootdisk`/`*-docker`/`managed-by=devbox`）与受管 Secret（`*-hostkey`/`*-registry`/`managed-by=devbox`）；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/mnt/.devbox-docker`、`/run/devbox`、`/run/devbox-ssh`、`/run/devbox-docker`、`/dev/shm`、`/proc`、`/sys`、`/dev` |
 | `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-nri` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)`。内层容器禁用 `--device-cgroup-rule`、带 `DriverOpts` 的 volume 与外部日志驱动（仅支持 `json-file`/`local`/`none`），`--oom-score-adj < 0`、`--ulimit`、`--shm-size` 与 `docker update` 自动钳制在当前 Pod 边界内 |
 | `docker.dataDisk.size` | Quantity | `50Gi`（声明 `dataDisk` 时） | 可选持久化 Docker 数据块盘（`<name>-docker` PVC，采用 `overlay2` 驱动，跨关机与跨节点持久保留镜像、容器 `upperdir` 与 Volume）；仅允许扩容（CEL）。省略整段 `dataDisk` 时走无状态宿主机 `containerd` 极速模式 |
 | `docker.dataDisk.storageClassName` | string | 继承根盘 StorageClass | 必须为 RWO 块存储；`<name>-docker` PVC 存在期间不可变（需 Webhook） |
@@ -130,8 +131,9 @@
 | `Restart` | `desiredState: Running` 且阶段为 `Running` / `Failed` | 删除并重建 Pod，根盘完整保留；存在 `status.pendingRebaseImage` 时一并完成 Rebase |
 | `ResetRootDisk` | 阶段为 `Stopped` / `Failed` | 删除 `<name>-rootdisk` PVC，清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage`；下次开机按当前 `spec.image` 重建根盘 |
 | `Rebase` | 无 | 把 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动清空 `upper/` 并切换底座；运行中的 DevBox 立即重建 Pod |
+| `RestoreRootDisk` | 阶段为 `Stopped` / `Failed` | 校验同命名空间 `snapshotName` `VolumeSnapshot` 就绪后，删除旧 `<name>-rootdisk` PVC 并以该快照为 `DataSource` 原名重建根盘实现秒级回滚 |
 
-- `targetImage` 仅允许 `type: Rebase`；同一 DevBox 上的操作按创建顺序串行执行（`Running` / `Pending`）。
+- `targetImage` 仅允许 `type: Rebase`；`snapshotName` 仅允许且必填于 `type: RestoreRootDisk`；同一 DevBox 上的操作按创建顺序串行执行（`Running` / `Pending`）。
 - 前置条件不满足时直接进入 `Failed`（`DevBoxNotRunning` / `DevBoxNotStopped` / `DevBoxNotFound`），不污染 `DevBox.status.phase`。
 
 ```yaml
@@ -174,10 +176,10 @@ CEL 规则（始终生效）：
 1. `rootDisk.size` 大于 0 且单调不减。
 2. `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH` 环境变量不得被覆盖。
 3. `tolerations` 禁止空 key `Exists` 及 `control-plane`/`master` 污点容忍。
-4. `volumes[]` 保留名、`mountPath` 规范化与唯一性、不得遮蔽 Operator 路径；只支持 `persistentVolumeClaim`。
+4. `volumes[]` 保留名、`mountPath` 规范化与唯一性、不得遮蔽 Operator 路径；支持 `persistentVolumeClaim` 或只读 `secret` 二选一，并禁止引用受管 PVC 与受管 Secret。
 5. `access.ports[]` 名称不为 `ssh`、端口唯一；配置 `authorizedKeys` 时不得占用 22。
 6. `shmSizePercent` 取值 1–100。
-7. `DevBoxCommit.spec`、`DevBoxOperation.spec` 不可变；`rebaseDevBox` 不能与 `Freeze` 组合；`targetImage` 只允许 `Rebase`。
+7. `DevBoxCommit.spec`、`DevBoxOperation.spec` 不可变；`rebaseDevBox` 不能与 `Freeze` 组合；`targetImage` 只允许 `Rebase`；`snapshotName` 仅允许且必填于 `RestoreRootDisk`。
 
 Validating Webhook 额外执行（读取 `status`）：
 
@@ -224,7 +226,7 @@ kubectl patch devbox pytorch-dev --type=merge -p '{"spec":{"desiredState":"Runni
 
 - **闲置超时与抢占**：以独立 `fieldManager: devbox-lifecycle` 的 SSA 把 `spec.desiredState` 改写为 `Stopped`，`status.stopReason` 记录原因；被抢占时另设 `Preempted=True` Condition 与 `Warning Preempted` Event。控制器不会自动拉起被抢占的实例。
 - **真实故障**：不改写 `desiredState`，保持 `Failed` 并闭合计量段（`NodeFailure`），保留现场 Pod 供排障，不计入停机保留倒计时。
-- **闲置关机**：`spec.lifecycle.idleShutdownMinutes > 0` 时，自开机或最近一次 `devbox.scclabs.dev/last-active`（RFC 3339）心跳起超过阈值自动关机。
+- **闲置关机**：`spec.lifecycle.idleShutdownMinutes > 0` 时，自开机或最近一次 `devbox.scclabs.dev/last-active`（RFC 3339）心跳起超过阈值触发复核：控制器单次调用 `devbox-init --check-idle` 检查容器内 GPU 设备占用（`/dev/nvidia[0-9]*`）、Cgroup CPU/IO 活跃度与 SSH/SFTP 交互时间，若仍有后台训练或交互则自动刷新 `last-active` 推迟关机，确认闲置后自动关机。
 - **停机保留**：由 `--retention-days-after-stop`（默认 15 天，`0` 关闭）控制；到期前 72h / 24h 设置 `RetentionExpiring=True` 并发出预警 Event；到期后按 `retention.reclaim` 处理根盘（`trash` 打上 `voltrash.scclabs.dev/expire-at` 并解除 OwnerReference 交给 `voltrash` 回收站；`delete` 直接删除）。
 - **计量台账**：每次进入 `Running` 开启一条 `status.segments[]`，停机/故障/释放时闭合，记录 `nodeName`、`startTime`、`endTime`、`durationSeconds`、`endReason`（`UserStopped` / `IdleTimeout` / `Preempted` / `NodeFailure` / `Released`）与资源快照。`segments` 最多 256 条，超出归档至 `archivedUsageSeconds`，`totalUsageSeconds` 严格单调递增。
 

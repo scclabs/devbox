@@ -48,6 +48,10 @@ type DevBoxReconciler struct {
 	// cache. A nil one falls back to Client, which is what the envtest suite
 	// wants because its client does not cache.
 	APIReader client.Reader
+	// IdleChecker optionally verifies in-container CPU/GPU/IO/SSH activity
+	// right before idleShutdownMinutes stops a running DevBox, preventing
+	// false shutdowns of background tmux/GPU workloads.
+	IdleChecker IdleChecker
 
 	// pinnedImages caches ImageInfo by repo@digest. A digest is immutable, so
 	// entries never go stale.
@@ -134,6 +138,9 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilotv1alpha1.DevBox) (ctrl.Result, error) {
 	pvc, err := r.ensureRootDisk(ctx, box)
 	if err != nil {
+		if errors.Is(err, errRootDiskRestoreInProgress) {
+			return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+		}
 		if errors.Is(err, errResourceNotOwned) {
 			r.setFailed(ctx, box, "ResourceConflict", err)
 			return ctrl.Result{}, nil

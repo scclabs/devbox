@@ -289,7 +289,7 @@ func routeObject(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind, name
 	controller, blockOwnerDeletion := true, true
 	obj.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion:         devpilotv1alpha1.GroupVersion.String(),
-		Kind:               "DevBox",
+		Kind:               kindDevBox,
 		Name:               box.Name,
 		UID:                box.UID,
 		Controller:         &controller,

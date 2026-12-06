@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -88,6 +89,13 @@ type Config struct {
 	// registration and returns a wait closure that reads the reaped exit status
 	// instead of racing unix.Wait4(-1) with cmd.Wait().
 	PrepareWait func(cmd *exec.Cmd, start func() error) (func() error, error)
+	// OnActivity, when set, is called whenever an authenticated session sends
+	// interactive input, executes a command, transfers SFTP traffic, or
+	// forwards TCP bytes.
+	OnActivity func()
+	// Banner, when set, returns an optional warning banner printed to
+	// interactive PTY login shells (never to exec or SFTP channels).
+	Banner func() string
 }
 
 // Load fills the key material from disk. The operator writes both files into a
@@ -328,6 +336,7 @@ func session(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Requ
 				}
 				started = true
 				_ = req.Reply(true, nil)
+				notifyActivity(cfg)
 				spec = sessionSpec{term: term, dims: dims, user: user, pty: ptyReq}
 				if req.Type == "exec" {
 					spec.command = parseString(req.Payload)
@@ -337,8 +346,21 @@ func session(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Requ
 					code := runShell(ctx, channel, termFile, spec, cfg, logf)
 					_ = sendExitStatus(channel, uint32(code))
 				}()
+			case "subsystem":
+				if started || parseString(req.Payload) != "sftp" {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				started = true
+				_ = req.Reply(true, nil)
+				notifyActivity(cfg)
+				go func() {
+					defer close(finished)
+					code := runSFTP(channel, cfg, logf)
+					_ = sendExitStatus(channel, uint32(code))
+				}()
 			default:
-				// subsystem (sftp), agent forwarding and X11 are not offered.
+				// Agent forwarding and X11 are not offered.
 				_ = req.Reply(false, nil)
 			}
 		}
@@ -381,7 +403,7 @@ func runShell(
 
 	if !spec.pty && spec.command != "" {
 		// No PTY: a plain command run, where stderr stays separate from stdout.
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = channel, channel, channel.Stderr()
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = wrapActivityReader(channel, cfg), channel, channel.Stderr()
 		waitFn, err := prepareCommandWait(cfg, cmd, cmd.Start)
 		if err != nil {
 			return exitCode(err, logf, spec)
@@ -411,18 +433,99 @@ func runShell(
 		_ = ptmx.Close()
 	}()
 
+	// Print optional diagnostic banner (e.g. recent OOM or full-disk warnings)
+	// only on interactive login shells, never on exec or SFTP streams.
+	if spec.command == "" && cfg.Banner != nil {
+		if msg := strings.TrimSpace(cfg.Banner()); msg != "" {
+			formatted := strings.ReplaceAll(msg, "\n", "\r\n") + "\r\n"
+			_, _ = io.WriteString(channel, formatted)
+		}
+	}
+
 	// Client to shell. End of input is the terminal's own end-of-file character
 	// rather than closing the master: closing it sends the shell a SIGHUP, which
 	// kills a command that has already produced its output — `ssh -tt host cmd`
 	// from a script closes its stdin immediately, so the shell must be allowed to
 	// run to completion.
 	go func() {
-		_, _ = io.Copy(ptmx, channel)
+		_, _ = io.Copy(ptmx, wrapActivityReader(channel, cfg))
 		_, _ = ptmx.Write([]byte{ptyEOF})
 	}()
 	_, _ = io.Copy(channel, ptmx)
 
 	return exitCode(waitFn(), logf, spec)
+}
+
+// runSFTP serves the built-in pure-Go SFTP subsystem over channel so modern
+// scp (OpenSSH >= 9.0), sftp, and IDE file transfer work without an image
+// sftp-server binary and without writing temp files to a full root disk.
+func runSFTP(channel ssh.Channel, cfg Config, logf func(string, ...any)) int {
+	var opts []sftp.ServerOption
+	if dir := workDir(cfg.Env); dir != "" {
+		opts = append(opts, sftp.WithServerWorkingDirectory(dir))
+	}
+	rwc := &activityReadWriteCloser{ReadWriteCloser: channel, onActivity: cfg.OnActivity}
+	srv, err := sftp.NewServer(rwc, opts...)
+	if err != nil {
+		logf("Could not start SFTP subsystem", "err", err.Error())
+		return 1
+	}
+	// Do not call srv.Close() before returning: sftp.Server.Serve() already
+	// closes every open file handle, while srv.Close() closes the underlying
+	// SSH channel and would prevent session() from sending exit-status 0
+	// (which OpenSSH scp requires to exit cleanly).
+	if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
+		logf("SFTP subsystem stopped with error", "err", err.Error())
+		return 1
+	}
+	return 0
+}
+
+func notifyActivity(cfg Config) {
+	if cfg.OnActivity != nil {
+		cfg.OnActivity()
+	}
+}
+
+func wrapActivityReader(r io.Reader, cfg Config) io.Reader {
+	if cfg.OnActivity == nil {
+		return r
+	}
+	return &activityReader{r: r, onActivity: cfg.OnActivity}
+}
+
+type activityReader struct {
+	r          io.Reader
+	onActivity func()
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 && a.onActivity != nil {
+		a.onActivity()
+	}
+	return n, err
+}
+
+type activityReadWriteCloser struct {
+	io.ReadWriteCloser
+	onActivity func()
+}
+
+func (a *activityReadWriteCloser) Read(p []byte) (int, error) {
+	n, err := a.ReadWriteCloser.Read(p)
+	if n > 0 && a.onActivity != nil {
+		a.onActivity()
+	}
+	return n, err
+}
+
+func (a *activityReadWriteCloser) Write(p []byte) (int, error) {
+	n, err := a.ReadWriteCloser.Write(p)
+	if n > 0 && a.onActivity != nil {
+		a.onActivity()
+	}
+	return n, err
 }
 
 func prepareCommandWait(cfg Config, cmd *exec.Cmd, start func() error) (func() error, error) {
@@ -484,18 +587,21 @@ func keysEqual(a, b ssh.PublicKey) bool {
 	return bytes.Equal(a.Marshal(), b.Marshal())
 }
 
-// workDir resolves the directory a session starts in: HOME when it exists, as
-// a login shell would use, and "" otherwise so the inherited directory stands.
+// workDir resolves the directory a session starts in: the last HOME entry in
+// env when it exists, as a login shell would use, and "" otherwise so the
+// inherited directory stands.
 func workDir(env []string) string {
+	var home string
 	for _, entry := range env {
-		value, found := strings.CutPrefix(entry, "HOME=")
-		if !found || value == "" {
-			continue
+		if value, found := strings.CutPrefix(entry, "HOME="); found && value != "" {
+			home = value
 		}
-		if info, err := os.Stat(value); err == nil && info.IsDir() {
-			return value
-		}
+	}
+	if home == "" {
 		return ""
+	}
+	if info, err := os.Stat(home); err == nil && info.IsDir() {
+		return home
 	}
 	return ""
 }
@@ -633,9 +739,10 @@ func forward(ctx context.Context, newChannel ssh.NewChannel, cfg Config) {
 	}
 	go ssh.DiscardRequests(requests)
 
+	notifyActivity(cfg)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _ = io.Copy(upstream, channel)
+		_, _ = io.Copy(upstream, wrapActivityReader(channel, cfg))
 		if tcp, ok := upstream.(*net.TCPConn); ok {
 			_ = tcp.CloseWrite()
 		}

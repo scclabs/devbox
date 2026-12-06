@@ -6,7 +6,7 @@
 - 仅公钥认证；用户名任意，登录 shell 默认 `/bin/bash`（可由 `--ssh-shell` 覆盖）。
 - HostKey 持久化在 `<name>-hostkey` Secret（`ssh_host_ed25519_key` / `.pub`），跨开关机与跨节点不变，客户端 `known_hosts` 不会报警。删除该 Secret 即可轮换。
 - 配置 SSH 网关时，网关自身的身份公钥由 `--ssh-gateway-trusted-keys` 指向的 ConfigMap（键 `authorized_keys`）提供，Operator 只把它渲染进 Secret 的 `authorized_keys`，从不写入用户的 `spec`；轮换后无需重建 Pod。
-- 支持交互式 Shell、`exec` 与 `direct-tcpip` 本地端口转发（`ssh -L`），但转发目标只允许回环地址（`localhost` / `127.0.0.0/8` / `::1`）；不实现 SFTP 与 agent/X11 转发。依赖 SFTP 的客户端请改用 `access.ports` 暴露 Web 端口（如 `code-server`）。
+- 支持交互式 Shell、`exec`、内置纯 Go **SFTP 子系统**（开箱兼容现代 OpenSSH `scp` / `sftp` 与 Remote IDE 文件传输，且驻留内存卷 `/run/devbox`，根盘 100% 写满时仍可登录删文件自救）与 `direct-tcpip` 本地端口转发（`ssh -L`，转发目标仅限回环地址 `localhost` / `127.0.0.0/8` / `::1`）；不实现 agent/X11 转发。交互式登录首屏自动提示近期子进程 Cgroup OOM 与根盘高水位诊断告警（不污染 `exec` / SFTP 流）。
 
 ## HTTP / gRPC 端口与北向路由
 
@@ -53,7 +53,7 @@ Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities
 - **凭证命名空间完全隔离**：启用 `--build-namespace-suffix`（默认 `-build`）与 `--devbox-registry-secret` 时，控制器通过 `DeletionPolicy: Retain` 静态 `VolumeSnapshotContent` 将只读快照桥接至 `<project>-build` 命名空间，克隆 PVC 与构建 Job 均在 `<project>-build` 内执行并直接挂载隔离推送 Secret，**不在租户命名空间落盘任何推送凭证**；同时支持 `--commit-allowed-repositories`（含 `{namespace}` 占位符）约束目标推送仓库前缀。
 - **防根盘篡改与凭证打包**：控制器向 `devbox-commit` 显式传入可信 `--base-image` / `--base-digest`（优先于盘内 `.meta/base-image.json`）；扫描器通过 `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` / `os.OpenRoot` 防中间目录软链逃逸，并默认剔除 `~/.ssh/id_*`、`~/.kube/**`、`~/.docker/config.json`、`~/.netrc`、`~/.git-credentials`、`~/.aws/credentials`、`~/.cache/huggingface/token` 等常见用户个人凭证。
 - **多租户 P2P 镜像分发提示**：若集群启用 Spegel，**严禁**将私有租户固化镜像仓库加入 Spegel `registries`，仅限公共基础镜像库。
-- **可选 NRI 准入策略**：Chart 提供 `admissionPolicy.nri.enabled: true`（Kubernetes ≥ 1.30 `ValidatingAdmissionPolicy`），禁止除 DevBox 控制器外的任何主体在裸 Pod 上写入 `overlay.nri.scclabs.dev/*` 与 `docker.nri.scclabs.dev/*` 注解。
+- **可选 NRI 准入策略**：Chart 提供 `admissionPolicy.nri.enabled: true`（Kubernetes ≥ 1.30 `ValidatingAdmissionPolicy`），禁止除 DevBox 控制器外的任何主体在裸 Pod 上写入 `overlay.nri.scclabs.dev/*`、`docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` 注解。
 
 启用 `spec.docker.enabled: true` 时，DevBox Pod 本身仍完全满足 PSA `baseline`（零 `privileged`、零 `hostPath`、零 `CAP_SYS_ADMIN`）；内层容器由宿主机 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) 通过 API 重写（含封禁带 `DriverOpts`/异构挂载的 volume、`--device-cgroup-rule` 与非本地日志驱动 `syslog`/`fluentd`/`journald` 等，拦截 `docker update` 超限扩容，以及将 `docker info` 硬件指标虚拟化为本 Pod 配额）与强制 `docker-nri-runc` OCI Wrapper（内置 `runc v1.6+`）双重收敛在所属 Pod 的 Cgroup 配额（含叶子节点 Memory/CPU/PIDs 上限与 Burstable 单倍预算）、父容器 `CapBnd` 能力子集、父容器硬 `rlimit`（`--ulimit` 不得越过 Pod 硬限，`nofile <= 65535`）与 OOM 优先级下限（`--oom-score-adj` 钳制为 `>= max(0, PodOomScoreAdj)`）、网络/PID/IPC 命名空间、白名单 GPU 设备及 `openat2(RESOLVE_IN_ROOT)` 容器内视图之内；客户端二进制目录以只读（`ro`）挂载、`docker.sock` 严格限制为 `root` 属主且仅允许 `0600`/`0660`，并由 `devbox-init` 启动时做 fail-closed 校验。
 
