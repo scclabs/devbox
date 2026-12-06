@@ -216,12 +216,10 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	}
 	dockerName := dockerDiskClaimName(box)
 	if r.Config.RetentionReclaimMode() == ReclaimDelete {
-		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: box.Namespace}}
-		if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
+		if err := r.deleteOwnedPVC(ctx, box, name); err != nil {
 			return fmt.Errorf("delete released root disk %s: %w", name, err)
 		}
-		dockerPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: dockerName, Namespace: box.Namespace}}
-		if err := r.Delete(ctx, dockerPVC); err != nil && !isNotFound(err) {
+		if err := r.deleteOwnedPVC(ctx, box, dockerName); err != nil {
 			return fmt.Errorf("delete released Docker disk %s: %w", dockerName, err)
 		}
 		log.Info("Deleted root disk of an expired devbox", "pvc", name)
@@ -244,6 +242,28 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	return nil
 }
 
+// deleteOwnedPVC deletes the named PVC only when it is owned by box.
+func (r *DevBoxReconciler) deleteOwnedPVC(ctx context.Context, box *devpilotv1alpha1.DevBox, name string) error {
+	if name == "" {
+		return nil
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !isOwnedByDevBox(pvc, box) {
+		logf.FromContext(ctx).Info("Skipped deleting unowned PVC during retention release", "pvc", name, "devbox", box.Name)
+		return nil
+	}
+	if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
+		return err
+	}
+	return nil
+}
+
 // moveToTrash hands the root disk to the recycler. The claim loses its owner
 // reference in the same update: garbage collection would otherwise delete the
 // volume the recycler is now responsible for, which is the difference between a
@@ -252,6 +272,10 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); err != nil {
 		return client.IgnoreNotFound(fmt.Errorf("get root disk %s: %w", name, err))
+	}
+	if !isOwnedByDevBox(pvc, box) {
+		logf.FromContext(ctx).Info("Skipped handing unowned PVC to voltrash", "pvc", name, "devbox", box.Name)
+		return nil
 	}
 	if pvc.Labels == nil {
 		pvc.Labels = map[string]string{}

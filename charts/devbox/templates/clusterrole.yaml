@@ -45,11 +45,8 @@ rules:
       - ""
     resources:
       - pods
-      - pods/exec
-      - events
       - services
       - secrets
-      - configmaps
     verbs:
       - create
       - delete
@@ -58,6 +55,25 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - ""
+    resources:
+      - pods/exec
+    verbs:
+      - create
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
   - apiGroups:
       - events.k8s.io
     resources:
@@ -77,14 +93,6 @@ rules:
       - patch
       - update
       - watch
-  - apiGroups:
-      - ""
-    resources:
-      - persistentvolumeclaims/status
-    verbs:
-      - get
-      - patch
-      - update
   # The commit controller creates <project>-build on first use to hold the
   # copied push credential, and refreshes an existing one on later builds.
   - apiGroups:
@@ -124,6 +132,7 @@ rules:
       - snapshot.storage.k8s.io
     resources:
       - volumesnapshots
+      - volumesnapshotcontents
     verbs:
       - create
       - delete

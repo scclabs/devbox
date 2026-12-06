@@ -217,6 +217,9 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 		if volume.PersistentVolumeClaim == nil || strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName) == "" {
 			errs = append(errs, field.Required(idxPath.Child("persistentVolumeClaim"),
 				"only persistentVolumeClaim volumes are supported"))
+		} else if claim := strings.TrimSpace(volume.PersistentVolumeClaim.ClaimName); strings.HasSuffix(claim, "-rootdisk") || strings.HasSuffix(claim, "-docker") {
+			errs = append(errs, field.Forbidden(idxPath.Child("persistentVolumeClaim", "claimName"),
+				fmt.Sprintf("claimName %q must not reference a managed DevBox rootdisk or docker PVC", claim)))
 		}
 		mp := volume.MountPath
 		if !strings.HasPrefix(mp, "/") || mp == "/" {

@@ -121,7 +121,9 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(route.GetLabels()).To(HaveKeyWithValue(LabelDevBoxName, "demo"))
 		Expect(metav1.IsControlledBy(route, box)).To(BeTrue())
 		hosts, _, _ := unstructured.NestedStringSlice(route.Object, "spec", "hostnames")
-		Expect(hosts).To(Equal([]string{"api-demo-" + namespace + "." + testAccessDomain}))
+		expectedAPIHost := publishedHost(box, "api", testAccessDomain)
+		expectedInferHost := publishedHost(box, "infer", testAccessDomain)
+		Expect(hosts).To(Equal([]string{expectedAPIHost}))
 		parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
 		Expect(parents).To(HaveLen(1))
 		Expect(parents[0]).To(HaveKeyWithValue("sectionName", testHTTPSection))
@@ -143,11 +145,11 @@ var _ = Describe("DevBox northbound routes", func() {
 
 		By("publishing the addresses those routes serve")
 		Expect(box.Status.Endpoints).NotTo(BeNil())
-		Expect(box.Status.Endpoints.SSH).To(Equal("ssh://demo-" + namespace + "@" + testSSHHost))
+		Expect(box.Status.Endpoints.SSH).To(Equal("ssh://" + publishedSSHUsername(box) + "@" + testSSHHost))
 		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("api",
-			"https://api-demo-"+namespace+"."+testAccessDomain+":7443/"))
+			"https://"+expectedAPIHost+":7443/"))
 		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("infer",
-			"grpcs://infer-demo-"+namespace+"."+testAccessDomain+":7443/"))
+			"grpcs://"+expectedInferHost+":7443/"))
 
 		By("reporting AccessReady False until the gateways accept the routes")
 		cond := meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady)
@@ -232,7 +234,7 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(metav1.IsControlledBy(route, box)).To(BeTrue())
 		hosts, _, _ := unstructured.NestedStringSlice(route.Object, "spec", "hostnames")
-		Expect(hosts).To(Equal([]string{"api-adopt-" + namespace + "." + testAccessDomain}))
+		Expect(hosts).To(Equal([]string{publishedHost(box, "api", testAccessDomain)}))
 		parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
 		Expect(parents).To(HaveLen(1))
 		Expect(parents[0]).To(HaveKeyWithValue(fieldName, testHTTPGateway))

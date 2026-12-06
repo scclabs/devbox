@@ -17,9 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -55,29 +58,46 @@ func TestPublishedURLs(t *testing.T) {
 	}
 	box := endpointTestBox("team-a", "demo")
 	host := publishedHost(box, "api", testAccessDomain)
-	if want := "api-demo-team-a.dev.example.com"; host != want {
-		t.Fatalf("host = %q, want %q", host, want)
+	if !strings.HasPrefix(host, "api-demo-team-a-") || !strings.HasSuffix(host, "."+testAccessDomain) {
+		t.Fatalf("host = %q, want api-demo-team-a-<hash>.%s", host, testAccessDomain)
 	}
-	if got := publishedURL(host, 7443, DefaultAccessScheme); got != "https://api-demo-team-a.dev.example.com:7443/" {
+	if got := publishedURL(host, 7443, DefaultAccessScheme); got != "https://"+host+":7443/" {
 		t.Fatalf("url = %q", got)
 	}
-	if got := publishedURL(host, 443, DefaultAccessScheme); got != "https://api-demo-team-a.dev.example.com/" {
+	if got := publishedURL(host, 443, DefaultAccessScheme); got != "https://"+host+"/" {
 		t.Fatalf("default https port not omitted: %q", got)
 	}
-	if got := publishedURL(host, 443, "http"); got != "http://api-demo-team-a.dev.example.com:443/" {
+	if got := publishedURL(host, 443, "http"); got != "http://"+host+":443/" {
 		t.Fatalf("non-default port omitted: %q", got)
 	}
-	if got := publishedSSHUsername(box); got != "demo-team-a" {
-		t.Fatalf("ssh username = %q, want %q", got, "demo-team-a")
+	sshUser := publishedSSHUsername(box)
+	if !strings.HasPrefix(sshUser, "demo-team-a-") || len(sshUser) > maxPublishedSSHUsernameLen {
+		t.Fatalf("ssh username = %q, want bounded demo-team-a-<hash>", sshUser)
 	}
-	if got := publishedSSHEndpoint("demo-team-a", "ssh.example.com:2222"); got != "ssh://demo-team-a@ssh.example.com:2222" {
+	if got := publishedSSHEndpoint(sshUser, "ssh.example.com:2222"); got != "ssh://"+sshUser+"@ssh.example.com:2222" {
 		t.Fatalf("ssh endpoint = %q", got)
 	}
-	if got := publishedSSHEndpoint("demo-team-a", "ssh.example.com:22"); got != "ssh://demo-team-a@ssh.example.com" {
+	if got := publishedSSHEndpoint(sshUser, "ssh.example.com:22"); got != "ssh://"+sshUser+"@ssh.example.com" {
 		t.Fatalf("ssh default port endpoint = %q", got)
 	}
-	if got := publishedSSHEndpoint("demo-team-a", "ssh.example.com"); got != "ssh://demo-team-a@ssh.example.com" {
+	if got := publishedSSHEndpoint(sshUser, "ssh.example.com"); got != "ssh://"+sshUser+"@ssh.example.com" {
 		t.Fatalf("ssh bare host endpoint = %q", got)
+	}
+}
+
+func TestPublishedNamesPreventCrossNamespaceCollisions(t *testing.T) {
+	boxA := endpointTestBox("alpha", "gpu-team")
+	boxB := endpointTestBox("team-alpha", "gpu")
+
+	hostA := publishedHost(boxA, "web", testAccessDomain)
+	hostB := publishedHost(boxB, "web", testAccessDomain)
+	if hostA == hostB {
+		t.Fatalf("expected distinct hosts for alpha/gpu-team and team-alpha/gpu, both got %q", hostA)
+	}
+	userA := publishedSSHUsername(boxA)
+	userB := publishedSSHUsername(boxB)
+	if userA == userB {
+		t.Fatalf("expected distinct SSH usernames for alpha/gpu-team and team-alpha/gpu, both got %q", userA)
 	}
 }
 
@@ -114,6 +134,24 @@ func TestGatewayKeysAreBackendOnly(t *testing.T) {
 	if got := userAuthorizedKeys(box, []string{testGatewayKey}); len(got) != 1 || got[0] != testUserKey {
 		t.Fatalf("user keys = %q, want only the user's key", got)
 	}
+	// OpenSSH key options prefix on a gateway key must not bypass stripping.
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realGW := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	box.Spec.Access.SSH.AuthorizedKeys = []string{
+		testUserKey,
+		`command="/bin/sh",no-pty ` + realGW,
+	}
+	if got := userAuthorizedKeys(box, []string{realGW}); len(got) != 1 || got[0] != testUserKey {
+		t.Fatalf("user keys with option-prefixed gateway key = %q, want only user key", got)
+	}
+	box.Spec.Access.SSH.AuthorizedKeys = []string{testUserKey, testGatewayKey + " projected", testUserKey + " again"}
 	rendered := string(authorizedKeysData(box, []string{testGatewayKey}))
 	lines := strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
 	if len(lines) != 2 || lines[0] != testUserKey || !strings.HasPrefix(lines[1], testGatewayKey) {

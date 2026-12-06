@@ -1,6 +1,6 @@
 # Build the devbox-commit streaming image builder
 # Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.26
-ARG BASE_IMAGE=golang:1.26
+ARG BASE_IMAGE=golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 # distroless/static carries no shell and no package manager, so pulling it
 # cannot execute an installer and a scanner sees nothing installed. The build
 # job runs this image non-root with every capability dropped.
-FROM gcr.io/distroless/static:nonroot
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=builder /workspace/devbox-commit /devbox-commit
 USER 65532:65532
 ENTRYPOINT ["/devbox-commit"]

@@ -134,6 +134,10 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilotv1alpha1.DevBox) (ctrl.Result, error) {
 	pvc, err := r.ensureRootDisk(ctx, box)
 	if err != nil {
+		if errors.Is(err, errResourceNotOwned) {
+			r.setFailed(ctx, box, "ResourceConflict", err)
+			return ctrl.Result{}, nil
+		}
 		reason := "RootDiskFailed"
 		if errors.Is(err, errRootDiskStorageClassRequired) {
 			reason = "RootDiskStorageClassRequired"
@@ -153,6 +157,10 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	}
 	if dockerPersistent(box) && r.Config.EnableDocker {
 		if err := r.reconcileDockerDisk(ctx, box, pvc); err != nil {
+			if errors.Is(err, errResourceNotOwned) {
+				r.setFailed(ctx, box, "ResourceConflict", err)
+				return ctrl.Result{}, nil
+			}
 			r.setFailed(ctx, box, "DockerDiskFailed", err)
 			return ctrl.Result{}, err
 		}
@@ -182,9 +190,13 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 
 	pod, err := r.currentPod(ctx, box)
 	if err != nil {
+		if errors.Is(err, errResourceNotOwned) {
+			r.setFailed(ctx, box, "ResourceConflict", err)
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
-	if err := r.ensureWorkloadRoleLabel(ctx, pod); err != nil {
+	if err := r.ensureWorkloadRoleLabel(ctx, box, pod); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -276,6 +288,10 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 	if !pod.DeletionTimestamp.IsZero() {
 		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 	}
+	if !isOwnedByDevBox(pod, box) {
+		r.setFailed(ctx, box, "ResourceConflict", fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, pod.Namespace, pod.Name))
+		return ctrl.Result{}, nil
+	}
 	log.Info("Deleting DevBox pod", "pod", pod.Name)
 	if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1DeleteBackground)); err != nil && !isNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("delete pod %s: %w", pod.Name, err)
@@ -299,7 +315,7 @@ func (r *DevBoxReconciler) handlePreemption(ctx context.Context, box *devpilotv1
 	}
 	nodeName := box.Status.NodeName
 	r.markPreempted(box, "Preempted", message)
-	if err := r.deletePod(ctx, podName, box.Namespace); err != nil {
+	if err := r.deleteOwnedPod(ctx, box, podName); err != nil && !errors.Is(err, errResourceNotOwned) {
 		return true, err
 	}
 	if err := r.deletePrepullPod(ctx, box); err != nil {

@@ -47,8 +47,22 @@ func publishedSchemes(raw string) (httpScheme, grpcScheme string) {
 	}
 }
 
+// publishedHost builds a single-label wildcard-TLS-compatible hostname for an
+// exposed DevBox port. A deterministic hash over (namespace, devbox, port)
+// separated by NUL bytes is always appended so distinct tenants with hyphenated
+// names (e.g. alpha/gpu-team vs team-alpha/gpu) can never collide on a shared gateway.
 func publishedHost(box *devpilotv1alpha1.DevBox, portName, domain string) string {
-	return publishedDNSLabel(portName+"-"+box.Name+"-"+box.Namespace) + "." + domain
+	sum := sha256.Sum256([]byte(box.Namespace + "\x00" + box.Name + "\x00" + portName))
+	suffix := "-" + hex.EncodeToString(sum[:4])
+	base := publishedDNSBase(portName + "-" + box.Name + "-" + box.Namespace)
+	maxBase := maxPublishedDNSLabelLen - len(suffix)
+	if len(base) > maxBase {
+		base = strings.Trim(base[:maxBase], "-")
+	}
+	if base == "" {
+		base = ValueManagedBy
+	}
+	return base + suffix + "." + domain
 }
 
 // publishedURL omits the port when it is the scheme default.
@@ -81,16 +95,20 @@ func publishedSSHEndpoint(username, addr string) string {
 }
 
 // publishedSSHUsername is the gateway login name the operator puts on the
-// DevBox's SSHRoute: <devbox>-<namespace>, sanitized and bounded, aligned with
-// the <port>-<devbox>-<namespace> ordering used for HTTP/gRPC route hostnames.
+// DevBox's SSHRoute: <devbox>-<namespace>-<hash>, sanitized and bounded, so
+// distinct tenants with hyphenated names can never collide on a shared SSHGateway.
 func publishedSSHUsername(box *devpilotv1alpha1.DevBox) string {
-	base := publishedSSHBase(box.Name + "-" + box.Namespace)
-	if len(base) <= maxPublishedSSHUsernameLen {
-		return base
-	}
-	sum := sha256.Sum256([]byte(box.Namespace + "/" + box.Name))
+	sum := sha256.Sum256([]byte(box.Namespace + "\x00" + box.Name))
 	suffix := "-" + hex.EncodeToString(sum[:4])
-	return base[:maxPublishedSSHUsernameLen-len(suffix)] + suffix
+	base := publishedSSHBase(box.Name + "-" + box.Namespace)
+	maxBase := maxPublishedSSHUsernameLen - len(suffix)
+	if len(base) > maxBase {
+		base = strings.TrimRight(base[:maxBase], "-_")
+	}
+	if base == "" {
+		base = ValueManagedBy
+	}
+	return base + suffix
 }
 
 func publishedSSHBase(raw string) string {
@@ -113,10 +131,9 @@ func publishedSSHBase(raw string) string {
 	return out
 }
 
-// publishedDNSLabel renders a route hostname label: lowercase
-// alphanumerics, invalid runs collapsed to one dash, bounded to 63 characters
-// with a stable hash suffix.
-func publishedDNSLabel(raw string) string {
+// publishedDNSBase sanitizes raw into lowercase alphanumerics with invalid runs
+// collapsed to a single dash.
+func publishedDNSBase(raw string) string {
 	var b strings.Builder
 	lastDash := false
 	for _, r := range strings.ToLower(raw) {
@@ -131,7 +148,14 @@ func publishedDNSLabel(raw string) string {
 			}
 		}
 	}
-	label := strings.Trim(b.String(), "-")
+	return strings.Trim(b.String(), "-")
+}
+
+// publishedDNSLabel renders a route hostname label: lowercase
+// alphanumerics, invalid runs collapsed to one dash, bounded to 63 characters
+// with a stable hash suffix.
+func publishedDNSLabel(raw string) string {
+	label := publishedDNSBase(raw)
 	if label == "" {
 		return "devbox"
 	}

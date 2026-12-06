@@ -51,7 +51,28 @@ spec:
             {{- with .Values.defaults.rootDiskStorageClass }}
             - --default-root-disk-storage-class={{ . }}
             {{- end }}
+            {{- with .Values.defaults.rootDiskAccessMode }}
+            - --root-disk-access-mode={{ . }}
+            {{- end }}
             - {{ printf "--registry-default-snapshot-class=%s" (include "devbox.defaultSnapshotClasses" .) | quote }}
+            {{- if .Values.commit.allowedRepositories }}
+            - {{ printf "--commit-allowed-repositories=%s" (join "," .Values.commit.allowedRepositories) | quote }}
+            {{- end }}
+            {{- with ((.Values.commit.resources).requests).cpu }}
+            - --commit-cpu-request={{ . }}
+            {{- end }}
+            {{- with ((.Values.commit.resources).limits).cpu }}
+            - --commit-cpu-limit={{ . }}
+            {{- end }}
+            {{- with ((.Values.commit.resources).requests).memory }}
+            - --commit-memory-request={{ . }}
+            {{- end }}
+            {{- with ((.Values.commit.resources).limits).memory }}
+            - --commit-memory-limit={{ . }}
+            {{- end }}
+            {{- with .Values.commit.scratchSizeLimit }}
+            - --commit-scratch-size-limit={{ . }}
+            {{- end }}
             {{- if hasKey .Values.defaults "freezeCSIDrivers" }}
             - {{ printf "--freeze-csi-drivers=%s" (join "," .Values.defaults.freezeCSIDrivers) | quote }}
             {{- end }}
@@ -153,18 +174,23 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if .Values.webhook.enabled }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.webhook.enabled }}
             - name: webhook-certs
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
-          {{- end }}
-      {{- if .Values.webhook.enabled }}
+            {{- end }}
       volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if .Values.webhook.enabled }}
         - name: webhook-certs
           secret:
             secretName: {{ .Values.webhook.secretName }}
-      {{- end }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -147,13 +148,16 @@ func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 				Name:      "box-meta",
 				Namespace: podTestNS,
 				Labels: map[string]string{
-					"kueue.x-k8s.io/queue-name":  "ondemand",
-					"workspace.scclabs.dev/name": podTestNS,
-					"devbox.scclabs.dev/custom":  "kept",
-					podTestIgnoredKey:            "drop",
-					LabelManagedBy:               "spoofed",
+					LabelKueueQueueName:                      "ondemand",
+					LabelKueuePriorityClass:                  "standard",
+					"kueue.x-k8s.io/workload-priority-class": "forged-high",
+					"workspace.scclabs.dev/name":             podTestNS,
+					"devbox.scclabs.dev/custom":              "drop-unlisted",
+					podTestIgnoredKey:                        "drop",
+					LabelManagedBy:                           "spoofed",
 				},
 				Annotations: map[string]string{
+					AnnotationLastActive:          "2026-01-01T00:00:00Z",
 					"kueue.x-k8s.io/pod-group":    "pg-1",
 					"workspace.scclabs.dev/quota": "q1",
 					"devbox.scclabs.dev/note":     "hello",
@@ -189,25 +193,32 @@ func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 	if slices.ContainsFunc(mounts1, func(m corev1.VolumeMount) bool { return m.MountPath == podTestWorkspace }) {
 		t.Fatalf("unexpected /workspace mount by default, got %+v", mounts1)
 	}
-	// Label/annotation propagation keeps recognized prefixes & drops transient/unrelated keys.
-	if pod1.Labels["kueue.x-k8s.io/queue-name"] != "ondemand" || pod1.Labels["workspace.scclabs.dev/name"] != podTestNS ||
-		pod1.Labels["devbox.scclabs.dev/custom"] != "kept" || pod1.Labels[LabelManagedBy] != ValueManagedBy {
+	// Label/annotation propagation enforces an explicit allowlist and drops unlisted keys.
+	if pod1.Labels[LabelKueueQueueName] != "ondemand" || pod1.Labels[LabelKueuePriorityClass] != "standard" ||
+		pod1.Labels["workspace.scclabs.dev/name"] != podTestNS || pod1.Labels[LabelManagedBy] != ValueManagedBy {
 		t.Fatalf("unexpected pod labels: %+v", pod1.Labels)
 	}
-	if _, leaked := pod1.Labels[podTestIgnoredKey]; leaked {
-		t.Fatalf("unexpected unrelated label leaked to pod: %+v", pod1.Labels)
+	for _, blocked := range []string{"kueue.x-k8s.io/workload-priority-class", "devbox.scclabs.dev/custom", podTestIgnoredKey} {
+		if _, leaked := pod1.Labels[blocked]; leaked {
+			t.Fatalf("unlisted label %q leaked to pod: %+v", blocked, pod1.Labels)
+		}
 	}
-	if pod1.Annotations["kueue.x-k8s.io/pod-group"] != "pg-1" || pod1.Annotations["workspace.scclabs.dev/quota"] != "q1" ||
-		pod1.Annotations["devbox.scclabs.dev/note"] != "hello" {
-		t.Fatalf("unexpected pod annotations: %+v", pod1.Annotations)
+	if pod1.Annotations[AnnotationLastActive] != "2026-01-01T00:00:00Z" {
+		t.Fatalf("expected allowlisted annotation %q, got %+v", AnnotationLastActive, pod1.Annotations)
 	}
-	if _, leaked := pod1.Annotations[podTestIgnoredKey]; leaked {
-		t.Fatalf("annotation %q should not propagate to pod: %+v", podTestIgnoredKey, pod1.Annotations)
+	for _, blocked := range []string{"kueue.x-k8s.io/pod-group", "workspace.scclabs.dev/quota", "devbox.scclabs.dev/note", podTestIgnoredKey} {
+		if _, leaked := pod1.Annotations[blocked]; leaked {
+			t.Fatalf("unlisted annotation %q should not propagate to pod: %+v", blocked, pod1.Annotations)
+		}
+	}
+	// CPU-only DevBox without instance-type webhook neutralizes image-baked NVIDIA_VISIBLE_DEVICES.
+	if !slices.Contains(pod1.Spec.Containers[0].Env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}) {
+		t.Fatalf("expected NVIDIA_VISIBLE_DEVICES=void on CPU-only pod, got %+v", pod1.Spec.Containers[0].Env)
 	}
 
 	// Mutating unrelated dynamic labels/annotations does not alter specHash.
 	bMetaMutated := baseBox()
-	bMetaMutated.Labels["kueue.x-k8s.io/queue-name"] = "spot"
+	bMetaMutated.Labels[LabelKueueQueueName] = "spot"
 	bMetaMutated.Annotations["workspace.scclabs.dev/quota"] = "q2"
 	podMutated, err := r.buildPod(t.Context(), bMetaMutated, pvc, info, false)
 	if err != nil {
@@ -651,7 +662,8 @@ func TestFindDevBoxPodLegacyAdoption(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: boxName, Namespace: testNS},
 		Status:     devpilotv1alpha1.DevBoxStatus{PodName: legacyName},
 	}
-	legacyPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: testNS}}
+	ownedLabels := map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: boxName}
+	legacyPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: legacyName, Namespace: testNS, Labels: ownedLabels}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(legacyPod).Build()
 
 	got, err := findDevBoxPod(t.Context(), c, box)
@@ -662,7 +674,7 @@ func TestFindDevBoxPodLegacyAdoption(t *testing.T) {
 		t.Fatalf("expected legacy pod adoption, got %v", got)
 	}
 
-	canonicalPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: boxName, Namespace: testNS}}
+	canonicalPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: boxName, Namespace: testNS, Labels: ownedLabels}}
 	if err := c.Create(t.Context(), canonicalPod); err != nil {
 		t.Fatal(err)
 	}
@@ -672,6 +684,18 @@ func TestFindDevBoxPodLegacyAdoption(t *testing.T) {
 	}
 	if got == nil || got.Name != boxName {
 		t.Fatalf("expected canonical pod preference, got %v", got)
+	}
+
+	// An unowned pod at the canonical name must be rejected rather than adopted.
+	unownedBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: testNS},
+	}
+	unownedPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: testNS}}
+	if err := c.Create(t.Context(), unownedPod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findDevBoxPod(t.Context(), c, unownedBox); !errors.Is(err, errResourceNotOwned) {
+		t.Fatalf("expected errResourceNotOwned for unowned canonical pod, got %v", err)
 	}
 }
 

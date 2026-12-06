@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -128,6 +129,25 @@ type Config struct {
 	// their GPU-free prepull pods) to nodes carrying these labels during a
 	// staged docker-nri rollout.
 	DockerNodeSelector map[string]string
+
+	// RootDiskAccessMode sets the PVC access mode for newly created root disk
+	// and persistent Docker disk claims: ReadWriteOnce (default) or
+	// ReadWriteOncePod (for CSI drivers supporting SINGLE_NODE_SINGLE_WRITER).
+	RootDiskAccessMode corev1.PersistentVolumeAccessMode
+
+	// CommitAllowedRepositories optionally restricts DevBoxCommit destination
+	// repositories to matching prefixes. Entries may include "{namespace}",
+	// which is expanded to the commit's namespace at reconcile time (for
+	// example "cr.example.com/{namespace}/"). Empty allows any valid repository.
+	CommitAllowedRepositories []string
+	// CommitCPURequest, CommitCPULimit, CommitMemoryRequest, CommitMemoryLimit
+	// and CommitScratchSizeLimit bound the resources consumed by DevBoxCommit
+	// build Jobs so an unqueued helper pod cannot exhaust node CPU, RAM or disk.
+	CommitCPURequest       string
+	CommitCPULimit         string
+	CommitMemoryRequest    string
+	CommitMemoryLimit      string
+	CommitScratchSizeLimit string
 }
 
 // NorthboundEnabled reports whether the operator owns any northbound route.
@@ -236,6 +256,15 @@ const DefaultPrepullThreshold = "20Gi"
 // DefaultDockerStorageLimit is the default per-DevBox Docker storage quota
 // enforced by docker-nri when --docker-storage-limit is omitted.
 const DefaultDockerStorageLimit = "50Gi"
+
+// Default resource bounds for DevBoxCommit build Jobs.
+const (
+	DefaultCommitCPURequest       = "500m"
+	DefaultCommitCPULimit         = "2"
+	DefaultCommitMemoryRequest    = "512Mi"
+	DefaultCommitMemoryLimit      = "2Gi"
+	DefaultCommitScratchSizeLimit = "64Gi"
+)
 
 // PingGroupRangeSysctl is the Linux network-namespaced safe sysctl that enables
 // unprivileged ICMP echo sockets (SOCK_DGRAM / IPPROTO_ICMP) for processes
@@ -430,7 +459,125 @@ func (c Config) Validate() error {
 			errs = append(errs, fmt.Errorf("docker storage limit %q must be greater than zero", raw))
 		}
 	}
+	switch mode := c.RootDiskAccessMode; mode {
+	case "", corev1.ReadWriteOnce, corev1.ReadWriteOncePod:
+	default:
+		errs = append(errs, fmt.Errorf("root disk access mode %q must be %q or %q",
+			mode, corev1.ReadWriteOnce, corev1.ReadWriteOncePod))
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"commit CPU request", c.CommitCPURequest},
+		{"commit CPU limit", c.CommitCPULimit},
+		{"commit memory request", c.CommitMemoryRequest},
+		{"commit memory limit", c.CommitMemoryLimit},
+		{"commit scratch size limit", c.CommitScratchSizeLimit},
+	} {
+		if raw := strings.TrimSpace(field.value); raw != "" {
+			q, err := apiresource.ParseQuantity(raw)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("invalid %s %q: %w", field.name, raw, err))
+			} else if q.Sign() <= 0 {
+				errs = append(errs, fmt.Errorf("%s %q must be greater than zero", field.name, raw))
+			}
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// EffectiveRootDiskAccessMode returns the access mode for newly provisioned
+// root disk and persistent Docker disk PVCs.
+func (c Config) EffectiveRootDiskAccessMode() corev1.PersistentVolumeAccessMode {
+	if c.RootDiskAccessMode == corev1.ReadWriteOncePod {
+		return corev1.ReadWriteOncePod
+	}
+	return corev1.ReadWriteOnce
+}
+
+// EffectiveCommitScratchSizeLimit returns the sizeLimit applied to a commit
+// build Job's /scratch emptyDir and container ephemeral-storage limit.
+func (c Config) EffectiveCommitScratchSizeLimit() apiresource.Quantity {
+	return parseQuantityOrDefault(c.CommitScratchSizeLimit, DefaultCommitScratchSizeLimit)
+}
+
+// EffectiveCommitResources returns bounded CPU, memory and ephemeral-storage
+// requirements for DevBoxCommit build Job containers.
+func (c Config) EffectiveCommitResources() corev1.ResourceRequirements {
+	cpuReq := parseQuantityOrDefault(c.CommitCPURequest, DefaultCommitCPURequest)
+	cpuLim := parseQuantityOrDefault(c.CommitCPULimit, DefaultCommitCPULimit)
+	if cpuReq.Cmp(cpuLim) > 0 {
+		cpuReq = cpuLim.DeepCopy()
+	}
+	memReq := parseQuantityOrDefault(c.CommitMemoryRequest, DefaultCommitMemoryRequest)
+	memLim := parseQuantityOrDefault(c.CommitMemoryLimit, DefaultCommitMemoryLimit)
+	if memReq.Cmp(memLim) > 0 {
+		memReq = memLim.DeepCopy()
+	}
+	scratchLim := c.EffectiveCommitScratchSizeLimit()
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    cpuReq,
+			corev1.ResourceMemory: memReq,
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:              cpuLim,
+			corev1.ResourceMemory:           memLim,
+			corev1.ResourceEphemeralStorage: scratchLim,
+		},
+	}
+}
+
+func parseQuantityOrDefault(raw, fallback string) apiresource.Quantity {
+	if s := strings.TrimSpace(raw); s != "" {
+		if q, err := apiresource.ParseQuantity(s); err == nil && q.Sign() > 0 {
+			return q
+		}
+	}
+	return apiresource.MustParse(fallback)
+}
+
+// ParseStringList parses a comma-separated list into trimmed unique entries.
+func ParseStringList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// RepositoryAllowed reports whether repository is permitted for a commit in
+// namespace under CommitAllowedRepositories. Each entry may contain
+// "{namespace}" and matches either an exact repository or a "/"-delimited
+// prefix (so "cr.local/team-a/" never matches "cr.local/team-a-evil/img").
+func (c Config) RepositoryAllowed(namespace, repository string) bool {
+	if len(c.CommitAllowedRepositories) == 0 {
+		return true
+	}
+	repo := strings.TrimSpace(repository)
+	for _, rawPattern := range c.CommitAllowedRepositories {
+		pattern := strings.TrimSpace(strings.ReplaceAll(rawPattern, "{namespace}", namespace))
+		if pattern == "" {
+			continue
+		}
+		if strings.HasSuffix(pattern, "/") {
+			if strings.HasPrefix(repo, pattern) && len(repo) > len(pattern) {
+				return true
+			}
+			continue
+		}
+		if repo == pattern || strings.HasPrefix(repo, pattern+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // EffectiveDockerStorageLimit returns the canonical quantity string advertised

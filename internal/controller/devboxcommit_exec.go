@@ -65,6 +65,9 @@ func (f *ExecFlusher) Flush(ctx context.Context, pod *corev1.Pod) error {
 	if f == nil || f.Config == nil {
 		return errors.New("no rest config for the flush exec")
 	}
+	if pod == nil || pod.Labels[LabelManagedBy] != ValueManagedBy || pod.Labels[LabelDevBoxName] == "" {
+		return fmt.Errorf("%w: refusing to exec flush on unmanaged pod", errResourceNotOwned)
+	}
 	timeout := f.Timeout
 	if timeout <= 0 {
 		timeout = defaultFlushTimeout

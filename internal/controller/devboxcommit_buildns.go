@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"strings"
@@ -27,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -35,14 +36,17 @@ import (
 
 const (
 	// BuildNamespaceSuffixDefault is appended to a project namespace to name the
-	// namespace that holds the durable copy of its push credential.
+	// namespace that holds the durable copy of its push credential and runs
+	// isolated DevBoxCommit build Jobs.
 	BuildNamespaceSuffixDefault = "-build"
 
-	// CommitRegistrySuffix is appended to the commit name for the short-lived
-	// credential the build Job mounts.
+	// CommitRegistrySuffix was previously appended to the commit name for a
+	// short-lived credential copy in the project namespace. Retained only to
+	// clean up any pre-upgrade copies.
 	CommitRegistrySuffix = "-registry"
 
-	// LabelProjectNS records the project namespace a durable copy belongs to.
+	// LabelProjectNS records the project namespace a durable copy or isolated
+	// build resource belongs to.
 	LabelProjectNS = "devbox.scclabs.dev/project-namespace"
 	// LabelCredential records the credential a copy was made from.
 	LabelCredential = "devbox.scclabs.dev/credential"
@@ -60,17 +64,44 @@ func (r *DevBoxCommitReconciler) buildNamespace(commit *devpilotv1alpha1.DevBoxC
 	return commit.Namespace + suffix
 }
 
-// syncRegistryCredential makes sure the push credential is in place for a
-// build and returns the name the build Job should mount, or empty when the
-// operator pushes without one.
+// useIsolatedBuildNamespace reports whether this commit must execute in the
+// isolated <project><suffix> build namespace so the push credential never
+// enters the tenant namespace.
+func (r *DevBoxCommitReconciler) useIsolatedBuildNamespace(commit *devpilotv1alpha1.DevBoxCommit) bool {
+	return r.Config.RegistrySecret != "" && r.buildNamespace(commit) != ""
+}
+
+// jobNamespace returns the namespace where this commit's build Job runs.
+func (r *DevBoxCommitReconciler) jobNamespace(commit *devpilotv1alpha1.DevBoxCommit) string {
+	if r.useIsolatedBuildNamespace(commit) {
+		return r.buildNamespace(commit)
+	}
+	return commit.Namespace
+}
+
+// buildSnapshotContentName returns a globally unique, RFC 1123-valid cluster
+// name for the static VolumeSnapshotContent bridging a commit's source
+// snapshot into the isolated build namespace.
+func buildSnapshotContentName(commit *devpilotv1alpha1.DevBoxCommit) string {
+	sum := sha256.Sum256([]byte(commit.Namespace + "\x00" + commit.Name))
+	suffix := "-" + hex.EncodeToString(sum[:6])
+	prefix := "devbox-snap-" + publishedDNSBase(commit.Namespace+"-"+commit.Name)
+	const maxLen = 63
+	if maxPrefix := maxLen - len(suffix); len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
+	return prefix + suffix
+}
+
+// syncRegistryCredential ensures the push credential is available in the build
+// Job's namespace and returns its Secret name, or empty when the operator
+// pushes without one.
 //
 // A project member holds get, list and watch on secrets in their own
-// namespace, so a push token left there is extractable by every member and
-// lets them overwrite images they do not own. The durable copy therefore goes
-// to <project><suffix>, which is not a member namespace. The build Job cannot
-// mount it from there — a pod only mounts secrets of its own namespace, and the
-// Job has to run where its source claim is — so a per-commit copy is written
-// into the project namespace and deleted as soon as the build ends.
+// namespace, so when credential isolation is enabled (--build-namespace-suffix
+// non-empty), the durable push secret is kept strictly in <project><suffix>
+// and the build Job runs there over a cross-namespace VolumeSnapshotContent
+// clone. No push credential is ever created in the project namespace.
 func (r *DevBoxCommitReconciler) syncRegistryCredential(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
 ) (string, error) {
@@ -79,7 +110,7 @@ func (r *DevBoxCommitReconciler) syncRegistryCredential(
 	}
 	namespace := r.buildNamespace(commit)
 	if namespace == "" {
-		// Isolation is off: the credential is read where it always was.
+		// Isolation is explicitly off: mount the project-namespace secret directly.
 		return r.Config.RegistrySecret, nil
 	}
 
@@ -90,41 +121,32 @@ func (r *DevBoxCommitReconciler) syncRegistryCredential(
 	if err := r.ensureBuildNamespace(ctx, namespace, commit.Namespace); err != nil {
 		return "", err
 	}
-	durable := credentialCopy(namespace, source.Name, source, map[string]string{
-		LabelManagedBy:  ValueManagedBy,
-		LabelProjectNS:  commit.Namespace,
-		LabelCredential: source.Name,
-	}, nil)
-	if err := r.upsertCredential(ctx, durable, false); err != nil {
-		return "", err
+	// If the authoritative secret already lives in the build namespace, mount
+	// it in place without rewriting its metadata. Otherwise mirror the legacy
+	// project-namespace secret into the build namespace.
+	if source.Namespace != namespace {
+		durable := credentialCopy(namespace, source.Name, source, map[string]string{
+			LabelManagedBy:  ValueManagedBy,
+			LabelProjectNS:  commit.Namespace,
+			LabelCredential: source.Name,
+		}, nil)
+		if err := r.upsertCredential(ctx, durable, false); err != nil {
+			return "", err
+		}
 	}
-
-	name := commit.Name + CommitRegistrySuffix
-	transient := credentialCopy(commit.Namespace, name, source, map[string]string{
-		LabelManagedBy:  ValueManagedBy,
-		CommitJobLabel:  commit.Name,
-		LabelCredential: source.Name,
-	}, map[string]string{
-		AnnotationCredentialSource: namespace + "/" + source.Name,
-	})
-	// The commit owns the copy so that finishing, failing or being deleted all
-	// collect it, even on a reconcile that never reaches the release path.
-	if err := controllerutil.SetOwnerReference(commit, transient, r.Scheme); err != nil {
-		return "", fmt.Errorf("set owner reference on credential copy %s: %w", name, err)
-	}
-	if err := r.upsertCredential(ctx, transient, true); err != nil {
-		return "", err
-	}
-	return name, nil
+	return source.Name, nil
 }
 
-// readRegistryCredential finds the push credential: the project namespace
-// first, because that is where it has always lived, then the build namespace,
-// which is the stronger arrangement a platform may have adopted.
+// readRegistryCredential finds the push credential, preferring the isolated
+// build namespace and falling back to the project namespace for backwards
+// compatibility with clusters that have not yet moved the source secret.
 func (r *DevBoxCommitReconciler) readRegistryCredential(
 	ctx context.Context, projectNamespace, buildNamespace string,
 ) (*corev1.Secret, error) {
 	source := &corev1.Secret{}
+	// Check project namespace first only if the legacy secret exists there so
+	// rotations of a project-side source still refresh the durable copy;
+	// otherwise read straight from the build namespace.
 	key := types.NamespacedName{Namespace: projectNamespace, Name: r.Config.RegistrySecret}
 	err := r.Get(ctx, key, source)
 	if err == nil {

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -330,6 +331,9 @@ func (r *DevBoxReconciler) currentPrepullPod(ctx context.Context, box *devpilotv
 	if err := r.Get(ctx, podKey, pod); err != nil {
 		return nil, clientIgnoreNotFound(fmt.Errorf("get prepull pod %s: %w", podKey.Name, err), err)
 	}
+	if !isOwnedByDevBox(pod, box) {
+		return nil, fmt.Errorf("%w: prepull pod %s/%s", errResourceNotOwned, pod.Namespace, pod.Name)
+	}
 	return pod, nil
 }
 
@@ -340,13 +344,13 @@ func clientIgnoreNotFound(wrapped, raw error) error {
 	return wrapped
 }
 
-// deletePrepullPod removes the temporary GPU-free pre-pull pod if present.
+// deletePrepullPod removes the temporary GPU-free pre-pull pod if present and owned by box.
 func (r *DevBoxReconciler) deletePrepullPod(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
 	podName := box.Status.PrepullPodName
 	if podName == "" {
 		podName = box.Name + PrepullPodSuffix
 	}
-	if err := r.deletePod(ctx, podName, box.Namespace); err != nil {
+	if err := r.deleteOwnedPod(ctx, box, podName); err != nil && !errors.Is(err, errResourceNotOwned) {
 		return err
 	}
 	box.Status.PrepullPodName = ""
@@ -362,6 +366,10 @@ func (r *DevBoxReconciler) reconcilePrepull(
 
 	prepullPod, err := r.currentPrepullPod(ctx, box)
 	if err != nil {
+		if errors.Is(err, errResourceNotOwned) {
+			r.setFailed(ctx, box, "ResourceConflict", err)
+			return false, ctrl.Result{}, nil
+		}
 		return false, ctrl.Result{}, err
 	}
 
@@ -396,7 +404,7 @@ func (r *DevBoxReconciler) reconcilePrepull(
 		if prepullPod.Spec.NodeName != "" {
 			box.Status.PrepulledNode = prepullPod.Spec.NodeName
 		}
-		if err := r.deletePod(ctx, prepullPod.Name, prepullPod.Namespace); err != nil {
+		if err := r.deleteOwnedPod(ctx, box, prepullPod.Name); err != nil && !errors.Is(err, errResourceNotOwned) {
 			return false, ctrl.Result{}, err
 		}
 		box.Status.PrepullPodName = ""
@@ -404,7 +412,7 @@ func (r *DevBoxReconciler) reconcilePrepull(
 		return true, ctrl.Result{}, nil
 	case corev1.PodFailed:
 		msg := podFailureMessage(prepullPod)
-		_ = r.deletePod(ctx, prepullPod.Name, prepullPod.Namespace)
+		_ = r.deleteOwnedPod(ctx, box, prepullPod.Name)
 		box.Status.PrepullPodName = ""
 		r.setFailed(ctx, box, "PrepullFailed", fmt.Errorf("%s", msg))
 		return false, ctrl.Result{}, nil

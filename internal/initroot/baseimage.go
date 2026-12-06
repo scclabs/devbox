@@ -26,10 +26,13 @@ package initroot
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+const maxMetaFileBytes = 1 << 20
 
 // Directory layout inside the root disk PVC (shared with overlay-nri and devbox-commit).
 const (
@@ -53,7 +56,7 @@ type BaseImageMeta struct {
 // ReadBaseImageMeta loads .meta/base-image.json from a mounted root disk.
 func ReadBaseImageMeta(root string) (*BaseImageMeta, error) {
 	var meta BaseImageMeta
-	if err := readJSON(filepath.Join(root, MetaDir, BaseImageFile), &meta); err != nil {
+	if err := readJSONInRoot(root, filepath.Join(MetaDir, BaseImageFile), &meta); err != nil {
 		return nil, err
 	}
 	return &meta, nil
@@ -64,19 +67,48 @@ func ReadBaseImageMeta(root string) (*BaseImageMeta, error) {
 // directly on upper/ directories so devbox-commit reads them natively.
 func ReadOpaqueIndex(root string) ([]string, error) {
 	var dirs []string
-	if err := readJSON(filepath.Join(root, MetaDir, OpaqueIndexFile), &dirs); err != nil {
+	if err := readJSONInRoot(root, filepath.Join(MetaDir, OpaqueIndexFile), &dirs); err != nil {
 		return nil, err
 	}
 	return dirs, nil
 }
 
-func readJSON(path string, v any) error {
-	data, err := os.ReadFile(path)
+// readJSONInRoot reads a bounded JSON file confined to root via os.OpenRoot so
+// symlinks inside .meta/ cannot escape the root disk volume into container
+// secrets such as /registry/config.json.
+func readJSONInRoot(rootPath, rel string, v any) error {
+	r, err := os.OpenRoot(rootPath)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = r.Close() }()
+
+	if info, err := r.Lstat(MetaDir); err != nil {
+		return err
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s is not a regular directory", MetaDir)
+	}
+	if info, err := r.Lstat(rel); err != nil {
+		return err
+	} else if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", rel)
+	}
+
+	f, err := r.Open(rel)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxMetaFileBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maxMetaFileBytes {
+		return fmt.Errorf("%s exceeds maximum metadata size of %d bytes", rel, maxMetaFileBytes)
+	}
 	if err := json.Unmarshal(data, v); err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
+		return fmt.Errorf("parse %s: %w", filepath.Join(rootPath, rel), err)
 	}
 	return nil
 }

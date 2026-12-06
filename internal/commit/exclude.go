@@ -41,6 +41,17 @@ var defaultExcludeRules = []string{
 	"etc/ssh/ssh_host_*_key", "etc/ssh/ssh_host_*_key.pub",
 	"etc/profile.d/zz-devbox-docker.sh",
 	"run/secrets/**", "var/run/secrets/**",
+
+	// user credentials and tokens that must not be baked into committed images
+	"root/.ssh/id_*", "home/*/.ssh/id_*",
+	"root/.ssh/*.pem", "home/*/.ssh/*.pem",
+	"root/.kube/**", "home/*/.kube/**",
+	"root/.docker/config.json", "home/*/.docker/config.json",
+	"root/.netrc", "home/*/.netrc",
+	"root/.git-credentials", "home/*/.git-credentials",
+	"root/.aws/credentials", "home/*/.aws/credentials",
+	"root/.config/gh/hosts.yml", "home/*/.config/gh/hosts.yml",
+	"root/.cache/huggingface/token", "home/*/.cache/huggingface/token",
 }
 
 // packageCacheRules are dropped when CleanPackageCache is set. They are large,
@@ -83,7 +94,23 @@ func compileExcludes(extra []string, cleanPackageCache bool) ([]excludeRule, err
 		rule := excludeRule{pattern: pattern, original: raw}
 		if base, ok := strings.CutSuffix(pattern, "/**"); ok {
 			rule.subtree = true
-			rule.matched = func(p string) bool { return p == base || strings.HasPrefix(p, base+"/") }
+			if strings.ContainsAny(base, "*?[") {
+				if _, err := path.Match(base, "probe"); err != nil {
+					return nil, fmt.Errorf("invalid exclude pattern %q: %w", raw, err)
+				}
+				baseDepth := strings.Count(base, "/") + 1
+				rule.matched = func(p string) bool {
+					parts := strings.Split(p, "/")
+					if len(parts) < baseDepth {
+						return false
+					}
+					prefix := strings.Join(parts[:baseDepth], "/")
+					ok, _ := path.Match(base, prefix)
+					return ok
+				}
+			} else {
+				rule.matched = func(p string) bool { return p == base || strings.HasPrefix(p, base+"/") }
+			}
 		} else {
 			if _, err := path.Match(pattern, "probe"); err != nil {
 				return nil, fmt.Errorf("invalid exclude pattern %q: %w", raw, err)
