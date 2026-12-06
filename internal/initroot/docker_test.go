@@ -50,6 +50,40 @@ func TestSetupDockerFailsClosedWhenSocketMissingOrNotSocket(t *testing.T) {
 	}
 }
 
+func TestSetupDockerFailsClosedWhenRawDataMountExposed(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dbx-dm-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	mountDir := filepath.Join(shortDir, "m")
+	if err := os.MkdirAll(mountDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", filepath.Join(mountDir, "docker.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	fakeMountInfo := filepath.Join(shortDir, "mountinfo")
+	const rawLine = "901 899 253:1 / /mnt/.devbox-docker rw,relatime - ext4 /dev/rbd1 rw\n"
+	if err := os.WriteFile(fakeMountInfo, []byte(rawLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = SetupDocker(DockerOptions{
+		MountDir:         mountDir,
+		MountInfoPath:    fakeMountInfo,
+		ProfilePath:      filepath.Join(shortDir, "profile.sh"),
+		LegacySocketPath: filepath.Join(shortDir, "docker.sock"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "did not strip /mnt/.devbox-docker") {
+		t.Fatalf("SetupDocker(exposed data-mount) = %v, want fail-closed error", err)
+	}
+}
+
 func TestSetupDockerWritesProfileAndLegacySymlink(t *testing.T) {
 	// Short /tmp prefix stays well within Darwin's 104-byte sockaddr_un limit.
 	shortDir, err := os.MkdirTemp("/tmp", "dbx-sock-*")
@@ -113,8 +147,8 @@ func TestBootFailsClosedWhenDockerSocketMissing(t *testing.T) {
 		},
 		SyncFn: func() error { return nil },
 	})
-	if err == nil || !strings.Contains(err.Error(), "docker-broker") {
-		t.Fatalf("Boot() err = %v, want docker-broker fail-closed error", err)
+	if err == nil || !strings.Contains(err.Error(), "docker-nri") {
+		t.Fatalf("Boot() err = %v, want docker-nri fail-closed error", err)
 	}
 	if code != 1 {
 		t.Fatalf("Boot() code = %d, want 1", code)

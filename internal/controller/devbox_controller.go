@@ -151,6 +151,12 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 			}
 		}
 	}
+	if dockerPersistent(box) && r.Config.EnableDocker {
+		if err := r.reconcileDockerDisk(ctx, box, pvc); err != nil {
+			r.setFailed(ctx, box, "DockerDiskFailed", err)
+			return ctrl.Result{}, err
+		}
+	}
 
 	// The access Service outlives a stop: a northbound gateway binds its routes
 	// to the stable name, so stopping and starting the devbox must not take the
@@ -192,6 +198,26 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 		result.RequeueAfter = requeueAfterRouteError
 	}
 	return result, err
+}
+
+func (r *DevBoxReconciler) reconcileDockerDisk(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, rootDiskPVC *corev1.PersistentVolumeClaim,
+) error {
+	dockerPVC, err := r.ensureDockerDisk(ctx, box, rootDiskPVC)
+	if err != nil {
+		return err
+	}
+	if box.Status.DockerDiskPVC != dockerPVC.Name {
+		box.Status.DockerDiskPVC = dockerPVC.Name
+	}
+	if dockerPVC.Spec.StorageClassName != nil && *dockerPVC.Spec.StorageClassName != "" {
+		if box.Status.DockerDisk == nil || box.Status.DockerDisk.StorageClassName != *dockerPVC.Spec.StorageClassName {
+			box.Status.DockerDisk = &devpilotv1alpha1.RootDiskStatus{
+				StorageClassName: *dockerPVC.Spec.StorageClassName,
+			}
+		}
+	}
+	return nil
 }
 
 // reconcileStopped deletes the pod and lands in Stopped once it is gone.

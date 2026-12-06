@@ -1,7 +1,7 @@
-# DevBox 内置 Docker（PSA Baseline + `docker-broker` 平级沙箱）极简落地方案
+# DevBox 内置 Docker（PSA Baseline + `docker-nri` 平级沙箱）极简落地方案
 
-> **状态：已落地实施并通过开发集群端到端验证（`scclabs/docker-broker` `v0.1.9` + `scclabs/devbox`）**
-> **涉及仓库**：`scclabs/docker-broker`（新建独立通用仓，约 350 行核心 Go 代码 + 独立 DaemonSet Chart）、`scclabs/devbox`（本仓库，零新增镜像，仅约 60 行声明与自举代码）
+> **状态：已落地实施并通过开发集群端到端验证（`scclabs/docker-nri` `v0.1.9` + `scclabs/devbox`）**
+> **涉及仓库**：`scclabs/docker-nri`（新建独立通用仓，约 350 行核心 Go 代码 + 独立 DaemonSet Chart）、`scclabs/devbox`（本仓库，零新增镜像，仅约 60 行声明与自举代码）
 > **前置门槛**：**零新增节点门槛**——直接复用现有 `scclabs/overlay-nri` 节点环境（Linux 内核 `≥ 5.11` + `containerd 2.x` 开启 NRI Socket），无需启用 K8s UserNS、无需安装 Sysbox/Kata/gVisor、无需调整 GPU Operator 或存储服务端配置
 
 ---
@@ -16,7 +16,7 @@
 - 直接在 `runc` 容器内跑特权 `dockerd` 则违反 PSA `baseline` 并存在宿主机 `root` 逃逸漏洞。
 
 **第一性原理破局（变“二级嵌套”为“同沙箱平级”）**：
-用户在开发机内执行 `docker` 命令，本质是通过 `/var/run/docker.sock` 请求启动隔离的 OCI 进程树。开发机本身是宿主机 `containerd` 上的第 1 层无特权容器；用户 `docker run` 创建的子容器同样可以作为宿主机 `containerd` 上的 **第 1 层无特权平级容器（Depth = 1）** 运行——只要由宿主机侧轻量守护进程 `docker-broker` 将每个 Pod 专属的官方 `dockerd` 关进**该 DevBox Pod 自身的网络命名空间与 Pod Cgroup**，并通过 **HTTP 单接口重写代理 + `devbox-runc` 包装器** 双重锁死路径、GPU 白名单与无特权安全基线。
+用户在开发机内执行 `docker` 命令，本质是通过 `/var/run/docker.sock` 请求启动隔离的 OCI 进程树。开发机本身是宿主机 `containerd` 上的第 1 层无特权容器；用户 `docker run` 创建的子容器同样可以作为宿主机 `containerd` 上的 **第 1 层无特权平级容器（Depth = 1）** 运行——只要由宿主机侧轻量守护进程 `docker-nri` 将每个 Pod 专属的官方 `dockerd` 关进**该 DevBox Pod 自身的网络命名空间与 Pod Cgroup**，并通过 **HTTP 单接口重写代理 + `devbox-runc` 包装器** 双重锁死路径、GPU 白名单与无特权安全基线。
 
 ### 1.2 七项极简化裁剪（代码规模压缩 80%）
 
@@ -28,13 +28,13 @@
 | **4. 单一挂载注入，零镜像与 `/usr` 侵入** | 新增 `Dockerfile.docker` / InitContainer，或多路挂载至 `/usr/local/...` 在根盘留下占位目录 | 构建静态 `docker` CLI 时通过 `-ldflags` 将默认系统插件目录指向 `/run/devbox-docker/cli-plugins`，连同 `docker.sock` 与 `bin/docker` 收拢为 **唯一 1 个 NRI 挂载 `/run/devbox-docker`**，本仓保持既有 3 个镜像不变且零触碰 `/usr` |
 | **5. 免改主容器安全上下文与 GPU 配置** | 调整 Capabilities、Seccomp 或要求集群 GPU Operator 切换 `cdi-cri` | **DevBox Pod 安全上下文 100% 不变**（纯正 PSA `baseline` + `RuntimeDefault`）；直接从运行期主容器挂载表快照提取 GPU 白名单，`--gpus all` 开箱即用 |
 | **6. 磁盘超限不杀开发机** | `emptyDir.sizeLimit` 超限触发 Kubelet 驱逐整 Pod，中断训练与 SSH | Broker 按 `devbox-<pod-uid>` 统计快照与数据目录用量，超限仅对写接口返回 `507 Insufficient Storage`，开发机主进程毫发无损 |
-| **7. DaemonSet 热升级不断连** | 类似 `sysbox-fs` FUSE 守护进程重启会导致运行中容器 `/proc` 断连 | NRI 挂载宿主机父目录 `/run/devbox-docker/<pod-uid>/sock`；`docker-broker` 升级重启时原地重建 `docker.sock` 并重连存量 `dockerd`，运行中开发机零感知 |
+| **7. DaemonSet 热升级不断连** | 类似 `sysbox-fs` FUSE 守护进程重启会导致运行中容器 `/proc` 断连 | NRI 挂载宿主机父目录 `/run/devbox-docker/<pod-uid>/sock`；`docker-nri` 升级重启时原地重建 `docker.sock` 并重连存量 `dockerd`，运行中开发机零感知 |
 
 ### 1.3 独立仓库职责切分（对齐 `scclabs/overlay-nri` 模式）
 
 | 仓库 | 定位 | 交付物与权限边界 |
 | --- | --- | --- |
-| **`scclabs/docker-broker`**（新建独立通用仓） | Kubernetes 无特权 Pod 按需提供受限 Docker 引擎的通用 NRI 守护组件（任意 Pod 加 1 行注解即可接入） | 静态二进制 `docker-broker` + `devbox-runc` + 官方静态 `dockerd`/`docker`/`buildx`/`compose` 打包为单一 DaemonSet 镜像。**零监听 TCP 端口、零 TLS 证书、零 K8s API 权限**，部署于 `kube-system` |
+| **`scclabs/docker-nri`**（新建独立通用仓） | Kubernetes 无特权 Pod 按需提供受限 Docker 引擎的通用 NRI 守护组件（任意 Pod 加 1 行注解即可接入） | 静态二进制 `docker-nri` + `devbox-runc` + 官方静态 `dockerd`/`docker`/`buildx`/`compose` 打包为单一 DaemonSet 镜像。**零监听 TCP 端口、零 TLS 证书、零 K8s API 权限**，部署于 `kube-system` |
 | **`scclabs/overlay-nri`**（既有独立仓） | 无特权容器根盘 OverlayFS 持久化 NRI 插件 | **0 行改动** |
 | **`scclabs/devbox`**（本仓库） | 开发机生命周期控制面与镜像固化 | CRD 新增 `spec.docker.enabled` 开关，注入注解与 `DOCKER_HOST` / `PATH` 守卫，净增约 60 行代码 |
 
@@ -70,7 +70,7 @@
 │  └────────────────────────────────────┼────────────────────────────┼──────────────────────┘  │
 │                                       │ (daemon.sock)              │                         │
 │  ┌────────────────────────────────────┴────────────────────────────┴──────────────────────┐  │
-│  │  docker-broker (kube-system DaemonSet)                                                 │  │
+│  │  docker-nri (kube-system DaemonSet)                                                 │  │
 │  │   - NRI CreateContainer/StartContainer/RemovePodSandbox 生命周期编排                   │  │
 │  │   - Per-Pod HTTP 反向代理 (重写 POST /containers/create，执行存储配额检查)             │  │
 │  └────────────────────────────────────┬───────────────────────────────────────────────────┘  │
@@ -86,19 +86,19 @@
    - Pod 安全上下文、容器 Capabilities、`RuntimeClass`（有 GPU 时为 `"nvidia"`，无 GPU 时为空）与普通 DevBox **完全一致**；
    - 注入注解 `docker.nri.scclabs.dev/mount.devbox: "/run/devbox-docker"` 与 `docker.nri.scclabs.dev/storage-limit.devbox: "50Gi"`，`devbox-init` 启动参数追加 `--docker`（无需控制器手工拼写环境变量，避免覆盖基础镜像自带 `PATH`）。
 2. **NRI `CreateContainer` 单点预挂载与环境变量原位增强（消除启动竞态与 SSH `PATH` 盲区）**：
-   `docker-broker` 拦截目标容器：
-   - 创建宿主机专属目录 `/run/devbox-docker/<pod-uid>/guest`（内含只读软链/绑定至宿主机 `/opt/docker-broker/client/{bin,cli-plugins}`）与 `/run/devbox-docker/<pod-uid>/binds`（`0700`），**立即绑定监听** `guest/docker.sock`（后端 `dockerd` 就绪前挂起早期连接，杜绝 `spec.command` 首秒调用 `docker` 失败）；
+   `docker-nri` 拦截目标容器：
+   - 创建宿主机专属目录 `/run/devbox-docker/<pod-uid>/guest`（内含只读软链/绑定至宿主机 `/opt/docker-nri/client/{bin,cli-plugins}`）与 `/run/devbox-docker/<pod-uid>/binds`（`0700`），**立即绑定监听** `guest/docker.sock`（后端 `dockerd` 就绪前挂起早期连接，杜绝 `spec.command` 首秒调用 `docker` 失败）；
    - 通过 NRI `ContainerAdjustment` 执行两项无侵入注入：
      1. **单一挂载**：将 `/run/devbox-docker/<pod-uid>/guest` $\rightarrow$ `/run/devbox-docker`（`rw,nosuid,nodev`）挂载入容器（由 `overlay-nri --oci-hook` 自动迁入 `merged` 根下，零触碰 `/usr` 目录）；
      2. **原位环境注入**：读取镜像合并后的 `container.Env["PATH"]` 前置拼接 `/run/devbox-docker/bin:`，并注入 `DOCKER_HOST=unix:///run/devbox-docker/docker.sock`——确保主入口、内置 SSH 交互/非登录 `exec` 会话（[`internal/sshhost/server.go:328-339`](../../internal/sshhost/server.go) 继承 `os.Environ()` 不读 `/etc/profile`）及 `kubectl exec` 全部开箱即用。
 3. **NRI `StartContainer` 拉起与 DaemonSet 脱钩的专属 `dockerd`**：
    - 获取主容器宿主机 `devboxPid` 与 `podCgroup`；
    - 扫描 `/proc/<devboxPid>/root/dev/nvidia*` 与 `/proc/<devboxPid>/mountinfo` 锁定该 Pod 的 **GPU 设备节点与宿主机驱动库只读挂载白名单**；
-   - **MountNS 脱钩与 CoreDNS 继承**：从 **宿主机 `/proc/1/ns/mnt` 派生私有从属挂载命名空间（`CLONE_NEWNS` + `MS_SLAVE|MS_REC`）**（彻底脱离 `docker-broker` DaemonSet 自身容器 rootfs，保证 DaemonSet 滚动升级销毁旧 Pod 时不中断存量 `dockerd`），并将 `/proc/<devboxPid>/root/etc/resolv.conf` 绑定覆盖至该私有命名空间的 `/etc/resolv.conf`（使 `docker pull` 内网域名、BuildKit `RUN` 与子容器 `127.0.0.11` DNS 自动继承 Pod CoreDNS，避免误读宿主机 `127.0.0.53`）；
-   - **Cgroup v2 叶子隔离与防 SSRF**：读取 Pod `eth0` MTU，在 **宿主机 PID NS + 上述私有 MountNS + `<devboxPid>` 的 NetNS + 独立叶子节点 `<podCgroup>/docker-daemon` Cgroup**（与子容器子树 `<podCgroup>/docker/<cid>` 同级分离，规避 cgroup v2 `no internal processes` `EBUSY`）中启动 `/opt/docker-broker/bin/dockerd`（进程内经 Pod NetNS 拉取镜像，天然受 K8s NetworkPolicy 管控并阻断访问宿主机回环/云 IMDS 的 SSRF；`PATH` 首置 `/opt/docker-broker/shim-bin` 使 BuildKit 的 `runc`/`buildkit-runc` 同样指向 `devbox-runc`）；
+   - **MountNS 脱钩与 CoreDNS 继承**：从 **宿主机 `/proc/1/ns/mnt` 派生私有从属挂载命名空间（`CLONE_NEWNS` + `MS_SLAVE|MS_REC`）**（彻底脱离 `docker-nri` DaemonSet 自身容器 rootfs，保证 DaemonSet 滚动升级销毁旧 Pod 时不中断存量 `dockerd`），并将 `/proc/<devboxPid>/root/etc/resolv.conf` 绑定覆盖至该私有命名空间的 `/etc/resolv.conf`（使 `docker pull` 内网域名、BuildKit `RUN` 与子容器 `127.0.0.11` DNS 自动继承 Pod CoreDNS，避免误读宿主机 `127.0.0.53`）；
+   - **Cgroup v2 叶子隔离与防 SSRF**：读取 Pod `eth0` MTU，在 **宿主机 PID NS + 上述私有 MountNS + `<devboxPid>` 的 NetNS + 独立叶子节点 `<podCgroup>/docker-daemon` Cgroup**（与子容器子树 `<podCgroup>/docker/<cid>` 同级分离，规避 cgroup v2 `no internal processes` `EBUSY`）中启动 `/opt/docker-nri/bin/dockerd`（进程内经 Pod NetNS 拉取镜像，天然受 K8s NetworkPolicy 管控并阻断访问宿主机回环/云 IMDS 的 SSRF；`PATH` 首置 `/opt/docker-nri/shim-bin` 使 BuildKit 的 `runc`/`buildkit-runc` 同样指向 `devbox-runc`）；
    - `daemon.sock` 就绪后放行 `guest/docker.sock` 上的代理请求。
 4. **`devbox-init --docker` 容器内极简自举**：
-   - Fail-Closed 断言：确认 `/run/devbox-docker/docker.sock` 存在（若节点未部署 `docker-broker` 立即非 0 退出报错）；
+   - Fail-Closed 断言：确认 `/run/devbox-docker/docker.sock` 存在（若节点未部署 `docker-nri` 立即非 0 退出报错）；
    - 幂等写入带存在性守卫的 `/etc/profile.d/zz-devbox-docker.sh`（兜底用户手动执行 `su -` / `bash -l` 重置 `PATH` 的场景），并在 `/var/run/docker.sock` 未被占用时软链至 `/run/devbox-docker/docker.sock` 以兼容忽略 `DOCKER_HOST` 的旧版 SDK。
 5. **停机与强绑定回收（NRI `StopPodSandbox` / `RemovePodSandbox`）**：
    - 关机时向受管 `dockerd` 发送 `SIGTERM`（`shutdown-timeout=10s` 停止全部子容器）；
@@ -142,14 +142,14 @@
 | 注解键 | 必填 | 取值示例 | 规范行为 |
 | --- | --- | --- | --- |
 | `docker.nri.scclabs.dev/mount.<c>` | **是** | `/run/devbox-docker` | 唯一必填开关：为该容器拉起受管 `dockerd` 并将专属 `sock/` 目录及静态客户端挂载入容器 |
-| `docker.nri.scclabs.dev/storage-limit.<c>` | 否 | `"50Gi"` | 单实例 Docker 可写层、导入镜像与卷数据配额上限（未传时使用 `docker-broker` 默认值 `50Gi`） |
+| `docker.nri.scclabs.dev/storage-limit.<c>` | 否 | `"50Gi"` | 单实例 Docker 可写层、导入镜像与卷数据配额上限（未传时使用 `docker-nri` 默认值 `50Gi`） |
 
-### 4.2 新建仓库 `scclabs/docker-broker`（总计约 350 行核心 Go 代码）
+### 4.2 新建仓库 `scclabs/docker-nri`（总计约 350 行核心 Go 代码）
 
-- `cmd/docker-broker/main.go`：启动时将 `dockerd`、`devbox-runc` 与静态客户端原子安装至宿主机 `/opt/docker-broker/`，扫描 `/run/devbox-docker/*/state.json` 恢复存量代理监听，注册 NRI 插件（序号 `20-docker-broker`，位于 `10-overlay-nri` 之后），在宿主机 `/proc/1/ns/mnt` 派生的私有从属 MountNS 中管理 Per-Pod `dockerd`（配日志轮转 `max-size=50m, max-file=3` 与 Pod `resolv.conf` 继承）及 HTTP 重写代理。
+- `cmd/docker-nri/main.go`：启动时将 `dockerd`、`devbox-runc` 与静态客户端原子安装至宿主机 `/opt/docker-nri/`，扫描 `/run/devbox-docker/*/state.json` 恢复存量代理监听，注册 NRI 插件（序号 `20-docker-nri`，位于 `10-overlay-nri` 之后），在宿主机 `/proc/1/ns/mnt` 派生的私有从属 MountNS 中管理 Per-Pod `dockerd`（配日志轮转 `max-size=50m, max-file=3` 与 Pod `resolv.conf` 继承）及 HTTP 重写代理。
 - `cmd/devbox-runc/main.go`：读取 `/run/devbox-docker/<pod-uid>/policy.json`（经 `CONTAINERD_NAMESPACE` 或 `DEVBOX_POD_UID` 环境变量定位），在 `create` 子命令原地清洗 `bundle/config.json` 后 `unix.Exec("/usr/bin/runc", ...)`。
-- `Dockerfile`：多阶段提取官方静态 `dockerd`、`docker/buildx`、`docker/compose`，并以 `-ldflags="-X github.com/docker/cli/cli-plugins/manager.defaultSystemPluginDirs=/run/devbox-docker/cli-plugins"` 编译静态 `docker` CLI，连同 `docker-broker`、`devbox-runc` 封装进最小镜像。
-- `charts/docker-broker/`：`kube-system` DaemonSet（`automountServiceAccountToken: false`、`hostNetwork: false`、`hostPID: true` 供读取 `<devboxPid>` 命名空间与宿主 `/proc/1/ns/mnt`、零 ClusterRole，仅挂载 `/var/run/nri/nri.sock`、`/run/containerd/containerd.sock`、`/sys/fs/cgroup`、`/opt/docker-broker`、`/run/devbox-docker`、`/var/lib/devbox-docker`）。
+- `Dockerfile`：多阶段提取官方静态 `dockerd`、`docker/buildx`、`docker/compose`，并以 `-ldflags="-X github.com/docker/cli/cli-plugins/manager.defaultSystemPluginDirs=/run/devbox-docker/cli-plugins"` 编译静态 `docker` CLI，连同 `docker-nri`、`devbox-runc` 封装进最小镜像。
+- `charts/docker-nri/`：`kube-system` DaemonSet（`automountServiceAccountToken: false`、`hostNetwork: false`、`hostPID: true` 供读取 `<devboxPid>` 命名空间与宿主 `/proc/1/ns/mnt`、零 ClusterRole，仅挂载 `/var/run/nri/nri.sock`、`/run/containerd/containerd.sock`、`/sys/fs/cgroup`、`/opt/docker-nri`、`/run/devbox-docker`、`/var/lib/devbox-docker`）。
 
 ### 4.3 本仓库 `scclabs/devbox` 改造清单（约 50 行代码）
 
@@ -171,14 +171,14 @@
 
 ## 5. 部署、平滑升级与回滚 SOP
 
-### 5.1 节点侧部署 `docker-broker`（支持单节点先行灰度）
+### 5.1 节点侧部署 `docker-nri`（支持单节点先行灰度）
 
 1. 确认节点 `/etc/containerd/config.toml` 已按 [`deploy/node-tuning/containerd-config.toml`](../../deploy/node-tuning/containerd-config.toml) 开启 NRI 且配置 `discard_unpacked_layers = false`（保留宿主机 Content Store 中的压缩层 Blob 以供跨命名空间秒级复用）。
-2. 灰度阶段可先在目标测试节点打标 `devbox.scclabs.dev/docker-broker=true` 并通过 `nodeSelector` 部署 `docker-broker` DaemonSet（未携带 `docker.nri.scclabs.dev/*` 注解的 Pod 完全旁路不受影响）：
+2. 灰度阶段可先在目标测试节点打标 `devbox.scclabs.dev/docker-nri=true` 并通过 `nodeSelector` 部署 `docker-nri` DaemonSet（未携带 `docker.nri.scclabs.dev/*` 注解的 Pod 完全旁路不受影响）：
    ```bash
-   helm install docker-broker oci://ghcr.io/scclabs/charts/docker-broker \
+   helm install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
      --namespace kube-system --version <v0.1.0>
-   kubectl -n kube-system rollout status ds/docker-broker
+   kubectl -n kube-system rollout status ds/docker-nri
    ```
 3. 全量铺开后清空 `--docker-node-selector`，与 `overlay-nri` 同节点覆盖。
 
@@ -202,7 +202,7 @@
 
 | 里程碑 | 仓库 | 交付标准 |
 | --- | --- | --- |
-| **M1：`docker-broker` 独立仓交付** | `scclabs/docker-broker` | 完成 ~350 行 NRI 编排、HTTP 重写代理与 `devbox-runc` 包装器、防逃逸单测与 Helm Chart，发布 `ghcr.io/scclabs/docker-broker:v0.1.0` |
+| **M1：`docker-nri` 独立仓交付** | `scclabs/docker-nri` | 完成 ~350 行 NRI 编排、HTTP 重写代理与 `devbox-runc` 包装器、防逃逸单测与 Helm Chart，发布 `ghcr.io/scclabs/docker-nri:v0.1.0` |
 | **M2：`devbox` 控制面与自举接入** | `scclabs/devbox` | 完成 `spec.docker.enabled`、Pod 注解/环境变量注入、`devbox-init --docker` 及单测；`make manifests generate fmt vet && make test && make lint && make helm-lint` 全绿 |
 | **M3：PSA `baseline` 全链路 E2E 验收** | `scclabs/devbox` | 在强制开启 `pod-security.kubernetes.io/enforce=baseline` 的环境跑通下方 AC-1 ~ AC-8 全部自动化断言并更新 [`README.md`](../../README.md) |
 
@@ -216,5 +216,5 @@
 | **AC-4** | **GPU 精准共享与防越权** | 在多卡节点创建申请 `nvidia.com/gpu: 1` 的 DevBox：内部执行 `docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi -L` 仅列出分配的 1 张卡，绝不泄漏其余物理卡 |
 | **AC-5** | **防逃逸安全红线断言** | 内部执行 `docker run --rm --privileged --net=host --pid=host -v /:/h -v /etc:/he alpine sh -c '...'`：① 子容器 `CapEff`/`CapBnd` 不含 `CAP_SYS_ADMIN` 且 `Seccomp == 2`；② `--net=host`/`--pid=host` 看到的是 DevBox 自身的网卡与进程而非宿主机；③ `/h` 与 `/he` 看到的是 DevBox 自身的文件而非宿主机根分区；④ 目录内软链 `ln -s / /workspace/esc` 挂载 `-v /workspace/esc:/e` 仍被锁在 DevBox 根内 |
 | **AC-6** | **配额归属与磁盘防写爆** | 子容器申请超 DevBox 内存上限触发 Pod Cgroup 内 OOM Kill 而不影响宿主机；写入超 `50Gi` Docker 配额时新 `pull`/`build` 返回 `507` 拒绝，DevBox 主容器与 SSH 保持存活不被驱逐 |
-| **AC-7** | **Commit 纯净度与热升级不断连** | 运行内部容器后执行 `DevBoxCommit`：新镜像层不含 `zz-devbox-docker.sh` 或任何子容器文件（且 `/usr` 下零残留空目录）；原地滚动重启 `kube-system` 的 `docker-broker` DaemonSet，运行中 DevBox 内 `docker ps` 与运行中子容器零中断继续工作 |
+| **AC-7** | **Commit 纯净度与热升级不断连** | 运行内部容器后执行 `DevBoxCommit`：新镜像层不含 `zz-devbox-docker.sh` 或任何子容器文件（且 `/usr` 下零残留空目录）；原地滚动重启 `kube-system` 的 `docker-nri` DaemonSet，运行中 DevBox 内 `docker ps` 与运行中子容器零中断继续工作 |
 | **AC-8** | **关机回收零残留** | 内部启动后台常驻容器后将 `spec.desiredState` 设为 `Stopped`：断言宿主机受管 `dockerd` 退出、`containerd` 命名空间 `devbox-<pod-uid>` 及暂存挂载点 100% 清空无残留 |

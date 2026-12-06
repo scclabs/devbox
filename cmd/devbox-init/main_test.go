@@ -116,7 +116,7 @@ func TestRunDockerFailsClosedWhenSocketMissing(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("run(--docker with missing socket) = %d, want 1; out=%s", code, out)
 	}
-	if !strings.Contains(out, "docker-broker") {
-		t.Fatalf("expected docker-broker error in stderr, got: %s", out)
+	if !strings.Contains(out, "docker-nri") {
+		t.Fatalf("expected docker-nri error in stderr, got: %s", out)
 	}
 }

@@ -214,14 +214,24 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	if name == "" {
 		name = box.Name + RootDiskPVCSuffix
 	}
+	dockerName := dockerDiskClaimName(box)
 	if r.Config.RetentionReclaimMode() == ReclaimDelete {
 		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: box.Namespace}}
 		if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
 			return fmt.Errorf("delete released root disk %s: %w", name, err)
 		}
+		dockerPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: dockerName, Namespace: box.Namespace}}
+		if err := r.Delete(ctx, dockerPVC); err != nil && !isNotFound(err) {
+			return fmt.Errorf("delete released Docker disk %s: %w", dockerName, err)
+		}
 		log.Info("Deleted root disk of an expired devbox", "pvc", name)
-	} else if err := r.moveToTrash(ctx, box, name, now); err != nil {
-		return err
+	} else {
+		if err := r.moveToTrash(ctx, box, name, now); err != nil {
+			return err
+		}
+		if err := r.moveToTrash(ctx, box, dockerName, now); err != nil {
+			return err
+		}
 	}
 
 	message := "The devbox was not started within its retention window and is released"

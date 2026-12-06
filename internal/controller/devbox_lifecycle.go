@@ -35,6 +35,9 @@ import (
 const (
 	// RootDiskPVCSuffix is appended to the DevBox name for the root disk claim.
 	RootDiskPVCSuffix = "-rootdisk"
+	// DockerDiskPVCSuffix is appended to the DevBox name for the optional
+	// persistent Docker data disk claim.
+	DockerDiskPVCSuffix = "-docker"
 	// PodSuffix is appended to the DevBox name for the running pod. The main
 	// pod uses the DevBox name directly (matching Service and SSHRoute).
 	PodSuffix = ""
@@ -84,6 +87,8 @@ const (
 	RootDiskMountPath = "/mnt/.devbox-rootdisk"
 	// DockerMountPath must match initroot.DefaultDockerMount.
 	DockerMountPath = "/run/devbox-docker"
+	// DockerDataMountPath must match initroot.DefaultDockerDataMount.
+	DockerDataMountPath = "/mnt/.devbox-docker"
 
 	// PodTerminationGracePeriodSeconds is set explicitly on every DevBox pod
 	// so a later change to the cluster default cannot shrink it below the
@@ -96,6 +101,9 @@ const (
 
 	// RootDiskVolumeName is the pod volume backed by the root disk claim.
 	RootDiskVolumeName = "rootdisk"
+	// DockerDiskVolumeName is the pod volume backed by the optional persistent
+	// Docker data disk claim.
+	DockerDiskVolumeName = "docker-data"
 	// ShmVolumeName is the memory backed /dev/shm volume.
 	ShmVolumeName = "shm"
 
@@ -254,6 +262,23 @@ func dockerEnabled(box *devpilotv1alpha1.DevBox) bool {
 	return box != nil && box.Spec.Docker != nil && box.Spec.Docker.Enabled
 }
 
+// dockerPersistent reports whether the DevBox opts into persistent block-backed
+// Docker storage via spec.docker.dataDisk.
+func dockerPersistent(box *devpilotv1alpha1.DevBox) bool {
+	return dockerEnabled(box) && box.Spec.Docker.DataDisk != nil
+}
+
+// dockerDiskClaimName returns the persistent Docker data disk PVC name for box.
+func dockerDiskClaimName(box *devpilotv1alpha1.DevBox) string {
+	if box == nil {
+		return ""
+	}
+	if box.Status.DockerDiskPVC != "" {
+		return box.Status.DockerDiskPVC
+	}
+	return box.Name + DockerDiskPVCSuffix
+}
+
 // effectiveNodeSelectors merges operator-configured DockerNodeSelector with the
 // DevBox's own nodeSelectors when Docker is enabled; user entries win on conflict.
 func (r *DevBoxReconciler) effectiveNodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
@@ -366,8 +391,9 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		// SSH only records whether the server runs, never the keys themselves:
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
-		SSH    bool
-		Docker bool `json:",omitempty"`
+		SSH       bool
+		Docker    bool   `json:",omitempty"`
+		DockerPVC string `json:",omitempty"`
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
@@ -391,6 +417,7 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		PVC:            pvcName,
 		SSH:            sshEnabled(box),
 		Docker:         dockerEnabled(box),
+		DockerPVC:      specHashDockerPVC(box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -398,6 +425,13 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:8]), nil
+}
+
+func specHashDockerPVC(box *devpilotv1alpha1.DevBox) string {
+	if !dockerPersistent(box) {
+		return ""
+	}
+	return dockerDiskClaimName(box)
 }
 
 // nowUTC is the single clock the controller reads, so tests can reason about

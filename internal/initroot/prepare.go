@@ -46,7 +46,7 @@ type BootOptions struct {
 	// SSH serves interactive sessions once the container is up. Nil leaves
 	// the container without a built-in server.
 	SSH *SSHOptions
-	// Docker verifies fail-closed that host-side docker-broker mounted the
+	// Docker verifies fail-closed that host-side docker-nri mounted the
 	// per-Pod socket and sets up login-shell conveniences when non-nil.
 	Docker *DockerOptions
 	// Logf receives lifecycle messages; nil discards them.

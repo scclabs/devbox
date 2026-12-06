@@ -26,9 +26,10 @@
 | `zone` | string | — | 映射为 `topology.kubernetes.io/zone`，与 `nodeSelector` 合并，冲突以 `nodeSelector` 为准 |
 | `rootDisk.size` | Quantity | `100Gi` | 根盘大小；只允许扩容（CEL） |
 | `rootDisk.storageClassName` | string | Operator 默认值 | 必须为 RWO 块存储；根盘 PVC 存在期间不可变（需 Webhook） |
-| `volumes` | []DevBoxVolume，≤32 | — | 额外 PVC 挂载，**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`shm`、`ssh-hostkey`；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/run/devbox`、`/run/devbox-docker`、`/dev/shm` |
-| `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-broker` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)` |
-| `docker.storageLimit` | *Quantity，`> 0` 且 `≤ 1Ti` | Operator 默认值（`50Gi`） | 单 Pod 内置 Docker 解包快照层与可写层配额；超限返回 HTTP `507 Insufficient Storage`，不触发 kubelet 驱逐 |
+| `volumes` | []DevBoxVolume，≤32 | — | 额外 PVC 挂载，**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`docker-data`、`shm`、`ssh-hostkey`；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/mnt/.devbox-docker`、`/run/devbox`、`/run/devbox-docker`、`/dev/shm` |
+| `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-nri` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)` |
+| `docker.dataDisk.size` | Quantity | `50Gi`（声明 `dataDisk` 时） | 可选持久化 Docker 数据块盘（`<name>-docker` PVC，采用 `overlay2` 驱动，跨关机与跨节点持久保留镜像、容器 `upperdir` 与 Volume）；仅允许扩容（CEL）。省略整段 `dataDisk` 时走无状态宿主机 `containerd` 极速模式 |
+| `docker.dataDisk.storageClassName` | string | 继承根盘 StorageClass | 必须为 RWO 块存储；`<name>-docker` PVC 存在期间不可变（需 Webhook） |
 | `access.ssh.authorizedKeys` | []string，≤64 | — | 非空即启用内置 SSH（22 端口）；留空关闭 |
 | `access.ports` | []DevBoxPort，≤16 | — | 额外 HTTP/gRPC 端口；`name` ≤15 字符且不得为 `ssh`，端口号唯一，`protocol` 为 `HTTP`（默认）或 `GRPC` |
 | `lifecycle.idleShutdownMinutes` | int，≥0 | `0` | 超过该时长无活跃心跳则自动关机；`0` 关闭 |
@@ -50,6 +51,7 @@
 | `activeImage` / `activeImageDigest` | 当前使用的基础镜像与锁定的不可变摘要 |
 | `pendingRebaseImage` | 下次启动时生效的 Rebase 目标镜像 |
 | `rootDiskPVC` / `rootDisk.storageClassName` | 根盘 PVC 名与实际绑定的 StorageClass |
+| `dockerDiskPVC` / `dockerDisk.storageClassName` | 持久化 Docker 数据盘 PVC 名（`<name>-docker`）与实际绑定的 StorageClass |
 | `rebaseCount` | 已完成的 Rebase 次数 |
 | `podName` / `nodeName` / `lastNodeName` | 当前 Pod、当前节点、上次运行节点（跨停机保留，`ResetRootDisk` 时清空） |
 | `imageCacheState` | `CacheHit` / `P2PPulling` / `Prepulling` / `ColdPulling`，进入 `Running` 后保留不变 |
@@ -71,8 +73,8 @@
 | `volumes` / `docker` / `nodeSelector` / `tolerations` / `scheduling` / `zone` | 可改 | 重建 Pod 生效 |
 | `access.ssh.authorizedKeys` | 可改 | 热更新 Secret；从空到非空（或反向）会重建 Pod |
 | `access.ports` | 可改 | 同步更新 Service 与路由，必要时重建 Pod |
-| `rootDisk.size` | 仅扩容 | CEL 拒绝缩容；需 StorageClass `allowVolumeExpansion` |
-| `rootDisk.storageClassName` | 根盘存在期间不可变 | 需 Webhook 校验；先 `ResetRootDisk` 才能更换 |
+| `rootDisk.size` / `docker.dataDisk.size` | 仅扩容 | CEL 拒绝缩容；需 StorageClass `allowVolumeExpansion` |
+| `rootDisk.storageClassName` / `docker.dataDisk.storageClassName` | 卷存在期间不可变 | 需 Webhook 校验；先 `ResetRootDisk` 才能更换或移除 `dataDisk` |
 | `image` | 绑定摘要后锁定 | 需 Webhook 校验；先 Commit + Rebase、`Rebase` 或 `ResetRootDisk` |
 
 未启用 Webhook 时，最后两项由 CRD CEL 无法覆盖的保护不生效（`rootDisk.size` 单调性与其余 CEL 规则始终生效）。

@@ -73,11 +73,15 @@ const (
 	AnnotationOverlayBaseDigest = "overlay.nri.scclabs.dev/base-digest.devbox"
 
 	// AnnotationDockerMount opts the devbox container into the host-side
-	// docker-broker NRI plugin, naming the mountPath carrying docker.sock and CLI binaries.
+	// docker-nri plugin, naming the mountPath carrying docker.sock and CLI binaries.
 	AnnotationDockerMount = "docker.nri.scclabs.dev/mount.devbox"
 	// AnnotationDockerStorageLimit bounds per-DevBox writable container/image storage
-	// enforced by docker-broker.
+	// enforced by docker-nri in ephemeral mode.
 	AnnotationDockerStorageLimit = "docker.nri.scclabs.dev/storage-limit.devbox"
+	// AnnotationDockerDataMount tells docker-nri to adopt the persistent RWO
+	// block PVC mounted at this container path as dockerd's overlay2 data-root
+	// and strip the raw mount from the user container.
+	AnnotationDockerDataMount = "docker.nri.scclabs.dev/data-mount.devbox"
 
 	// ConditionReady summarises whether a DevBox, DevBoxCommit, DevBoxOperation,
 	// or ImagePrewarm has reached its ready/succeeded state.

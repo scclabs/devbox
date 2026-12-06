@@ -84,6 +84,9 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 	if obj.Spec.RootDisk.Size.IsZero() {
 		obj.Spec.RootDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)
 	}
+	if obj.Spec.Docker != nil && obj.Spec.Docker.DataDisk != nil && obj.Spec.Docker.DataDisk.Size.IsZero() {
+		obj.Spec.Docker.DataDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultDockerDiskSize)
+	}
 	return nil
 }
 
@@ -145,6 +148,10 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
 			"a root disk size is required"))
 	}
+	if spec.Docker != nil && spec.Docker.DataDisk != nil && spec.Docker.DataDisk.Size.Cmp(apiresource.Quantity{}) <= 0 {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "docker", "dataDisk", "size"),
+			spec.Docker.DataDisk.Size.String(), "docker.dataDisk.size must be greater than zero"))
+	}
 	if p := spec.ShmSizePercent; p != nil && (*p < 1 || *p > 100) {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "shmSizePercent"),
 			*p, "shmSizePercent must be between 1 and 100"))
@@ -191,6 +198,7 @@ func validateTolerations(tolerations []corev1.Toleration) field.ErrorList {
 var reservedVolumeNames = map[string]struct{}{
 	"devbox-init": {},
 	"rootdisk":    {},
+	"docker-data": {},
 	"shm":         {},
 	"ssh-hostkey": {},
 }
@@ -232,7 +240,7 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 
 // operatorOwnedMountPaths and kernelPseudoMountPaths mirror the CEL rule on volumes[].mountPath.
 var (
-	operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/run/devbox", "/run/devbox-ssh", "/run/devbox-docker", "/dev/shm"}
+	operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/mnt/.devbox-docker", "/run/devbox", "/run/devbox-ssh", "/run/devbox-docker", "/dev/shm"}
 	kernelPseudoMountPaths  = []string{"/proc", "/sys", "/dev"}
 )
 
@@ -324,6 +332,39 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 	if newObj.Spec.RootDisk.Size.Cmp(oldObj.Spec.RootDisk.Size) < 0 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "rootDisk", "size"),
 			newObj.Spec.RootDisk.Size.String(), "the root disk may only grow"))
+	}
+	errs = append(errs, validateImmutableDockerDisk(oldObj, newObj)...)
+	return errs
+}
+
+func validateImmutableDockerDisk(oldObj, newObj *devpilotv1alpha1.DevBox) field.ErrorList {
+	var errs field.ErrorList
+	if oldObj.Spec.Docker == nil || oldObj.Spec.Docker.DataDisk == nil {
+		return nil
+	}
+	hasDockerDisk := oldObj.Status.DockerDiskPVC != "" ||
+		(oldObj.Status.DockerDisk != nil && oldObj.Status.DockerDisk.StorageClassName != "")
+	if newObj.Spec.Docker == nil || newObj.Spec.Docker.DataDisk == nil {
+		if hasDockerDisk {
+			errs = append(errs, field.Forbidden(field.NewPath("spec", "docker", "dataDisk"),
+				"docker.dataDisk cannot be removed while a Docker disk exists; stop the DevBox and run ResetRootDisk first"))
+		}
+		return errs
+	}
+	oldDisk := oldObj.Spec.Docker.DataDisk
+	newDisk := newObj.Spec.Docker.DataDisk
+	if newDisk.Size.Cmp(oldDisk.Size) < 0 {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "docker", "dataDisk", "size"),
+			newDisk.Size.String(), "docker.dataDisk.size may only grow"))
+	}
+	if hasDockerDisk && oldDisk.StorageClassName != newDisk.StorageClassName {
+		backfill := oldDisk.StorageClassName == "" &&
+			oldObj.Status.DockerDisk != nil &&
+			newDisk.StorageClassName == oldObj.Status.DockerDisk.StorageClassName
+		if !backfill {
+			errs = append(errs, field.Forbidden(field.NewPath("spec", "docker", "dataDisk", "storageClassName"),
+				"storageClassName is immutable while a Docker disk exists; run a DevBoxOperation (ResetRootDisk) to move it"))
+		}
 	}
 	return errs
 }

@@ -363,5 +363,40 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})
+
+		It("protects docker.dataDisk from removal, shrinking, or storageClass change while status.dockerDiskPVC exists", func() {
+			oldObj.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled: true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{
+					Size: apiresource.MustParse("50Gi"),
+				},
+			}
+			oldObj.Status.DockerDiskPVC = "box-docker"
+			oldObj.Status.DockerDisk = &devpilotv1alpha1.RootDiskStatus{StorageClassName: crdTestStorageNVMe}
+
+			By("rejecting removal of dataDisk while DockerDiskPVC exists")
+			obj.Spec.Docker = &devpilotv1alpha1.DockerSpec{Enabled: true}
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("ResetRootDisk"))
+
+			By("rejecting storageClassName change while DockerDiskPVC exists")
+			obj.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled: true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{
+					Size:             apiresource.MustParse("50Gi"),
+					StorageClassName: crdTestStorageVast,
+				},
+			}
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("storageClassName is immutable"))
+
+			By("allowing growth and storageClass backfill")
+			obj.Spec.Docker.DataDisk.StorageClassName = crdTestStorageNVMe
+			obj.Spec.Docker.DataDisk.Size = apiresource.MustParse("100Gi")
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 })

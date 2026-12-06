@@ -117,16 +117,16 @@ type Config struct {
 	PingGroupRange *string
 
 	// EnableDocker permits DevBox resources with spec.docker.enabled=true to
-	// opt into the host-side docker-broker NRI daemon. False rejects such
+	// opt into the host-side docker-nri NRI daemon. False rejects such
 	// DevBoxes with Reason=DockerDisabled.
 	EnableDocker bool
 	// DockerStorageLimit is the per-DevBox writable Docker container/image
-	// storage cap advertised to docker-broker (e.g. "50Gi"). Empty defaults to
+	// storage cap advertised to docker-nri (e.g. "50Gi"). Empty defaults to
 	// DefaultDockerStorageLimit.
 	DockerStorageLimit string
 	// DockerNodeSelector optionally constrains Docker-enabled DevBox pods (and
 	// their GPU-free prepull pods) to nodes carrying these labels during a
-	// staged docker-broker rollout.
+	// staged docker-nri rollout.
 	DockerNodeSelector map[string]string
 }
 
@@ -234,7 +234,7 @@ const DefaultPrewarmNamespace = "devbox-system"
 const DefaultPrepullThreshold = "20Gi"
 
 // DefaultDockerStorageLimit is the default per-DevBox Docker storage quota
-// enforced by docker-broker when --docker-storage-limit is omitted.
+// enforced by docker-nri when --docker-storage-limit is omitted.
 const DefaultDockerStorageLimit = "50Gi"
 
 // PingGroupRangeSysctl is the Linux network-namespaced safe sysctl that enables

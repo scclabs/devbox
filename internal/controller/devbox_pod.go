@@ -136,6 +136,7 @@ func (r *DevBoxReconciler) growRootDisk(ctx context.Context, pvc *corev1.Persist
 			}
 			return fmt.Errorf("expand root disk %s: %w", key.Name, err)
 		}
+		*pvc = *latest
 		logf.FromContext(ctx).Info("Expanded root disk claim", "pvc", key.Name, "size", wanted.String())
 		return nil
 	}
@@ -174,6 +175,98 @@ func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string
 	}
 	if err := ctrlSetOwner(pvc, box, r.Scheme); err != nil {
 		return nil, fmt.Errorf("set owner reference on root disk claim: %w", err)
+	}
+	return pvc, nil
+}
+
+// effectiveDockerDiskSize returns spec.docker.dataDisk.size, falling back to 50Gi.
+func effectiveDockerDiskSize(box *devpilotv1alpha1.DevBox) apiresource.Quantity {
+	if box != nil && box.Spec.Docker != nil && box.Spec.Docker.DataDisk != nil && !box.Spec.Docker.DataDisk.Size.IsZero() {
+		return box.Spec.Docker.DataDisk.Size
+	}
+	return apiresource.MustParse(devpilotv1alpha1.DefaultDockerDiskSize)
+}
+
+// ensureDockerDisk creates the persistent Docker data disk claim (<name>-docker)
+// when missing and grows it in place when spec.docker.dataDisk.size increases.
+func (r *DevBoxReconciler) ensureDockerDisk(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, rootDiskPVC *corev1.PersistentVolumeClaim,
+) (*corev1.PersistentVolumeClaim, error) {
+	name := box.Name + DockerDiskPVCSuffix
+	size := effectiveDockerDiskSize(box)
+	pvc := &corev1.PersistentVolumeClaim{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc)
+	if isNotFound(err) {
+		wanted, buildErr := r.dockerDiskPVC(box, name, rootDiskPVC)
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		logf.FromContext(ctx).Info("Creating Docker data disk claim", "pvc", name, "size", size.String())
+		if createErr := r.Create(ctx, wanted); createErr != nil {
+			if isAlreadyExists(createErr) {
+				if getErr := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); getErr != nil {
+					return nil, fmt.Errorf("get Docker disk %s: %w", name, getErr)
+				}
+			} else {
+				return nil, fmt.Errorf("create Docker disk %s: %w", name, createErr)
+			}
+		} else {
+			return wanted, nil
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("get Docker disk %s: %w", name, err)
+	}
+
+	if specSC := strings.TrimSpace(box.Spec.Docker.DataDisk.StorageClassName); specSC != "" &&
+		pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != specSC {
+		return nil, fmt.Errorf("docker disk %s uses storage class %q but the spec requires %q; "+
+			"run a DevBoxOperation (ResetRootDisk) to move it", name, *pvc.Spec.StorageClassName, specSC)
+	}
+	if err := r.growRootDisk(ctx, pvc, size); err != nil {
+		return nil, err
+	}
+	return pvc, nil
+}
+
+func (r *DevBoxReconciler) dockerDiskPVC(
+	box *devpilotv1alpha1.DevBox, name string, rootDiskPVC *corev1.PersistentVolumeClaim,
+) (*corev1.PersistentVolumeClaim, error) {
+	storageClass := strings.TrimSpace(box.Spec.Docker.DataDisk.StorageClassName)
+	if storageClass == "" && rootDiskPVC != nil && rootDiskPVC.Spec.StorageClassName != nil {
+		storageClass = strings.TrimSpace(*rootDiskPVC.Spec.StorageClassName)
+	}
+	if storageClass == "" {
+		storageClass = strings.TrimSpace(box.Spec.RootDisk.StorageClassName)
+	}
+	if storageClass == "" {
+		storageClass = strings.TrimSpace(r.Config.DefaultRootDiskStorageClass)
+	}
+	if storageClass == "" {
+		return nil, errRootDiskStorageClassRequired
+	}
+	mode := corev1.PersistentVolumeFilesystem
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: box.Namespace,
+			Labels: map[string]string{
+				LabelManagedBy:  ValueManagedBy,
+				LabelDevBoxName: box.Name,
+			},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: &storageClass,
+			VolumeMode:       &mode,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceStorage: effectiveDockerDiskSize(box),
+				},
+			},
+		},
+	}
+	if err := ctrlSetOwner(pvc, box, r.Scheme); err != nil {
+		return nil, fmt.Errorf("set owner reference on Docker disk claim: %w", err)
 	}
 	return pvc, nil
 }
@@ -257,7 +350,11 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	}
 	if dockerEnabled(box) {
 		annotations[devpilotv1alpha1.AnnotationDockerMount] = DockerMountPath
-		annotations[devpilotv1alpha1.AnnotationDockerStorageLimit] = r.Config.EffectiveDockerStorageLimit()
+		if dockerPersistent(box) {
+			annotations[devpilotv1alpha1.AnnotationDockerDataMount] = DockerDataMountPath
+		} else {
+			annotations[devpilotv1alpha1.AnnotationDockerStorageLimit] = r.Config.EffectiveDockerStorageLimit()
+		}
 	}
 
 	pod := &corev1.Pod{
@@ -471,6 +568,12 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 		{Name: RootDiskVolumeName, MountPath: RootDiskMountPath},
 		{Name: ShmVolumeName, MountPath: "/dev/shm"},
 	}
+	if dockerPersistent(box) {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      DockerDiskVolumeName,
+			MountPath: DockerDataMountPath,
+		})
+	}
 	if sshEnabled(box) {
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      SSHVolumeName,
@@ -578,6 +681,16 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, re
 	}
 	if sshEnabled(box) {
 		vols = append(vols, sshVolume(box))
+	}
+	if dockerPersistent(box) {
+		vols = append(vols, corev1.Volume{
+			Name: DockerDiskVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: dockerDiskClaimName(box),
+				},
+			},
+		})
 	}
 	for _, extra := range extraVolumes(box) {
 		pvcSrc := extra.PersistentVolumeClaim.DeepCopy()
