@@ -89,8 +89,34 @@ func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1al
 		return false, nil
 	}
 	last, ok := lastActivity(box)
-	if !ok || now.Before(last.Add(time.Duration(minutes)*time.Minute)) {
+	window := time.Duration(minutes) * time.Minute
+	if !ok || now.Before(last.Add(window)) {
 		return false, nil
+	}
+
+	// Only probe the container at the exact expiry instant (zero background
+	// polling) so active background GPU/CPU/SSH workloads are never false-killed.
+	if r.IdleChecker != nil {
+		pod, podErr := findDevBoxPod(ctx, r.reader(), box)
+		if podErr == nil && pod != nil && pod.Status.Phase == corev1.PodRunning {
+			res, checkErr := r.IdleChecker.CheckIdle(ctx, pod, window)
+			if checkErr == nil && res.Active {
+				activeAt := res.LastActiveAt.UTC()
+				if activeAt.IsZero() || activeAt.After(now) || !activeAt.After(last) {
+					activeAt = now.UTC()
+				}
+				if err := r.refreshLastActiveAnnotation(ctx, box, activeAt); err != nil {
+					return false, err
+				}
+				logf.FromContext(ctx).Info("Deferred DevBox idle shutdown due to in-container activity",
+					"devbox", box.Name, "reason", res.Reason, "gpuActive", res.GPUActive, "lastActive", activeAt.Format(time.RFC3339))
+				return false, nil
+			}
+			if checkErr != nil {
+				logf.FromContext(ctx).V(1).Info("Could not run in-container idle check; proceeding with annotation timer",
+					"devbox", box.Name, "err", checkErr.Error())
+			}
+		}
 	}
 
 	if err := r.setDesiredStateStopped(ctx, box); err != nil {
@@ -114,6 +140,24 @@ func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1al
 
 	logf.FromContext(ctx).Info("DevBox idle shutdown", "devbox", box.Name, "idleMinutes", minutes)
 	return true, nil
+}
+
+func (r *DevBoxReconciler) refreshLastActiveAnnotation(ctx context.Context, box *devpilotv1alpha1.DevBox, activeAt time.Time) error {
+	before := box.DeepCopy()
+	patched := box.DeepCopy()
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	ts := activeAt.UTC().Format(time.RFC3339)
+	patched.Annotations[AnnotationLastActive] = ts
+	if err := r.Patch(ctx, patched, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("refresh %s annotation on devbox %s: %w", AnnotationLastActive, box.Name, err)
+	}
+	if box.Annotations == nil {
+		box.Annotations = map[string]string{}
+	}
+	box.Annotations[AnnotationLastActive] = ts
+	return nil
 }
 
 // lastActivity is the latest instant the devbox is known to have been used: the

@@ -24,9 +24,11 @@ import (
 	"strconv"
 	"strings"
 
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,6 +47,11 @@ var errRootDiskStorageClassRequired = errors.New("rootDisk.storageClassName is r
 // errDockerDisabled is returned when a DevBox sets spec.docker.enabled=true
 // while the operator was started without --enable-docker.
 var errDockerDisabled = errors.New("spec.docker.enabled requires Docker support to be enabled on the operator (--enable-docker)")
+
+// errRootDiskRestoreInProgress signals that a RestoreRootDisk DevBoxOperation
+// is actively replacing the root disk PVC, so DevBoxReconciler must wait
+// instead of provisioning an empty replacement claim.
+var errRootDiskRestoreInProgress = errors.New("root disk restore operation is in progress")
 
 // deleteOwnedPod removes the named pod only when it is owned by box, tolerating absence.
 func (r *DevBoxReconciler) deleteOwnedPod(ctx context.Context, box *devpilotv1alpha1.DevBox, name string) error {
@@ -84,11 +91,35 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 	pvc := &corev1.PersistentVolumeClaim{}
 	err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc)
 	if isNotFound(err) {
-		wanted, buildErr := r.rootDiskPVC(box, name)
+		// Confirm absence against the API server before creating a new claim so
+		// we neither miss a PVC just created by RestoreRootDisk nor race with
+		// an in-progress restore replacing the old PVC.
+		liveErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc)
+		if liveErr == nil {
+			err = nil
+		} else if !isNotFound(liveErr) {
+			return nil, fmt.Errorf("get root disk %s: %w", name, liveErr)
+		}
+	}
+	if isNotFound(err) {
+		restoring, checkErr := hasActiveRestoreOperation(ctx, r.reader(), box)
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if restoring {
+			return nil, errRootDiskRestoreInProgress
+		}
+		fromSnap := strings.TrimSpace(box.Spec.RootDisk.FromSnapshot)
+		if fromSnap != "" {
+			if snapErr := validateVolumeSnapshotForRootDisk(ctx, r.reader(), box.Namespace, fromSnap, size); snapErr != nil {
+				return nil, snapErr
+			}
+		}
+		wanted, buildErr := r.rootDiskPVC(box, name, fromSnap)
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		logf.FromContext(ctx).Info("Creating root disk claim", "pvc", name, "size", size.String())
+		logf.FromContext(ctx).Info("Creating root disk claim", "pvc", name, "size", size.String(), "fromSnapshot", fromSnap)
 		if createErr := r.Create(ctx, wanted); createErr != nil {
 			if isAlreadyExists(createErr) {
 				// Another reconcile won the race; read the winner back.
@@ -117,6 +148,26 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		return nil, err
 	}
 	return pvc, nil
+}
+
+func hasActiveRestoreOperation(ctx context.Context, reader client.Reader, box *devpilotv1alpha1.DevBox) (bool, error) {
+	list := &devpilotv1alpha1.DevBoxOperationList{}
+	if err := reader.List(ctx, list, client.InNamespace(box.Namespace)); err != nil {
+		return false, fmt.Errorf("list devbox operations in %s: %w", box.Namespace, err)
+	}
+	for i := range list.Items {
+		op := &list.Items[i]
+		if op.Spec.DevBoxName != box.Name || op.Spec.Type != devpilotv1alpha1.OperationTypeRestoreRootDisk {
+			continue
+		}
+		if !op.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // growRootDisk raises the requested size. Kubernetes never shrinks a claim, so
@@ -154,11 +205,24 @@ func (r *DevBoxReconciler) growRootDisk(ctx context.Context, pvc *corev1.Persist
 	return fmt.Errorf("expand root disk %s: too many update conflicts", key.Name)
 }
 
-// rootDiskPVC builds the claim for a new DevBox.
-func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string) (*corev1.PersistentVolumeClaim, error) {
-	storageClass := strings.TrimSpace(box.Spec.RootDisk.StorageClassName)
+// rootDiskPVC builds the claim for a new DevBox, optionally cloning from a
+// same-namespace VolumeSnapshot when fromSnapshot is non-empty.
+func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name, fromSnapshot string) (*corev1.PersistentVolumeClaim, error) {
+	return buildRootDiskPVC(box, r.Scheme, r.Config, name, "", fromSnapshot)
+}
+
+func buildRootDiskPVC(
+	box *devpilotv1alpha1.DevBox,
+	scheme *runtime.Scheme,
+	cfg Config,
+	name, storageClassOverride, fromSnapshot string,
+) (*corev1.PersistentVolumeClaim, error) {
+	storageClass := strings.TrimSpace(storageClassOverride)
 	if storageClass == "" {
-		storageClass = strings.TrimSpace(r.Config.DefaultRootDiskStorageClass)
+		storageClass = strings.TrimSpace(box.Spec.RootDisk.StorageClassName)
+	}
+	if storageClass == "" {
+		storageClass = strings.TrimSpace(cfg.DefaultRootDiskStorageClass)
 	}
 	if storageClass == "" {
 		return nil, errRootDiskStorageClassRequired
@@ -174,7 +238,7 @@ func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes:      []corev1.PersistentVolumeAccessMode{r.Config.EffectiveRootDiskAccessMode()},
+			AccessModes:      []corev1.PersistentVolumeAccessMode{cfg.EffectiveRootDiskAccessMode()},
 			StorageClassName: &storageClass,
 			VolumeMode:       &mode,
 			Resources: corev1.VolumeResourceRequirements{
@@ -184,10 +248,43 @@ func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string
 			},
 		},
 	}
-	if err := ctrlSetOwner(pvc, box, r.Scheme); err != nil {
+	if snap := strings.TrimSpace(fromSnapshot); snap != "" {
+		apiGroup := snapshotv1.GroupName
+		pvc.Spec.DataSource = &corev1.TypedLocalObjectReference{
+			APIGroup: &apiGroup,
+			Kind:     "VolumeSnapshot",
+			Name:     snap,
+		}
+	}
+	if err := ctrlSetOwner(pvc, box, scheme); err != nil {
 		return nil, fmt.Errorf("set owner reference on root disk claim: %w", err)
 	}
 	return pvc, nil
+}
+
+// validateVolumeSnapshotForRootDisk verifies that snapshotName exists in
+// namespace, is ReadyToUse, and fits within targetSize.
+func validateVolumeSnapshotForRootDisk(
+	ctx context.Context, reader client.Reader, namespace, snapshotName string, targetSize apiresource.Quantity,
+) error {
+	if reader == nil {
+		return fmt.Errorf("cannot verify volume snapshot %q without API reader", snapshotName)
+	}
+	snap := &snapshotv1.VolumeSnapshot{}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: snapshotName}, snap); err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("volume snapshot %s/%s not found", namespace, snapshotName)
+		}
+		return fmt.Errorf("get volume snapshot %s/%s: %w", namespace, snapshotName, err)
+	}
+	if snap.Status == nil || snap.Status.ReadyToUse == nil || !*snap.Status.ReadyToUse {
+		return fmt.Errorf("volume snapshot %s/%s is not ready to use yet", namespace, snapshotName)
+	}
+	if snap.Status.RestoreSize != nil && snap.Status.RestoreSize.Cmp(targetSize) > 0 {
+		return fmt.Errorf("volume snapshot %s/%s restore size %s exceeds rootDisk.size %s",
+			namespace, snapshotName, snap.Status.RestoreSize.String(), targetSize.String())
+	}
+	return nil
 }
 
 // effectiveDockerDiskSize returns spec.docker.dataDisk.size, falling back to 50Gi.
@@ -361,7 +458,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	annotations[devpilotv1alpha1.AnnotationOverlayBaseImage] = info.ImageRef
 	annotations[devpilotv1alpha1.AnnotationOverlayBaseDigest] = info.Digest
 	if rebase {
-		annotations[devpilotv1alpha1.AnnotationOverlayReset] = "true"
+		annotations[devpilotv1alpha1.AnnotationOverlayReset] = annotationValueTrue
 	}
 	// When a Pod-level mutating webhook injects the memory limit the
 	// controller cannot size /dev/shm emptyDir, so overlay-nri resizes
@@ -376,6 +473,10 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		} else {
 			annotations[devpilotv1alpha1.AnnotationDockerStorageLimit] = r.Config.EffectiveDockerStorageLimit()
 		}
+	}
+	if r.Config.EnableResourceView {
+		annotations[devpilotv1alpha1.AnnotationResViewEnable] = annotationValueTrue
+		annotations[devpilotv1alpha1.AnnotationResViewSingleProcessOOM] = annotationValueTrue
 	}
 
 	pod := &corev1.Pod{
@@ -479,32 +580,70 @@ func findDevBoxPod(ctx context.Context, reader client.Reader, box *devpilotv1alp
 }
 
 // validateExtraVolumes rejects user volumes that attempt to mount a DevBox-managed
-// root disk, Docker disk, or commit clone PVC into another DevBox container.
+// root disk, Docker disk, commit clone PVC, or operator-managed Secret into a
+// DevBox container.
 func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
 	ownRoot := rootDiskClaimName(box)
 	ownDocker := dockerDiskClaimName(box)
 	for _, extra := range extraVolumes(box) {
-		claim := strings.TrimSpace(extra.PersistentVolumeClaim.ClaimName)
-		if claim == "" {
-			continue
-		}
-		if strings.HasSuffix(claim, RootDiskPVCSuffix) || strings.HasSuffix(claim, DockerDiskPVCSuffix) ||
-			claim == ownRoot || claim == ownDocker {
-			return fmt.Errorf("volume %q references managed DevBox PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
-		}
-		if r.Client == nil {
-			continue
-		}
-		pvc := &corev1.PersistentVolumeClaim{}
-		if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: claim}, pvc); err == nil {
-			if isManagedDevBoxPVC(pvc) {
-				return fmt.Errorf("volume %q references devbox-managed PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
+		if extra.PersistentVolumeClaim != nil {
+			claim := strings.TrimSpace(extra.PersistentVolumeClaim.ClaimName)
+			if claim == "" {
+				continue
 			}
-		} else if !isNotFound(err) {
-			return fmt.Errorf("verify volume %q claim %q: %w", extra.Name, claim, err)
+			if strings.HasSuffix(claim, RootDiskPVCSuffix) || strings.HasSuffix(claim, DockerDiskPVCSuffix) ||
+				claim == ownRoot || claim == ownDocker {
+				return fmt.Errorf("volume %q references managed DevBox PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
+			}
+			if r.Client == nil {
+				continue
+			}
+			pvc := &corev1.PersistentVolumeClaim{}
+			if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: claim}, pvc); err == nil {
+				if isManagedDevBoxPVC(pvc) {
+					return fmt.Errorf("volume %q references devbox-managed PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
+				}
+			} else if !isNotFound(err) {
+				return fmt.Errorf("verify volume %q claim %q: %w", extra.Name, claim, err)
+			}
+		}
+		if extra.Secret != nil {
+			secName := strings.TrimSpace(extra.Secret.SecretName)
+			if secName == "" {
+				continue
+			}
+			if strings.HasSuffix(secName, SSHSecretSuffix) || strings.HasSuffix(secName, "-registry") {
+				return fmt.Errorf("volume %q references managed DevBox Secret %q, which cannot be mounted via spec.volumes", extra.Name, secName)
+			}
+			if r.reader() == nil {
+				continue
+			}
+			sec := &corev1.Secret{}
+			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: secName}, sec); err == nil {
+				if isManagedDevBoxSecret(sec) {
+					return fmt.Errorf("volume %q references devbox-managed Secret %q, which cannot be mounted via spec.volumes", extra.Name, secName)
+				}
+			} else if !isNotFound(err) {
+				return fmt.Errorf("verify volume %q secret %q: %w", extra.Name, secName, err)
+			}
 		}
 	}
 	return nil
+}
+
+func isManagedDevBoxSecret(sec *corev1.Secret) bool {
+	if sec == nil {
+		return false
+	}
+	if sec.Labels[LabelManagedBy] == ValueManagedBy {
+		return true
+	}
+	for _, ref := range sec.OwnerReferences {
+		if ref.Kind == kindDevBox || ref.Kind == "DevBoxCommit" || ref.Kind == "ImagePrewarm" {
+			return true
+		}
+	}
+	return false
 }
 
 // initContainer copies the helper binary into the shared emptyDir. The user
@@ -642,7 +781,8 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 		})
 	}
 	for _, extra := range extraVolumes(box) {
-		ro := extra.ReadOnly || (extra.PersistentVolumeClaim != nil && extra.PersistentVolumeClaim.ReadOnly)
+		ro := extra.ReadOnly || extra.Secret != nil ||
+			(extra.PersistentVolumeClaim != nil && extra.PersistentVolumeClaim.ReadOnly)
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      extra.Name,
 			MountPath: extra.MountPath,
@@ -753,32 +893,43 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, re
 		})
 	}
 	for _, extra := range extraVolumes(box) {
-		pvcSrc := extra.PersistentVolumeClaim.DeepCopy()
-		if extra.ReadOnly {
-			pvcSrc.ReadOnly = true
+		switch {
+		case extra.PersistentVolumeClaim != nil:
+			pvcSrc := extra.PersistentVolumeClaim.DeepCopy()
+			if extra.ReadOnly {
+				pvcSrc.ReadOnly = true
+			}
+			vols = append(vols, corev1.Volume{
+				Name: extra.Name,
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: pvcSrc,
+				},
+			})
+		case extra.Secret != nil:
+			vols = append(vols, corev1.Volume{
+				Name: extra.Name,
+				VolumeSource: corev1.VolumeSource{
+					Secret: extra.Secret.DeepCopy(),
+				},
+			})
 		}
-		vols = append(vols, corev1.Volume{
-			Name: extra.Name,
-			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: pvcSrc,
-			},
-		})
 	}
 	return vols
 }
 
-// extraVolumes returns the user PVC volumes declared on the DevBox, skipping
-// duplicate names and names reserved by the operator's own volumes.
+// extraVolumes returns the user PVC and Secret volumes declared on the DevBox,
+// skipping duplicate names and names reserved by the operator's own volumes.
 func extraVolumes(box *devpilotv1alpha1.DevBox) []devpilotv1alpha1.DevBoxVolume {
 	seen := map[string]struct{}{
-		InitVolumeName:     {},
-		RootDiskVolumeName: {},
-		ShmVolumeName:      {},
-		SSHVolumeName:      {},
+		InitVolumeName:       {},
+		RootDiskVolumeName:   {},
+		DockerDiskVolumeName: {},
+		ShmVolumeName:        {},
+		SSHVolumeName:        {},
 	}
 	out := make([]devpilotv1alpha1.DevBoxVolume, 0, len(box.Spec.Volumes))
 	for _, extra := range box.Spec.Volumes {
-		if _, dup := seen[extra.Name]; dup || extra.PersistentVolumeClaim == nil {
+		if _, dup := seen[extra.Name]; dup || (extra.PersistentVolumeClaim == nil && extra.Secret == nil) {
 			continue
 		}
 		seen[extra.Name] = struct{}{}

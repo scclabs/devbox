@@ -274,12 +274,22 @@ type RootDiskSpec struct {
 	// storage class to newly created claims.
 	// +optional
 	StorageClassName string `json:"storageClassName,omitempty"`
+
+	// fromSnapshot optionally initializes a newly created root disk PVC from an
+	// existing VolumeSnapshot in the same namespace (enabling CoW DevBox cloning).
+	// Ignored once the root disk claim already exists.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	FromSnapshot string `json:"fromSnapshot,omitempty"`
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
 // +kubebuilder:validation:XValidation:rule="!['devbox-init', 'rootdisk', 'docker-data', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
-// +kubebuilder:validation:XValidation:rule="has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0",message="volumes[].persistentVolumeClaim.claimName is required"
+// +kubebuilder:validation:XValidation:rule="(has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret) ? 1 : 0) == 1",message="volumes[] must specify exactly one of persistentVolumeClaim or secret"
+// +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0)",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (!self.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !self.persistentVolumeClaim.claimName.endsWith('-docker'))",message="volumes[].persistentVolumeClaim.claimName must not reference a managed DevBox rootdisk or docker PVC"
+// +kubebuilder:validation:XValidation:rule="!has(self.secret) || (has(self.secret.secretName) && self.secret.secretName.size() > 0)",message="volumes[].secret.secretName is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.secret) || (!self.secret.secretName.endsWith('-hostkey') && !self.secret.secretName.endsWith('-registry'))",message="volumes[].secret.secretName must not reference a managed DevBox hostkey or registry Secret"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
 // +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/mnt/.devbox-docker', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/dev/shm'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /dev/shm, /proc, /sys, /dev)"
@@ -294,6 +304,13 @@ type DevBoxVolume struct {
 	// +optional
 	PersistentVolumeClaim *corev1.PersistentVolumeClaimVolumeSource `json:"persistentVolumeClaim,omitempty"`
 
+	// secret references an existing Secret in the same namespace mounted read-only
+	// on memory-backed tmpfs (never persisted in the root disk upper layer or captured
+	// by DevBoxCommit). Managed DevBox Secrets (*-hostkey, *-registry, managed-by=devbox)
+	// are forbidden.
+	// +optional
+	Secret *corev1.SecretVolumeSource `json:"secret,omitempty"`
+
 	// mountPath is where the volume is mounted inside the devbox root. It must
 	// be absolute, normalized, and outside the paths the operator owns.
 	// +kubebuilder:validation:MinLength=1
@@ -302,6 +319,7 @@ type DevBoxVolume struct {
 
 	// readOnly mounts the volume read only. Setting either this field or
 	// persistentVolumeClaim.readOnly mounts both the volume and mount read-only.
+	// Secret volumes are always mounted read-only.
 	// +optional
 	ReadOnly bool `json:"readOnly,omitempty"`
 }

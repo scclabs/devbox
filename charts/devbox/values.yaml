@@ -80,6 +80,12 @@ docker:
   # Docker-enabled DevBox pods during staged docker-nri rollout.
   nodeSelector: ""
 
+# Optional container-scoped resource view virtualization (requires the host-side
+# scclabs/resview-nri NRI DaemonSet so free, lscpu, iostat, top, and uptime
+# reflect Pod Cgroup v2 limits and owned block devices).
+resourceView:
+  enabled: false
+
 # Northbound access. With a gateway set, the operator owns the routes for
 # every DevBox and is the only writer of status.endpoints; with none set,
 # routing and status.endpoints are left to another component. Off by default.

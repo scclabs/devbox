@@ -30,9 +30,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -504,4 +506,130 @@ func TestServeEnforcesHandshakeTimeoutAndConnectionLimit(t *testing.T) {
 		t.Fatalf("expected SSH login to succeed after idle handshake timed out: %v", err)
 	}
 	_ = conn.Close()
+}
+
+func TestServeSFTPActivityAndInteractiveBanner(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	homeDir := t.TempDir()
+	var activityCount atomic.Int64
+
+	addr := serve(t, Config{
+		HostKey:        host,
+		AuthorizedKeys: []ssh.PublicKey{client.PublicKey()},
+		Env:            append(os.Environ(), "HOME="+homeDir),
+		OnActivity: func() {
+			activityCount.Add(1)
+		},
+		Banner: func() string {
+			return "[devbox] Warning: Kernel OOM killer terminated 1 process"
+		},
+	})
+
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. SFTP subsystem supports create, read, stat, and remove relative to HOME.
+	sftpClient, err := sftp.NewClient(conn)
+	if err != nil {
+		t.Fatalf("sftp.NewClient: %v", err)
+	}
+	defer func() { _ = sftpClient.Close() }()
+
+	f, err := sftpClient.Create("hello.txt")
+	if err != nil {
+		t.Fatalf("sftp create: %v", err)
+	}
+	if _, err := f.Write([]byte("sftp-payload")); err != nil {
+		t.Fatalf("sftp write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("sftp close: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(homeDir, "hello.txt"))
+	if err != nil || string(raw) != "sftp-payload" {
+		t.Fatalf("uploaded file mismatch: %q, err=%v", string(raw), err)
+	}
+	if err := sftpClient.Remove("hello.txt"); err != nil {
+		t.Fatalf("sftp remove: %v", err)
+	}
+	if activityCount.Load() == 0 {
+		t.Fatal("expected SFTP traffic to trigger OnActivity")
+	}
+
+	// 1b. Closing stdin on an SFTP subsystem must deliver exit-status 0 before
+	// closing the SSH channel, otherwise OpenSSH scp exits non-zero after transfer.
+	sftpCh, sftpReqs, err := conn.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatalf("open sftp channel: %v", err)
+	}
+	defer func() { _ = sftpCh.Close() }()
+	ok, err := sftpCh.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"sftp"}))
+	if err != nil || !ok {
+		t.Fatalf("request sftp subsystem: ok=%v err=%v", ok, err)
+	}
+	_ = sftpCh.CloseWrite()
+	gotExitStatus := false
+	for req := range sftpReqs {
+		if req.Type == "exit-status" && len(req.Payload) == 4 {
+			var status struct{ Code uint32 }
+			if err := ssh.Unmarshal(req.Payload, &status); err != nil {
+				t.Fatalf("unmarshal exit-status: %v", err)
+			}
+			if status.Code != 0 {
+				t.Fatalf("sftp exit-status = %d, want 0", status.Code)
+			}
+			gotExitStatus = true
+		}
+	}
+	if !gotExitStatus {
+		t.Fatal("sftp channel closed without delivering exit-status 0")
+	}
+
+	// 2. Non-interactive exec must NOT include the MOTD banner.
+	execSess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("exec session: %v", err)
+	}
+	defer func() { _ = execSess.Close() }()
+	execOut, err := execSess.Output("echo clean-exec")
+	if err != nil {
+		t.Fatalf("exec output: %v", err)
+	}
+	if got := strings.TrimSpace(string(execOut)); got != "clean-exec" {
+		t.Fatalf("exec output = %q, want clean-exec without banner", got)
+	}
+
+	// 3. Interactive PTY shell MUST display the diagnostic banner.
+	ptySess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("pty session: %v", err)
+	}
+	defer func() { _ = ptySess.Close() }()
+	if err := ptySess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatalf("request pty: %v", err)
+	}
+	stdin, err := ptySess.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	var outBuf bytes.Buffer
+	ptySess.Stdout = &outBuf
+	if err := ptySess.Shell(); err != nil {
+		t.Fatalf("shell: %v", err)
+	}
+	_, _ = io.WriteString(stdin, "exit\n")
+	_ = ptySess.Wait()
+	if !strings.Contains(outBuf.String(), "Kernel OOM killer terminated 1 process") {
+		t.Fatalf("interactive shell output missing diagnostic banner: %q", outBuf.String())
+	}
 }

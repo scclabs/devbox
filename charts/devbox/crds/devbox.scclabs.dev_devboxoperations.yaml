@@ -58,6 +58,12 @@ spec:
                 description: devBoxName is the target DevBox in this namespace.
                 minLength: 1
                 type: string
+              snapshotName:
+                description: |-
+                  snapshotName is the same-namespace VolumeSnapshot to restore when type is
+                  RestoreRootDisk.
+                maxLength: 253
+                type: string
               targetImage:
                 description: |-
                   targetImage is the base image reference for a Rebase operation. When
@@ -76,13 +82,14 @@ spec:
                   type selects the operation: Restart replaces the Pod of a Running/Failed
                   DevBox while preserving the root disk; ResetRootDisk wipes the persistent
                   root disk claim of a Stopped or Failed DevBox; Rebase clears upper/ onto
-                  targetImage on the next start, restarting a running DevBox right away.
-                  Both discard every rootfs change,
-                  /workspace included; only spec.volumes survive.
+                  targetImage on the next start, restarting a running DevBox right away;
+                  RestoreRootDisk replaces the root disk of a Stopped or Failed DevBox with
+                  a new PVC provisioned from snapshotName.
                 enum:
                 - Restart
                 - ResetRootDisk
                 - Rebase
+                - RestoreRootDisk
                 type: string
             required:
             - devBoxName
@@ -94,6 +101,11 @@ spec:
             - message: targetImage is only allowed when type is Rebase
               rule: self.type == 'Rebase' || !has(self.targetImage) || size(self.targetImage)
                 == 0
+            - message: snapshotName is required when type is RestoreRootDisk and forbidden
+                otherwise
+              rule: 'self.type == ''RestoreRootDisk'' ? (has(self.snapshotName) &&
+                size(self.snapshotName) > 0) : (!has(self.snapshotName) || size(self.snapshotName)
+                == 0)'
           status:
             description: status defines the observed state of DevBoxOperation
             properties:

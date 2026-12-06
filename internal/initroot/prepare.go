@@ -49,6 +49,9 @@ type BootOptions struct {
 	// Docker verifies fail-closed that host-side docker-nri mounted the
 	// per-Pod socket and sets up login-shell conveniences when non-nil.
 	Docker *DockerOptions
+	// StatePath overrides where the in-container activity/diagnostics snapshot
+	// is persisted (defaults to DefaultRuntimeStatePath under /run/devbox).
+	StatePath string
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
@@ -87,6 +90,7 @@ func Boot(opts BootOptions) (int, error) {
 	if opts.Command.Env == nil {
 		opts.Command.Env = os.Environ()
 	}
+	opts.Command.Env = ApplyCPUThreadEnvDefaults(opts.Command.Env, "")
 
 	if err := opts.VerifyRootFn(opts.Root); err != nil {
 		return 1, err
@@ -99,8 +103,22 @@ func Boot(opts BootOptions) (int, error) {
 
 	accessCtx, stopAccess := context.WithCancel(context.Background())
 	defer stopAccess()
+
+	monitor := NewMonitor(opts.StatePath)
+	monitor.Start(accessCtx)
+
 	if opts.SSH != nil {
-		startSSH(accessCtx, *opts.SSH, opts.logf)
+		sshOpts := *opts.SSH
+		if sshOpts.Env == nil {
+			sshOpts.Env = opts.Command.Env
+		}
+		if sshOpts.OnActivity == nil {
+			sshOpts.OnActivity = monitor.RecordSSHActivity
+		}
+		if sshOpts.Banner == nil {
+			sshOpts.Banner = monitor.Banner
+		}
+		startSSH(accessCtx, sshOpts, opts.logf)
 	}
 
 	return Run(opts.Command, opts.Starter, ShutdownConfig{

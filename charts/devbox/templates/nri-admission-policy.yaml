@@ -28,8 +28,9 @@ spec:
         !has(object.metadata.annotations) ||
         object.metadata.annotations.all(k,
           !k.startsWith('overlay.nri.scclabs.dev/') &&
-          !k.startsWith('docker.nri.scclabs.dev/'))
-      message: "overlay.nri.scclabs.dev/* and docker.nri.scclabs.dev/* Pod annotations may only be set by the DevBox controller"
+          !k.startsWith('docker.nri.scclabs.dev/') &&
+          !k.startsWith('resview.nri.scclabs.dev/'))
+      message: "overlay.nri.scclabs.dev/*, docker.nri.scclabs.dev/*, and resview.nri.scclabs.dev/* Pod annotations may only be set by the DevBox controller"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

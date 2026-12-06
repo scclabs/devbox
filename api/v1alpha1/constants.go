@@ -83,6 +83,15 @@ const (
 	// and strip the raw mount from the user container.
 	AnnotationDockerDataMount = "docker.nri.scclabs.dev/data-mount.devbox"
 
+	// AnnotationResViewEnable opts the devbox container into the host-side
+	// resview-nri plugin for per-Pod /proc and /sys resource virtualization
+	// (free, lscpu, iostat, top, uptime).
+	AnnotationResViewEnable = "resview.nri.scclabs.dev/enable.devbox"
+	// AnnotationResViewSingleProcessOOM asks resview-nri to set cgroup v2
+	// memory.oom.group=0 on the devbox container so an OOMing child process is
+	// killed individually without terminating PID 1, SSH, tmux, or Jupyter.
+	AnnotationResViewSingleProcessOOM = "resview.nri.scclabs.dev/single-process-oom.devbox"
+
 	// ConditionReady summarises whether a DevBox, DevBoxCommit, DevBoxOperation,
 	// or ImagePrewarm has reached its ready/succeeded state.
 	ConditionReady = "Ready"

@@ -65,7 +65,7 @@ func isManagedDevBoxPVC(pvc *corev1.PersistentVolumeClaim) bool {
 		return true
 	}
 	for _, ref := range pvc.OwnerReferences {
-		if ref.Kind == "DevBox" || ref.Kind == "DevBoxCommit" {
+		if ref.Kind == kindDevBox || ref.Kind == "DevBoxCommit" {
 			return true
 		}
 	}
@@ -73,6 +73,8 @@ func isManagedDevBoxPVC(pvc *corev1.PersistentVolumeClaim) bool {
 }
 
 const (
+	kindDevBox          = "DevBox"
+	annotationValueTrue = "true"
 	// RootDiskPVCSuffix is appended to the DevBox name for the root disk claim.
 	RootDiskPVCSuffix = "-rootdisk"
 	// DockerDiskPVCSuffix is appended to the DevBox name for the optional
@@ -387,7 +389,7 @@ func podHasRebaseFlag(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
 	}
-	if pod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] == "true" {
+	if pod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] == annotationValueTrue {
 		return true
 	}
 	for i := range pod.Spec.Containers {
