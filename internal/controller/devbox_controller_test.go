@@ -190,7 +190,8 @@ var _ = Describe("DevBox Controller", func() {
 		box.Labels = map[string]string{
 			LabelWorkloadRole:      WorkloadRoleHelper,
 			LabelPodRole:           PodRolePrepull,
-			"devbox.scclabs.dev/x": "copied",
+			LabelKueueQueueName:    "default-queue",
+			"devbox.scclabs.dev/x": "dropped",
 		}
 		key := create(box)
 		_, err := reconcileOnce(r, key)
@@ -205,7 +206,8 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(pod.Labels[LabelDevBoxName]).To(Equal(box.Name))
 		Expect(pod.Labels).To(HaveKeyWithValue(LabelPodRole, PodRoleWorkload), "only the workload pod backs the access Service")
 		Expect(pod.Labels).NotTo(HaveKey(LabelWorkloadRole), "a member cannot mark the workload as a helper")
-		Expect(pod.Labels).To(HaveKeyWithValue("devbox.scclabs.dev/x", "copied"))
+		Expect(pod.Labels).To(HaveKeyWithValue(LabelKueueQueueName, "default-queue"))
+		Expect(pod.Labels).NotTo(HaveKey("devbox.scclabs.dev/x"), "unlisted labels must not propagate to the pod")
 		Expect(pod.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyNever))
 		Expect(pod.Spec.InitContainers).To(HaveLen(1))
 		Expect(pod.Spec.InitContainers[0].Image).To(Equal(testInit))

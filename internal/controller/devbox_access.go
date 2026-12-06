@@ -169,8 +169,11 @@ func (r *DevBoxReconciler) withdrawAccessService(ctx context.Context, box *devpi
 // ensureWorkloadRoleLabel labels a pod created before the access Service
 // selected on the role, so an upgrade does not drop its endpoints until the
 // next restart.
-func (r *DevBoxReconciler) ensureWorkloadRoleLabel(ctx context.Context, pod *corev1.Pod) error {
+func (r *DevBoxReconciler) ensureWorkloadRoleLabel(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) error {
 	if pod == nil || pod.DeletionTimestamp != nil || pod.Labels[LabelPodRole] == PodRoleWorkload {
+		return nil
+	}
+	if !isOwnedByDevBox(pod, box) {
 		return nil
 	}
 	before := pod.DeepCopy()

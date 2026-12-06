@@ -6,9 +6,16 @@ spegel:
   # before creating Pods, so mutable tag resolution in P2P is unnecessary.
   resolveLatestTag: false
 
-  # Only mirror registries that host DevBox base images and committed snapshots.
-  # Leave empty to mirror all configured registries, or restrict to your Harbor/NGC mirrors.
-  registries: []
+  # SECURITY WARNING: Spegel distributes cached containerd layers peer-to-peer
+  # without per-tenant registry authentication checks. NEVER leave `registries`
+  # empty and NEVER include private Harbor/project registries that store
+  # tenant DevBoxCommit snapshots here — doing so allows cross-tenant pulls of
+  # private committed images cached on cluster nodes.
+  # Explicitly restrict this list to public base-image registries only.
+  registries:
+    - https://nvcr.io
+    - https://docker.io
+    - https://ghcr.io
 
   mirrorResolveRetries: 3
   mirrorResolveTimeout: 20ms

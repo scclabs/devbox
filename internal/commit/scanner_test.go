@@ -422,3 +422,65 @@ func TestWriteLayerTracksModelCacheBytes(t *testing.T) {
 		t.Errorf("UncompressedBytes = %d, want 22", stats.UncompressedBytes)
 	}
 }
+
+func TestDefaultExcludesDropUserCredentials(t *testing.T) {
+	rules, err := compileExcludes(nil, false)
+	if err != nil {
+		t.Fatalf("compileExcludes: %v", err)
+	}
+	mustExclude := []string{
+		"root/.ssh/id_rsa",
+		"root/.ssh/id_ed25519",
+		"root/.ssh/prod.pem",
+		"home/alice/.ssh/id_ed25519",
+		"root/.kube/config",
+		"home/alice/.kube",
+		"home/alice/.kube/config",
+		"root/.docker/config.json",
+		"home/alice/.docker/config.json",
+		"root/.netrc",
+		"home/bob/.netrc",
+		"root/.git-credentials",
+		"home/bob/.git-credentials",
+		"root/.aws/credentials",
+		"home/alice/.aws/credentials",
+		"root/.config/gh/hosts.yml",
+		"home/alice/.config/gh/hosts.yml",
+		"root/.cache/huggingface/token",
+		"home/alice/.cache/huggingface/token",
+	}
+	for _, p := range mustExclude {
+		if !excludesMatched(rules, p) {
+			t.Errorf("expected credential path %q to be excluded by default", p)
+		}
+	}
+	mustKeep := []string{
+		"root/.ssh/config",
+		"root/.ssh/known_hosts",
+		"home/alice/project/train.py",
+		"root/.cache/huggingface/hub/model.bin",
+	}
+	for _, p := range mustKeep {
+		if excludesMatched(rules, p) {
+			t.Errorf("expected non-credential path %q to be kept", p)
+		}
+	}
+}
+
+func TestDirSourceRejectsSymlinkTraversalEscape(t *testing.T) {
+	outsideDir := t.TempDir()
+	secretPath := filepath.Join(outsideDir, "config.json")
+	if err := os.WriteFile(secretPath, []byte("super-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upper := t.TempDir()
+	// Simulate an intermediate directory swapped with a symlink pointing outside upper/.
+	if err := os.Symlink(outsideDir, filepath.Join(upper, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	src := DirSource{Root: upper}
+	if f, err := src.Open("escape/config.json", nil); err == nil {
+		_ = f.Close()
+		t.Fatal("expected DirSource.Open to reject path traversing an intermediate symlink outside root")
+	}
+}

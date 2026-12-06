@@ -83,7 +83,11 @@ func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCo
 
 	pvcName := devboxName + RootDiskPVCSuffix
 	Expect(k8sClient.Create(ctx, &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pvcName,
+			Namespace: namespace,
+			Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: devboxName},
+		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 			StorageClassName: new(box.Spec.RootDisk.StorageClassName),
@@ -99,7 +103,11 @@ func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCo
 	Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
 	Expect(k8sClient.Create(ctx, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: devboxName + PodSuffix, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      devboxName + PodSuffix,
+			Namespace: namespace,
+			Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: devboxName},
+		},
 		Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever,
 			Containers:    []corev1.Container{{Name: MainContainerName, Image: testDevBoxImage}},

@@ -97,14 +97,15 @@ func (d DirSource) Walk(fn func(rel string, info fs.FileInfo) error) error {
 	return nil
 }
 
-// Readlink reads a symlink.
+// Readlink reads a symlink confined to d.Root without traversing intermediate symlinks.
 func (d DirSource) Readlink(rel string, _ fs.FileInfo) (string, error) {
-	return readlink(filepath.Join(d.Root, filepath.FromSlash(rel)))
+	return readlinkInRoot(d.Root, filepath.FromSlash(rel))
 }
 
-// Open opens a regular file without following symlinks.
+// Open opens a regular file confined to d.Root without following any symlink
+// component along the path.
 func (d DirSource) Open(rel string, _ fs.FileInfo) (io.ReadCloser, error) {
-	return openRegular(filepath.Join(d.Root, filepath.FromSlash(rel)))
+	return openRegularInRoot(d.Root, filepath.FromSlash(rel))
 }
 
 // Inode returns the inode number from the stat data.
@@ -122,7 +123,7 @@ func (d DirSource) IsWhiteout(rel string, info fs.FileInfo) bool {
 		return true
 	}
 	if info.Mode().IsRegular() && info.Size() == 0 {
-		return hasUserWhiteoutXattr(filepath.Join(d.Root, filepath.FromSlash(rel)))
+		return hasUserWhiteoutXattrInRoot(d.Root, filepath.FromSlash(rel))
 	}
 	return false
 }
@@ -134,5 +135,5 @@ func (d DirSource) Opaque(rel string, info fs.FileInfo) bool {
 	if !info.IsDir() {
 		return false
 	}
-	return hasUserOpaqueXattr(filepath.Join(d.Root, filepath.FromSlash(rel)))
+	return hasUserOpaqueXattrInRoot(d.Root, filepath.FromSlash(rel))
 }

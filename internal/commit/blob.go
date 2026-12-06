@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -95,9 +96,19 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 	if err != nil {
 		return fmt.Errorf("authenticate to %s: %w", repo.RegistryStr(), err)
 	}
-	client := &http.Client{Transport: tr}
+	checkRedirect := uploadCheckRedirect(repo)
+	authClient := &http.Client{Transport: tr, CheckRedirect: checkRedirect}
+	// Cross-origin upload URLs (e.g. object-store presigned redirects) must
+	// never receive the registry's Authorization header.
+	anonClient := &http.Client{Transport: base, CheckRedirect: checkRedirect}
+	clientFor := func(targetURL string) *http.Client {
+		if isSameOrigin(repo, targetURL) {
+			return authClient
+		}
+		return anonClient
+	}
 
-	exists, err := u.blobExists(ctx, client, repo, digest)
+	exists, err := u.blobExists(ctx, authClient, repo, digest)
 	if err != nil {
 		return err
 	}
@@ -120,7 +131,7 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 	// only ever reads forward and keeps the chunk it just sent in memory.
 	seeker, _ := file.(io.ReadSeeker)
 
-	location, err := u.startUpload(ctx, client, repo)
+	location, err := u.startUpload(ctx, authClient, repo)
 	if err != nil {
 		return err
 	}
@@ -148,7 +159,7 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 
 		// next is only adopted on success: a failed PATCH returns no location,
 		// and the session from before it is what a resume has to talk to.
-		next, err := u.patchChunk(ctx, client, repo, location, buf[:n], start, end)
+		next, err := u.patchChunk(ctx, clientFor(location), repo, location, buf[:n], start, end)
 		if err == nil {
 			location = next
 			u.logf("Uploaded layer chunk", "offset", sent, "total", size)
@@ -157,7 +168,7 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 		// A cut connection is the failure this design exists for: ask the
 		// registry how much it kept and continue from there instead of
 		// throwing away everything already sent.
-		resumed, resumeErr := u.resumeAt(ctx, client, location)
+		resumed, resumeErr := u.resumeAt(ctx, clientFor(location), location)
 		if resumeErr != nil {
 			return fmt.Errorf("%w (and the upload offset could not be recovered: %v)", err, resumeErr)
 		}
@@ -171,7 +182,7 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 		case resumed >= start:
 			// It kept part of this chunk. The rest is still in buf, so resend
 			// from there rather than re-reading the layer.
-			resend, err := u.patchChunk(ctx, client, repo, location, buf[resumed-start:], resumed, sent)
+			resend, err := u.patchChunk(ctx, clientFor(location), repo, location, buf[resumed-start:], resumed, sent)
 			if err != nil {
 				return err
 			}
@@ -190,12 +201,12 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 		}
 	}
 
-	if err := u.commitUpload(ctx, client, location, digest); err != nil {
+	if err := u.commitUpload(ctx, clientFor(location), location, digest); err != nil {
 		return err
 	}
 	// Reporting success without the blob present would let the manifest push
 	// fail afterwards with a far less useful message.
-	exists, err = u.blobExists(ctx, client, repo, digest)
+	exists, err = u.blobExists(ctx, authClient, repo, digest)
 	if err != nil {
 		return err
 	}
@@ -383,20 +394,107 @@ func nextLocation(repo name.Repository, resp *http.Response) (string, error) {
 	return absolute(repo, location)
 }
 
-// absolute resolves a location against the registry base.
+// absolute resolves a location against the registry base and validates that it
+// does not downgrade HTTPS to HTTP or redirect to loopback/link-local/cluster-internal
+// targets (unless the registry itself is on loopback, e.g. in local tests).
 func absolute(repo name.Repository, location string) (string, error) {
 	parsed, err := url.Parse(location)
 	if err != nil {
 		return "", err
 	}
-	if parsed.IsAbs() {
-		return location, nil
-	}
 	base, err := url.Parse(fmt.Sprintf("%s://%s", repo.Scheme(), repo.RegistryStr()))
 	if err != nil {
 		return "", err
 	}
-	return base.ResolveReference(parsed).String(), nil
+	resolved := base.ResolveReference(parsed)
+	if err := validateUploadTarget(repo, resolved); err != nil {
+		return "", err
+	}
+	return resolved.String(), nil
+}
+
+func isSameOrigin(repo name.Repository, targetURL string) bool {
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Scheme, repo.Scheme()) && strings.EqualFold(parsed.Host, repo.RegistryStr())
+}
+
+func uploadCheckRedirect(repo name.Repository) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after %d redirects", len(via))
+		}
+		if err := validateUploadTarget(repo, req.URL); err != nil {
+			return err
+		}
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Proxy-Authorization")
+		}
+		return nil
+	}
+}
+
+func validateUploadTarget(repo name.Repository, target *url.URL) error {
+	scheme := strings.ToLower(target.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("upload redirect scheme %q is not allowed", target.Scheme)
+	}
+	if strings.EqualFold(repo.Scheme(), "https") && scheme != "https" {
+		return fmt.Errorf("upload location %q downgrades https to %s", target.String(), scheme)
+	}
+	host := strings.ToLower(target.Hostname())
+	if host == "" {
+		return fmt.Errorf("upload location %q has an empty host", target.String())
+	}
+	if strings.EqualFold(target.Host, repo.RegistryStr()) {
+		return nil
+	}
+	originHost := strings.ToLower(hostWithoutPort(repo.RegistryStr()))
+	allowLoopback := isLoopbackHost(originHost)
+	if err := checkNonInternalUploadHost(host, allowLoopback); err != nil {
+		return fmt.Errorf("upload location %q rejected: %w", target.String(), err)
+	}
+	return nil
+}
+
+func hostWithoutPort(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return strings.Trim(hostport, "[]")
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func checkNonInternalUploadHost(host string, allowLoopback bool) error {
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".svc") ||
+		strings.HasSuffix(host, ".svc.cluster.local") || strings.HasSuffix(host, ".cluster.local") {
+		return fmt.Errorf("cluster-internal or metadata host %q is forbidden", host)
+	}
+	if !allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "localhost.localdomain") {
+		return fmt.Errorf("loopback host %q is forbidden", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("link-local or unspecified IP %s is forbidden", ip.String())
+		}
+		if !allowLoopback && ip.IsLoopback() {
+			return fmt.Errorf("loopback IP %s is forbidden", ip.String())
+		}
+	}
+	return nil
 }
 
 // drain closes the body after reading nothing of interest.

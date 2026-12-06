@@ -119,6 +119,10 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	"$(GOLANGCI_LINT)" config verify
 
+.PHONY: vulncheck
+vulncheck: ## Run govulncheck across all packages.
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
 ##@ Build
 
 .PHONY: build

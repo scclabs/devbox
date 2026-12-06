@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/name"
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -35,7 +36,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 	"github.com/scclabs/devbox/internal/initroot"
@@ -71,6 +74,7 @@ type DevBoxCommitReconciler struct {
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
@@ -231,6 +235,9 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 		return ctrl.Result{}, r.failCommit(ctx, commit, "CommitDisabled",
 			errors.New("no devbox-commit image is configured; set --devbox-commit-image"))
 	}
+	if err := r.validateDestinationRepository(commit); err != nil {
+		return ctrl.Result{}, r.failCommit(ctx, commit, "RepositoryForbidden", err)
+	}
 
 	box := &devpilotv1alpha1.DevBox{}
 	key := types.NamespacedName{Namespace: commit.Namespace, Name: commit.Spec.DevBoxName}
@@ -269,6 +276,25 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 	return r.observeBuildJob(ctx, commit, job)
 }
 
+// validateDestinationRepository validates the repository syntax and enforces
+// any operator-configured per-namespace prefix policy (--commit-allowed-repositories).
+func (r *DevBoxCommitReconciler) validateDestinationRepository(commit *devpilotv1alpha1.DevBoxCommit) error {
+	repo := strings.TrimSpace(commit.Spec.Destination.Repository)
+	if repo == "" {
+		return errors.New("destination.repository must not be empty")
+	}
+	if strings.Contains(repo, "..") || strings.ContainsAny(repo, " \t\r\n?#") {
+		return fmt.Errorf("destination repository %q contains forbidden characters", repo)
+	}
+	if _, err := name.NewRepository(repo); err != nil {
+		return fmt.Errorf("invalid destination repository %q: %w", repo, err)
+	}
+	if !r.Config.RepositoryAllowed(commit.Namespace, repo) {
+		return fmt.Errorf("destination repository %q is not permitted for namespace %s", repo, commit.Namespace)
+	}
+	return nil
+}
+
 // buildJobFor reports the commit's existing build Job plus the volume it reads.
 // The second result is set when the source is not available yet, in which case
 // the caller only waits.
@@ -277,12 +303,20 @@ func (r *DevBoxCommitReconciler) buildJobFor(
 ) (*batchv1.Job, commitSource, bool) {
 	log := logf.FromContext(ctx)
 
+	targetNS := r.jobNamespace(commit)
 	job := &batchv1.Job{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: buildJobName(commit)}, job); err == nil {
-		return job, commitSource{Mode: commit.Status.Mode}, false
+	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: buildJobName(commit)}, job); err == nil {
+		return job, commitSource{Namespace: targetNS, Mode: commit.Status.Mode}, false
 	} else if !isNotFound(err) {
-		log.Error(err, "Could not read the commit build Job", "commit", commit.Name)
+		log.Error(err, "Could not read the commit build Job", "commit", commit.Name, "namespace", targetNS)
 		return nil, commitSource{}, true
+	}
+	// If the controller upgraded mid-commit from a legacy project-namespace Job,
+	// keep observing that Job until it finishes rather than launching a second one.
+	if targetNS != commit.Namespace {
+		if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: buildJobName(commit)}, job); err == nil {
+			return job, commitSource{Namespace: commit.Namespace, Mode: commit.Status.Mode}, false
+		}
 	}
 
 	source, waiting, err := r.resolveSource(ctx, commit, box)
@@ -317,39 +351,44 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 		return nil, nil
 	}
 
+	targetNS := source.Namespace
+	if targetNS == "" {
+		targetNS = commit.Namespace
+	}
 	pvcName := source.PVCName
 	pvc := &corev1.PersistentVolumeClaim{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: pvcName}, pvc); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: pvcName}, pvc); err != nil {
 		if isNotFound(err) {
 			return nil, r.failCommit(ctx, commit, "RootDiskMissing",
-				fmt.Errorf("commit source claim %s of devbox %s does not exist", pvcName, box.Name))
+				fmt.Errorf("commit source claim %s/%s of devbox %s does not exist", targetNS, pvcName, box.Name))
 		}
-		return nil, fmt.Errorf("get root disk claim %s: %w", pvcName, err)
+		return nil, fmt.Errorf("get root disk claim %s/%s: %w", targetNS, pvcName, err)
 	}
 
 	credential, err := r.syncRegistryCredential(ctx, commit)
 	if err != nil {
 		return nil, r.failCommit(ctx, commit, "RegistryCredentialFailed", err)
 	}
-	job, err := r.buildJob(commit, source, credential)
+	job, err := r.buildJob(commit, box, source, credential)
 	if err != nil {
 		return nil, err
 	}
 	if err := r.Create(ctx, job); err != nil {
 		if isAlreadyExists(err) {
 			if getErr := r.Get(ctx, client.ObjectKeyFromObject(job), job); getErr != nil {
-				return nil, fmt.Errorf("get build job %s: %w", job.Name, getErr)
+				return nil, fmt.Errorf("get build job %s/%s: %w", job.Namespace, job.Name, getErr)
 			}
 			return job, nil
 		}
-		return nil, fmt.Errorf("create build job %s: %w", job.Name, err)
+		return nil, fmt.Errorf("create build job %s/%s: %w", job.Namespace, job.Name, err)
 	}
 
 	commit.Status.Phase = devpilotv1alpha1.CommitPhaseBuilding
 	commit.Status.BuildJobName = job.Name
 	commit.Status.Message = fmt.Sprintf("Building increment layer from the root disk of %s", box.Name)
 	r.setCommitCondition(commit, metav1.ConditionFalse, "Building", commit.Status.Message)
-	logf.FromContext(ctx).Info("Created commit build Job", "job", job.Name, "rootDiskPVC", pvcName)
+	logf.FromContext(ctx).Info("Created commit build Job",
+		"namespace", job.Namespace, "job", job.Name, "rootDiskPVC", pvcName)
 	return job, nil
 }
 
@@ -358,30 +397,40 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 // so a compromised commit binary cannot write the source or assume a cluster
 // role.
 func (r *DevBoxCommitReconciler) buildJob(
-	commit *devpilotv1alpha1.DevBoxCommit, source commitSource, credential string,
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, credential string,
 ) (*batchv1.Job, error) {
 	backoff := int32(0)
 	runAsNonRoot := false
+	targetNS := source.Namespace
+	if targetNS == "" {
+		targetNS = commit.Namespace
+	}
+	jobLabels := map[string]string{
+		LabelManagedBy:  ValueManagedBy,
+		LabelDevBoxName: commit.Spec.DevBoxName,
+		CommitJobLabel:  commit.Name,
+	}
+	podLabels := map[string]string{
+		LabelManagedBy:    ValueManagedBy,
+		LabelDevBoxName:   commit.Spec.DevBoxName,
+		CommitJobLabel:    commit.Name,
+		LabelWorkloadRole: WorkloadRoleHelper,
+	}
+	if targetNS != commit.Namespace {
+		jobLabels[LabelProjectNS] = commit.Namespace
+		podLabels[LabelProjectNS] = commit.Namespace
+	}
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      buildJobName(commit),
-			Namespace: commit.Namespace,
-			Labels: map[string]string{
-				LabelManagedBy:  ValueManagedBy,
-				LabelDevBoxName: commit.Spec.DevBoxName,
-				CommitJobLabel:  commit.Name,
-			},
+			Namespace: targetNS,
+			Labels:    jobLabels,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &backoff,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						LabelManagedBy:    ValueManagedBy,
-						LabelDevBoxName:   commit.Spec.DevBoxName,
-						CommitJobLabel:    commit.Name,
-						LabelWorkloadRole: WorkloadRoleHelper,
-					},
+					Labels: podLabels,
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
@@ -400,13 +449,15 @@ func (r *DevBoxCommitReconciler) buildJob(
 						},
 					},
 					Volumes:    r.commitVolumes(source.PVCName, credential),
-					Containers: []corev1.Container{r.commitContainer(commit, credential)},
+					Containers: []corev1.Container{r.commitContainer(commit, box, credential)},
 				},
 			},
 		},
 	}
-	if err := controllerutil.SetControllerReference(commit, job, r.Scheme); err != nil {
-		return nil, fmt.Errorf("set owner reference on build job: %w", err)
+	if targetNS == commit.Namespace {
+		if err := controllerutil.SetControllerReference(commit, job, r.Scheme); err != nil {
+			return nil, fmt.Errorf("set owner reference on build job: %w", err)
+		}
 	}
 	return job, nil
 }
@@ -419,6 +470,7 @@ func (r *DevBoxCommitReconciler) buildJob(
 const commitUserID = 0
 
 func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []corev1.Volume {
+	scratchLimit := r.Config.EffectiveCommitScratchSizeLimit()
 	vols := []corev1.Volume{
 		{
 			Name: RootDiskVolumeName,
@@ -430,8 +482,12 @@ func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []cor
 			},
 		},
 		{
-			Name:         "scratch",
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			Name: "scratch",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					SizeLimit: &scratchLimit,
+				},
+			},
 		},
 	}
 	if credential != "" {
@@ -453,7 +509,7 @@ func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []cor
 // commitContainer renders the build container and its flags from the spec, so
 // the binary never has to read the DevBox API itself.
 func (r *DevBoxCommitReconciler) commitContainer(
-	commit *devpilotv1alpha1.DevBoxCommit, credential string,
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, credential string,
 ) corev1.Container {
 	spec := commit.Spec
 	args := []string{
@@ -464,6 +520,20 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		fmt.Sprintf("--clean-package-cache=%t", cleanPackageCache(spec)),
 		"--scratch-dir=" + CommitScratchMount,
 		"--result-file=" + CommitResultPath,
+	}
+	// Pass the operator-tracked base image and digest explicitly so devbox-commit
+	// does not trust a user-tamperable .meta/base-image.json on the root disk.
+	if box != nil {
+		baseImage := strings.TrimSpace(box.Status.ActiveImage)
+		if baseImage == "" {
+			baseImage = strings.TrimSpace(box.Spec.Image)
+		}
+		if baseImage != "" {
+			args = append(args, "--base-image="+baseImage)
+		}
+		if baseDigest := strings.TrimSpace(box.Status.ActiveImageDigest); baseDigest != "" {
+			args = append(args, "--base-digest="+baseDigest)
+		}
 	}
 	// Lists are passed as JSON so an entry may contain a comma (a {a,b} glob,
 	// NO_PROXY=a,b); the CLI still reads a plain comma separated list.
@@ -518,6 +588,7 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Args:            args,
 		Env:             env,
+		Resources:       r.Config.EffectiveCommitResources(),
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: &allowPrivilege,
 			ReadOnlyRootFilesystem:   &readOnlyRoot,
@@ -677,17 +748,17 @@ func (r *DevBoxCommitReconciler) postCommitPrewarmPullSecrets(
 ) []devpilotv1alpha1.PrewarmSecretReference {
 	seen := make(map[string]struct{})
 	var out []devpilotv1alpha1.PrewarmSecretReference
-	add := func(ns, name string) {
-		if ns == "" || name == "" {
+	add := func(ns, secretName string) {
+		if ns == "" || secretName == "" {
 			return
 		}
-		key := ns + "/" + name
+		key := ns + "/" + secretName
 		if _, dup := seen[key]; dup {
 			return
 		}
 		seen[key] = struct{}{}
 		out = append(out, devpilotv1alpha1.PrewarmSecretReference{
-			Name:      name,
+			Name:      secretName,
 			Namespace: ns,
 		})
 	}
@@ -911,17 +982,41 @@ func (r *DevBoxCommitReconciler) patchCommitFinalizer(
 	return nil
 }
 
+// requestsForIsolatedBuildObject maps build-namespace Jobs, VolumeSnapshots,
+// and clone PVCs (which cannot carry cross-namespace OwnerReferences) back to
+// the DevBoxCommit in the project namespace.
+func requestsForIsolatedBuildObject(_ context.Context, obj client.Object) []reconcile.Request {
+	labels := obj.GetLabels()
+	if labels[LabelManagedBy] != ValueManagedBy {
+		return nil
+	}
+	projectNS := labels[LabelProjectNS]
+	commitName := labels[CommitJobLabel]
+	if projectNS == "" || commitName == "" {
+		return nil
+	}
+	return []reconcile.Request{{
+		NamespacedName: types.NamespacedName{Namespace: projectNS, Name: commitName},
+	}}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *DevBoxCommitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("devboxcommit")
 	}
+	mapIsolated := handler.EnqueueRequestsFromMapFunc(requestsForIsolatedBuildObject)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&devpilotv1alpha1.DevBoxCommit{}).
 		Owns(&batchv1.Job{}).
 		// The snapshot becomes ready asynchronously, so its status change is the
 		// signal that a restore can start instead of the poll interval.
 		Owns(&snapshotv1.VolumeSnapshot{}).
+		// Watch cross-namespace build Job, VolumeSnapshot, and clone PVC in
+		// <project>-build so isolated commits advance immediately without polling.
+		Watches(&batchv1.Job{}, mapIsolated).
+		Watches(&snapshotv1.VolumeSnapshot{}, mapIsolated).
+		Watches(&corev1.PersistentVolumeClaim{}, mapIsolated).
 		Named("devboxcommit").
 		Complete(r)
 }

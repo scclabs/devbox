@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -194,7 +195,7 @@ func (r *DevBoxOperationReconciler) executeRestart(
 	if prepullName == "" {
 		prepullName = box.Name + PrepullPodSuffix
 	}
-	if err := r.deletePod(ctx, box.Namespace, prepullName); err != nil {
+	if err := r.deleteOwnedPod(ctx, box, prepullName); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -232,7 +233,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 	if prepullName == "" {
 		prepullName = box.Name + PrepullPodSuffix
 	}
-	if err := r.deletePod(ctx, box.Namespace, prepullName); err != nil {
+	if err := r.deleteOwnedPod(ctx, box, prepullName); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -240,14 +241,20 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 	if pvcName == "" {
 		pvcName = box.Name + RootDiskPVCSuffix
 	}
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName, Namespace: box.Namespace}}
-	if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
+	if err := r.deleteOwnedPVC(ctx, box, pvcName); err != nil {
+		if errors.Is(err, errResourceNotOwned) {
+			r.failOperation(op, "ResourceConflict", err.Error())
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("delete root disk %s: %w", pvcName, err)
 	}
 
 	dockerPVCName := dockerDiskClaimName(box)
-	dockerPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: dockerPVCName, Namespace: box.Namespace}}
-	if err := r.Delete(ctx, dockerPVC); err != nil && !isNotFound(err) {
+	if err := r.deleteOwnedPVC(ctx, box, dockerPVCName); err != nil {
+		if errors.Is(err, errResourceNotOwned) {
+			r.failOperation(op, "ResourceConflict", err.Error())
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("delete Docker disk %s: %w", dockerPVCName, err)
 	}
 
@@ -295,7 +302,7 @@ func (r *DevBoxOperationReconciler) executeRebase(
 	if prepullName == "" {
 		prepullName = box.Name + PrepullPodSuffix
 	}
-	if err := r.deletePod(ctx, box.Namespace, prepullName); err != nil {
+	if err := r.deleteOwnedPod(ctx, box, prepullName); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -348,20 +355,53 @@ func createdBefore(a, b *devpilotv1alpha1.DevBoxOperation) bool {
 
 func (r *DevBoxOperationReconciler) deleteDevBoxPods(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
 	for _, podName := range devboxPodCandidateNames(box) {
-		if err := r.deletePod(ctx, box.Namespace, podName); err != nil {
+		if err := r.deleteOwnedPod(ctx, box, podName); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *DevBoxOperationReconciler) deletePod(ctx context.Context, namespace, name string) error {
+// deleteOwnedPod deletes the named pod only when it is owned by box so a
+// DevBoxOperation can never be abused to delete an unrelated pod in the same namespace.
+func (r *DevBoxOperationReconciler) deleteOwnedPod(ctx context.Context, box *devpilotv1alpha1.DevBox, name string) error {
 	if name == "" {
 		return nil
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	pod := &corev1.Pod{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pod); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get pod %s: %w", name, err)
+	}
+	if !isOwnedByDevBox(pod, box) {
+		logf.FromContext(ctx).Info("Skipped deleting unowned pod", "pod", name, "devbox", box.Name)
+		return nil
+	}
 	if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !isNotFound(err) {
 		return fmt.Errorf("delete pod %s: %w", name, err)
+	}
+	return nil
+}
+
+// deleteOwnedPVC deletes the named PVC only when it is owned by box.
+func (r *DevBoxOperationReconciler) deleteOwnedPVC(ctx context.Context, box *devpilotv1alpha1.DevBox, name string) error {
+	if name == "" {
+		return nil
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !isOwnedByDevBox(pvc, box) {
+		return fmt.Errorf("%w: persistentvolumeclaim %s/%s", errResourceNotOwned, pvc.Namespace, pvc.Name)
+	}
+	if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
+		return err
 	}
 	return nil
 }

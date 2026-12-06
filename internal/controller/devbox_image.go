@@ -21,7 +21,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -31,6 +36,17 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+)
+
+const (
+	// MaxImageConfigSize caps OCI image config blobs fetched into controller
+	// memory so a malicious registry cannot OOM devbox-controller-manager.
+	MaxImageConfigSize int64 = 4 << 20
+	// maxRegistryResponseBytes caps any single HTTP response read during
+	// manifest/config resolution (layers are never downloaded by the controller).
+	maxRegistryResponseBytes int64 = MaxImageConfigSize + (1 << 20)
+	// defaultImageResolveTimeout bounds registry manifest/config resolution.
+	defaultImageResolveTimeout = 30 * time.Second
 )
 
 // DevBoxPlatform is the platform the operator resolves image configs for. The
@@ -64,6 +80,9 @@ type RegistryResolver struct {
 	// Keychain authenticates manifest/config reads against private registries.
 	// When nil, authn.DefaultKeychain is used.
 	Keychain authn.Keychain
+	// Transport overrides the HTTP round-tripper used for registry calls.
+	// Nil uses the SSRF-hardened, response-bounded default transport.
+	Transport http.RoundTripper
 }
 
 // Resolve implements ImageResolver.
@@ -72,14 +91,24 @@ func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo,
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("parse image reference %q: %w", image, err)
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultImageResolveTimeout)
+		defer cancel()
+	}
 	keychain := r.Keychain
 	if keychain == nil {
 		keychain = authn.DefaultKeychain
+	}
+	tr := r.Transport
+	if tr == nil {
+		tr = safeRegistryTransport()
 	}
 	img, err := remote.Image(ref,
 		remote.WithContext(ctx),
 		remote.WithAuthFromKeychain(keychain),
 		remote.WithPlatform(DevBoxPlatform),
+		remote.WithTransport(&cappedResponseTransport{base: tr, limit: maxRegistryResponseBytes}),
 	)
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("fetch image %q: %w", image, err)
@@ -92,6 +121,10 @@ func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo,
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("manifest of %q: %w", image, err)
 	}
+	if manifest.Config.Size < 0 || manifest.Config.Size > MaxImageConfigSize {
+		return ImageInfo{}, fmt.Errorf("image %q config blob size %d exceeds maximum allowed %d bytes",
+			image, manifest.Config.Size, MaxImageConfigSize)
+	}
 	var totalSize int64
 	for _, layer := range manifest.Layers {
 		totalSize += layer.Size
@@ -101,6 +134,9 @@ func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo,
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("config of %q: %w", image, err)
 	}
+	if err := validateImageConfigEnv(image, config.Config.Env); err != nil {
+		return ImageInfo{}, err
+	}
 	return ImageInfo{
 		ImageRef:       image,
 		Digest:         digest.String(),
@@ -108,6 +144,143 @@ func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo,
 		Entrypoint:     append([]string{}, config.Config.Entrypoint...),
 		Cmd:            append([]string{}, config.Config.Cmd...),
 	}, nil
+}
+
+// validateImageConfigEnv rejects base images whose OCI config injects reserved
+// operator variables or dynamic linker preload hooks. Standard runtime env vars
+// such as NVIDIA_* and LD_LIBRARY_PATH are allowed because official GPU images
+// (e.g. nvcr.io/nvidia/pytorch) ship them; CPU-only DevBoxes neutralize
+// NVIDIA_VISIBLE_DEVICES at pod build time instead.
+func validateImageConfigEnv(image string, env []string) error {
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		switch {
+		case strings.HasPrefix(key, "DEVBOX_"):
+			return fmt.Errorf("image %q defines forbidden reserved environment variable %q", image, key)
+		case key == "LD_PRELOAD", key == "LD_AUDIT":
+			return fmt.Errorf("image %q defines forbidden dynamic loader environment variable %q", image, key)
+		}
+	}
+	return nil
+}
+
+// safeRegistryTransport returns an HTTP transport that blocks SSRF against
+// loopback, link-local / cloud metadata endpoints, cluster-internal Kubernetes
+// service DNS, and the Kubernetes API server IP while allowing corporate LAN
+// registries (such as private Harbor instances).
+func safeRegistryTransport() http.RoundTripper {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.TLSHandshakeTimeout = 10 * time.Second
+	base.ResponseHeaderTimeout = 20 * time.Second
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	k8sHostIP := net.ParseIP(strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")))
+	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid registry address %q: %w", addr, err)
+		}
+		if err := validateRegistryHost(host); err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for registry host %q", host)
+		}
+		for _, ipAddr := range ips {
+			if err := validateRegistryIP(ipAddr.IP, k8sHostIP); err != nil {
+				return nil, fmt.Errorf("registry host %q resolved to forbidden address: %w", host, err)
+			}
+		}
+		// Dial the already-validated IP directly to prevent DNS rebinding TOCTOU.
+		var lastErr error
+		for _, ipAddr := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+	return base
+}
+
+func validateRegistryHost(host string) error {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return fmt.Errorf("empty registry host")
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "localhost.localdomain" {
+		return fmt.Errorf("registry host %q targets loopback", host)
+	}
+	if h == "metadata.google.internal" || strings.HasSuffix(h, ".svc") ||
+		strings.HasSuffix(h, ".svc.cluster.local") || strings.HasSuffix(h, ".cluster.local") {
+		return fmt.Errorf("registry host %q targets cluster-internal or metadata service", host)
+	}
+	return nil
+}
+
+func validateRegistryIP(ip, k8sAPI net.IP) error {
+	if ip == nil {
+		return fmt.Errorf("nil IP")
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return fmt.Errorf("IP %s is loopback, link-local, multicast, or unspecified", ip.String())
+	}
+	if k8sAPI != nil && ip.Equal(k8sAPI) {
+		return fmt.Errorf("IP %s targets the Kubernetes API server", ip.String())
+	}
+	return nil
+}
+
+type cappedResponseTransport struct {
+	base  http.RoundTripper
+	limit int64
+}
+
+func (t *cappedResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	if resp.ContentLength > t.limit {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("registry response size %d exceeds maximum allowed %d bytes", resp.ContentLength, t.limit)
+	}
+	resp.Body = &limitedReadCloser{
+		ReadCloser: resp.Body,
+		remaining:  t.limit,
+		limit:      t.limit,
+	}
+	return resp, nil
+}
+
+type limitedReadCloser struct {
+	io.ReadCloser
+	remaining int64
+	limit     int64
+}
+
+func (l *limitedReadCloser) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		var extra [1]byte
+		n, err := l.ReadCloser.Read(extra[:])
+		if n > 0 {
+			return 0, fmt.Errorf("registry response body exceeds maximum allowed %d bytes", l.limit)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.ReadCloser.Read(p)
+	l.remaining -= int64(n)
+	return n, err
 }
 
 type dockerAuthEntry struct {

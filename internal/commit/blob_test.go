@@ -29,6 +29,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/static"
@@ -252,5 +253,87 @@ func TestUploadZeroChunkSendsOneRequest(t *testing.T) {
 	}
 	if fake.patches != 1 || fake.maxChunk != int64(len(data)) {
 		t.Fatalf("patches = %d, max chunk = %d; want 1 and %d", fake.patches, fake.maxChunk, len(data))
+	}
+}
+
+func TestAbsoluteRejectsDowngradeAndInternalTargets(t *testing.T) {
+	repo, err := name.NewRepository("registry.example.com/team-a/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := absolute(repo, "/v2/team-a/app/blobs/uploads/123"); err != nil || got != "https://registry.example.com/v2/team-a/app/blobs/uploads/123" {
+		t.Fatalf("relative location = %q, err = %v", got, err)
+	}
+	for _, bad := range []string{
+		"http://registry.example.com/v2/team-a/app/blobs/uploads/123",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://127.0.0.1:8443/secret",
+		"https://kubernetes.default.svc.cluster.local/api",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"file:///etc/passwd",
+	} {
+		if got, err := absolute(repo, bad); err == nil {
+			t.Errorf("expected location %q to be rejected, got %q", bad, got)
+		}
+	}
+	// External HTTPS storage host (e.g. S3 presigned URL) is permitted, and treated as cross-origin.
+	ext := "https://storage.googleapis.com/bucket/upload?sig=abc"
+	if got, err := absolute(repo, ext); err != nil || got != ext {
+		t.Fatalf("external https location = %q, err = %v", got, err)
+	}
+	if isSameOrigin(repo, ext) {
+		t.Fatal("external storage host must not be classified as same-origin")
+	}
+}
+
+func TestUploadStripsAuthHeaderOnCrossOriginLocation(t *testing.T) {
+	var externalAuth string
+	external := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			externalAuth = auth
+		}
+		switch r.Method {
+		case http.MethodPatch:
+			w.Header().Set("Location", "http://"+r.Host+"/upload/ext-1")
+			w.WriteHeader(http.StatusAccepted)
+		case http.MethodPut:
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer external.Close()
+
+	blobUploaded := false
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			if blobUploaded {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case r.Method == http.MethodPost:
+			blobUploaded = true
+			w.Header().Set("Location", external.URL+"/upload/ext-1")
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer registry.Close()
+
+	uploader := &RegistryUploader{
+		ChunkSize: 1024,
+		Auth:      &authn.Basic{Username: "robot", Password: "secret-password"},
+	}
+	layer := layerOf(t, []byte("hello cross-origin"))
+	if err := uploader.Upload(context.Background(), registry.Listener.Addr().String()+"/team/app", layer); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if externalAuth != "" {
+		t.Fatalf("Authorization header leaked to cross-origin upload host: %q", externalAuth)
 	}
 }

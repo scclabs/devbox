@@ -35,9 +35,19 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// ptyEOF is the terminal driver's end-of-file character (Ctrl-D). Writing it is
-// how a client that has nothing more to send says so without hanging up.
-const ptyEOF = 0x04
+const (
+	// ptyEOF is the terminal driver's end-of-file character (Ctrl-D). Writing it is
+	// how a client that has nothing more to send says so without hanging up.
+	ptyEOF = 0x04
+
+	// defaultHandshakeTimeout bounds how long an unauthenticated TCP connection
+	// may hold a server goroutine before completing the SSH handshake.
+	defaultHandshakeTimeout = 30 * time.Second
+	// defaultMaxConnections caps concurrent SSH connections served per DevBox.
+	defaultMaxConnections = 64
+	// defaultMaxAuthTries caps authentication attempts per connection.
+	defaultMaxAuthTries = 6
+)
 
 // Config describes the built-in server. It exists because a devbox image may
 // carry no sshd at all (the NVIDIA PyTorch images ship none), and the user must
@@ -63,6 +73,12 @@ type Config struct {
 	// Env is the environment handed to sessions. Callers pass the init
 	// process's own environment so the image's PATH is inherited.
 	Env []string
+	// HandshakeTimeout caps the unauthenticated SSH handshake duration.
+	// Non-positive values default to defaultHandshakeTimeout (30s).
+	HandshakeTimeout time.Duration
+	// MaxConnections caps concurrent SSH connections. Non-positive values
+	// default to defaultMaxConnections (64).
+	MaxConnections int
 	// Logf receives lifecycle messages.
 	Logf func(msg string, kv ...any)
 	// Ready, when set, receives the bound address once the listener is up.
@@ -146,6 +162,7 @@ func Serve(ctx context.Context, cfg Config) error {
 	logf := logger(cfg)
 
 	server := &ssh.ServerConfig{
+		MaxAuthTries: defaultMaxAuthTries,
 		// Key only: a password prompt turns the devbox into an unthrottled brute
 		// force target, and the operator already distributes public keys.
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -187,6 +204,12 @@ func Serve(ctx context.Context, cfg Config) error {
 		}
 	}()
 
+	maxConns := cfg.MaxConnections
+	if maxConns <= 0 {
+		maxConns = defaultMaxConnections
+	}
+	sem := make(chan struct{}, maxConns)
+
 	var wg sync.WaitGroup
 	for {
 		conn, acceptErr := listener.Accept()
@@ -197,7 +220,15 @@ func Serve(ctx context.Context, cfg Config) error {
 			}
 			return fmt.Errorf("accept: %w", acceptErr)
 		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			logf("Rejected SSH connection: connection limit reached", "remote", conn.RemoteAddr().String(), "limit", maxConns)
+			_ = conn.Close()
+			continue
+		}
 		wg.Go(func() {
+			defer func() { <-sem }()
 			handle(ctx, conn, server, cfg)
 		})
 	}
@@ -209,6 +240,11 @@ func handle(ctx context.Context, conn net.Conn, server *ssh.ServerConfig, cfg Co
 	logf := logger(cfg)
 	defer func() { _ = conn.Close() }()
 
+	handshakeTimeout := cfg.HandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = defaultHandshakeTimeout
+	}
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, server)
 	if err != nil {
 		// Common and not actionable: port scanners, probes and clients that gave
@@ -216,6 +252,7 @@ func handle(ctx context.Context, conn net.Conn, server *ssh.ServerConfig, cfg Co
 		logf("SSH handshake failed", "remote", conn.RemoteAddr().String(), "err", err.Error())
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	defer func() { _ = sshConn.Close() }()
 	go ssh.DiscardRequests(reqs)
 

@@ -18,12 +18,14 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -496,14 +498,35 @@ func authorizedKeyLines(raw string) []string {
 	return out
 }
 
-// keyIdentity is the part of an authorized_keys line that names the key: its
-// type and base64 blob. Comments differ between copies of the same key.
+// keyIdentity extracts the canonical public key identity (type + wire-encoded
+// key bytes) from an authorized_keys line using ssh.ParseAuthorizedKey so
+// leading OpenSSH key options (e.g. command="...",restrict) cannot bypass
+// gateway-key filtering or deduplication.
 func keyIdentity(line string) string {
-	fields := strings.Fields(line)
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return ""
+	}
+	if pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmed)); err == nil {
+		return pub.Type() + " " + base64.StdEncoding.EncodeToString(pub.Marshal())
+	}
+	fields := strings.Fields(trimmed)
+	for i := 0; i+1 < len(fields); i++ {
+		if looksLikeSSHKeyType(fields[i]) {
+			return fields[i] + " " + fields[i+1]
+		}
+	}
 	if len(fields) < 2 {
-		return strings.TrimSpace(line)
+		return trimmed
 	}
 	return fields[0] + " " + fields[1]
+}
+
+func looksLikeSSHKeyType(token string) bool {
+	return strings.HasPrefix(token, "ssh-") ||
+		strings.HasPrefix(token, "ecdsa-sha2-") ||
+		strings.HasPrefix(token, "sk-ssh-") ||
+		strings.HasPrefix(token, "sk-ecdsa-")
 }
 
 // userAuthorizedKeys returns the spec's keys minus the gateway's own. A key

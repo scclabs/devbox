@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -31,6 +32,45 @@ import (
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
+
+// errResourceNotOwned is returned when a pre-existing Pod or PVC occupies a
+// DevBox's expected name without belonging to that DevBox.
+var errResourceNotOwned = errors.New("existing resource is not managed by this devbox")
+
+// isOwnedByDevBox reports whether obj belongs to box. An object controlled by
+// a different controller (another DevBox UID, ReplicaSet, StatefulSet, etc.) is
+// never treated as owned even if labels match.
+func isOwnedByDevBox(obj metav1.Object, box *devpilotv1alpha1.DevBox) bool {
+	if obj == nil || box == nil {
+		return false
+	}
+	if metav1.IsControlledBy(obj, box) {
+		return true
+	}
+	if ctrl := metav1.GetControllerOf(obj); ctrl != nil {
+		return false
+	}
+	labels := obj.GetLabels()
+	return labels[LabelManagedBy] == ValueManagedBy && labels[LabelDevBoxName] == box.Name
+}
+
+// isManagedDevBoxPVC reports whether pvc is managed by the devbox operator
+// (root disk, persistent Docker disk, or commit clone claim) and must never be
+// cross-mounted via spec.volumes.
+func isManagedDevBoxPVC(pvc *corev1.PersistentVolumeClaim) bool {
+	if pvc == nil {
+		return false
+	}
+	if pvc.Labels[LabelManagedBy] == ValueManagedBy {
+		return true
+	}
+	for _, ref := range pvc.OwnerReferences {
+		if ref.Kind == "DevBox" || ref.Kind == "DevBoxCommit" {
+			return true
+		}
+	}
+	return false
+}
 
 const (
 	// RootDiskPVCSuffix is appended to the DevBox name for the root disk claim.
@@ -306,32 +346,38 @@ func nodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
 	return out
 }
 
-var propagatedMetadataPrefixes = []string{
-	"kueue.x-k8s.io/",
-	"workspace.scclabs.dev/",
-	"devbox.scclabs.dev/",
-}
+const (
+	// LabelKueueQueueName is the standard Kueue queue label propagated to DevBox Pods.
+	LabelKueueQueueName = "kueue.x-k8s.io/queue-name"
+	// LabelKueuePriorityClass is the standard Kueue priority class label propagated to DevBox Pods.
+	LabelKueuePriorityClass = "kueue.x-k8s.io/priority-class"
+)
 
-// filterPrefixedMetadata returns a new map holding entries whose keys carry a
-// recognized scheduling/platform prefix, omitting explicitly excluded keys.
-func filterPrefixedMetadata(src map[string]string, skip ...string) map[string]string {
+// Explicit allowlists of metadata keys propagated from a DevBox to its Pod.
+// Prefix-wide propagation is intentionally avoided so users cannot inject
+// internal scheduler/platform keys such as kueue.x-k8s.io/workload-priority-class.
+var (
+	allowedPodLabels = map[string]struct{}{
+		LabelKueueQueueName:          {},
+		LabelKueuePriorityClass:      {},
+		LabelInstanceType:            {},
+		"workspace.scclabs.dev/name": {},
+	}
+	allowedPodAnnotations = map[string]struct{}{
+		LabelInstanceType:    {},
+		AnnotationLastActive: {},
+	}
+)
+
+// filterAllowedMetadata returns a new map containing only keys in allowlist.
+func filterAllowedMetadata(src map[string]string, allowlist map[string]struct{}) map[string]string {
 	out := map[string]string{}
 	if len(src) == 0 {
 		return out
 	}
-	skipped := make(map[string]struct{}, len(skip))
-	for _, k := range skip {
-		skipped[k] = struct{}{}
-	}
 	for k, v := range src {
-		if _, omit := skipped[k]; omit {
-			continue
-		}
-		for _, prefix := range propagatedMetadataPrefixes {
-			if strings.HasPrefix(k, prefix) {
-				out[k] = v
-				break
-			}
+		if _, ok := allowlist[k]; ok {
+			out[k] = v
 		}
 	}
 	return out

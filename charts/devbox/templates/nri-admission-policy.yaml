@@ -1,0 +1,45 @@
+{{- if (.Values.admissionPolicy).nri }}
+{{- if .Values.admissionPolicy.nri.enabled }}
+{{- $ns := .Values.namespaceOverride | default .Release.Namespace }}
+{{- $sa := include "devbox.serviceAccountName" . }}
+{{- $controllerUser := printf "system:serviceaccount:%s:%s" $ns $sa }}
+{{- $exempt := append (default (list) .Values.admissionPolicy.nri.exemptUsers) $controllerUser }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "devbox.fullname" . }}-nri-annotations
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: skip-trusted-controllers
+      expression: >-
+        !({{ $exempt | toJson }}.exists(u, request.userInfo.username == u) ||
+        ('system:masters' in request.userInfo.groups))
+  validations:
+    - expression: >-
+        !has(object.metadata.annotations) ||
+        object.metadata.annotations.all(k,
+          !k.startsWith('overlay.nri.scclabs.dev/') &&
+          !k.startsWith('docker.nri.scclabs.dev/'))
+      message: "overlay.nri.scclabs.dev/* and docker.nri.scclabs.dev/* Pod annotations may only be set by the DevBox controller"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "devbox.fullname" . }}-nri-annotations
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "devbox.fullname" . }}-nri-annotations
+  validationActions:
+    - Deny
+{{- end }}
+{{- end }}

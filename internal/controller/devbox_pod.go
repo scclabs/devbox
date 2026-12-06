@@ -46,14 +46,22 @@ var errRootDiskStorageClassRequired = errors.New("rootDisk.storageClassName is r
 // while the operator was started without --enable-docker.
 var errDockerDisabled = errors.New("spec.docker.enabled requires Docker support to be enabled on the operator (--enable-docker)")
 
-// deletePod removes the named pod, tolerating absence.
-func (r *DevBoxReconciler) deletePod(ctx context.Context, name, namespace string) error {
+// deleteOwnedPod removes the named pod only when it is owned by box, tolerating absence.
+func (r *DevBoxReconciler) deleteOwnedPod(ctx context.Context, box *devpilotv1alpha1.DevBox, name string) error {
 	if name == "" {
 		return nil
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
-	err := r.Delete(ctx, pod, client.PropagationPolicy(metav1.DeletePropagationBackground))
-	if err != nil && !isNotFound(err) {
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pod); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get pod %s: %w", name, err)
+	}
+	if !isOwnedByDevBox(pod, box) {
+		return fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, pod.Namespace, pod.Name)
+	}
+	if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !isNotFound(err) {
 		return fmt.Errorf("delete pod %s: %w", name, err)
 	}
 	return nil
@@ -97,6 +105,9 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		return nil, fmt.Errorf("get root disk %s: %w", name, err)
 	}
 
+	if !isOwnedByDevBox(pvc, box) {
+		return nil, fmt.Errorf("%w: persistentvolumeclaim %s/%s", errResourceNotOwned, pvc.Namespace, pvc.Name)
+	}
 	if specSC := strings.TrimSpace(box.Spec.RootDisk.StorageClassName); specSC != "" &&
 		pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != specSC {
 		return nil, fmt.Errorf("root disk %s uses storage class %q but the spec requires %q; "+
@@ -163,7 +174,7 @@ func (r *DevBoxReconciler) rootDiskPVC(box *devpilotv1alpha1.DevBox, name string
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			AccessModes:      []corev1.PersistentVolumeAccessMode{r.Config.EffectiveRootDiskAccessMode()},
 			StorageClassName: &storageClass,
 			VolumeMode:       &mode,
 			Resources: corev1.VolumeResourceRequirements{
@@ -217,6 +228,9 @@ func (r *DevBoxReconciler) ensureDockerDisk(
 		return nil, fmt.Errorf("get Docker disk %s: %w", name, err)
 	}
 
+	if !isOwnedByDevBox(pvc, box) {
+		return nil, fmt.Errorf("%w: persistentvolumeclaim %s/%s", errResourceNotOwned, pvc.Namespace, pvc.Name)
+	}
 	if specSC := strings.TrimSpace(box.Spec.Docker.DataDisk.StorageClassName); specSC != "" &&
 		pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != specSC {
 		return nil, fmt.Errorf("docker disk %s uses storage class %q but the spec requires %q; "+
@@ -255,7 +269,7 @@ func (r *DevBoxReconciler) dockerDiskPVC(
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			AccessModes:      []corev1.PersistentVolumeAccessMode{r.Config.EffectiveRootDiskAccessMode()},
 			StorageClassName: &storageClass,
 			VolumeMode:       &mode,
 			Resources: corev1.VolumeResourceRequirements{
@@ -312,29 +326,36 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	if dockerEnabled(box) && !r.Config.EnableDocker {
 		return nil, errDockerDisabled
 	}
+	if err := r.validateExtraVolumes(ctx, box); err != nil {
+		return nil, err
+	}
 	resources := containerResources(box)
 	hash, err := specHash(box, pvc.Name, info)
 	if err != nil {
 		return nil, err
 	}
 
-	env := append([]corev1.EnvVar{
+	env := []corev1.EnvVar{
 		{Name: "DEVBOX_BASE_IMAGE", Value: info.ImageRef},
 		{Name: "DEVBOX_BASE_IMAGE_DIGEST", Value: info.Digest},
 		{Name: "DEVBOX_ROOT_DISK", Value: RootDiskMountPath},
 		{Name: "HOME", Value: "/root"},
-	}, box.Spec.Env...)
+	}
+	// Neutralize any image-baked NVIDIA_VISIBLE_DEVICES=all on CPU-only
+	// DevBoxes (when no Pod-level instance-type webhook will inject GPUs).
+	if !hasGPURequest(resources) && instanceTypeHint(box) == "" {
+		env = append(env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
+	}
+	env = append(env, box.Spec.Env...)
 
-	// Operator-owned keys are never copied from the DevBox: a member must not
-	// be able to mark the workload as a helper (and so dodge queueing) or
-	// attach it to a commit or prewarm.
-	labels := filterPrefixedMetadata(box.Labels, LabelManagedBy, LabelDevBoxName,
-		LabelPodRole, LabelWorkloadRole, CommitJobLabel, LabelImagePrewarm)
+	// Only explicitly allowlisted scheduling/platform keys propagate from the
+	// DevBox to its Pod; operator-owned keys are always written directly below.
+	labels := filterAllowedMetadata(box.Labels, allowedPodLabels)
 	labels[LabelManagedBy] = ValueManagedBy
 	labels[LabelDevBoxName] = box.Name
 	labels[LabelPodRole] = PodRoleWorkload
 
-	annotations := filterPrefixedMetadata(box.Annotations, AnnotationSpecHash)
+	annotations := filterAllowedMetadata(box.Annotations, allowedPodAnnotations)
 	annotations[AnnotationSpecHash] = hash
 	annotations[devpilotv1alpha1.AnnotationOverlayMount] = RootDiskMountPath
 	annotations[devpilotv1alpha1.AnnotationOverlayBaseImage] = info.ImageRef
@@ -434,17 +455,56 @@ func devboxPodCandidateNames(box *devpilotv1alpha1.DevBox) []string {
 
 // findDevBoxPod returns the live pod owned by the DevBox (preferring the
 // canonical name and falling back to legacy names), or nil when none exists.
+// If an unowned pod occupies the canonical name, errResourceNotOwned is
+// returned so the controller never adopts, modifies, execs into, or deletes it.
 func findDevBoxPod(ctx context.Context, reader client.Reader, box *devpilotv1alpha1.DevBox) (*corev1.Pod, error) {
+	canonical := box.Name + PodSuffix
 	for _, podName := range devboxPodCandidateNames(box) {
 		pod := &corev1.Pod{}
 		key := types.NamespacedName{Namespace: box.Namespace, Name: podName}
 		if err := reader.Get(ctx, key, pod); err == nil {
-			return pod, nil
+			if isOwnedByDevBox(pod, box) {
+				return pod, nil
+			}
+			if podName == canonical {
+				return nil, fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, pod.Namespace, pod.Name)
+			}
+			// An unrelated pod holding a legacy candidate name is ignored.
+			continue
 		} else if !isNotFound(err) {
 			return nil, fmt.Errorf("get pod %s: %w", podName, err)
 		}
 	}
 	return nil, nil
+}
+
+// validateExtraVolumes rejects user volumes that attempt to mount a DevBox-managed
+// root disk, Docker disk, or commit clone PVC into another DevBox container.
+func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	ownRoot := rootDiskClaimName(box)
+	ownDocker := dockerDiskClaimName(box)
+	for _, extra := range extraVolumes(box) {
+		claim := strings.TrimSpace(extra.PersistentVolumeClaim.ClaimName)
+		if claim == "" {
+			continue
+		}
+		if strings.HasSuffix(claim, RootDiskPVCSuffix) || strings.HasSuffix(claim, DockerDiskPVCSuffix) ||
+			claim == ownRoot || claim == ownDocker {
+			return fmt.Errorf("volume %q references managed DevBox PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
+		}
+		if r.Client == nil {
+			continue
+		}
+		pvc := &corev1.PersistentVolumeClaim{}
+		if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: claim}, pvc); err == nil {
+			if isManagedDevBoxPVC(pvc) {
+				return fmt.Errorf("volume %q references devbox-managed PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
+			}
+		} else if !isNotFound(err) {
+			return fmt.Errorf("verify volume %q claim %q: %w", extra.Name, claim, err)
+		}
+	}
+	return nil
 }
 
 // initContainer copies the helper binary into the shared emptyDir. The user

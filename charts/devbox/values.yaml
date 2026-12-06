@@ -23,14 +23,28 @@ commit:
     repository: ghcr.io/scclabs/devbox-commit
     tag: ""
     pullPolicy: IfNotPresent
+  # Optional list of allowed destination repository prefixes for DevBoxCommit.
+  # Supports "{namespace}" substitution, e.g. ["cr.example.com/{namespace}/"].
+  # Empty permits any syntactically valid repository.
+  allowedRepositories: []
+  # Resource bounds applied to DevBoxCommit build Job containers.
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+  # Size limit for the build Job's /scratch emptyDir and ephemeral-storage limit.
+  scratchSizeLimit: "64Gi"
 
 build:
-  # Suffix of the per-project namespace that holds the copied registry push
-  # credential. Project members can read secrets in their own project, so the
-  # durable copy is kept in <project><suffix> and a short-lived per-commit copy
-  # is the only thing that appears in the project namespace. Empty keeps the
-  # credential in the project namespace, which is only safe when members cannot
-  # read secrets there.
+  # Suffix of the per-project namespace that holds the durable registry push
+  # credential and executes isolated DevBoxCommit build Jobs over a bridged
+  # VolumeSnapshotContent clone. Project members can read secrets in their own
+  # project namespace, so keeping build Jobs in <project><suffix> guarantees
+  # push credentials never appear in the tenant namespace. Empty disables
+  # isolation (only safe when members cannot read secrets in their namespace).
   namespaceSuffix: "-build"
 
 retention:
@@ -192,12 +206,25 @@ resources:
     cpu: 50m
     memory: 128Mi
 
+# Optional ValidatingAdmissionPolicy (Kubernetes >= 1.30) restricting NRI Pod
+# annotations (overlay.nri.scclabs.dev/* and docker.nri.scclabs.dev/*) to the
+# DevBox controller ServiceAccount and explicitly exempted users. Keep false if
+# another cluster policy (such as workspace Pod hardening) already enforces it.
+admissionPolicy:
+  nri:
+    enabled: false
+    exemptUsers: []
+
 # Defaults applied to generated DevBox pods.
 defaults:
   # Default RWO block StorageClass applied to newly created DevBox root disk
   # claims when spec.rootDisk.storageClassName is omitted. Never falls back to
   # the cluster default StorageClass. Existing PVCs keep their bound class.
   rootDiskStorageClass: ""
+  # PVC access mode for newly created root disk and persistent Docker disk
+  # claims: ReadWriteOnce (default, compatible with all CSI drivers) or
+  # ReadWriteOncePod (for CSI drivers supporting SINGLE_NODE_SINGLE_WRITER).
+  rootDiskAccessMode: "ReadWriteOnce"
   # Storage class assumed to support CSI snapshots for online commits.
   # When using the standalone scclabs/loop-csi driver, map its StorageClass to
   # its VolumeSnapshotClass here (e.g. devbox-loop-vast: loop-csi-snapclass).

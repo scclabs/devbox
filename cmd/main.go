@@ -27,11 +27,13 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -92,6 +94,13 @@ func main() {
 	var enableDocker bool
 	var dockerStorageLimit string
 	var dockerNodeSelector string
+	var rootDiskAccessMode string
+	var commitAllowedRepositories string
+	var commitCPURequest string
+	var commitCPULimit string
+	var commitMemoryRequest string
+	var commitMemoryLimit string
+	var commitScratchSizeLimit string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -174,8 +183,23 @@ func main() {
 	flag.StringVar(&dockerNodeSelector, "docker-node-selector", "",
 		"Optional node selector (key=value[,key=value...]) merged onto Docker-enabled DevBox pods "+
 			"during staged docker-nri rollout.")
+	flag.StringVar(&rootDiskAccessMode, "root-disk-access-mode", string(corev1.ReadWriteOnce),
+		"PVC access mode for newly created DevBox root disk and persistent Docker claims: ReadWriteOnce or ReadWriteOncePod.")
+	flag.StringVar(&commitAllowedRepositories, "commit-allowed-repositories", "",
+		"Optional comma-separated allowed destination repository prefixes for DevBoxCommit "+
+			"(supports {namespace}, e.g. cr.example.com/{namespace}/). Empty permits any valid repository.")
+	flag.StringVar(&commitCPURequest, "commit-cpu-request", controller.DefaultCommitCPURequest,
+		"CPU request for DevBoxCommit build Job containers.")
+	flag.StringVar(&commitCPULimit, "commit-cpu-limit", controller.DefaultCommitCPULimit,
+		"CPU limit for DevBoxCommit build Job containers.")
+	flag.StringVar(&commitMemoryRequest, "commit-memory-request", controller.DefaultCommitMemoryRequest,
+		"Memory request for DevBoxCommit build Job containers.")
+	flag.StringVar(&commitMemoryLimit, "commit-memory-limit", controller.DefaultCommitMemoryLimit,
+		"Memory limit for DevBoxCommit build Job containers.")
+	flag.StringVar(&commitScratchSizeLimit, "commit-scratch-size-limit", controller.DefaultCommitScratchSizeLimit,
+		"Size limit for the DevBoxCommit build Job /scratch emptyDir and ephemeral-storage limit.")
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -241,6 +265,13 @@ func main() {
 		EnableDocker:                enableDocker,
 		DockerStorageLimit:          dockerStorageLimit,
 		DockerNodeSelector:          parsedDockerNodeSelector,
+		RootDiskAccessMode:          corev1.PersistentVolumeAccessMode(rootDiskAccessMode),
+		CommitAllowedRepositories:   controller.ParseStringList(commitAllowedRepositories),
+		CommitCPURequest:            commitCPURequest,
+		CommitCPULimit:              commitCPULimit,
+		CommitMemoryRequest:         commitMemoryRequest,
+		CommitMemoryLimit:           commitMemoryLimit,
+		CommitScratchSizeLimit:      commitScratchSizeLimit,
 	}
 	if err := operatorConfig.Validate(); err != nil {
 		setupLog.Error(err, "Invalid operator configuration")
@@ -344,6 +375,15 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "devbox.scclabs.dev",
+		// Avoid caching all cluster Secrets and ConfigMaps in controller memory.
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				DisableFor: []client.Object{
+					&corev1.Secret{},
+					&corev1.ConfigMap{},
+				},
+			},
+		},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly

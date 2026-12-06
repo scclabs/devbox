@@ -381,26 +381,39 @@ func readExt4JSON(img *ext4.Image, rel string, out any) error {
 	return nil
 }
 
-// resolveBase prefers the digest recorded in .meta/base-image.json. That file is
-// what the devbox actually booted from, so it stays correct after a rebase
-// changed the reference; a flag only fills the gap when the file is absent.
+// resolveBase resolves the base image reference and digest. Explicit CLI flags
+// (passed by the trusted operator from DevBox status) take precedence over
+// .meta/base-image.json on disk so tampering with the root disk cannot redirect
+// the commit onto an arbitrary private base image. The on-disk pin is only
+// consulted to fill values that were not provided by flags.
 func resolveBase(rootDisk string, image, digest *string) error {
+	if *image != "" && *digest != "" {
+		return nil
+	}
 	meta, err := initroot.ReadBaseImageMeta(rootDisk)
 	return resolveBaseMeta(meta, err, image, digest)
 }
 
 func resolveBaseMeta(meta *initroot.BaseImageMeta, err error, image, digest *string) error {
+	explicitImage := *image != ""
+	explicitDigest := *digest != ""
+	if explicitImage && explicitDigest {
+		return nil
+	}
 	switch {
-	case err == nil:
-		if meta.ImageRef != "" {
+	case err == nil && meta != nil:
+		if !explicitImage && meta.ImageRef != "" {
 			*image = meta.ImageRef
 		}
-		if meta.ImageDigest != "" {
+		// Only inherit the on-disk digest when it matches the chosen image
+		// (or when no explicit --base-image flag was supplied), so a tampered
+		// .meta/base-image.json cannot override an explicit --base-image.
+		if !explicitDigest && meta.ImageDigest != "" && (!explicitImage || meta.ImageRef == *image) {
 			*digest = meta.ImageDigest
 		}
-	case !errors.Is(err, fs.ErrNotExist):
-		// A corrupt pin is worth reporting but not fatal: the explicit flags
-		// still describe a usable base.
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		// A corrupt pin is worth reporting but not fatal when explicit flags
+		// already describe a usable base.
 		if *image == "" {
 			return fmt.Errorf("read base image pin: %w", err)
 		}

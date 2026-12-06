@@ -107,13 +107,13 @@ func TestBuildChangesAllowsEmptyValue(t *testing.T) {
 	}
 }
 
-func TestResolveBasePrefersTheRecordedPin(t *testing.T) {
+func TestResolveBasePrefersExplicitFlagsOverRecordedPin(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, initroot.MetaDir), 0o755); err != nil {
 		t.Fatalf("create meta dir: %v", err)
 	}
 	pin := initroot.BaseImageMeta{
-		ImageRef:    testBaseRef,
+		ImageRef:    "tampered.example.com/private/secret:latest",
 		ImageDigest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 	}
 	data, err := json.Marshal(pin)
@@ -124,12 +124,21 @@ func TestResolveBasePrefersTheRecordedPin(t *testing.T) {
 		t.Fatalf("write pin: %v", err)
 	}
 
-	image, digest := "flag/ignored:1", "sha256:2222"
+	image, digest := testBaseRef, "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 	if err := resolveBase(root, &image, &digest); err != nil {
 		t.Fatalf("resolveBase: %v", err)
 	}
-	if image != pin.ImageRef || digest != pin.ImageDigest {
-		t.Errorf("base = %s@%s, want the recorded pin", image, digest)
+	if image != testBaseRef || digest != "sha256:2222222222222222222222222222222222222222222222222222222222222222" {
+		t.Errorf("base = %s@%s, want the explicit operator flags", image, digest)
+	}
+
+	// When flags are omitted (standalone CLI usage), fall back to the recorded pin.
+	emptyImg, emptyDigest := "", ""
+	if err := resolveBase(root, &emptyImg, &emptyDigest); err != nil {
+		t.Fatalf("resolveBase fallback to pin: %v", err)
+	}
+	if emptyImg != pin.ImageRef || emptyDigest != pin.ImageDigest {
+		t.Errorf("fallback base = %s@%s, want the recorded pin", emptyImg, emptyDigest)
 	}
 }
 

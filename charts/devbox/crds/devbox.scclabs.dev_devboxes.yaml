@@ -1587,6 +1587,10 @@ spec:
                   - message: volumes[].persistentVolumeClaim.claimName is required
                     rule: has(self.persistentVolumeClaim) && has(self.persistentVolumeClaim.claimName)
                       && self.persistentVolumeClaim.claimName.size() > 0
+                  - message: volumes[].persistentVolumeClaim.claimName must not reference
+                      a managed DevBox rootdisk or docker PVC
+                    rule: '!has(self.persistentVolumeClaim) || (!self.persistentVolumeClaim.claimName.endsWith(''-rootdisk'')
+                      && !self.persistentVolumeClaim.claimName.endsWith(''-docker''))'
                   - message: volumes[].mountPath must be a non-root absolute path
                     rule: self.mountPath.startsWith('/') && self.mountPath != '/'
                   - message: volumes[].mountPath must be a clean normalized path without

@@ -459,3 +459,49 @@ func TestServeRunsWrappedSessionsConcurrently(t *testing.T) {
 		t.Errorf("pty output = %q, want tty and marker", string(out))
 	}
 }
+
+func TestServeEnforcesHandshakeTimeoutAndConnectionLimit(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	addr := serve(t, Config{
+		HostKey:          host,
+		AuthorizedKeys:   []ssh.PublicKey{client.PublicKey()},
+		HandshakeTimeout: 200 * time.Millisecond,
+		MaxConnections:   1,
+	})
+
+	// Hold the single connection slot with a silent TCP connection.
+	slow, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial slow: %v", err)
+	}
+	defer func() { _ = slow.Close() }()
+
+	// Wait briefly so the server accepts slow before opening a second conn.
+	time.Sleep(30 * time.Millisecond)
+
+	// A second connection while the slot is full is rejected immediately.
+	second, err := net.Dial("tcp", addr)
+	if err == nil {
+		defer func() { _ = second.Close() }()
+		_ = second.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		buf := make([]byte, 16)
+		if _, readErr := second.Read(buf); readErr == nil {
+			t.Fatal("expected excess connection to be closed when MaxConnections=1")
+		}
+	}
+
+	// After HandshakeTimeout, the silent connection is closed and a valid SSH
+	// client can connect cleanly.
+	time.Sleep(250 * time.Millisecond)
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("expected SSH login to succeed after idle handshake timed out: %v", err)
+	}
+	_ = conn.Close()
+}

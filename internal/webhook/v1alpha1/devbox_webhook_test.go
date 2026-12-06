@@ -398,5 +398,21 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
 		})
+
+		It("rejects mounting managed -rootdisk or -docker PVCs in spec.volumes", func() {
+			for _, claim := range []string{"other-box-rootdisk", "other-box-docker"} {
+				box := obj.DeepCopy()
+				box.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:      "stolen",
+					MountPath: "/mnt/stolen",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+						ClaimName: claim,
+					},
+				}}
+				_, err := validator.ValidateCreate(ctx, box)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("must not reference a managed DevBox rootdisk or docker PVC"))
+			}
+		})
 	})
 })
