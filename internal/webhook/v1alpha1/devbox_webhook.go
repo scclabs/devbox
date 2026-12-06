@@ -147,6 +147,9 @@ func validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 	if spec.RootDisk.Size.IsZero() {
 		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
 			"a root disk size is required"))
+	} else if spec.RootDisk.Size.Sign() < 0 {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "rootDisk", "size"),
+			spec.RootDisk.Size.String(), "rootDisk.size must be greater than zero"))
 	}
 	if spec.Docker != nil && spec.Docker.DataDisk != nil && spec.Docker.DataDisk.Size.Cmp(apiresource.Quantity{}) <= 0 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "docker", "dataDisk", "size"),

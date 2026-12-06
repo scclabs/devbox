@@ -580,8 +580,9 @@ func (r *DevBoxCommitReconciler) ensureClonePVC(
 		}
 		created, err := r.clonePVC(commit, box, source, targetNamespace, snapshotName)
 		if err != nil {
-			return "", false, r.failCommit(ctx, commit, "CloneFailed",
+			_ = r.failCommit(ctx, commit, "CloneFailed",
 				fmt.Errorf("prepare the read-only clone of the root disk: %w", err))
+			return "", false, errors.New(commit.Status.Message)
 		}
 		if err := r.Create(ctx, created); err != nil {
 			if !isAlreadyExists(err) {

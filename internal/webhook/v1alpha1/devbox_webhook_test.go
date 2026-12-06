@@ -114,6 +114,13 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("rootDisk.size"))
 		})
 
+		It("rejects a negative root disk size", func() {
+			obj.Spec.RootDisk.Size = apiresource.MustParse("-10Gi")
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("rootDisk.size"))
+		})
+
 		It("rejects reserved and unsafe environment variables", func() {
 			for _, name := range []string{
 				"DEVBOX_BASE_IMAGE_DIGEST",
