@@ -102,11 +102,25 @@ func TestSetupDockerWritesProfileAndLegacySymlink(t *testing.T) {
 		t.Fatalf("listen unix %s: %v", sockPath, err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
+	if err := os.Chmod(sockPath, 0o660); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeMountInfo := filepath.Join(shortDir, "mountinfo")
+	roMountInfo := strings.Join([]string{
+		"33467 33554 0:24 /docker-nri/p-1/guest " + mountDir + " rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw",
+		"33468 33467 8:2 /opt/docker-nri/client/bin " + filepath.Join(mountDir, "bin") + " ro,nosuid,nodev,relatime - ext4 /dev/sda2 rw",
+		"33469 33467 8:2 /opt/docker-nri/client/cli-plugins " + filepath.Join(mountDir, "cli-plugins") + " ro,nosuid,nodev,relatime - ext4 /dev/sda2 rw",
+	}, "\n") + "\n"
+	if err := os.WriteFile(fakeMountInfo, []byte(roMountInfo), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	profilePath := filepath.Join(shortDir, "etc", "profile.d", "zz-devbox-docker.sh")
 	legacySock := filepath.Join(shortDir, "var", "run", "docker.sock")
 	if err := SetupDocker(DockerOptions{
 		MountDir:         mountDir,
+		MountInfoPath:    fakeMountInfo,
 		ProfilePath:      profilePath,
 		LegacySocketPath: legacySock,
 	}); err != nil {
@@ -118,8 +132,8 @@ func TestSetupDockerWritesProfileAndLegacySymlink(t *testing.T) {
 		t.Fatalf("read profile script: %v", err)
 	}
 	script := string(rawProfile)
-	if !strings.Contains(script, "if [ -S") || !strings.Contains(script, "DOCKER_HOST=") {
-		t.Fatalf("profile script missing guarded DOCKER_HOST export:\n%s", script)
+	if !strings.Contains(script, "if [ -S") || !strings.Contains(script, "[ -w") || !strings.Contains(script, "DOCKER_HOST=") {
+		t.Fatalf("profile script missing write-guarded DOCKER_HOST export:\n%s", script)
 	}
 
 	dest, err := os.Readlink(legacySock)
@@ -155,5 +169,60 @@ func TestBootFailsClosedWhenDockerSocketMissing(t *testing.T) {
 	}
 	if started {
 		t.Fatal("managed command must not start when Docker fail-closed check fails")
+	}
+}
+
+func TestSetupDockerFailsClosedOnWorldWritableSocketOrWritableClientMount(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dbx-sec-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	mountDir := filepath.Join(shortDir, "m")
+	if err := os.MkdirAll(filepath.Join(mountDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(mountDir, "docker.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// 1. M-1 regression: world-writable 0666 socket must fail closed.
+	if err := os.Chmod(sockPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	err = SetupDocker(DockerOptions{
+		MountDir:         mountDir,
+		ProfilePath:      filepath.Join(shortDir, "profile.sh"),
+		LegacySocketPath: filepath.Join(shortDir, "docker.sock"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("SetupDocker(0666 socket) = %v, want world-writable fail-closed error", err)
+	}
+
+	// 2. H-2 regression: rw client bin mount must fail closed.
+	if err := os.Chmod(sockPath, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	rwMountInfo := filepath.Join(shortDir, "mountinfo-rw")
+	rwLines := strings.Join([]string{
+		"33467 33554 0:24 /docker-nri/p-1/guest " + mountDir + " rw,nosuid,nodev,relatime - tmpfs tmpfs rw",
+		"33468 33467 8:2 /opt/docker-nri/client/bin " + filepath.Join(mountDir, "bin") + " rw,relatime - ext4 /dev/sda2 rw",
+		"33469 33467 8:2 /opt/docker-nri/client/cli-plugins " + filepath.Join(mountDir, "cli-plugins") + " ro,relatime - ext4 /dev/sda2 rw",
+	}, "\n") + "\n"
+	if err := os.WriteFile(rwMountInfo, []byte(rwLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = SetupDocker(DockerOptions{
+		MountDir:         mountDir,
+		MountInfoPath:    rwMountInfo,
+		ProfilePath:      filepath.Join(shortDir, "profile.sh"),
+		LegacySocketPath: filepath.Join(shortDir, "docker.sock"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "not read-only") {
+		t.Fatalf("SetupDocker(rw client mount) = %v, want read-only fail-closed error", err)
 	}
 }

@@ -22,5 +22,6 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 # pod. distroless/static keeps it free of a shell and package manager so a
 # pull-scanner sees nothing installed.
 FROM gcr.io/distroless/static:nonroot
+WORKDIR /
 COPY --from=builder /workspace/devbox-init /devbox-init
 ENTRYPOINT ["/devbox-init"]
