@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -72,7 +73,7 @@ func SetupDocker(opts DockerOptions) error {
 	if dataMount == "" {
 		dataMount = DefaultDockerDataMount
 	}
-	if err := verifyDataMountStripped(dataMount, opts.MountInfoPath); err != nil {
+	if err := verifyDockerMountSafety(mountDir, dataMount, opts.MountInfoPath); err != nil {
 		return err
 	}
 
@@ -83,6 +84,9 @@ func SetupDocker(opts DockerOptions) error {
 	}
 	if fi.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("docker-nri path %s is not a unix socket (mode %s)", sockPath, fi.Mode())
+	}
+	if fi.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("docker-nri socket %s is world-writable (mode %#o); refusing to start", sockPath, fi.Mode().Perm())
 	}
 
 	profilePath := opts.ProfilePath
@@ -97,10 +101,10 @@ if [ -d %q ]; then
     *) export PATH="%s:${PATH}" ;;
   esac
 fi
-if [ -S %q ] && [ -z "${DOCKER_HOST:-}" ]; then
+if [ -S %q ] && [ -w %q ] && [ -z "${DOCKER_HOST:-}" ]; then
   export DOCKER_HOST="unix://%s"
 fi
-`, binDir, binDir, binDir, sockPath, sockPath)
+`, binDir, binDir, binDir, sockPath, sockPath, sockPath)
 
 	if mkErr := os.MkdirAll(filepath.Dir(profilePath), 0o755); mkErr == nil {
 		_ = os.WriteFile(profilePath, []byte(profileScript), 0o644)
@@ -116,8 +120,14 @@ fi
 	return nil
 }
 
-func verifyDataMountStripped(dataMount, customMountInfo string) error {
-	target := path.Clean(dataMount)
+type mountRecord struct {
+	mountPoint string
+	vfsOptions []string
+}
+
+func verifyDockerMountSafety(mountDir, dataMount, customMountInfo string) error {
+	cleanMount := path.Clean(mountDir)
+	cleanData := path.Clean(dataMount)
 	mountInfo := customMountInfo
 	explicit := mountInfo != ""
 	if !explicit {
@@ -132,17 +142,57 @@ func verifyDataMountStripped(dataMount, customMountInfo string) error {
 	}
 	defer func() { _ = f.Close() }()
 
+	var mounts []mountRecord
+	hasMountDirEntry := false
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 32*1024), 512*1024)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 5 && fields[4] == target {
+		if len(fields) < 6 {
+			continue
+		}
+		mp := path.Clean(strings.ReplaceAll(fields[4], `\040`, " "))
+		if mp == cleanData {
 			return fmt.Errorf(
 				"docker-nri did not strip %s (still mounted inside container); refusing to start with exposed raw Docker volume",
-				target)
+				cleanData)
+		}
+		opts := strings.Split(fields[5], ",")
+		mounts = append(mounts, mountRecord{mountPoint: mp, vfsOptions: opts})
+		if mp == cleanMount || strings.HasPrefix(mp, cleanMount+"/") {
+			hasMountDirEntry = true
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if !hasMountDirEntry {
+		return nil
+	}
+	for _, sub := range []string{"bin", "cli-plugins"} {
+		subPath := path.Join(cleanMount, sub)
+		rec, ok := deepestCoveringMount(mounts, subPath)
+		if !ok || !slices.Contains(rec.vfsOptions, "ro") {
+			return fmt.Errorf(
+				"docker-nri client mount %s is not read-only in mountinfo; refusing to start with writable shared client binaries",
+				subPath)
+		}
+	}
+	return nil
+}
+
+func deepestCoveringMount(mounts []mountRecord, target string) (mountRecord, bool) {
+	var best mountRecord
+	found := false
+	for _, m := range mounts {
+		if m.mountPoint == target || m.mountPoint == "/" || strings.HasPrefix(target, m.mountPoint+"/") {
+			if !found || len(m.mountPoint) >= len(best.mountPoint) {
+				best = m
+				found = true
+			}
+		}
+	}
+	return best, found
 }
 
 func ensureDockerSocketSymlink(targetSock, linkPath string) {
