@@ -446,7 +446,7 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, pod)).To(Succeed())
 		// nodeName is set by the scheduler, which envtest does not run, and the
 		// API server forbids clients from setting it. Only the pod status is
-		// simulated here; the node name is covered by the bz1-dev1 run.
+		// simulated here; node name persistence is covered by the pod status fields above.
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())

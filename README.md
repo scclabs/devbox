@@ -9,7 +9,7 @@ DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://githu
 | 镜像 | 构建来源 | 职责 |
 | --- | --- | --- |
 | `ghcr.io/scclabs/devbox` | `cmd/main.go` | 控制器管理器（四个 Reconciler + 可选准入 Webhook） |
-| `ghcr.io/scclabs/devbox-init` | `cmd/devbox-init` | 注入开发机 Pod 的无特权静态二进制：Fail-Closed 校验、PID 1 监管、内置 SSH、`--sync` |
+| `ghcr.io/scclabs/devbox-init` | `cmd/devbox-init` | 注入开发机 Pod 的无特权静态二进制：Fail-Closed 校验、PID 1 监管、内置 SSH/SFTP、`--sync`、`--check-idle` |
 | `ghcr.io/scclabs/devbox-commit` | `cmd/devbox-commit` | 非特权 Commit Job 中扫描 `upper/` 或 `disk.img`，流式推送 OCI 增量层 |
 
 | CRD | Scope | 简称 | 用途 |

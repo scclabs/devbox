@@ -740,6 +740,11 @@ func forward(ctx context.Context, newChannel ssh.NewChannel, cfg Config) {
 	go ssh.DiscardRequests(requests)
 
 	notifyActivity(cfg)
+	stop := context.AfterFunc(ctx, func() {
+		_ = channel.Close()
+		_ = upstream.Close()
+	})
+	defer stop()
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		_, _ = io.Copy(upstream, wrapActivityReader(channel, cfg))

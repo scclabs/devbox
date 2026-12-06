@@ -22,13 +22,19 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -53,15 +59,21 @@ type DevBoxReconciler struct {
 	// false shutdowns of background tmux/GPU workloads.
 	IdleChecker IdleChecker
 
+	// UseFieldIndex enables O(1) indexed lookups via RegisterFieldIndexes.
+	UseFieldIndex bool
+
+	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
+	MaxConcurrentReconciles int
+
 	// pinnedImages caches ImageInfo by repo@digest. A digest is immutable, so
 	// entries never go stale.
 	pinnedImages sync.Map
 }
 
-// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
@@ -430,12 +442,16 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 	}
 
-	desired, err := r.buildPod(ctx, box, pvc, info, rebase)
+	hash, err := specHash(box, pvc.Name, info)
 	if err != nil {
 		r.setFailed(ctx, box, "PodSpecInvalid", err)
 		return ctrl.Result{}, err
 	}
-	if podHash(pod) != desired.Annotations[AnnotationSpecHash] || (rebase && !podHasRebaseFlag(pod)) {
+	if podHash(pod) != hash || (rebase && !podHasRebaseFlag(pod)) {
+		if err := r.validateExtraVolumes(ctx, box); err != nil {
+			r.setFailed(ctx, box, "PodSpecInvalid", err)
+			return ctrl.Result{}, err
+		}
 		box.Status.Phase = devpilotv1alpha1.PhaseStarting
 		box.Status.Message = "Restarting the pod to apply the new spec"
 		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Restarting", box.Status.Message)
@@ -548,20 +564,9 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 // committed image, clears upper/ and adopts its digest. The pin is not moved
 // here, only once the pod that runs with --rebase is up.
 func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox, image string) (ImageInfo, error) {
-	switch res := r.Images.(type) {
-	case RegistryResolver:
-		if res.Keychain == nil {
-			res.Keychain = r.imageKeychain(ctx, box)
-		}
-		return res.Resolve(ctx, image)
-	case *RegistryResolver:
-		if res != nil && res.Keychain != nil {
-			return res.Resolve(ctx, image)
-		}
-		return (RegistryResolver{Keychain: r.imageKeychain(ctx, box)}).Resolve(ctx, image)
-	default:
-		return r.Images.Resolve(ctx, image)
-	}
+	return resolveWithKeychain(ctx, r.Images, image, func() authn.Keychain {
+		return r.imageKeychain(ctx, box)
+	})
 }
 
 func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alpha1.DevBox) (ImageInfo, error) {
@@ -660,18 +665,114 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
-	builder := ctrl.NewControllerManagedBy(mgr).
-		For(&devpilotv1alpha1.DevBox{}).
-		Owns(&corev1.Pod{}).
-		Owns(&corev1.PersistentVolumeClaim{}).
-		Owns(&corev1.Service{})
+	if err := RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("register field indexes: %w", err)
+	}
+	r.UseFieldIndex = true
+
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
+		For(&devpilotv1alpha1.DevBox{}, builder.WithPredicates(devBoxForPredicate())).
+		Owns(&corev1.Pod{}, builder.WithPredicates(devBoxPodPredicate())).
+		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
+		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate()))
 	// Routes are watched only for the gateways the operator is configured to
 	// use and only when their API is served, for the same reason: a route's
 	// status turning Accepted is what moves AccessReady.
 	for _, gvk := range r.ownedRouteKinds(mgr.GetRESTMapper()) {
 		route := &unstructured.Unstructured{}
 		route.SetGroupVersionKind(gvk)
-		builder = builder.Owns(route)
+		ctrlBuilder = ctrlBuilder.Owns(route)
 	}
-	return builder.Named("devbox").Complete(r)
+	return ctrlBuilder.
+		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
+		Named("devbox").
+		Complete(r)
+}
+
+func devBoxForPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+				return true
+			}
+			if e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				return true
+			}
+			if !equality.Semantic.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
+				return true
+			}
+			if !equality.Semantic.DeepEqual(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
+				return true
+			}
+			oldBox, okOld := e.ObjectOld.(*devpilotv1alpha1.DevBox)
+			newBox, okNew := e.ObjectNew.(*devpilotv1alpha1.DevBox)
+			if !okOld || !okNew {
+				return true
+			}
+			if oldBox.Status.Phase != newBox.Status.Phase && newBox.Status.Phase == devpilotv1alpha1.PhasePending {
+				return true
+			}
+			return oldBox.Status.PendingRebaseImage != newBox.Status.PendingRebaseImage
+		},
+	}
+}
+
+func devBoxPodPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, okOld := e.ObjectOld.(*corev1.Pod)
+			newPod, okNew := e.ObjectNew.(*corev1.Pod)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
+				oldPod.Status.Phase != newPod.Status.Phase ||
+				oldPod.Status.Reason != newPod.Status.Reason ||
+				oldPod.Spec.NodeName != newPod.Spec.NodeName ||
+				podHash(oldPod) != podHash(newPod) ||
+				!equality.Semantic.DeepEqual(oldPod.Status.Conditions, newPod.Status.Conditions) ||
+				!equality.Semantic.DeepEqual(oldPod.Status.InitContainerStatuses, newPod.Status.InitContainerStatuses) ||
+				!equality.Semantic.DeepEqual(oldPod.Status.ContainerStatuses, newPod.Status.ContainerStatuses)
+		},
+	}
+}
+
+func devBoxPVCPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPVC, okOld := e.ObjectOld.(*corev1.PersistentVolumeClaim)
+			newPVC, okNew := e.ObjectNew.(*corev1.PersistentVolumeClaim)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldPVC.DeletionTimestamp.IsZero() != newPVC.DeletionTimestamp.IsZero() ||
+				oldPVC.Status.Phase != newPVC.Status.Phase ||
+				!equality.Semantic.DeepEqual(oldPVC.Spec.Resources, newPVC.Spec.Resources) ||
+				!equality.Semantic.DeepEqual(oldPVC.Status.Capacity, newPVC.Status.Capacity)
+		},
+	}
+}
+
+func devBoxServicePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSvc, okOld := e.ObjectOld.(*corev1.Service)
+			newSvc, okNew := e.ObjectNew.(*corev1.Service)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldSvc.DeletionTimestamp.IsZero() != newSvc.DeletionTimestamp.IsZero() ||
+				!equality.Semantic.DeepEqual(oldSvc.Spec.Selector, newSvc.Spec.Selector) ||
+				!equality.Semantic.DeepEqual(oldSvc.Spec.Ports, newSvc.Spec.Ports)
+		},
+	}
 }

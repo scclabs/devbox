@@ -32,7 +32,6 @@ rules:
   - ""
   resources:
   - persistentvolumeclaims
-  - pods
   - secrets
   - services
   verbs:
@@ -42,6 +41,17 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - ""
@@ -66,8 +76,6 @@ rules:
   - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - devbox.scclabs.dev
@@ -75,9 +83,7 @@ rules:
   - devboxcommits
   - devboxes
   - devboxoperations
-  - imageprewarms
   verbs:
-  - create
   - delete
   - get
   - list
@@ -105,6 +111,18 @@ rules:
   - patch
   - update
 - apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - imageprewarms
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - gateway.networking.k8s.io
   resources:
   - grpcroutes
@@ -121,17 +139,6 @@ rules:
   - snapshot.storage.k8s.io
   resources:
   - volumesnapshotcontents
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - snapshot.storage.k8s.io
-  resources:
   - volumesnapshots
   verbs:
   - create

@@ -118,11 +118,11 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 		return nil, fmt.Errorf("get secret %s: %w", name, err)
 	}
 
-	if secret.Labels[LabelManagedBy] != ValueManagedBy {
-		// A tenant that pre-created this name must not have its key served as
-		// the platform host key; refuse instead of reusing or overwriting.
-		return nil, fmt.Errorf("secret %s already exists and is not managed by devbox; delete or rename it to let devbox create the host key",
-			name)
+	if !isOwnedByDevBox(secret, box) {
+		// A tenant that pre-created this name or another DevBox's Secret must
+		// not have its key served as this DevBox's platform host key.
+		return nil, fmt.Errorf("secret %s already exists and is not managed by devbox %s; delete or rename it to let devbox create the host key",
+			name, box.Name)
 	}
 
 	if _, ok := secret.Data[SSHHostKeyKey]; !ok {

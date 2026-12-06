@@ -47,8 +47,8 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 **`RootDiskStorageClassRequired`**
 未设置 `--default-root-disk-storage-class`，且 DevBox 未写 `spec.rootDisk.storageClassName`。Operator 不会回退到集群默认 StorageClass。
 
-**SSH 连不上**
-确认 `access.ssh.authorizedKeys` 非空、Pod 为 `Running`；未配置网关时用 `port-forward svc/<name> 2222:22`。HostKey 轮换后客户端需清理 `known_hosts`。VS Code / Cursor 的文件传输依赖 SFTP，内置 SSH 服务不提供，请用 `access.ports` 暴露 code-server 等 Web 端口。
+**SSH / SFTP 连不上**
+确认 `access.ssh.authorizedKeys` 非空、Pod 为 `Running`；未配置网关时用 `port-forward svc/<name> 2222:22`。HostKey 轮换后客户端需清理 `known_hosts`。内置 SSH 服务已原生集成纯 Go SFTP 子系统与本地端口转发（`ssh -L`，仅限回环），开箱兼容现代 `scp` / `sftp` 与 VS Code / Cursor / JetBrains 文件传输，根盘 100% 写满时仍可登录删文件自救。
 
 **`import torch` 很慢或首次启动很久**
 查看 `status.imageCacheState`：`ColdPulling` 说明节点无缓存。确认 `stickyNodeAffinity` 开启、节点 containerd 保留压缩层（`discard_unpacked_layers = false`）、`ImagePrewarm` 已覆盖常用底座、镜像体积达到阈值时 `prepull` 生效。

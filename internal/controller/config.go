@@ -183,9 +183,8 @@ func ParseObjectRef(raw string) (types.NamespacedName, error) {
 	return types.NamespacedName{Namespace: namespace, Name: name}, nil
 }
 
-// Deprecated CSI freeze compatibility constants kept so existing operator CLI
-// flags (--freeze-csi-drivers, --commit-freeze-timeout) continue parsing cleanly.
-// Host-side filesystem freeze is now owned natively by the CSI driver (e.g. loop-csi).
+// DefaultCommitFreezeTimeout is kept for CLI flag compatibility (--commit-freeze-timeout
+// is a deprecated no-op; host-side filesystem freeze is now owned natively by the CSI driver).
 const (
 	// LoopCSIDriverName is the standalone scclabs/loop-csi driver name.
 	LoopCSIDriverName = "loop.csi.scclabs.dev"
@@ -415,7 +414,7 @@ func (c Config) SnapshotClassMapping() string {
 func (c Config) Validate() error {
 	var errs []error
 	if strings.TrimSpace(c.InitImage) == "" {
-		errs = append(errs, errors.New("devpilot init image must be set"))
+		errs = append(errs, errors.New("devbox init image must be set"))
 	}
 	if c.RetentionDaysAfterStop != nil && *c.RetentionDaysAfterStop < 0 {
 		errs = append(errs, fmt.Errorf("retention days after stop %d must not be negative", *c.RetentionDaysAfterStop))

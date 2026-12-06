@@ -24,11 +24,14 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -54,9 +57,13 @@ type DevBoxOperationReconciler struct {
 	// APIReader bypasses the informer cache when reading the target DevBox so
 	// an operation never acts on a stale phase. Nil falls back to Client.
 	APIReader client.Reader
+	// UseFieldIndex enables O(1) indexed lookups via RegisterFieldIndexes.
+	UseFieldIndex bool
+	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
+	MaxConcurrentReconciles int
 }
 
-// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations/finalizers,verbs=update
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch
@@ -446,7 +453,11 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 
 func (r *DevBoxOperationReconciler) operationInProgress(ctx context.Context, current *devpilotv1alpha1.DevBoxOperation) (bool, error) {
 	list := &devpilotv1alpha1.DevBoxOperationList{}
-	if err := r.List(ctx, list, client.InNamespace(current.Namespace)); err != nil {
+	opts := []client.ListOption{client.InNamespace(current.Namespace)}
+	if r.UseFieldIndex {
+		opts = append(opts, client.MatchingFields{indexActiveOpByDevBox: current.Spec.DevBoxName})
+	}
+	if err := r.List(ctx, list, opts...); err != nil {
 		return false, fmt.Errorf("list operations in %s: %w", current.Namespace, err)
 	}
 	for i := range list.Items {
@@ -549,34 +560,15 @@ func (r *DevBoxOperationReconciler) failOperation(op *devpilotv1alpha1.DevBoxOpe
 func (r *DevBoxOperationReconciler) setOperationCondition(
 	op *devpilotv1alpha1.DevBoxOperation, status metav1.ConditionStatus, reason, message string,
 ) {
-	now := metav1.NewTime(timeNow())
-	for i := range op.Status.Conditions {
-		cond := &op.Status.Conditions[i]
-		if cond.Type != OperationConditionReady {
-			continue
-		}
-		if cond.Status != status {
-			cond.LastTransitionTime = now
-		}
-		cond.Status = status
-		cond.Reason = reason
-		cond.Message = message
-		cond.ObservedGeneration = op.Generation
-		return
-	}
-	op.Status.Conditions = append(op.Status.Conditions, metav1.Condition{
-		Type:               OperationConditionReady,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: op.Generation,
-		LastTransitionTime: now,
-	})
+	upsertCondition(&op.Status.Conditions, OperationConditionReady, status, reason, message, op.Generation)
 }
 
 func (r *DevBoxOperationReconciler) patchOperationStatus(
 	ctx context.Context, before, after *devpilotv1alpha1.DevBoxOperation,
 ) error {
+	if equality.Semantic.DeepEqual(before.Status, after.Status) {
+		return nil
+	}
 	base := after.DeepCopy()
 	base.Status = before.Status
 	if err := r.Status().Patch(ctx, after, client.MergeFrom(base)); err != nil {
@@ -586,41 +578,13 @@ func (r *DevBoxOperationReconciler) patchOperationStatus(
 }
 
 func removeDevBoxCondition(box *devpilotv1alpha1.DevBox, condType string) {
-	kept := box.Status.Conditions[:0]
-	for _, cond := range box.Status.Conditions {
-		if cond.Type != condType {
-			kept = append(kept, cond)
-		}
-	}
-	box.Status.Conditions = kept
+	removeCondition(&box.Status.Conditions, condType)
 }
 
 func setDevBoxCondition(
 	box *devpilotv1alpha1.DevBox, condType string, status metav1.ConditionStatus, reason, message string,
 ) {
-	now := metav1.NewTime(timeNow())
-	for i := range box.Status.Conditions {
-		cond := &box.Status.Conditions[i]
-		if cond.Type != condType {
-			continue
-		}
-		if cond.Status != status {
-			cond.LastTransitionTime = now
-		}
-		cond.Status = status
-		cond.Reason = reason
-		cond.Message = message
-		cond.ObservedGeneration = box.Generation
-		return
-	}
-	box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
-		Type:               condType,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: box.Generation,
-		LastTransitionTime: now,
-	})
+	upsertCondition(&box.Status.Conditions, condType, status, reason, message, box.Generation)
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -628,8 +592,14 @@ func (r *DevBoxOperationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
+	if err := RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("register field indexes: %w", err)
+	}
+	r.UseFieldIndex = true
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&devpilotv1alpha1.DevBoxOperation{}).
+		For(&devpilotv1alpha1.DevBoxOperation{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
 		Named("devboxoperation").
 		Complete(r)
 }

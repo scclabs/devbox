@@ -433,8 +433,12 @@ func buildChanges(author, comment, envPairs, workingDir, cmdLine string) (commit
 	}
 	for _, pair := range pairs {
 		key, value, ok := strings.Cut(pair, "=")
+		key = strings.TrimSpace(key)
 		if !ok || key == "" {
 			return changes, fmt.Errorf("invalid env entry %q, want NAME=VALUE", pair)
+		}
+		if isReservedCommitEnvKey(key) {
+			return changes, fmt.Errorf("reserved environment variable %q cannot be set via commit changes", key)
 		}
 		changes.Env = append(changes.Env, commit.EnvVar{Name: key, Value: value})
 	}
@@ -446,6 +450,19 @@ func buildChanges(author, comment, envPairs, workingDir, cmdLine string) (commit
 		changes.Cmd = argv
 	}
 	return changes, nil
+}
+
+func isReservedCommitEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if strings.HasPrefix(upper, "DEVBOX_") || strings.HasPrefix(upper, "NVIDIA_") {
+		return true
+	}
+	switch upper {
+	case "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH":
+		return true
+	default:
+		return false
+	}
 }
 
 // splitCommand parses a CMD the way a Dockerfile does: a quoted string becomes

@@ -71,6 +71,9 @@ func SetupDocker(opts DockerOptions) error {
 	if !filepath.IsAbs(mountDir) {
 		return fmt.Errorf("docker mount path %q must be absolute", mountDir)
 	}
+	if strings.ContainsAny(mountDir, "\r\n\x00$`\"'\\;&|<>() \t*?[]{}!#") {
+		return fmt.Errorf("docker mount path %q contains disallowed characters", mountDir)
+	}
 
 	dataMount := opts.DataMountPath
 	if dataMount == "" {
@@ -101,17 +104,20 @@ func SetupDocker(opts DockerOptions) error {
 		profilePath = defaultDockerProfilePath
 	}
 	binDir := filepath.Join(mountDir, "bin")
+	quotedBin := shellSingleQuote(binDir)
+	quotedSock := shellSingleQuote(sockPath)
+	quotedHost := shellSingleQuote("unix://" + sockPath)
 	profileScript := fmt.Sprintf(`# Managed by devbox-init; excluded from DevBoxCommit.
-if [ -d %q ]; then
+if [ -d %s ]; then
   case ":${PATH}:" in
     *:%s:*) ;;
-    *) export PATH="%s:${PATH}" ;;
+    *) export PATH=%s:"${PATH}" ;;
   esac
 fi
-if [ -S %q ] && [ -w %q ] && [ -z "${DOCKER_HOST:-}" ]; then
-  export DOCKER_HOST="unix://%s"
+if [ -S %s ] && [ -w %s ] && [ -z "${DOCKER_HOST:-}" ]; then
+  export DOCKER_HOST=%s
 fi
-`, binDir, binDir, binDir, sockPath, sockPath, sockPath)
+`, quotedBin, quotedBin, quotedBin, quotedSock, quotedSock, quotedHost)
 
 	if mkErr := os.MkdirAll(filepath.Dir(profilePath), 0o755); mkErr == nil {
 		_ = os.WriteFile(profilePath, []byte(profileScript), 0o644)
@@ -125,6 +131,10 @@ fi
 		ensureDockerSocketSymlink(sockPath, legacySock)
 	}
 	return nil
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 type mountRecord struct {

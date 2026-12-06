@@ -27,7 +27,7 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 | --- | --- |
 | `DevBoxReconciler` | Pod、rootdisk PVC、SSH HostKey Secret、共享 Service、可选北向路由、计量段、闲置关机、保留期回收 |
 | `DevBoxCommitReconciler` | VolumeSnapshot、只读克隆 PVC、隔离构建 Job、可选 Rebase、凭证隔离 |
-| `DevBoxOperationReconciler` | 一次性运维操作（`Restart` / `ResetRootDisk` / `Rebase`） |
+| `DevBoxOperationReconciler` | 一次性运维操作（`Restart` / `ResetRootDisk` / `Rebase` / `RestoreRootDisk`） |
 | `ImagePrewarmReconciler` | 集群级 0-GPU 分批镜像预热与哨兵 Pod |
 
 **选择 OverlayFS + 块存储的原因**：容器初始 `/` 本身已是一层内核 overlay（`s_stack_depth=1`），把容器初始 `/` 作为只读 `lowerdir`、PVC 上的 `upper/` 作为可写层再叠一层，`s_stack_depth=2` 恰好等于 Linux 的 `FILESYSTEM_MAX_STACK_DEPTH`，因此获得内核原生读写与 page cache 性能，无 FUSE 开销、无守护进程单点故障。共享文件系统（NFS / CephFS / VAST NFS）不支持 `trusted.overlay.*` xattr 与 `RENAME_WHITEOUT`，不能作为原生 overlay 的 `upperdir`；只有共享存储的集群可外挂 [loop-csi](#共享存储根盘)。

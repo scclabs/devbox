@@ -248,40 +248,64 @@ func (r *DevBoxReconciler) warnRetention(box *devpilotv1alpha1.DevBox, remaining
 func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) error {
 	log := logf.FromContext(ctx)
 
+	// Re-read from the API server before destroying or trashing disks so a
+	// concurrent desiredState=Running transition cancels expiration safely.
+	fresh := &devpilotv1alpha1.DevBox{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(box), fresh); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("re-read devbox %s before retention release: %w", box.Name, err)
+	}
+	if !fresh.DeletionTimestamp.IsZero() || fresh.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped {
+		return nil
+	}
+
 	// A devbox that reached its release time without going through settleMetering
 	// still gets a closed ledger line, so downstream metering never sees a run
 	// that never ended.
 	closeSegment(box, now, devpilotv1alpha1.EndReasonReleased)
 	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
 
-	name := box.Status.RootDiskPVC
+	name := fresh.Status.RootDiskPVC
 	if name == "" {
-		name = box.Name + RootDiskPVCSuffix
+		name = fresh.Name + RootDiskPVCSuffix
 	}
-	dockerName := dockerDiskClaimName(box)
+	dockerName := dockerDiskClaimName(fresh)
 	if r.Config.RetentionReclaimMode() == ReclaimDelete {
-		if err := r.deleteOwnedPVC(ctx, box, name); err != nil {
+		if err := r.deleteOwnedPVC(ctx, fresh, name); err != nil {
 			return fmt.Errorf("delete released root disk %s: %w", name, err)
 		}
-		if err := r.deleteOwnedPVC(ctx, box, dockerName); err != nil {
+		if err := r.deleteOwnedPVC(ctx, fresh, dockerName); err != nil {
 			return fmt.Errorf("delete released Docker disk %s: %w", dockerName, err)
 		}
 		log.Info("Deleted root disk of an expired devbox", "pvc", name)
 	} else {
-		if err := r.moveToTrash(ctx, box, name, now); err != nil {
+		if err := r.moveToTrash(ctx, fresh, name, now); err != nil {
 			return err
 		}
-		if err := r.moveToTrash(ctx, box, dockerName, now); err != nil {
+		if err := r.moveToTrash(ctx, fresh, dockerName, now); err != nil {
 			return err
 		}
 	}
 
 	message := "The devbox was not started within its retention window and is released"
-	r.eventf(box, corev1.EventTypeWarning, "Released", message)
-	log.Info("Released expired devbox", "devbox", box.Name, "rootDiskPVC", name, "reclaim", r.Config.RetentionReclaimMode())
+	r.eventf(fresh, corev1.EventTypeWarning, "Released", message)
+	log.Info("Released expired devbox", "devbox", fresh.Name, "rootDiskPVC", name, "reclaim", r.Config.RetentionReclaimMode())
 	box.Status.Message = message
-	if err := r.Delete(ctx, box); err != nil && !isNotFound(err) {
-		return fmt.Errorf("delete expired devbox %s: %w", box.Name, err)
+	deleteOpts := []client.DeleteOption{}
+	var pre client.Preconditions
+	if fresh.UID != "" {
+		pre.UID = &fresh.UID
+	}
+	if fresh.ResourceVersion != "" {
+		pre.ResourceVersion = &fresh.ResourceVersion
+	}
+	if pre.UID != nil || pre.ResourceVersion != nil {
+		deleteOpts = append(deleteOpts, pre)
+	}
+	if err := r.Delete(ctx, fresh, deleteOpts...); err != nil && !isNotFound(err) {
+		return fmt.Errorf("delete expired devbox %s: %w", fresh.Name, err)
 	}
 	return nil
 }
@@ -321,6 +345,7 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 		logf.FromContext(ctx).Info("Skipped handing unowned PVC to voltrash", "pvc", name, "devbox", box.Name)
 		return nil
 	}
+	before := pvc.DeepCopy()
 	if pvc.Labels == nil {
 		pvc.Labels = map[string]string{}
 	}
@@ -332,7 +357,7 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 		}
 	}
 	pvc.OwnerReferences = kept
-	if err := r.Update(ctx, pvc); err != nil {
+	if err := r.Patch(ctx, pvc, client.MergeFrom(before)); err != nil {
 		return fmt.Errorf("hand root disk %s to voltrash: %w", name, err)
 	}
 	logf.FromContext(ctx).Info("Handed root disk to voltrash", "pvc", name, "expireAt", pvc.Labels[LabelExpireAt])

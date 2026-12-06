@@ -22,8 +22,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -335,5 +337,42 @@ func TestUploadStripsAuthHeaderOnCrossOriginLocation(t *testing.T) {
 	}
 	if externalAuth != "" {
 		t.Fatalf("Authorization header leaked to cross-origin upload host: %q", externalAuth)
+	}
+}
+
+func TestUploadSSRFBlocked(t *testing.T) {
+	remoteRepo, err := name.NewRepository("registry.example.com/team/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rawURL := range []string{
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[fd00:ec2::254]/latest/meta-data/",
+		"https://100.100.100.200/latest/meta-data/",
+		"https://metadata/computeMetadata/v1/",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://kubernetes.default/api",
+		"https://127.0.0.1:5000/v2/blobs",
+		"https://localhost:5000/v2/blobs",
+		"http://cdn.example.com/upload",
+	} {
+		parsed, parseErr := url.Parse(rawURL)
+		if parseErr != nil {
+			t.Fatalf("parse %q: %v", rawURL, parseErr)
+		}
+		if err := validateUploadTarget(remoteRepo, parsed); err == nil {
+			t.Errorf("validateUploadTarget(%q) unexpectedly succeeded", rawURL)
+		}
+	}
+
+	// Verify resolved-IP dialer rejects loopback/IMDS IPs when allowLoopback=false.
+	if err := validateUploadIP(net.ParseIP("127.0.0.1"), nil, false); err == nil {
+		t.Error("expected validateUploadIP(127.0.0.1, allowLoopback=false) to fail")
+	}
+	if err := validateUploadIP(net.ParseIP("fd00:ec2::254"), nil, true); err == nil {
+		t.Error("expected validateUploadIP(fd00:ec2::254) to fail even when allowLoopback=true")
+	}
+	if err := validateUploadIP(net.ParseIP("10.96.0.1"), net.ParseIP("10.96.0.1"), true); err == nil {
+		t.Error("expected validateUploadIP to reject Kubernetes API IP")
 	}
 }

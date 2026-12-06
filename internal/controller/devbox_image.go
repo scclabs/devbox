@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -165,11 +166,23 @@ func validateImageConfigEnv(image string, env []string) error {
 	return nil
 }
 
-// safeRegistryTransport returns an HTTP transport that blocks SSRF against
-// loopback, link-local / cloud metadata endpoints, cluster-internal Kubernetes
-// service DNS, and the Kubernetes API server IP while allowing corporate LAN
-// registries (such as private Harbor instances).
+var (
+	sharedSafeRegistryTransportOnce sync.Once
+	sharedSafeRegistryTransport     http.RoundTripper
+)
+
+// safeRegistryTransport returns the shared HTTP transport that blocks SSRF
+// against loopback, link-local / cloud metadata endpoints, cluster-internal
+// Kubernetes service DNS, and the Kubernetes API server IP while allowing
+// corporate LAN registries (such as private Harbor instances).
 func safeRegistryTransport() http.RoundTripper {
+	sharedSafeRegistryTransportOnce.Do(func() {
+		sharedSafeRegistryTransport = newSafeRegistryTransport()
+	})
+	return sharedSafeRegistryTransport
+}
+
+func newSafeRegistryTransport() http.RoundTripper {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.TLSHandshakeTimeout = 10 * time.Second
 	base.ResponseHeaderTimeout = 20 * time.Second
@@ -209,6 +222,11 @@ func safeRegistryTransport() http.RoundTripper {
 	return base
 }
 
+var (
+	awsIPv6IMDS     = net.ParseIP("fd00:ec2::254")
+	alibabaIPv4IMDS = net.ParseIP("100.100.100.200")
+)
+
 func validateRegistryHost(host string) error {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if h == "" {
@@ -217,8 +235,11 @@ func validateRegistryHost(host string) error {
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "localhost.localdomain" {
 		return fmt.Errorf("registry host %q targets loopback", host)
 	}
-	if h == "metadata.google.internal" || strings.HasSuffix(h, ".svc") ||
-		strings.HasSuffix(h, ".svc.cluster.local") || strings.HasSuffix(h, ".cluster.local") {
+	if h == "metadata" || h == "metadata.google.internal" ||
+		h == "kubernetes" || h == "kubernetes.default" ||
+		strings.HasSuffix(h, ".svc") ||
+		strings.HasSuffix(h, ".svc.cluster.local") ||
+		strings.HasSuffix(h, ".cluster.local") {
 		return fmt.Errorf("registry host %q targets cluster-internal or metadata service", host)
 	}
 	return nil
@@ -231,6 +252,9 @@ func validateRegistryIP(ip, k8sAPI net.IP) error {
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsUnspecified() || ip.IsMulticast() {
 		return fmt.Errorf("IP %s is loopback, link-local, multicast, or unspecified", ip.String())
+	}
+	if ip.Equal(awsIPv6IMDS) || ip.Equal(alibabaIPv4IMDS) {
+		return fmt.Errorf("IP %s targets a cloud metadata endpoint", ip.String())
 	}
 	if k8sAPI != nil && ip.Equal(k8sAPI) {
 		return fmt.Errorf("IP %s targets the Kubernetes API server", ip.String())
@@ -433,4 +457,21 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 		}
 	}
 	return dockerConfigKeychain(secrets...)
+}
+
+func resolveWithKeychain(ctx context.Context, resolver ImageResolver, image string, keychainFn func() authn.Keychain) (ImageInfo, error) {
+	switch res := resolver.(type) {
+	case RegistryResolver:
+		if res.Keychain == nil {
+			res.Keychain = keychainFn()
+		}
+		return res.Resolve(ctx, image)
+	case *RegistryResolver:
+		if res != nil && res.Keychain != nil {
+			return res.Resolve(ctx, image)
+		}
+		return (RegistryResolver{Keychain: keychainFn()}).Resolve(ctx, image)
+	default:
+		return resolver.Resolve(ctx, image)
+	}
 }

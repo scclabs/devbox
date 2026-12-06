@@ -333,3 +333,24 @@ func TestOpenCommitInputIgnoresStaleOpaqueIndexOnUserXattrVolume(t *testing.T) {
 		)
 	}
 }
+
+func TestBuildChangesRejectsReservedEnv(t *testing.T) {
+	for _, pair := range []string{
+		"DEVBOX_ROOT_DISK=/evil",
+		"NVIDIA_VISIBLE_DEVICES=all",
+		"LD_PRELOAD=/tmp/pwn.so",
+		"ld_audit=/tmp/pwn.so",
+		" LD_LIBRARY_PATH =/tmp",
+	} {
+		if _, err := buildChanges("", "", pair, "", ""); err == nil {
+			t.Errorf("expected reserved env %q to be rejected", pair)
+		}
+	}
+	ch, err := buildChanges("", "", "APP_ENV=prod", "", "")
+	if err != nil {
+		t.Fatalf("unexpected error for benign env: %v", err)
+	}
+	if len(ch.Env) != 1 || ch.Env[0].Name != "APP_ENV" || ch.Env[0].Value != "prod" {
+		t.Fatalf("unexpected env parsed: %+v", ch.Env)
+	}
+}

@@ -122,20 +122,20 @@ func (r *DevBoxReconciler) ensureAccessService(ctx context.Context, box *devpilo
 	if err != nil {
 		return fmt.Errorf("get service %s: %w", wanted.Name, err)
 	}
-	if existing.Labels[LabelManagedBy] != ValueManagedBy {
-		// A Service the operator did not create is the user's: leaving it alone is
-		// the only safe answer, and the gateway reports the missing host key on
-		// the route if it does not match.
+	if !isOwnedByDevBox(existing, box) {
+		// A Service not owned by this DevBox (user-created or another owner)
+		// must never be overwritten.
 		return nil
 	}
 	if equality.Semantic.DeepEqual(existing.Spec.Selector, wanted.Spec.Selector) &&
 		equality.Semantic.DeepEqual(existing.Spec.Ports, wanted.Spec.Ports) {
 		return nil
 	}
+	before := existing.DeepCopy()
 	existing.Spec.Selector = wanted.Spec.Selector
 	existing.Spec.Ports = wanted.Spec.Ports
-	if updateErr := r.Update(ctx, existing); updateErr != nil {
-		return fmt.Errorf("update service %s: %w", wanted.Name, updateErr)
+	if patchErr := r.Patch(ctx, existing, client.MergeFrom(before)); patchErr != nil {
+		return fmt.Errorf("update service %s: %w", wanted.Name, patchErr)
 	}
 	log.Info("Updated access service", "service", wanted.Name, "ports", len(wanted.Spec.Ports))
 	return nil
@@ -150,9 +150,9 @@ func (r *DevBoxReconciler) withdrawAccessService(ctx context.Context, box *devpi
 	svc := &corev1.Service{}
 	switch err := r.Get(ctx, key, svc); {
 	case err == nil:
-		// Only the operator's own Service is removed: one the user created under
-		// the same name is theirs, and deleting it would take their traffic.
-		if svc.Labels[LabelManagedBy] != ValueManagedBy {
+		// Only this DevBox's own Service is removed: a user-created or
+		// externally owned Service is left intact.
+		if !isOwnedByDevBox(svc, box) {
 			return nil
 		}
 		if delErr := r.Delete(ctx, svc); delErr != nil && !isNotFound(delErr) {

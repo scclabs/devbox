@@ -184,7 +184,8 @@ CEL 规则（始终生效）：
 Validating Webhook 额外执行（读取 `status`）：
 
 1. `rootDisk.storageClassName` 在根盘 PVC 存在期间不可变（允许把省略值回填为 `status.rootDisk.storageClassName`）。
-2. 已绑定 `status.activeImageDigest` 时拒绝直接修改 `spec.image`；控制器自身的 Rebase 除外。
+2. `docker.dataDisk` 在 `<name>-docker` PVC 存在期间不可移除，且 `docker.dataDisk.storageClassName` 不可变（支持把省略值回填为 `status.dockerDisk.storageClassName`）；需先停机执行 `ResetRootDisk`。
+3. 已绑定 `status.activeImageDigest` 时拒绝直接修改 `spec.image`；控制器自身的 Rebase 除外。
 
 ---
 

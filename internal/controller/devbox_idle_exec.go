@@ -44,6 +44,8 @@ type IdleChecker interface {
 type ExecIdleChecker struct {
 	Config  *rest.Config
 	Timeout time.Duration
+
+	clients execClientCache
 }
 
 // CheckIdle probes the container's PID 1 activity state.
@@ -62,7 +64,7 @@ func (c *ExecIdleChecker) CheckIdle(ctx context.Context, pod *corev1.Pod, window
 	defer cancel()
 
 	argv := []string{selfExePath, "--check-idle=" + window.String()}
-	exec, err := podExecutor(c.Config, pod, argv, false)
+	exec, err := c.clients.executor(c.Config, pod, argv, false)
 	if err != nil {
 		return initroot.IdleCheckResult{}, fmt.Errorf("open idle check exec: %w", err)
 	}

@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -200,16 +201,22 @@ func tolerationsTolerate(tolerations []corev1.Toleration, taint corev1.Taint) bo
 	return false
 }
 
+func imageDigestSuffix(imageDigest string) string {
+	if imageDigest == "" {
+		return ""
+	}
+	if _, d, ok := strings.Cut(imageDigest, "@"); ok && d != "" {
+		return "@" + d
+	}
+	return "@" + imageDigest
+}
+
 // nodeHasImage checks whether node.Status.Images already caches imageRef or imageDigest.
 func nodeHasImage(node *corev1.Node, imageRef, imageDigest string) bool {
-	digestSuffix := ""
-	if imageDigest != "" {
-		if _, d, ok := strings.Cut(imageDigest, "@"); ok && d != "" {
-			digestSuffix = "@" + d
-		} else {
-			digestSuffix = "@" + imageDigest
-		}
-	}
+	return nodeHasImageWithSuffix(node, imageRef, imageDigest, imageDigestSuffix(imageDigest))
+}
+
+func nodeHasImageWithSuffix(node *corev1.Node, imageRef, imageDigest, digestSuffix string) bool {
 	for _, img := range node.Status.Images {
 		for _, n := range img.Names {
 			if imageRef != "" && n == imageRef {
@@ -246,20 +253,47 @@ func pinnedImageRef(imageRef, digest string) string {
 func (r *DevBoxReconciler) inspectImageCache(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, info ImageInfo, scheduledNode string,
 ) (imageCacheSummary, error) {
+	digestSuffix := imageDigestSuffix(info.Digest)
+	if scheduledNode != "" {
+		target := &corev1.Node{}
+		if err := r.Get(ctx, client.ObjectKey{Name: scheduledNode}, target); err == nil {
+			if nodeHasImageWithSuffix(target, info.ImageRef, info.Digest, digestSuffix) {
+				return imageCacheSummary{
+					TargetNodeCached:  true,
+					AnyClusterCached:  true,
+					AnyEligibleCached: true,
+				}, nil
+			}
+		} else if !isNotFound(err) {
+			return imageCacheSummary{}, fmt.Errorf("get scheduled node %s for image cache check: %w", scheduledNode, err)
+		}
+	}
+
 	nodes := &corev1.NodeList{}
 	if err := r.List(ctx, nodes); err != nil {
 		return imageCacheSummary{}, fmt.Errorf("list nodes for image cache check: %w", err)
 	}
 	selector := r.effectiveNodeSelectors(box)
+	prepullNever := box.Spec.Scheduling.Prepull == devpilotv1alpha1.PrepullPolicyNever
 	var summary imageCacheSummary
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		cached := nodeHasImage(node, info.ImageRef, info.Digest)
+		cached := nodeHasImageWithSuffix(node, info.ImageRef, info.Digest, digestSuffix)
 		if !cached {
 			continue
 		}
 		if nodeReady(node) {
 			summary.AnyClusterCached = true
+			// classifyImageCacheState for a scheduled pod only distinguishes
+			// TargetNodeCached vs AnyClusterCached.
+			if scheduledNode != "" && !summary.TargetNodeCached {
+				return summary, nil
+			}
+			// When prepull is disabled and no sticky node is tracked, finding
+			// one Ready peer already determines P2PPulling without further work.
+			if prepullNever && box.Status.LastNodeName == "" {
+				return summary, nil
+			}
 		}
 		if scheduledNode != "" && node.Name == scheduledNode {
 			summary.TargetNodeCached = true
@@ -268,6 +302,11 @@ func (r *DevBoxReconciler) inspectImageCache(
 			summary.AnyEligibleCached = true
 			if box.Status.LastNodeName != "" && node.Name == box.Status.LastNodeName {
 				summary.StickyNodeCached = true
+			}
+		}
+		if box.Status.LastNodeName == "" || summary.StickyNodeCached {
+			if summary.AnyClusterCached && summary.AnyEligibleCached && (scheduledNode == "" || summary.TargetNodeCached) {
+				return summary, nil
 			}
 		}
 	}

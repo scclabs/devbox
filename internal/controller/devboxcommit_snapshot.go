@@ -278,6 +278,11 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 	case err != nil:
 		return nil, false, fmt.Errorf("get volume snapshot %s: %w", snapKey.Name, err)
 	}
+	if !isOwnedByCommit(snap, commit) {
+		_ = r.failCommit(ctx, commit, "ResourceConflict",
+			fmt.Errorf("%w: volume snapshot %s/%s", errResourceNotOwned, snap.Namespace, snap.Name))
+		return nil, true, errors.New(commit.Status.Message)
+	}
 
 	commit.Status.Mode = mode
 	commit.Status.SnapshotName = snap.Name
@@ -589,6 +594,9 @@ func (r *DevBoxCommitReconciler) ensureClonePVC(
 	case err != nil:
 		return "", false, fmt.Errorf("get clone claim %s/%s: %w", targetNamespace, pvcName, err)
 	}
+	if !isOwnedByCommit(pvc, commit) {
+		return "", false, fmt.Errorf("%w: clone claim %s/%s", errResourceNotOwned, pvc.Namespace, pvc.Name)
+	}
 
 	if pvc.Status.Phase != corev1.ClaimBound {
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
@@ -710,7 +718,7 @@ func (r *DevBoxCommitReconciler) releaseBuildJob(
 	}
 	for _, ns := range namespaces {
 		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: buildJobName(commit), Namespace: ns}}
-		if err := r.Delete(ctx, job, client.PropagationPolicy(metav1DeleteBackground)); err != nil && !isNotFound(err) {
+		if err := r.deleteOwnedByCommit(ctx, commit, job, client.PropagationPolicy(metav1DeleteBackground)); err != nil {
 			errs = append(errs, fmt.Errorf("delete build job %s/%s: %w", ns, job.Name, err))
 		}
 	}
@@ -730,18 +738,18 @@ func (r *DevBoxCommitReconciler) releaseEphemeral(ctx context.Context, commit *d
 		buildPVC := &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: commitClonePVCName(commit), Namespace: buildNS},
 		}
-		if err := r.Delete(ctx, buildPVC); err != nil && !isNotFound(err) {
+		if err := r.deleteOwnedByCommit(ctx, commit, buildPVC); err != nil {
 			errs = append(errs, fmt.Errorf("delete isolated clone claim %s/%s: %w", buildNS, buildPVC.Name, err))
 		}
 		buildSnap := &snapshotv1.VolumeSnapshot{
 			ObjectMeta: metav1.ObjectMeta{Name: commitSnapshotName(commit), Namespace: buildNS},
 		}
-		if err := r.Delete(ctx, buildSnap); err != nil && !isNotFound(err) && !apierrors.IsForbidden(err) {
+		if err := r.deleteOwnedByCommit(ctx, commit, buildSnap); err != nil && !apierrors.IsForbidden(err) {
 			errs = append(errs, fmt.Errorf("delete isolated volume snapshot %s/%s: %w", buildNS, buildSnap.Name, err))
 		}
 		vscName := buildSnapshotContentName(commit)
 		vsc := &snapshotv1.VolumeSnapshotContent{}
-		if err := r.Get(ctx, types.NamespacedName{Name: vscName}, vsc); err == nil {
+		if err := r.reader().Get(ctx, types.NamespacedName{Name: vscName}, vsc); err == nil {
 			if vsc.Labels[LabelManagedBy] == ValueManagedBy &&
 				vsc.Labels[LabelProjectNS] == commit.Namespace &&
 				vsc.Labels[CommitJobLabel] == commit.Name {
@@ -756,14 +764,32 @@ func (r *DevBoxCommitReconciler) releaseEphemeral(ctx context.Context, commit *d
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: commitClonePVCName(commit), Namespace: commit.Namespace},
 	}
-	if err := r.Delete(ctx, pvc); err != nil && !isNotFound(err) {
+	if err := r.deleteOwnedByCommit(ctx, commit, pvc); err != nil {
 		errs = append(errs, fmt.Errorf("delete clone claim %s: %w", pvc.Name, err))
 	}
 	snap := &snapshotv1.VolumeSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: commitSnapshotName(commit), Namespace: commit.Namespace},
 	}
-	if err := r.Delete(ctx, snap); err != nil && !isNotFound(err) && !apierrors.IsForbidden(err) {
+	if err := r.deleteOwnedByCommit(ctx, commit, snap); err != nil && !apierrors.IsForbidden(err) {
 		errs = append(errs, fmt.Errorf("delete volume snapshot %s: %w", snap.Name, err))
 	}
 	return errors.Join(errs...)
+}
+
+func (r *DevBoxCommitReconciler) deleteOwnedByCommit(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, obj client.Object, opts ...client.DeleteOption,
+) error {
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !isOwnedByCommit(obj, commit) {
+		return nil
+	}
+	if err := r.Delete(ctx, obj, opts...); err != nil && !isNotFound(err) {
+		return err
+	}
+	return nil
 }

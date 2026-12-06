@@ -17,7 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -25,9 +28,112 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
+
+const (
+	// indexActiveCommitByDevBox indexes active (Snapshotting/Building) DevBoxCommits
+	// by spec.devBoxName for O(1) concurrency-lock checks.
+	indexActiveCommitByDevBox = "status.activeCommitByDevBox"
+	// indexActiveOpByDevBox indexes non-terminal (Pending/Running) DevBoxOperations
+	// by spec.devBoxName for O(1) serialization and restore checks.
+	indexActiveOpByDevBox = "status.activeOpByDevBox"
+)
+
+var (
+	fieldIndexMu    sync.Mutex
+	fieldIndexCache = map[any]struct{}{}
+)
+
+// RegisterFieldIndexes registers the controller-runtime FieldIndexers used by
+// DevBox, DevBoxCommit, and DevBoxOperation reconcilers for O(1) lookups.
+// Calling it repeatedly on the same FieldIndexer is a safe no-op so shared
+// manager setups never fail with indexer conflicts.
+func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
+	fieldIndexMu.Lock()
+	defer fieldIndexMu.Unlock()
+	if indexer != nil && reflect.ValueOf(indexer).Comparable() {
+		if _, exists := fieldIndexCache[indexer]; exists {
+			return nil
+		}
+	}
+	if err := indexer.IndexField(ctx, &devpilotv1alpha1.DevBoxCommit{}, indexActiveCommitByDevBox,
+		func(obj client.Object) []string {
+			c, ok := obj.(*devpilotv1alpha1.DevBoxCommit)
+			if !ok || !c.Active() || c.Spec.DevBoxName == "" {
+				return nil
+			}
+			return []string{c.Spec.DevBoxName}
+		}); err != nil {
+		return err
+	}
+	if err := indexer.IndexField(ctx, &devpilotv1alpha1.DevBoxOperation{}, indexActiveOpByDevBox,
+		func(obj client.Object) []string {
+			op, ok := obj.(*devpilotv1alpha1.DevBoxOperation)
+			if !ok || op.Spec.DevBoxName == "" {
+				return nil
+			}
+			if op.Status.Phase == devpilotv1alpha1.OperationPhaseSucceeded ||
+				op.Status.Phase == devpilotv1alpha1.OperationPhaseFailed {
+				return nil
+			}
+			return []string{op.Spec.DevBoxName}
+		}); err != nil {
+		return err
+	}
+	if indexer != nil && reflect.ValueOf(indexer).Comparable() {
+		fieldIndexCache[indexer] = struct{}{}
+	}
+	return nil
+}
+
+// upsertCondition updates an existing condition or appends a new one, preserving
+// LastTransitionTime whenever Status does not change.
+func upsertCondition(
+	conditions *[]metav1.Condition,
+	condType string,
+	status metav1.ConditionStatus,
+	reason, message string,
+	generation int64,
+) {
+	now := metav1.NewTime(timeNow())
+	for i := range *conditions {
+		cond := &(*conditions)[i]
+		if cond.Type != condType {
+			continue
+		}
+		if cond.Status != status {
+			cond.LastTransitionTime = now
+		}
+		cond.Status = status
+		cond.Reason = reason
+		cond.Message = message
+		cond.ObservedGeneration = generation
+		return
+	}
+	*conditions = append(*conditions, metav1.Condition{
+		Type:               condType,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: generation,
+		LastTransitionTime: now,
+	})
+}
+
+// removeCondition removes any condition of condType from conditions in place.
+func removeCondition(conditions *[]metav1.Condition, condType string) {
+	kept := (*conditions)[:0]
+	for _, cond := range *conditions {
+		if cond.Type != condType {
+			kept = append(kept, cond)
+		}
+	}
+	*conditions = kept
+}
 
 // Short aliases keep the call sites readable; they are constants, not state.
 const (
@@ -65,4 +171,31 @@ func isQuotaExceeded(err error) bool {
 // timeNow is the single clock read by the controller.
 func timeNow() time.Time {
 	return time.Now().UTC()
+}
+
+// DefaultMaxConcurrentReconciles is the default per-controller worker count.
+const DefaultMaxConcurrentReconciles = 10
+
+func effectiveMaxConcurrentReconciles(n int) int {
+	if n > 0 {
+		return n
+	}
+	return DefaultMaxConcurrentReconciles
+}
+
+// generationOrDeletionPredicate triggers reconciles only when an object's
+// spec generation or deletion state changes, suppressing self status-patch loops.
+func generationOrDeletionPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	}
 }
