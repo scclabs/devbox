@@ -16,7 +16,7 @@ limitations under the License.
 
 package controller
 
-// Storage classes and snapshot classes used by the bz1-dev1 cluster fixtures.
+// Storage classes and snapshot classes used by test fixtures.
 const (
 	testStorageClassNVMe  = "block-nvme"
 	testStorageClassVast  = "block-vast-cs"

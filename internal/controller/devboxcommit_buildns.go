@@ -212,13 +212,11 @@ func (r *DevBoxCommitReconciler) ensureBuildNamespace(ctx context.Context, name,
 	return nil
 }
 
-// upsertCredential writes the copy, replacing an existing one whose payload or
-// type drifted from the source. Immutability is cleared because a rotated
-// docker config has to land in place.
-// upsertCredential writes a credential copy. requireOwned guards the
-// per-commit copy that lives in a tenant-writable namespace: if a tenant
-// squatted the name, devbox must fail rather than hand them the real
-// credential by overwriting it.
+// upsertCredential writes a credential copy, replacing an existing one whose
+// payload or type drifted from the source. requireOwned guards the per-commit
+// copy that lives in a tenant-writable namespace: if a tenant squatted the
+// name, devbox must fail rather than hand them the real credential by overwriting
+// it.
 func (r *DevBoxCommitReconciler) upsertCredential(ctx context.Context, desired *corev1.Secret, requireOwned bool) error {
 	existing := &corev1.Secret{}
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)

@@ -28,19 +28,24 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `image.repository` / `image.tag` | `ghcr.io/scclabs/devbox` / Chart `appVersion` | 管理器镜像 |
 | `init.image.repository` / `init.image.tag` | `ghcr.io/scclabs/devbox-init` / Chart `appVersion` | 注入镜像 |
 | `commit.image.repository` / `commit.image.tag` | `ghcr.io/scclabs/devbox-commit` / Chart `appVersion` | 构建镜像 |
+| `commit.allowedRepositories` | `[]` | `--commit-allowed-repositories`（允许的目标仓库前缀，支持 `{namespace}` 占位符） |
+| `commit.resources` | requests `500m/512Mi`、limits `2/2Gi` | `--commit-cpu-*` / `--commit-memory-*`（Commit 构建 Job 资源上下限） |
+| `commit.scratchSizeLimit` | `"64Gi"` | `--commit-scratch-size-limit`（`/scratch` emptyDir 与临时存储上限） |
 | `build.namespaceSuffix` | `-build` | `--build-namespace-suffix` |
 | `retention.daysAfterStop` | `15` | `--retention-days-after-stop`，`0` 关闭 |
 | `retention.reclaim` | `trash` | `--retention-reclaim`（`trash` / `delete`） |
 | `prewarm.namespace` | `""` | `--prewarm-namespace`；空则 Operator 命名空间 |
 | `prepull.threshold` | `20Gi` | `--prepull-threshold`，`0` 关闭 |
 | `defaults.rootDiskStorageClass` | `""` | `--default-root-disk-storage-class`；**建议必填** |
+| `defaults.rootDiskAccessMode` | `"ReadWriteOnce"` | `--root-disk-access-mode`（`ReadWriteOnce` / `ReadWriteOncePod`） |
 | `defaults.snapshotClassByStorageClass` | `block-nvme: csi-rbdplugin-snapclass`、`block-vast-cs: vast-snapshot-cs` | `--registry-default-snapshot-class` |
 | `defaults.freezeCSIDrivers` | `loop.csi.scclabs.dev`、`loop.devbox.scclabs.dev` | `--freeze-csi-drivers` |
 | `defaults.pingGroupRange` | `"0 2147483647"` | `--devbox-ping-group-range`（`"0 0"` 仅 root，`"1 0"` 显式禁用，`""`/`null` 不注入；仅对新建/重启 Pod 生效） |
 | `docker.enabled` | `false` | `--enable-docker`（需集群已部署 `scclabs/docker-nri`） |
-| `docker.storageLimit` | `50Gi` | `--docker-storage-limit`（单 Pod 默认内置 Docker 存储配额） |
-| `docker.nodeSelector` | `{}` | `--docker-node-selector`（仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器，用户显式 `spec.nodeSelector` 优先） |
+| `docker.storageLimit` | `50Gi` | `--docker-storage-limit`（无状态模式单 Pod 默认内置 Docker 存储配额） |
+| `docker.nodeSelector` | `""` | `--docker-node-selector`（`"k=v,..."`；仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器，用户显式 `spec.nodeSelector` 优先） |
 | `resourceView.enabled` | `false` | `--enable-resource-view`（需集群已部署 `scclabs/resview-nri`，使 `free`/`lscpu`/`iostat` 只看本 Pod 资源） |
+| `admissionPolicy.nri.enabled` / `exemptUsers` | `false` / `[]` | K8s ≥ 1.30 `ValidatingAdmissionPolicy`，禁止非控制器主体在 Pod 上注入 NRI 注解 |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |
 | `access.sshGateway` / `sshTrustedKeys` | `""` / `""` | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` |
 | `access.domain` / `scheme` / `publicPort` / `sshHost` | `""` / `""` / `0` / `""` | `--access-domain` / `--access-scheme` / `--access-public-port` / `--access-ssh-host` |
@@ -83,7 +88,12 @@ extraArgs:
 | `--devbox-commit-image` | 空 | 构建 Job 镜像；空则禁用提交 |
 | `--devbox-registry-secret` | 空 | 推送凭证 Secret 名 |
 | `--default-root-disk-storage-class` | 空 | 新根盘 PVC 的默认 StorageClass |
+| `--root-disk-access-mode` | `ReadWriteOnce` | 新根盘与持久化 Docker PVC 的访问模式（`ReadWriteOnce` / `ReadWriteOncePod`） |
 | `--registry-default-snapshot-class` | 空 | `storageClass=snapshotClass,...` |
+| `--commit-allowed-repositories` | 空 | 逗号分隔的允许提交目标仓库前缀（支持 `{namespace}` 占位符） |
+| `--commit-cpu-request` / `--commit-cpu-limit` | `500m` / `2` | Commit 构建 Job CPU 请求与上限 |
+| `--commit-memory-request` / `--commit-memory-limit` | `512Mi` / `2Gi` | Commit 构建 Job 内存请求与上限 |
+| `--commit-scratch-size-limit` | `64Gi` | Commit 构建 Job `/scratch` emptyDir 与临时存储上限 |
 | `--retention-reclaim` | `trash` | `trash` / `delete` |
 | `--retention-days-after-stop` | `15` | `0` 关闭 |
 | `--build-namespace-suffix` | `-build` | 凭证隔离命名空间后缀 |
@@ -93,9 +103,11 @@ extraArgs:
 | `--commit-freeze-timeout` | `30s` | 兼容保留参数（实际冻结由 CSI 驱动控制） |
 | `--devbox-ping-group-range` | `"0 2147483647"` | DevBox Pod 的 `net.ipv4.ping_group_range` 安全 sysctl |
 | `--enable-docker` | `false` | 允许创建 `spec.docker.enabled: true` 的 DevBox Pod |
-| `--docker-storage-limit` | `50Gi` | `spec.docker.storageLimit` 未指定时的默认单 Pod Docker 存储配额 |
+| `--docker-storage-limit` | `50Gi` | 无状态模式单 Pod 默认内置 Docker 存储配额 |
 | `--docker-node-selector` | 空 | `key=value,...`，仅对启用内置 Docker 的 DevBox Pod 注入 |
 | `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"` 与 `resview.nri.scclabs.dev/single-process-oom.devbox: "true"`（需节点部署 `scclabs/resview-nri`） |
+| `--kube-api-qps` / `--kube-api-burst` | `50` / `100` | Kubernetes API 客户端 QPS 与 Burst 上限 |
+| `--max-concurrent-reconciles` | `10` | `DevBox` 控制器并发调谐 worker 数（Commit/Operation/Prewarm 按比例收敛） |
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |
 | `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址 |
 | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由与网关公钥 |
@@ -119,7 +131,9 @@ extraArgs:
 | `--ssh-listen` | 空 | 内置 SSH 监听地址，如 `:22` |
 | `--ssh-host-key` / `--ssh-authorized-keys` / `--ssh-shell` | `<ssh-dir>/…` / `<ssh-dir>/authorized_keys` / `/bin/bash` | SSH 配置 |
 | `--docker` | `false` | 创建 `/var/run/docker.sock -> /run/devbox-docker/docker.sock` 与 `/etc/profile.d/zz-devbox-docker.sh` |
+| `--docker-mount` | `/run/devbox-docker` | `--docker` 启用时由 `docker-nri` 挂载的目录 |
 | `--check-idle <duration>` | `0` | 检查容器内活跃度（GPU/CPU/IO/SSH）并在 stdout 输出 JSON 后退出 |
+| `--state-path` | `/run/devbox/state.json` | 内存态活跃度与诊断状态文件路径 |
 | `--` | — | 其后为受管的用户命令 |
 
 ### `devbox-commit` 参数

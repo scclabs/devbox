@@ -24,8 +24,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -89,7 +91,7 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 	// transport panics on the first request instead of defaulting.
 	base := u.Transport
 	if base == nil {
-		base = http.DefaultTransport
+		base = safeUploadTransport(isLoopbackHost(strings.ToLower(hostWithoutPort(repo.RegistryStr()))))
 	}
 	tr, err := transport.NewWithContext(ctx, repo.Registry, auth, base,
 		[]string{repo.Scope(transport.PushScope)})
@@ -478,21 +480,81 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
+var (
+	uploadAWSIPv6IMDS     = net.ParseIP("fd00:ec2::254")
+	uploadAlibabaIPv4IMDS = net.ParseIP("100.100.100.200")
+)
+
+func safeUploadTransport(allowLoopback bool) http.RoundTripper {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSHandshakeTimeout = 10 * time.Second
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	k8sHostIP := net.ParseIP(strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")))
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid upload address %q: %w", addr, err)
+		}
+		if err := checkNonInternalUploadHost(strings.ToLower(host), allowLoopback); err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for upload host %q", host)
+		}
+		for _, ipAddr := range ips {
+			if err := validateUploadIP(ipAddr.IP, k8sHostIP, allowLoopback); err != nil {
+				return nil, fmt.Errorf("upload host %q resolved to forbidden address: %w", host, err)
+			}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+	return tr
+}
+
+func validateUploadIP(ip, k8sAPI net.IP, allowLoopback bool) error {
+	if ip == nil {
+		return fmt.Errorf("nil IP")
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return fmt.Errorf("link-local or unspecified IP %s is forbidden", ip.String())
+	}
+	if ip.Equal(uploadAWSIPv6IMDS) || ip.Equal(uploadAlibabaIPv4IMDS) {
+		return fmt.Errorf("cloud metadata IP %s is forbidden", ip.String())
+	}
+	if !allowLoopback && ip.IsLoopback() {
+		return fmt.Errorf("loopback IP %s is forbidden", ip.String())
+	}
+	if k8sAPI != nil && ip.Equal(k8sAPI) {
+		return fmt.Errorf("k8s API IP %s is forbidden", ip.String())
+	}
+	return nil
+}
+
 func checkNonInternalUploadHost(host string, allowLoopback bool) error {
-	if host == "metadata.google.internal" || strings.HasSuffix(host, ".svc") ||
-		strings.HasSuffix(host, ".svc.cluster.local") || strings.HasSuffix(host, ".cluster.local") {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "metadata" || h == "metadata.google.internal" ||
+		h == "kubernetes" || h == "kubernetes.default" ||
+		strings.HasSuffix(h, ".svc") ||
+		strings.HasSuffix(h, ".svc.cluster.local") || strings.HasSuffix(h, ".cluster.local") {
 		return fmt.Errorf("cluster-internal or metadata host %q is forbidden", host)
 	}
-	if !allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "localhost.localdomain") {
+	if !allowLoopback && (h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "localhost.localdomain") {
 		return fmt.Errorf("loopback host %q is forbidden", host)
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-			return fmt.Errorf("link-local or unspecified IP %s is forbidden", ip.String())
-		}
-		if !allowLoopback && ip.IsLoopback() {
-			return fmt.Errorf("loopback IP %s is forbidden", ip.String())
-		}
+	if ip := net.ParseIP(h); ip != nil {
+		return validateUploadIP(ip, nil, allowLoopback)
 	}
 	return nil
 }

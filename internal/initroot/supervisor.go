@@ -207,11 +207,15 @@ func reportFlush(cfg ShutdownConfig, err error) {
 }
 
 // RunContext runs the supervisor until ctx is cancelled, then treats the
-// cancellation as SIGTERM.
+// cancellation as SIGTERM without leaking the watcher goroutine on normal exit.
 func RunContext(ctx context.Context, cmd Command, start Starter, cfg ShutdownConfig) (int, error) {
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
-		<-ctx.Done()
-		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		<-cctx.Done()
+		if ctx.Err() != nil {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		}
 	}()
 	return Run(cmd, start, cfg)
 }

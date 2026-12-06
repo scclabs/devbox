@@ -3,7 +3,7 @@
 # label below, so a project member can manage their own DevBoxes without an
 # extra binding.
 #
-# This role grants only the devpilot API. Reading pod logs, listing pods and
+# This role grants only the devbox API. Reading pod logs, listing pods and
 # opening a console are the project role's business, so the two do not fight
 # over the same verbs in the same namespace.
 apiVersion: rbac.authorization.k8s.io/v1

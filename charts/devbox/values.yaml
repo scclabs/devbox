@@ -179,6 +179,11 @@ rbac:
 leaderElection:
   enabled: true
 
+controller:
+  kubeAPIQPS: 50
+  kubeAPIBurst: 100
+  maxConcurrentReconciles: 10
+
 metrics:
   enabled: true
   service:
@@ -203,6 +208,7 @@ extraArgs: []
 nodeSelector: {}
 tolerations: []
 affinity: {}
+podAnnotations: {}
 
 resources:
   limits:

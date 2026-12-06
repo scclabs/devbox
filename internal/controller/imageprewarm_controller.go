@@ -27,16 +27,21 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -61,9 +66,11 @@ type ImagePrewarmReconciler struct {
 	Config   Config
 	Images   ImageResolver
 	Recorder events.EventRecorder
+	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
+	MaxConcurrentReconciles int
 }
 
-// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
@@ -111,7 +118,7 @@ func (r *ImagePrewarmReconciler) reconcilePrewarm(
 	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm,
 ) (ctrl.Result, bool, error) {
 	if r.Config.InitImage == "" {
-		err := errors.New("devpilot init image must be set")
+		err := errors.New("devbox init image must be set")
 		r.markDegraded(ipw, "InitImageMissing", err.Error())
 		return ctrl.Result{}, false, err
 	}
@@ -189,20 +196,9 @@ func (r *ImagePrewarmReconciler) prewarmKeychain(ctx context.Context, ipw *devpi
 }
 
 func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) (ImageInfo, error) {
-	switch res := r.Images.(type) {
-	case RegistryResolver:
-		if res.Keychain == nil {
-			res.Keychain = r.prewarmKeychain(ctx, ipw, prewarmNS)
-		}
-		return res.Resolve(ctx, ipw.Spec.Image)
-	case *RegistryResolver:
-		if res != nil && res.Keychain != nil {
-			return res.Resolve(ctx, ipw.Spec.Image)
-		}
-		return (RegistryResolver{Keychain: r.prewarmKeychain(ctx, ipw, prewarmNS)}).Resolve(ctx, ipw.Spec.Image)
-	default:
-		return r.Images.Resolve(ctx, ipw.Spec.Image)
-	}
+	return resolveWithKeychain(ctx, r.Images, ipw.Spec.Image, func() authn.Keychain {
+		return r.prewarmKeychain(ctx, ipw, prewarmNS)
+	})
 }
 
 func (r *ImagePrewarmReconciler) ensureResolvedDigest(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) error {
@@ -654,29 +650,7 @@ func (r *ImagePrewarmReconciler) markDegraded(ipw *devpilotv1alpha1.ImagePrewarm
 func (r *ImagePrewarmReconciler) setCondition(
 	ipw *devpilotv1alpha1.ImagePrewarm, status metav1.ConditionStatus, reason, message string,
 ) {
-	now := metav1.NewTime(timeNow())
-	for i := range ipw.Status.Conditions {
-		cond := &ipw.Status.Conditions[i]
-		if cond.Type != ConditionReady {
-			continue
-		}
-		if cond.Status != status {
-			cond.LastTransitionTime = now
-		}
-		cond.Status = status
-		cond.Reason = reason
-		cond.Message = message
-		cond.ObservedGeneration = ipw.Generation
-		return
-	}
-	ipw.Status.Conditions = append(ipw.Status.Conditions, metav1.Condition{
-		Type:               ConditionReady,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: ipw.Generation,
-		LastTransitionTime: now,
-	})
+	upsertCondition(&ipw.Status.Conditions, ConditionReady, status, reason, message, ipw.Generation)
 }
 
 func (r *ImagePrewarmReconciler) eventf(obj runtime.Object, eventType, reason, message string) {
@@ -689,6 +663,9 @@ func (r *ImagePrewarmReconciler) eventf(obj runtime.Object, eventType, reason, m
 func (r *ImagePrewarmReconciler) patchStatus(
 	ctx context.Context, before, after *devpilotv1alpha1.ImagePrewarm,
 ) error {
+	if equality.Semantic.DeepEqual(before.Status, after.Status) {
+		return nil
+	}
 	base := after.DeepCopy()
 	base.Status = before.Status
 	if err := r.Status().Patch(ctx, after, client.MergeFrom(base)); err != nil {
@@ -779,9 +756,31 @@ func (r *ImagePrewarmReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.Recorder = mgr.GetEventRecorder("imageprewarm")
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&devpilotv1alpha1.ImagePrewarm{}).
-		Owns(&corev1.Pod{}).
-		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.requestsForNode)).
+		For(&devpilotv1alpha1.ImagePrewarm{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		Owns(&corev1.Pod{}, builder.WithPredicates(devBoxPodPredicate())).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.requestsForNode), builder.WithPredicates(imagePrewarmNodePredicate())).
+		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
 		Named("imageprewarm").
 		Complete(r)
+}
+
+// imagePrewarmNodePredicate suppresses noisy kubelet heartbeat/lease/condition
+// timestamp updates on Nodes, triggering only when scheduling eligibility,
+// Ready status, or cached images change.
+func imagePrewarmNodePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNode, okOld := e.ObjectOld.(*corev1.Node)
+			newNode, okNew := e.ObjectNew.(*corev1.Node)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldNode.DeletionTimestamp.IsZero() != newNode.DeletionTimestamp.IsZero() ||
+				nodeReady(oldNode) != nodeReady(newNode) ||
+				!equality.Semantic.DeepEqual(oldNode.Spec, newNode.Spec) ||
+				!equality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels) ||
+				!equality.Semantic.DeepEqual(oldNode.Status.Images, newNode.Status.Images)
+		},
+	}
 }

@@ -102,6 +102,9 @@ func main() {
 	var commitMemoryRequest string
 	var commitMemoryLimit string
 	var commitScratchSizeLimit string
+	var kubeAPIQPS float64
+	var kubeAPIBurst int
+	var maxConcurrentReconciles int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -150,7 +153,7 @@ func main() {
 	flag.DurationVar(&commitFreezeTimeout, "commit-freeze-timeout", controller.DefaultCommitFreezeTimeout,
 		"Deprecated no-op flag kept for compatibility; host-side snapshot freeze is now owned by the CSI driver.")
 	flag.StringVar(&freezeCSIDrivers, "freeze-csi-drivers", controller.DefaultFreezeCSIDriversFlag,
-		"Deprecated no-op flag kept for compatibility; host-side snapshot freeze is now owned by the CSI driver.")
+		"Comma-separated CSI driver names whose ext4 root disks support host-side filesystem freeze around online snapshots.")
 	flag.StringVar(&accessHTTPGateway, "access-http-gateway", "",
 		"Gateway API Gateway, as <namespace>/<name>, that DevBox HTTP and gRPC access ports attach to. "+
 			"When set the operator owns one HTTPRoute or GRPCRoute per port and publishes its URL in "+
@@ -201,6 +204,12 @@ func main() {
 		"Memory limit for DevBoxCommit build Job containers.")
 	flag.StringVar(&commitScratchSizeLimit, "commit-scratch-size-limit", controller.DefaultCommitScratchSizeLimit,
 		"Size limit for the DevBoxCommit build Job /scratch emptyDir and ephemeral-storage limit.")
+	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
+		"Maximum sustained QPS for the Kubernetes API client.")
+	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
+		"Maximum burst for the Kubernetes API client.")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
+		"Maximum number of concurrent reconciles per controller worker pool.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -373,20 +382,25 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restCfg := ctrl.GetConfigOrDie()
+	if kubeAPIQPS > 0 {
+		restCfg.QPS = float32(kubeAPIQPS)
+	}
+	if kubeAPIBurst > 0 {
+		restCfg.Burst = kubeAPIBurst
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "devbox.scclabs.dev",
-		// Avoid caching all cluster Secrets and ConfigMaps in controller memory.
+		Cache:                  controller.ManagerCacheOptions(),
 		Client: client.Options{
 			Cache: &client.CacheOptions{
-				DisableFor: []client.Object{
-					&corev1.Secret{},
-					&corev1.ConfigMap{},
-				},
+				DisableFor: controller.ManagerCacheDisableObjects(),
 			},
 		},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
@@ -407,20 +421,22 @@ func main() {
 	}
 
 	if err := (&controller.DevBoxReconciler{
-		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
-		Config:      operatorConfig,
-		IdleChecker: &controller.ExecIdleChecker{Config: mgr.GetConfig()},
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  operatorConfig,
+		IdleChecker:             &controller.ExecIdleChecker{Config: mgr.GetConfig()},
+		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devbox")
 		os.Exit(1)
 	}
 	if err := (&controller.DevBoxCommitReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		Config:    operatorConfig,
-		Flusher:   &controller.ExecFlusher{Config: mgr.GetConfig()},
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  operatorConfig,
+		Flusher:                 &controller.ExecFlusher{Config: mgr.GetConfig()},
+		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devboxcommit")
 		os.Exit(1)
@@ -433,18 +449,20 @@ func main() {
 		}
 	}
 	if err := (&controller.ImagePrewarmReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Config: operatorConfig,
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  operatorConfig,
+		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imageprewarm")
 		os.Exit(1)
 	}
 	if err := (&controller.DevBoxOperationReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		Config:    operatorConfig,
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  operatorConfig,
+		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devboxoperation")
 		os.Exit(1)

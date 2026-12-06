@@ -28,19 +28,28 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+)
+
+const (
+	secTestRegistrySecret = "custom-push-pull-cred"
+	secTestCommitImage    = "devbox-commit:v1"
 )
 
 func TestRegistrySSRFValidation(t *testing.T) {
@@ -223,7 +232,7 @@ var _ = Describe("Security ownership and volume isolation", func() {
 		unownedPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "victim", Namespace: namespace},
 			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "app", Image: "busybox"}},
+				Containers: []corev1.Container{{Name: "app", Image: testDevBoxImage}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, unownedPod)).To(Succeed())
@@ -308,5 +317,246 @@ var _ = Describe("Security ownership and volume isolation", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), got)).To(Succeed())
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
 		Expect(got.Status.Conditions).To(ContainElement(HaveField("Reason", "PodSpecInvalid")))
+	})
+
+	It("rejects mounting the operator RegistrySecret via spec.volumes", func() {
+		regSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      secTestRegistrySecret,
+				Namespace: namespace,
+			},
+			Type: corev1.SecretTypeDockerConfigJson,
+			Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		}
+		Expect(k8sClient.Create(ctx, regSecret)).To(Succeed())
+
+		box := newTestDevBox("secret-stealer", namespace)
+		box.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+			Name:      "cred",
+			MountPath: "/mnt/cred",
+			Secret:    &corev1.SecretVolumeSource{SecretName: secTestRegistrySecret},
+		}}
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+
+		r := newTestReconciler(newTestResolver())
+		r.Config.RegistrySecret = secTestRegistrySecret
+		_, err := reconcileOnce(r, client.ObjectKeyFromObject(box))
+		Expect(err).NotTo(HaveOccurred())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: "secret-stealer" + RootDiskPVCSuffix})
+
+		_, err = reconcileOnce(r, client.ObjectKeyFromObject(box))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("managed DevBox Secret"))
+	})
+
+	It("blocks cross-DevBox SSH host key and access Service hijacking", func() {
+		otherBox := newTestDevBox("other-owner", namespace)
+		Expect(k8sClient.Create(ctx, otherBox)).To(Succeed())
+
+		victimBox := newSSHDevBox("victim-ssh", namespace, testClientKey())
+		Expect(k8sClient.Create(ctx, victimBox)).To(Succeed())
+
+		spoofedSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      victimBox.Name + SSHSecretSuffix,
+				Namespace: namespace,
+				Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: otherBox.Name},
+			},
+			Data: map[string][]byte{SSHHostKeyKey: []byte("attacker-key")},
+		}
+		Expect(k8sClient.Create(ctx, spoofedSecret)).To(Succeed())
+
+		spoofedSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      victimBox.Name,
+				Namespace: namespace,
+				Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: otherBox.Name},
+			},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"workload": "attacker"},
+				Ports:    []corev1.ServicePort{{Name: "ssh", Port: 22}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, spoofedSvc)).To(Succeed())
+
+		r := newTestReconciler(newTestResolver())
+		_, err := r.ensureSSHSecret(ctx, victimBox)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("not managed by devbox"))
+
+		Expect(r.ensureAccessService(ctx, victimBox)).To(Succeed())
+		afterSvc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(spoofedSvc), afterSvc)).To(Succeed())
+		Expect(afterSvc.Spec.Selector).To(Equal(map[string]string{"workload": "attacker"}))
+
+		Expect(r.withdrawAccessService(ctx, victimBox)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(spoofedSvc), &corev1.Service{})).To(Succeed())
+	})
+
+	It("ignores spoofed Job Pods and rejects off-destination commit results", func() {
+		commitRec := &DevBoxCommitReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Config:    Config{CommitImage: secTestCommitImage},
+		}
+		box := newTestDevBox("rebase-victim", namespace)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+
+		commit := &devpilotv1alpha1.DevBoxCommit{
+			ObjectMeta: metav1.ObjectMeta{Name: "spoof-commit", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxCommitSpec{
+				DevBoxName: box.Name,
+				Destination: devpilotv1alpha1.CommitDestination{
+					Repository: "registry.example.com/project/app",
+					Tags:       []string{"v1"},
+				},
+				RebaseDevBox: true,
+			},
+		}
+		Expect(k8sClient.Create(ctx, commit)).To(Succeed())
+
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      buildJobName(commit),
+				Namespace: namespace,
+				Labels:    map[string]string{LabelManagedBy: ValueManagedBy, CommitJobLabel: commit.Name},
+			},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers:    []corev1.Container{{Name: CommitContainerName, Image: secTestCommitImage}},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+		// Spoofed Pod carrying batch.kubernetes.io/job-name without Controller OwnerReference.
+		spoofPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "spoof-job-pod",
+				Namespace: namespace,
+				Labels:    map[string]string{batchv1.JobNameLabel: job.Name},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers:    []corev1.Container{{Name: CommitContainerName, Image: testDevBoxImage}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, spoofPod)).To(Succeed())
+		spoofPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: CommitContainerName,
+			State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					Message: `{"manifestDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","images":["evil.registry/attacker/backdoor:latest"]}`,
+				},
+			},
+		}}
+		Expect(k8sClient.Status().Update(ctx, spoofPod)).To(Succeed())
+
+		Expect(commitRec.terminationMessage(ctx, job)).To(BeEmpty())
+
+		// Off-destination image injection in an owned Pod's termination message
+		// must fail closed with ResultInvalid instead of scheduling a rogue rebase.
+		ownedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "owned-job-pod",
+				Namespace: namespace,
+				Labels:    map[string]string{batchv1.JobNameLabel: job.Name},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers:    []corev1.Container{{Name: CommitContainerName, Image: testDevBoxImage}},
+			},
+		}
+		Expect(controllerutil.SetControllerReference(job, ownedPod, k8sClient.Scheme())).To(Succeed())
+		Expect(k8sClient.Create(ctx, ownedPod)).To(Succeed())
+		ownedPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: CommitContainerName,
+			State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					Message: `{"manifestDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","images":["evil.registry/attacker/backdoor:latest"]}`,
+				},
+			},
+		}}
+		Expect(k8sClient.Status().Update(ctx, ownedPod)).To(Succeed())
+
+		Expect(commitRec.finishBuild(ctx, commit, job)).To(Succeed())
+		Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
+		Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "ResultInvalid")))
+	})
+
+	It("refuses to adopt or delete an unowned commit build Job or VolumeSnapshot", func() {
+		commitRec := &DevBoxCommitReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			Config:    Config{CommitImage: secTestCommitImage},
+		}
+		commit := &devpilotv1alpha1.DevBoxCommit{
+			ObjectMeta: metav1.ObjectMeta{Name: "conflict-commit", Namespace: namespace, UID: types.UID("commit-uid-1")},
+			Spec: devpilotv1alpha1.DevBoxCommitSpec{
+				DevBoxName: "any-box",
+				Destination: devpilotv1alpha1.CommitDestination{
+					Repository: "registry.example.com/project/app",
+					Tags:       []string{"v1"},
+				},
+			},
+		}
+		unownedJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      buildJobName(commit),
+				Namespace: namespace,
+			},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers:    []corev1.Container{{Name: "user", Image: testDevBoxImage}},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, unownedJob)).To(Succeed())
+
+		unownedSnap := &snapshotv1.VolumeSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      commitSnapshotName(commit),
+				Namespace: namespace,
+			},
+			Spec: snapshotv1.VolumeSnapshotSpec{
+				Source: snapshotv1.VolumeSnapshotSource{
+					PersistentVolumeClaimName: new("some-pvc"),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, unownedSnap)).To(Succeed())
+
+		Expect(isOwnedByCommit(unownedJob, commit)).To(BeFalse())
+		Expect(isOwnedByCommit(unownedSnap, commit)).To(BeFalse())
+		Expect(commitRec.releaseBuildJob(ctx, commit)).To(Succeed())
+		Expect(commitRec.releaseEphemeral(ctx, commit)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unownedJob), &batchv1.Job{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unownedSnap), &snapshotv1.VolumeSnapshot{})).To(Succeed())
+	})
+
+	It("aborts retention deletion when the DevBox concurrently flips back to Running", func() {
+		box := newTestDevBox("race-box", namespace)
+		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+
+		staleSnapshot := box.DeepCopy()
+
+		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+
+		r := newTestReconciler(newTestResolver())
+		Expect(r.releaseRetention(ctx, staleSnapshot, time.Now().UTC())).To(Succeed())
+
+		stillThere := &devpilotv1alpha1.DevBox{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), stillThere)).To(Succeed())
+		Expect(stillThere.DeletionTimestamp.IsZero()).To(BeTrue())
 	})
 })

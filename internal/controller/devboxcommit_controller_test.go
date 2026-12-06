@@ -204,6 +204,7 @@ func completeBuildJob(job *batchv1.Job, message string) {
 			Containers:    []corev1.Container{{Name: CommitContainerName, Image: testCommitImage}},
 		},
 	}
+	Expect(controllerutil.SetControllerReference(job, pod, k8sClient.Scheme())).To(Succeed())
 	Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 		Name: CommitContainerName,
@@ -705,6 +706,7 @@ var _ = Describe("DevBoxCommit Controller", func() {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      testCommitName + CommitJobSuffix,
 					Namespace: namespace,
+					Labels:    map[string]string{LabelManagedBy: ValueManagedBy, CommitJobLabel: testCommitName},
 				},
 				Spec: batchv1.JobSpec{
 					Template: corev1.PodTemplateSpec{
@@ -715,6 +717,7 @@ var _ = Describe("DevBoxCommit Controller", func() {
 					},
 				},
 			}
+			Expect(controllerutil.SetControllerReference(commit, phantom, k8sClient.Scheme())).To(Succeed())
 			Expect(k8sClient.Create(ctx, phantom)).To(Succeed())
 
 			reconcileCommit(reconciler, key)

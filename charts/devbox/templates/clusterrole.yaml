@@ -12,6 +12,16 @@ rules:
       - devboxes
       - devboxcommits
       - devboxoperations
+    verbs:
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  - apiGroups:
+      - devbox.scclabs.dev
+    resources:
       - imageprewarms
     verbs:
       - create
@@ -45,6 +55,16 @@ rules:
       - ""
     resources:
       - pods
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - watch
+  - apiGroups:
+      - ""
+    resources:
       - services
       - secrets
     verbs:
@@ -125,8 +145,6 @@ rules:
       - delete
       - get
       - list
-      - patch
-      - update
       - watch
   - apiGroups:
       - snapshot.storage.k8s.io
@@ -138,8 +156,6 @@ rules:
       - delete
       - get
       - list
-      - patch
-      - update
       - watch
   - apiGroups:
       - snapshot.storage.k8s.io
@@ -147,17 +163,6 @@ rules:
       - volumesnapshots/status
     verbs:
       - get
-  - apiGroups:
-      - coordination.k8s.io
-    resources:
-      - leases
-    verbs:
-      - create
-      - get
-      - list
-      - patch
-      - update
-      - watch
   # Northbound access: the operator owns the routes that attach DevBox access
   # Services to the configured Gateway API Gateway and sshgw SSHGateway, and
   # reads the SSHGateway's address to publish it.

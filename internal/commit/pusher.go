@@ -30,8 +30,7 @@ import (
 )
 
 // Platform is the base image platform to resolve when the reference is a
-// multi-platform index. DevBox root disks are built on linux/amd64 nodes in
-// bz1-dev1.
+// multi-platform index. DevBox root disks are built on linux/amd64 nodes.
 var Platform = v1.Platform{OS: "linux", Architecture: "amd64"}
 
 // EnvVar is one environment entry in Changes.

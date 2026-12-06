@@ -26,6 +26,7 @@ import (
 
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -102,7 +103,7 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		}
 	}
 	if isNotFound(err) {
-		restoring, checkErr := hasActiveRestoreOperation(ctx, r.reader(), box)
+		restoring, checkErr := r.hasActiveRestoreOperation(ctx, box)
 		if checkErr != nil {
 			return nil, checkErr
 		}
@@ -150,9 +151,19 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 	return pvc, nil
 }
 
-func hasActiveRestoreOperation(ctx context.Context, reader client.Reader, box *devpilotv1alpha1.DevBox) (bool, error) {
+func (r *DevBoxReconciler) hasActiveRestoreOperation(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
+	if r.UseFieldIndex && r.Client != nil {
+		return hasActiveRestoreOperation(ctx, r.Client, box, client.MatchingFields{indexActiveOpByDevBox: box.Name})
+	}
+	return hasActiveRestoreOperation(ctx, r.reader(), box)
+}
+
+func hasActiveRestoreOperation(
+	ctx context.Context, reader client.Reader, box *devpilotv1alpha1.DevBox, extraOpts ...client.ListOption,
+) (bool, error) {
 	list := &devpilotv1alpha1.DevBoxOperationList{}
-	if err := reader.List(ctx, list, client.InNamespace(box.Namespace)); err != nil {
+	opts := append([]client.ListOption{client.InNamespace(box.Namespace)}, extraOpts...)
+	if err := reader.List(ctx, list, opts...); err != nil {
 		return false, fmt.Errorf("list devbox operations in %s: %w", box.Namespace, err)
 	}
 	for i := range list.Items {
@@ -280,6 +291,9 @@ func validateVolumeSnapshotForRootDisk(
 	if snap.Status == nil || snap.Status.ReadyToUse == nil || !*snap.Status.ReadyToUse {
 		return fmt.Errorf("volume snapshot %s/%s is not ready to use yet", namespace, snapshotName)
 	}
+	if !snap.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("volume snapshot %s/%s is being deleted", namespace, snapshotName)
+	}
 	if snap.Status.RestoreSize != nil && snap.Status.RestoreSize.Cmp(targetSize) > 0 {
 		return fmt.Errorf("volume snapshot %s/%s restore size %s exceeds rootDisk.size %s",
 			namespace, snapshotName, snap.Status.RestoreSize.String(), targetSize.String())
@@ -382,13 +396,8 @@ func (r *DevBoxReconciler) dockerDiskPVC(
 	return pvc, nil
 }
 
-// buildPod assembles the pod template. It is a pure function of the spec, the
-// resolved image and the claim name, so the spec hash stays stable.
-// buildPod assembles the pod template. It is a pure function of the spec, the
-// resolved image, the claim name and the rebase decision, so the spec hash
-// stays stable. rebase is left out of the hash on purpose: once the rebase is
-// consumed it turns off, and a flag that only matters at start must not make
-// the running pod look outdated.
+// effectiveImagePullSecrets merges spec.imagePullSecrets with the operator's
+// RegistrySecret (when configured) in order without duplicates.
 func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox) []corev1.LocalObjectReference {
 	if box == nil {
 		return nil
@@ -612,7 +621,8 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 			if secName == "" {
 				continue
 			}
-			if strings.HasSuffix(secName, SSHSecretSuffix) || strings.HasSuffix(secName, "-registry") {
+			if strings.HasSuffix(secName, SSHSecretSuffix) || strings.HasSuffix(secName, "-registry") ||
+				(r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) {
 				return fmt.Errorf("volume %q references managed DevBox Secret %q, which cannot be mounted via spec.volumes", extra.Name, secName)
 			}
 			if r.reader() == nil {
@@ -659,9 +669,8 @@ func initContainer(image string) corev1.Container {
 			RunAsUser:                new(int64(0)),
 			AllowPrivilegeEscalation: new(false),
 			ReadOnlyRootFilesystem:   new(true),
-			// The pod-wide profile is Unconfined because pivot_root needs it
-			// for the main container; this container only runs "--install" (a
-			// file copy), so it keeps RuntimeDefault as defense in depth.
+			// Seccomp stays RuntimeDefault here because initContainer only runs
+			// "--install" (a file copy) before devbox-init drops privileges.
 			SeccompProfile: &corev1.SeccompProfile{
 				Type: corev1.SeccompProfileTypeRuntimeDefault,
 			},
@@ -961,29 +970,7 @@ func (r *DevBoxReconciler) setFailed(ctx context.Context, box *devpilotv1alpha1.
 // setCondition upserts one condition, keeping the transition time stable while
 // the observed state does not change.
 func (r *DevBoxReconciler) setCondition(box *devpilotv1alpha1.DevBox, condType string, status metav1.ConditionStatus, reason, message string) {
-	now := metav1.NewTime(timeNow())
-	for i := range box.Status.Conditions {
-		cond := &box.Status.Conditions[i]
-		if cond.Type != condType {
-			continue
-		}
-		if cond.Status != status {
-			cond.LastTransitionTime = now
-		}
-		cond.Status = status
-		cond.Reason = reason
-		cond.Message = message
-		cond.ObservedGeneration = box.Generation
-		return
-	}
-	box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
-		Type:               condType,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: box.Generation,
-		LastTransitionTime: now,
-	})
+	upsertCondition(&box.Status.Conditions, condType, status, reason, message, box.Generation)
 }
 
 // conditionOf returns one condition of a DevBox, or nil when it has none.
@@ -999,19 +986,17 @@ func conditionOf(box *devpilotv1alpha1.DevBox, condType string) *metav1.Conditio
 // clearCondition drops a condition that no longer applies, so a spec that turns
 // a feature off does not leave a stale verdict behind.
 func (r *DevBoxReconciler) clearCondition(box *devpilotv1alpha1.DevBox, condType string) {
-	kept := box.Status.Conditions[:0]
-	for _, cond := range box.Status.Conditions {
-		if cond.Type != condType {
-			kept = append(kept, cond)
-		}
-	}
-	box.Status.Conditions = kept
+	removeCondition(&box.Status.Conditions, condType)
 }
 
 // patchStatus writes the status subresource, merging from the pre-reconcile
-// status so a concurrent writer's changes are not clobbered.
+// status so a concurrent writer's changes are not clobbered, and skipping the
+// API write when nothing changed.
 func (r *DevBoxReconciler) patchStatus(ctx context.Context, before, after *devpilotv1alpha1.DevBox) error {
 	after.Status.ObservedGeneration = after.Generation
+	if equality.Semantic.DeepEqual(before.Status, after.Status) {
+		return nil
+	}
 	base := after.DeepCopy()
 	base.Status = before.Status
 	if err := r.Status().Patch(ctx, after, client.MergeFrom(base)); err != nil {

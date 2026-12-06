@@ -17,6 +17,7 @@ limitations under the License.
 package initroot
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -241,5 +242,28 @@ func TestSetupDockerFailsClosedOnWorldWritableSocketOrWritableClientMount(t *tes
 	})
 	if err == nil || !strings.Contains(err.Error(), "not read-only") {
 		t.Fatalf("SetupDocker(rw client mount) = %v, want read-only fail-closed error", err)
+	}
+}
+
+func TestSetupDockerRejectsShellInjectionMountDir(t *testing.T) {
+	shortDir := filepath.Join("/tmp", fmt.Sprintf("dbx-inj-%d", os.Getpid()))
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	if err := os.MkdirAll(shortDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`/tmp/evil";id;#`,
+		"/tmp/$(whoami)",
+		"/tmp/`id`",
+		"/tmp/dir\necho pwned",
+		"/tmp/with space",
+	} {
+		err := SetupDocker(DockerOptions{
+			MountDir:    bad,
+			ProfilePath: filepath.Join(shortDir, "profile.sh"),
+		})
+		if err == nil || !strings.Contains(err.Error(), "disallowed characters") {
+			t.Fatalf("SetupDocker(%q) = %v, want disallowed characters error", bad, err)
+		}
 	}
 }

@@ -28,16 +28,21 @@ import (
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -59,22 +64,26 @@ type DevBoxCommitReconciler struct {
 	Flusher RootDiskFlusher
 	// Recorder publishes warning Events such as large model cache detection.
 	Recorder events.EventRecorder
+	// UseFieldIndex enables O(1) indexed lookups via RegisterFieldIndexes.
+	UseFieldIndex bool
+	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
+	MaxConcurrentReconciles int
 }
 
-// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxcommits/finalizers,verbs=update
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
@@ -306,6 +315,11 @@ func (r *DevBoxCommitReconciler) buildJobFor(
 	targetNS := r.jobNamespace(commit)
 	job := &batchv1.Job{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: buildJobName(commit)}, job); err == nil {
+		if !isOwnedByCommit(job, commit) {
+			_ = r.failCommit(ctx, commit, "ResourceConflict",
+				fmt.Errorf("%w: build job %s/%s", errResourceNotOwned, job.Namespace, job.Name))
+			return nil, commitSource{}, true
+		}
 		return job, commitSource{Namespace: targetNS, Mode: commit.Status.Mode}, false
 	} else if !isNotFound(err) {
 		log.Error(err, "Could not read the commit build Job", "commit", commit.Name, "namespace", targetNS)
@@ -315,6 +329,11 @@ func (r *DevBoxCommitReconciler) buildJobFor(
 	// keep observing that Job until it finishes rather than launching a second one.
 	if targetNS != commit.Namespace {
 		if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: buildJobName(commit)}, job); err == nil {
+			if !isOwnedByCommit(job, commit) {
+				_ = r.failCommit(ctx, commit, "ResourceConflict",
+					fmt.Errorf("%w: build job %s/%s", errResourceNotOwned, job.Namespace, job.Name))
+				return nil, commitSource{}, true
+			}
 			return job, commitSource{Namespace: commit.Namespace, Mode: commit.Status.Mode}, false
 		}
 	}
@@ -375,8 +394,12 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 	}
 	if err := r.Create(ctx, job); err != nil {
 		if isAlreadyExists(err) {
-			if getErr := r.Get(ctx, client.ObjectKeyFromObject(job), job); getErr != nil {
+			if getErr := r.reader().Get(ctx, client.ObjectKeyFromObject(job), job); getErr != nil {
 				return nil, fmt.Errorf("get build job %s/%s: %w", job.Namespace, job.Name, getErr)
+			}
+			if !isOwnedByCommit(job, commit) {
+				return nil, r.failCommit(ctx, commit, "ResourceConflict",
+					fmt.Errorf("%w: build job %s/%s", errResourceNotOwned, job.Namespace, job.Name))
 			}
 			return job, nil
 		}
@@ -435,6 +458,7 @@ func (r *DevBoxCommitReconciler) buildJob(
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: new(false),
+					EnableServiceLinks:           new(false),
 					// The root disk belongs to the user's own processes, which
 					// run as root inside the DevBox; nothing else can read
 					// upper/ or .meta/. Containment comes from the read-only
@@ -652,6 +676,11 @@ func (r *DevBoxCommitReconciler) finishBuild(
 		return r.failCommit(ctx, commit, "ResultIncomplete",
 			errors.New("the build Job result carries no manifest digest"))
 	}
+	if !commitImagesMatchDestination(result.Images, commit.Spec.Destination.Repository) {
+		return r.failCommit(ctx, commit, "ResultInvalid",
+			fmt.Errorf("the build Job image %q does not match destination repository %q",
+				result.Images[0], commit.Spec.Destination.Repository))
+	}
 
 	now := nowUTC()
 	commit.Status.Phase = devpilotv1alpha1.CommitPhaseSucceeded
@@ -830,7 +859,11 @@ func (r *DevBoxCommitReconciler) terminationMessage(ctx context.Context, job *ba
 		return ""
 	}
 	for i := range pods.Items {
-		for _, status := range pods.Items[i].Status.ContainerStatuses {
+		pod := &pods.Items[i]
+		if !metav1.IsControlledBy(pod, job) {
+			continue
+		}
+		for _, status := range pod.Status.ContainerStatuses {
 			if status.Name != CommitContainerName {
 				continue
 			}
@@ -849,7 +882,11 @@ func (r *DevBoxCommitReconciler) terminationMessage(ctx context.Context, job *ba
 // holds the lock. Two builds reading one root disk would race on the same PVC.
 func (r *DevBoxCommitReconciler) commitInProgress(ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit) (bool, error) {
 	commits := &devpilotv1alpha1.DevBoxCommitList{}
-	if err := r.List(ctx, commits, client.InNamespace(commit.Namespace)); err != nil {
+	opts := []client.ListOption{client.InNamespace(commit.Namespace)}
+	if r.UseFieldIndex {
+		opts = append(opts, client.MatchingFields{indexActiveCommitByDevBox: commit.Spec.DevBoxName})
+	}
+	if err := r.List(ctx, commits, opts...); err != nil {
 		return false, fmt.Errorf("list devboxcommits: %w", err)
 	}
 	for i := range commits.Items {
@@ -886,29 +923,7 @@ func (r *DevBoxCommitReconciler) failCommit(
 func (r *DevBoxCommitReconciler) setCommitCondition(
 	commit *devpilotv1alpha1.DevBoxCommit, status metav1.ConditionStatus, reason, message string,
 ) {
-	now := metav1.NewTime(timeNow())
-	for i := range commit.Status.Conditions {
-		cond := &commit.Status.Conditions[i]
-		if cond.Type != CommitConditionReady {
-			continue
-		}
-		if cond.Status != status {
-			cond.LastTransitionTime = now
-		}
-		cond.Status = status
-		cond.Reason = reason
-		cond.Message = message
-		cond.ObservedGeneration = commit.Generation
-		return
-	}
-	commit.Status.Conditions = append(commit.Status.Conditions, metav1.Condition{
-		Type:               CommitConditionReady,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: commit.Generation,
-		LastTransitionTime: now,
-	})
+	upsertCondition(&commit.Status.Conditions, CommitConditionReady, status, reason, message, commit.Generation)
 }
 
 // patchCommitStatus writes the status subresource against the pre-reconcile
@@ -925,6 +940,9 @@ func (r *DevBoxCommitReconciler) patchCommitStatus(
 		}
 	}
 	after.Status.ObservedGeneration = after.Generation
+	if equality.Semantic.DeepEqual(before.Status, after.Status) {
+		return nil
+	}
 	base := after.DeepCopy()
 	base.Status = before.Status
 	if err := r.Status().Patch(ctx, after, client.MergeFrom(base)); err != nil {
@@ -1005,20 +1023,94 @@ func (r *DevBoxCommitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("devboxcommit")
 	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
+	if err := RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("register field indexes: %w", err)
+	}
+	r.UseFieldIndex = true
+
 	mapIsolated := handler.EnqueueRequestsFromMapFunc(requestsForIsolatedBuildObject)
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&devpilotv1alpha1.DevBoxCommit{}).
-		Owns(&batchv1.Job{}).
+		For(&devpilotv1alpha1.DevBoxCommit{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		Owns(&batchv1.Job{}, builder.WithPredicates(jobStatusPredicate())).
 		// The snapshot becomes ready asynchronously, so its status change is the
 		// signal that a restore can start instead of the poll interval.
 		Owns(&snapshotv1.VolumeSnapshot{}).
 		// Watch cross-namespace build Job, VolumeSnapshot, and clone PVC in
 		// <project>-build so isolated commits advance immediately without polling.
-		Watches(&batchv1.Job{}, mapIsolated).
+		Watches(&batchv1.Job{}, mapIsolated, builder.WithPredicates(jobStatusPredicate())).
 		Watches(&snapshotv1.VolumeSnapshot{}, mapIsolated).
 		Watches(&corev1.PersistentVolumeClaim{}, mapIsolated).
+		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
 		Named("devboxcommit").
 		Complete(r)
+}
+
+func (r *DevBoxCommitReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func jobStatusPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldJob, okOld := e.ObjectOld.(*batchv1.Job)
+			newJob, okNew := e.ObjectNew.(*batchv1.Job)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldJob.Status.Succeeded != newJob.Status.Succeeded ||
+				oldJob.Status.Failed != newJob.Status.Failed ||
+				oldJob.Status.Active != newJob.Status.Active ||
+				!equality.Semantic.DeepEqual(oldJob.Status.CompletionTime, newJob.Status.CompletionTime) ||
+				oldJob.DeletionTimestamp.IsZero() != newJob.DeletionTimestamp.IsZero()
+		},
+	}
+}
+
+func isOwnedByCommit(obj metav1.Object, commit *devpilotv1alpha1.DevBoxCommit) bool {
+	if obj == nil || commit == nil {
+		return false
+	}
+	if obj.GetNamespace() == commit.Namespace {
+		if metav1.IsControlledBy(obj, commit) {
+			return true
+		}
+		if metav1.GetControllerOf(obj) != nil {
+			return false
+		}
+		labels := obj.GetLabels()
+		return labels[LabelManagedBy] == ValueManagedBy && labels[CommitJobLabel] == commit.Name
+	}
+	if metav1.GetControllerOf(obj) != nil {
+		return false
+	}
+	labels := obj.GetLabels()
+	return labels[LabelManagedBy] == ValueManagedBy &&
+		labels[LabelProjectNS] == commit.Namespace &&
+		labels[CommitJobLabel] == commit.Name
+}
+
+func commitImagesMatchDestination(images []string, repository string) bool {
+	expectedRepo, err := name.NewRepository(strings.TrimSpace(repository))
+	if err != nil {
+		return false
+	}
+	for _, img := range images {
+		ref, err := name.ParseReference(strings.TrimSpace(img))
+		if err != nil {
+			return false
+		}
+		if ref.Context().Name() != expectedRepo.Name() {
+			return false
+		}
+	}
+	return len(images) > 0
 }
 
 // buildJobName derives the Job name from the commit, which is unique per

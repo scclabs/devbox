@@ -42,6 +42,8 @@ type ExecFlusher struct {
 	Config *rest.Config
 	// Timeout bounds the flush. A hung exec must not stall the commit forever.
 	Timeout time.Duration
+
+	clients execClientCache
 }
 
 // flushCommand is the argv handed to the DevBox container.
@@ -75,7 +77,7 @@ func (f *ExecFlusher) Flush(ctx context.Context, pod *corev1.Pod) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	exec, err := podExecutor(f.Config, pod, flushCommand(pod), false)
+	exec, err := f.clients.executor(f.Config, pod, flushCommand(pod), false)
 	if err != nil {
 		return fmt.Errorf("open the flush exec: %w", err)
 	}
@@ -89,12 +91,23 @@ func (f *ExecFlusher) Flush(ctx context.Context, pod *corev1.Pod) error {
 	return nil
 }
 
-// podExecutor opens a pods/exec stream to the main container running argv.
-func podExecutor(config *rest.Config, pod *corev1.Pod, argv []string, stdin bool) (remotecommand.Executor, error) {
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return nil, fmt.Errorf("build the exec client: %w", err)
+type execClientCache struct {
+	once   sync.Once
+	client kubernetes.Interface
+	err    error
+}
+
+func (e *execClientCache) executor(config *rest.Config, pod *corev1.Pod, argv []string, stdin bool) (remotecommand.Executor, error) {
+	e.once.Do(func() {
+		e.client, e.err = kubernetes.NewForConfig(config)
+	})
+	if e.err != nil {
+		return nil, fmt.Errorf("build the exec client: %w", e.err)
 	}
+	return podExecutorWithClient(e.client, config, pod, argv, stdin)
+}
+
+func podExecutorWithClient(clientset kubernetes.Interface, config *rest.Config, pod *corev1.Pod, argv []string, stdin bool) (remotecommand.Executor, error) {
 	req := clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
 		Name(pod.Name).
