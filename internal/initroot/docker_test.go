@@ -190,17 +190,34 @@ func TestSetupDockerFailsClosedOnWorldWritableSocketOrWritableClientMount(t *tes
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	// 1. M-1 regression: world-writable 0666 socket must fail closed.
-	if err := os.Chmod(sockPath, 0o666); err != nil {
+	// 1. M-1 / N-5 regression: 0666, 0664, and 0662 sockets must all fail closed (only 0600/0660 allowed).
+	for _, badMode := range []os.FileMode{0o666, 0o664, 0o662} {
+		if err := os.Chmod(sockPath, badMode); err != nil {
+			t.Fatal(err)
+		}
+		err = SetupDocker(DockerOptions{
+			MountDir:         mountDir,
+			ProfilePath:      filepath.Join(shortDir, "profile.sh"),
+			LegacySocketPath: filepath.Join(shortDir, "docker.sock"),
+		})
+		if err == nil || !strings.Contains(err.Error(), "unsafe mode") {
+			t.Fatalf("SetupDocker(%#o socket) = %v, want unsafe mode fail-closed error", badMode, err)
+		}
+	}
+
+	// 1b. N-5 regression: unexpected socket owner UID must fail closed.
+	if err := os.Chmod(sockPath, 0o660); err != nil {
 		t.Fatal(err)
 	}
+	wrongUID := uint32(os.Geteuid() + 1)
 	err = SetupDocker(DockerOptions{
-		MountDir:         mountDir,
-		ProfilePath:      filepath.Join(shortDir, "profile.sh"),
-		LegacySocketPath: filepath.Join(shortDir, "docker.sock"),
+		MountDir:          mountDir,
+		ProfilePath:       filepath.Join(shortDir, "profile.sh"),
+		LegacySocketPath:  filepath.Join(shortDir, "docker.sock"),
+		ExpectedSocketUID: &wrongUID,
 	})
-	if err == nil || !strings.Contains(err.Error(), "world-writable") {
-		t.Fatalf("SetupDocker(0666 socket) = %v, want world-writable fail-closed error", err)
+	if err == nil || !strings.Contains(err.Error(), "owned by uid") {
+		t.Fatalf("SetupDocker(wrong owner uid) = %v, want owner uid fail-closed error", err)
 	}
 
 	// 2. H-2 regression: rw client bin mount must fail closed.
