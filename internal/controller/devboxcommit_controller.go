@@ -1081,7 +1081,7 @@ func isOwnedByCommit(obj metav1.Object, commit *devpilotv1alpha1.DevBoxCommit) b
 		if metav1.IsControlledBy(obj, commit) {
 			return true
 		}
-		if metav1.GetControllerOf(obj) != nil {
+		if commit.UID != "" || metav1.GetControllerOf(obj) != nil {
 			return false
 		}
 		labels := obj.GetLabels()

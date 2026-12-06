@@ -107,7 +107,7 @@ extraArgs:
 | `--docker-node-selector` | 空 | `key=value,...`，仅对启用内置 Docker 的 DevBox Pod 注入 |
 | `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"` 与 `resview.nri.scclabs.dev/single-process-oom.devbox: "true"`（需节点部署 `scclabs/resview-nri`） |
 | `--kube-api-qps` / `--kube-api-burst` | `50` / `100` | Kubernetes API 客户端 QPS 与 Burst 上限 |
-| `--max-concurrent-reconciles` | `10` | `DevBox` 控制器并发调谐 worker 数（Commit/Operation/Prewarm 按比例收敛） |
+| `--max-concurrent-reconciles` | `10` | 每个控制器的最大并发调谐 worker 数（`DevBox`/`DevBoxCommit`/`ImagePrewarm`/`DevBoxOperation` 均使用该值） |
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |
 | `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址 |
 | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由与网关公钥 |

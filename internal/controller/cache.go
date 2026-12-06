@@ -229,7 +229,8 @@ func TransformNode(obj any) (any, error) {
 	return node, nil
 }
 
-// TransformPVC strips unused PVC annotations and status subfields.
+// TransformPVC strips heavy unused PVC status subfields while preserving
+// annotations (CSI/provisioner state) and Status.Capacity (checked by predicates).
 func TransformPVC(obj any) (any, error) {
 	if _, err := StripObjectMetadata(obj); err != nil {
 		return nil, err
@@ -238,14 +239,15 @@ func TransformPVC(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	pvc.Annotations = nil
 	pvc.Status = corev1.PersistentVolumeClaimStatus{
-		Phase: pvc.Status.Phase,
+		Phase:    pvc.Status.Phase,
+		Capacity: pvc.Status.Capacity,
 	}
 	return pvc, nil
 }
 
-// TransformService strips unused Service annotations and status.
+// TransformService strips heavy unused Service status while preserving
+// annotations (e.g. cloud load-balancer / ingress annotations).
 func TransformService(obj any) (any, error) {
 	if _, err := StripObjectMetadata(obj); err != nil {
 		return nil, err
@@ -254,7 +256,6 @@ func TransformService(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	svc.Annotations = nil
 	svc.Status = corev1.ServiceStatus{}
 	return svc, nil
 }

@@ -197,13 +197,14 @@ func (r *DevBoxReconciler) growRootDisk(ctx context.Context, pvc *corev1.Persist
 		if wanted.Cmp(latest.Spec.Resources.Requests[corev1.ResourceStorage]) <= 0 {
 			return nil
 		}
+		before := latest.DeepCopy()
 		requests := latest.Spec.Resources.Requests.DeepCopy()
 		if requests == nil {
 			requests = corev1.ResourceList{}
 		}
 		requests[corev1.ResourceStorage] = wanted
 		latest.Spec.Resources.Requests = requests
-		if err := r.Update(ctx, latest); err != nil {
+		if err := r.Patch(ctx, latest, client.MergeFrom(before)); err != nil {
 			if isConflict(err) {
 				continue
 			}

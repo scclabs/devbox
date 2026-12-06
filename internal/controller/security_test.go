@@ -37,8 +37,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -509,6 +512,8 @@ var _ = Describe("Security ownership and volume isolation", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      buildJobName(commit),
 				Namespace: namespace,
+				// Spoofed operator labels without a Controller OwnerReference for commit.
+				Labels: map[string]string{LabelManagedBy: ValueManagedBy, CommitJobLabel: commit.Name},
 			},
 			Spec: batchv1.JobSpec{
 				Template: corev1.PodTemplateSpec{
@@ -525,6 +530,7 @@ var _ = Describe("Security ownership and volume isolation", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      commitSnapshotName(commit),
 				Namespace: namespace,
+				Labels:    map[string]string{LabelManagedBy: ValueManagedBy, CommitJobLabel: commit.Name},
 			},
 			Spec: snapshotv1.VolumeSnapshotSpec{
 				Source: snapshotv1.VolumeSnapshotSource{
@@ -558,5 +564,173 @@ var _ = Describe("Security ownership and volume isolation", func() {
 		stillThere := &devpilotv1alpha1.DevBox{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), stillThere)).To(Succeed())
 		Expect(stillThere.DeletionTimestamp.IsZero()).To(BeTrue())
+	})
+
+	It("wires all four reconcilers and cache options into a single Manager without FieldIndexer conflicts", func() {
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:                 k8sClient.Scheme(),
+			Metrics:                metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress: "0",
+			Cache:                  ManagerCacheOptions(),
+			Client: client.Options{
+				Cache: &client.CacheOptions{
+					DisableFor: ManagerCacheDisableObjects(),
+				},
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(RegisterFieldIndexes(ctx, mgr.GetFieldIndexer())).To(Succeed())
+		Expect((&DevBoxReconciler{
+			Client: mgr.GetClient(),
+			Scheme: mgr.GetScheme(),
+			Config: Config{InitImage: testInit},
+		}).SetupWithManager(mgr)).To(Succeed())
+		Expect((&DevBoxCommitReconciler{
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+			Scheme:    mgr.GetScheme(),
+			Config:    Config{CommitImage: secTestCommitImage},
+		}).SetupWithManager(mgr)).To(Succeed())
+		Expect((&ImagePrewarmReconciler{
+			Client: mgr.GetClient(),
+			Scheme: mgr.GetScheme(),
+			Config: Config{InitImage: testInit},
+		}).SetupWithManager(mgr)).To(Succeed())
+		Expect((&DevBoxOperationReconciler{
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+			Scheme:    mgr.GetScheme(),
+			Config:    Config{InitImage: testInit},
+		}).SetupWithManager(mgr)).To(Succeed())
+	})
+
+	It("preserves PVC/Service annotations and Capacity across transforms and Patch updates", func() {
+		rawPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cached-pvc",
+				Namespace: namespace,
+				Annotations: map[string]string{
+					"volume.beta.kubernetes.io/storage-provisioner": "loop.csi.scclabs.dev",
+					lastAppliedConfigurationAnnotation:              `{"kind":"PersistentVolumeClaim"}`,
+				},
+				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Phase:    corev1.ClaimBound,
+				Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+			},
+		}
+		transformedPVC, err := TransformPVC(rawPVC.DeepCopy())
+		Expect(err).NotTo(HaveOccurred())
+		gotPVC := transformedPVC.(*corev1.PersistentVolumeClaim)
+		Expect(gotPVC.ManagedFields).To(BeNil())
+		Expect(gotPVC.Annotations).To(HaveKeyWithValue("volume.beta.kubernetes.io/storage-provisioner", "loop.csi.scclabs.dev"))
+		Expect(gotPVC.Annotations).NotTo(HaveKey(lastAppliedConfigurationAnnotation))
+		Expect(gotPVC.Status.Capacity[corev1.ResourceStorage]).To(Equal(resource.MustParse("10Gi")))
+
+		rawSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cached-svc",
+				Namespace: namespace,
+				Annotations: map[string]string{
+					"service.beta.kubernetes.io/aws-load-balancer-type": "nlb",
+					lastAppliedConfigurationAnnotation:                  `{"kind":"Service"}`,
+				},
+				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kube-controller-manager"}},
+			},
+		}
+		transformedSvc, err := TransformService(rawSvc.DeepCopy())
+		Expect(err).NotTo(HaveOccurred())
+		gotSvc := transformedSvc.(*corev1.Service)
+		Expect(gotSvc.Annotations).To(HaveKeyWithValue("service.beta.kubernetes.io/aws-load-balancer-type", "nlb"))
+
+		// growRootDisk, ensureAccessService, and moveToTrash use MergeFrom patches
+		// that preserve server annotations.
+		box := newSSHDevBox("patch-preserves-ann", namespace, testClientKey())
+		box.Spec.RootDisk.Size = resource.MustParse("10Gi")
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+
+		r := newTestReconciler(newTestResolver())
+		_, err = reconcileOnce(r, client.ObjectKeyFromObject(box))
+		Expect(err).NotTo(HaveOccurred())
+
+		const (
+			annBindKey = "pv.kubernetes.io/bind-completed"
+			annBindVal = "completed"
+			annLBKey   = "metallb.universe.tf/ip-allocated"
+		)
+		pvcKey := types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix}
+		pvc := &corev1.PersistentVolumeClaim{}
+		Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+		pvc.Annotations = map[string]string{annBindKey: annBindVal}
+		Expect(k8sClient.Update(ctx, pvc)).To(Succeed())
+		markClaimBound(pvcKey)
+		Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+
+		svcKey := types.NamespacedName{Namespace: namespace, Name: box.Name}
+		svc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+		svc.Annotations = map[string]string{annLBKey: annotationValueTrue}
+		svc.Spec.Ports[0].Port = 2222
+		Expect(k8sClient.Update(ctx, svc)).To(Succeed())
+
+		Expect(r.growRootDisk(ctx, pvc, resource.MustParse("20Gi"))).To(Succeed())
+		Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+		Expect(pvc.Annotations).To(HaveKeyWithValue(annBindKey, annBindVal))
+
+		Expect(r.ensureAccessService(ctx, box)).To(Succeed())
+		Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+		Expect(svc.Annotations).To(HaveKeyWithValue(annLBKey, annotationValueTrue))
+		Expect(svc.Spec.Ports).To(HaveLen(1))
+		Expect(svc.Spec.Ports[0].Port).To(Equal(SSHPort))
+
+		Expect(r.moveToTrash(ctx, box, pvcKey.Name, time.Now().UTC())).To(Succeed())
+		Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
+		Expect(pvc.Annotations).To(HaveKeyWithValue(annBindKey, annBindVal))
+	})
+
+	It("reacts to Service spec drift, DevBox label edits, and Operation PhasePending resets", func() {
+		svcPred := devBoxServicePredicate()
+		oldSvc := &corev1.Service{
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{LabelDevBoxName: "box-a"},
+				Ports:    []corev1.ServicePort{{Name: "ssh", Port: 22}},
+			},
+		}
+		sameSvc := oldSvc.DeepCopy()
+		sameSvc.Annotations = map[string]string{"unrelated": "v1"}
+		Expect(svcPred.Update(event.UpdateEvent{ObjectOld: oldSvc, ObjectNew: sameSvc})).To(BeFalse())
+
+		driftedSvc := oldSvc.DeepCopy()
+		driftedSvc.Spec.Ports = nil
+		Expect(svcPred.Update(event.UpdateEvent{ObjectOld: oldSvc, ObjectNew: driftedSvc})).To(BeTrue())
+
+		boxPred := devBoxForPredicate()
+		oldBox := newTestDevBox("pred-box", namespace)
+		oldBox.Generation = 2
+		oldBox.Status.Phase = devpilotv1alpha1.PhaseRunning
+
+		churnBox := oldBox.DeepCopy()
+		churnBox.Status.Message = "steady status tick"
+		Expect(boxPred.Update(event.UpdateEvent{ObjectOld: oldBox, ObjectNew: churnBox})).To(BeFalse())
+
+		labeledBox := oldBox.DeepCopy()
+		labeledBox.Labels = map[string]string{LabelInstanceType: "gpu.a100"}
+		Expect(boxPred.Update(event.UpdateEvent{ObjectOld: oldBox, ObjectNew: labeledBox})).To(BeTrue())
+
+		resetBox := oldBox.DeepCopy()
+		resetBox.Status.Phase = devpilotv1alpha1.PhasePending
+		Expect(boxPred.Update(event.UpdateEvent{ObjectOld: oldBox, ObjectNew: resetBox})).To(BeTrue())
+
+		rebaseBox := oldBox.DeepCopy()
+		rebaseBox.Status.PendingRebaseImage = "registry.example.com/img:rebased"
+		Expect(boxPred.Update(event.UpdateEvent{ObjectOld: oldBox, ObjectNew: rebaseBox})).To(BeTrue())
 	})
 })

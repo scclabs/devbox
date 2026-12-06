@@ -294,11 +294,15 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	log.Info("Released expired devbox", "devbox", fresh.Name, "rootDiskPVC", name, "reclaim", r.Config.RetentionReclaimMode())
 	box.Status.Message = message
 	deleteOpts := []client.DeleteOption{}
-	if fresh.UID != "" || fresh.ResourceVersion != "" {
-		deleteOpts = append(deleteOpts, client.Preconditions{
-			UID:             &fresh.UID,
-			ResourceVersion: &fresh.ResourceVersion,
-		})
+	var pre client.Preconditions
+	if fresh.UID != "" {
+		pre.UID = &fresh.UID
+	}
+	if fresh.ResourceVersion != "" {
+		pre.ResourceVersion = &fresh.ResourceVersion
+	}
+	if pre.UID != nil || pre.ResourceVersion != nil {
+		deleteOpts = append(deleteOpts, pre)
 	}
 	if err := r.Delete(ctx, fresh, deleteOpts...); err != nil && !isNotFound(err) {
 		return fmt.Errorf("delete expired devbox %s: %w", fresh.Name, err)
@@ -341,6 +345,7 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 		logf.FromContext(ctx).Info("Skipped handing unowned PVC to voltrash", "pvc", name, "devbox", box.Name)
 		return nil
 	}
+	before := pvc.DeepCopy()
 	if pvc.Labels == nil {
 		pvc.Labels = map[string]string{}
 	}
@@ -352,7 +357,7 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 		}
 	}
 	pvc.OwnerReferences = kept
-	if err := r.Update(ctx, pvc); err != nil {
+	if err := r.Patch(ctx, pvc, client.MergeFrom(before)); err != nil {
 		return fmt.Errorf("hand root disk %s to voltrash: %w", name, err)
 	}
 	logf.FromContext(ctx).Info("Handed root disk to voltrash", "pvc", name, "expireAt", pvc.Labels[LabelExpireAt])

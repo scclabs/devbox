@@ -32,7 +32,6 @@ rules:
   - ""
   resources:
   - persistentvolumeclaims
-  - pods
   - secrets
   - services
   verbs:
@@ -42,6 +41,17 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - ""

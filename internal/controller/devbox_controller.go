@@ -674,7 +674,7 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&devpilotv1alpha1.DevBox{}, builder.WithPredicates(devBoxForPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(devBoxPodPredicate())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
-		Owns(&corev1.Service{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate()))
 	// Routes are watched only for the gateways the operator is configured to
 	// use and only when their API is served, for the same reason: a route's
 	// status turning Accepted is what moves AccessReady.
@@ -704,12 +704,18 @@ func devBoxForPredicate() predicate.Predicate {
 			if e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
 				return true
 			}
+			if !equality.Semantic.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
+				return true
+			}
 			if !equality.Semantic.DeepEqual(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
 				return true
 			}
 			oldBox, okOld := e.ObjectOld.(*devpilotv1alpha1.DevBox)
 			newBox, okNew := e.ObjectNew.(*devpilotv1alpha1.DevBox)
 			if !okOld || !okNew {
+				return true
+			}
+			if oldBox.Status.Phase != newBox.Status.Phase && newBox.Status.Phase == devpilotv1alpha1.PhasePending {
 				return true
 			}
 			return oldBox.Status.PendingRebaseImage != newBox.Status.PendingRebaseImage
@@ -751,6 +757,22 @@ func devBoxPVCPredicate() predicate.Predicate {
 				oldPVC.Status.Phase != newPVC.Status.Phase ||
 				!equality.Semantic.DeepEqual(oldPVC.Spec.Resources, newPVC.Spec.Resources) ||
 				!equality.Semantic.DeepEqual(oldPVC.Status.Capacity, newPVC.Status.Capacity)
+		},
+	}
+}
+
+func devBoxServicePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSvc, okOld := e.ObjectOld.(*corev1.Service)
+			newSvc, okNew := e.ObjectNew.(*corev1.Service)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldSvc.DeletionTimestamp.IsZero() != newSvc.DeletionTimestamp.IsZero() ||
+				!equality.Semantic.DeepEqual(oldSvc.Spec.Selector, newSvc.Spec.Selector) ||
+				!equality.Semantic.DeepEqual(oldSvc.Spec.Ports, newSvc.Spec.Ports)
 		},
 	}
 }

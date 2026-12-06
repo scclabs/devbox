@@ -131,10 +131,11 @@ func (r *DevBoxReconciler) ensureAccessService(ctx context.Context, box *devpilo
 		equality.Semantic.DeepEqual(existing.Spec.Ports, wanted.Spec.Ports) {
 		return nil
 	}
+	before := existing.DeepCopy()
 	existing.Spec.Selector = wanted.Spec.Selector
 	existing.Spec.Ports = wanted.Spec.Ports
-	if updateErr := r.Update(ctx, existing); updateErr != nil {
-		return fmt.Errorf("update service %s: %w", wanted.Name, updateErr)
+	if patchErr := r.Patch(ctx, existing, client.MergeFrom(before)); patchErr != nil {
+		return fmt.Errorf("update service %s: %w", wanted.Name, patchErr)
 	}
 	log.Info("Updated access service", "service", wanted.Name, "ports", len(wanted.Spec.Ports))
 	return nil

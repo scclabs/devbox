@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -41,9 +43,23 @@ const (
 	indexActiveOpByDevBox = "status.activeOpByDevBox"
 )
 
+var (
+	fieldIndexMu    sync.Mutex
+	fieldIndexCache = map[any]struct{}{}
+)
+
 // RegisterFieldIndexes registers the controller-runtime FieldIndexers used by
 // DevBox, DevBoxCommit, and DevBoxOperation reconcilers for O(1) lookups.
+// Calling it repeatedly on the same FieldIndexer is a safe no-op so shared
+// manager setups never fail with indexer conflicts.
 func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
+	fieldIndexMu.Lock()
+	defer fieldIndexMu.Unlock()
+	if indexer != nil && reflect.ValueOf(indexer).Comparable() {
+		if _, exists := fieldIndexCache[indexer]; exists {
+			return nil
+		}
+	}
 	if err := indexer.IndexField(ctx, &devpilotv1alpha1.DevBoxCommit{}, indexActiveCommitByDevBox,
 		func(obj client.Object) []string {
 			c, ok := obj.(*devpilotv1alpha1.DevBoxCommit)
@@ -67,6 +83,9 @@ func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) erro
 			return []string{op.Spec.DevBoxName}
 		}); err != nil {
 		return err
+	}
+	if indexer != nil && reflect.ValueOf(indexer).Comparable() {
+		fieldIndexCache[indexer] = struct{}{}
 	}
 	return nil
 }
