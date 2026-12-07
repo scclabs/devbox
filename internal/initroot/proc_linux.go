@@ -23,6 +23,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
+	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 
@@ -47,21 +50,26 @@ func DefaultStarter(cmd Command) (Process, error) {
 	if cmd.Path == "" {
 		return nil, errors.New("managed command path is empty")
 	}
-	path, err := exec.LookPath(cmd.Path)
+	binPath, err := exec.LookPath(cmd.Path)
+	if err != nil {
+		return nil, err
+	}
+	cred, err := buildCredential(cmd.RunAsUser, cmd.RunAsGroup, cmd.SupplementalGroups)
 	if err != nil {
 		return nil, err
 	}
 	argv := make([]string, 0, 1+len(cmd.Args))
-	argv = append(argv, path)
+	argv = append(argv, binPath)
 	argv = append(argv, cmd.Args...)
 
 	reapMu.Lock()
 	defer reapMu.Unlock()
 
-	proc, err := os.StartProcess(path, argv, &os.ProcAttr{
+	proc, err := os.StartProcess(binPath, argv, &os.ProcAttr{
+		Dir:   resolveExistingDir(cmd.Dir),
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		Env:   cmd.Env,
-		Sys:   &syscall.SysProcAttr{Setpgid: true},
+		Sys:   &syscall.SysProcAttr{Setpgid: true, Credential: cred},
 	})
 	if err != nil {
 		return nil, err
@@ -69,6 +77,82 @@ func DefaultStarter(cmd Command) (Process, error) {
 	status := make(chan unix.WaitStatus, 1)
 	reapWaiters[proc.Pid] = status
 	return &osProcess{pid: proc.Pid, status: status}, nil
+}
+
+func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (*syscall.Credential, error) {
+	if err := validateCredentialIDs(runAsUser, runAsGroup, supplementalGroups); err != nil {
+		return nil, err
+	}
+	if runAsUser == nil && runAsGroup == nil && len(supplementalGroups) == 0 {
+		return nil, nil
+	}
+
+	uid := uint32(os.Geteuid())
+	gid := uint32(os.Getegid())
+	if runAsUser != nil {
+		uid = uint32(*runAsUser)
+		if runAsGroup == nil {
+			if acct, err := user.LookupId(strconv.FormatInt(*runAsUser, 10)); err == nil {
+				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil {
+					gid = uint32(parsed)
+				}
+			}
+		}
+	}
+	if runAsGroup != nil {
+		gid = uint32(*runAsGroup)
+	}
+
+	groups := make([]uint32, 0, len(supplementalGroups))
+	for _, g := range supplementalGroups {
+		g32 := uint32(g)
+		if !slices.Contains(groups, g32) {
+			groups = append(groups, g32)
+		}
+	}
+
+	if os.Geteuid() != 0 && uint32(os.Geteuid()) == uid && uint32(os.Getegid()) == gid && currentProcessHasGroups(groups) {
+		return nil, nil
+	}
+	return &syscall.Credential{
+		Uid:    uid,
+		Gid:    gid,
+		Groups: groups,
+	}, nil
+}
+
+func currentProcessHasGroups(want []uint32) bool {
+	if len(want) == 0 {
+		return true
+	}
+	current, err := os.Getgroups()
+	if err != nil {
+		return false
+	}
+	for _, g := range want {
+		if !slices.Contains(current, int(g)) {
+			return false
+		}
+	}
+	return true
+}
+
+func configureHookCmd(cmd *exec.Cmd, hookCmd Command) error {
+	cred, err := buildCredential(hookCmd.RunAsUser, hookCmd.RunAsGroup, hookCmd.SupplementalGroups)
+	if err != nil {
+		return err
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:    true,
+		Credential: cred,
+	}
+	return nil
+}
+
+func killProcessGroup(pid int) {
+	if pid > 0 {
+		_ = unix.Kill(-pid, unix.SIGKILL)
+	}
 }
 
 type osProcess struct {
@@ -120,12 +204,27 @@ func (e reapedExitError) ExitStatus() int { return int(e) }
 // PrepareCommandWait starts cmd while holding reapMu and registers its PID in
 // reapWaiters so PID 1's wait4(-1) orphan reaper never steals the exit status
 // from built-in SSH sessions (avoiding spurious ECHILD errors).
+//
+// Because PrepareCommandWait reaps the child via wait4(-1) instead of calling
+// cmd.Wait, callers must construct cmd with exec.Command (not CommandContext)
+// and only attach nil or *os.File stdio descriptors so os/exec does not create
+// internal pipes or watchCtx goroutines that would never be drained.
 func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error) {
+	if cmd == nil {
+		return nil, errors.New("command is nil")
+	}
+	if !isNilOrOSFile(cmd.Stdin) || !isNilOrOSFile(cmd.Stdout) || !isNilOrOSFile(cmd.Stderr) {
+		return nil, errors.New("prepare command wait requires nil or *os.File stdio descriptors")
+	}
 	startReaper()
 	reapMu.Lock()
 	if err := start(); err != nil {
 		reapMu.Unlock()
 		return nil, err
+	}
+	if cmd.Process == nil {
+		reapMu.Unlock()
+		return nil, errors.New("started command has no process")
 	}
 	pid := cmd.Process.Pid
 	ch := make(chan unix.WaitStatus, 1)
@@ -144,6 +243,14 @@ func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error)
 		}
 		return reapedExitError(code)
 	}, nil
+}
+
+func isNilOrOSFile(v any) bool {
+	if v == nil {
+		return true
+	}
+	_, ok := v.(*os.File)
+	return ok
 }
 
 // startReaper drains children reparented to PID 1 so the container never

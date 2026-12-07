@@ -39,13 +39,19 @@ type IdleChecker interface {
 	CheckIdle(ctx context.Context, pod *corev1.Pod, window time.Duration) (initroot.IdleCheckResult, error)
 }
 
-// ExecIdleChecker invokes `/proc/1/exe --check-idle=<window>` inside the DevBox
-// container over pods/exec (only once when the idle timer expires).
+// ExecIdleChecker invokes `devbox-init --check-idle=<window>` (via
+// InitBinaryPath on overlay-nri pods, or /proc/1/exe on legacy pre-NRI pods)
+// inside the DevBox container over pods/exec (only once when the idle timer
+// expires).
 type ExecIdleChecker struct {
 	Config  *rest.Config
 	Timeout time.Duration
 
 	clients execClientCache
+}
+
+func idleCheckCommand(pod *corev1.Pod, window time.Duration) []string {
+	return []string{devboxExecBinary(pod), "--check-idle=" + window.String()}
 }
 
 // CheckIdle probes the container's PID 1 activity state.
@@ -63,7 +69,7 @@ func (c *ExecIdleChecker) CheckIdle(ctx context.Context, pod *corev1.Pod, window
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	argv := []string{selfExePath, "--check-idle=" + window.String()}
+	argv := idleCheckCommand(pod, window)
 	exec, err := c.clients.executor(c.Config, pod, argv, false)
 	if err != nil {
 		return initroot.IdleCheckResult{}, fmt.Errorf("open idle check exec: %w", err)

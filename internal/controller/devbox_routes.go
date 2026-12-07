@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -37,6 +38,8 @@ import (
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
+
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 
 // The northbound side of a DevBox: the operator attaches the shared access
 // Service to the cluster's configured HTTP and SSH gateways. The DevBox spec
@@ -68,15 +71,20 @@ const (
 	reasonRouteApplyFailed = "RouteApplyFailed"
 	reasonNoAuthorizedKeys = "NoAuthorizedKeys"
 
-	// fieldName and fieldNamespace are the keys of a parent or backend
-	// reference in an unstructured route.
-	fieldName      = "name"
-	fieldNamespace = "namespace"
+	// field* are recurring keys in unstructured route objects.
+	fieldName        = "name"
+	fieldNamespace   = "namespace"
+	fieldSpec        = "spec"
+	fieldParentRefs  = "parentRefs"
+	fieldRules       = "rules"
+	fieldBackendRefs = "backendRefs"
+	fieldPort        = "port"
 )
 
 var (
 	httpRouteGVK  = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "HTTPRoute"}
 	grpcRouteGVK  = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "GRPCRoute"}
+	tcpRouteGVK   = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1alpha2", Kind: "TCPRoute"}
 	sshRouteGVK   = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHRoute"}
 	sshGatewayGVK = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHGateway"}
 )
@@ -91,6 +99,9 @@ func (r *DevBoxReconciler) ownedRouteKinds(mapper meta.RESTMapper) []schema.Grou
 	var kinds []schema.GroupVersionKind
 	if r.Config.AccessHTTPGateway.Name != "" {
 		kinds = append(kinds, httpRouteGVK, grpcRouteGVK)
+	}
+	if r.Config.AccessTCPGateway.Name != "" {
+		kinds = append(kinds, tcpRouteGVK)
 	}
 	if r.Config.AccessSSHGateway.Name != "" {
 		kinds = append(kinds, sshRouteGVK)
@@ -108,26 +119,35 @@ type routeOutcome struct {
 	message string
 }
 
-// reconcileRoutes keeps the operator's HTTPRoutes, GRPCRoutes and SSHRoute in
-// step with the DevBox and publishes the addresses they serve. Routes outlive
-// a stop for the same reason the Service does: a stable URL. An error leaves
-// the workload alone; the caller retries, and AccessReady says what is wrong.
+// reconcileRoutes keeps the operator's HTTPRoutes, GRPCRoutes, TCPRoutes and
+// SSHRoute in step with the DevBox and publishes the addresses they serve.
+// Routes outlive a stop for the same reason the Service does: a stable URL. An
+// error leaves the workload alone; the caller retries, and AccessReady says
+// what is wrong.
 func (r *DevBoxReconciler) reconcileRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
 	if !r.Config.NorthboundEnabled() {
 		// Someone else may own routing and status.endpoints; touch neither.
 		return nil
 	}
 	endpoints := &devpilotv1alpha1.DevBoxEndpoints{}
+	ports := map[string]string{}
 	var outcomes []routeOutcome
 	var errs []error
 
 	if r.Config.AccessHTTPGateway.Name != "" {
-		ports, out, err := r.reconcileHTTPRoutes(ctx, box)
+		httpPorts, out, err := r.reconcileHTTPRoutes(ctx, box)
 		outcomes = append(outcomes, out...)
 		errs = append(errs, err)
-		if len(ports) > 0 {
-			endpoints.Ports = ports
-		}
+		maps.Copy(ports, httpPorts)
+	}
+	if r.Config.AccessTCPGateway.Name != "" {
+		tcpPorts, out, err := r.reconcileTCPRoutes(ctx, box)
+		outcomes = append(outcomes, out...)
+		errs = append(errs, err)
+		maps.Copy(ports, tcpPorts)
+	}
+	if len(ports) > 0 {
+		endpoints.Ports = ports
 	}
 	if r.Config.AccessSSHGateway.Name != "" {
 		addr, out, err := r.reconcileSSHRoute(ctx, box)
@@ -185,8 +205,8 @@ func (r *DevBoxReconciler) routeAPIAvailable(gvk schema.GroupVersionKind) bool {
 	return err == nil
 }
 
-// reconcileHTTPRoutes applies one route per access port and removes the
-// routes of ports that are gone. It returns the published URL per port.
+// reconcileHTTPRoutes applies one route per HTTP/gRPC access port and removes
+// the routes of ports that are gone. It returns the published URL per port.
 func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) (map[string]string, []routeOutcome, error) {
 	httpScheme, grpcScheme := publishedSchemes(r.Config.AccessScheme)
 	domain := strings.Trim(strings.TrimSpace(r.Config.AccessDomain), ".")
@@ -196,6 +216,9 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 	var outcomes []routeOutcome
 	var errs []error
 	for _, port := range box.Spec.Access.Ports {
+		if port.Protocol == ProtocolTCP {
+			continue
+		}
 		gvk, scheme := httpRouteGVK, httpScheme
 		if port.Protocol == ProtocolGRPC {
 			gvk, scheme = grpcRouteGVK, grpcScheme
@@ -223,6 +246,45 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 			continue
 		}
 		errs = append(errs, r.pruneRoutes(ctx, box, gvk, wanted[gvk]))
+	}
+	return ports, outcomes, errors.Join(errs...)
+}
+
+// reconcileTCPRoutes applies one TCPRoute per protocol=TCP access port and
+// removes stale TCPRoutes when ports are removed or switch protocol.
+func (r *DevBoxReconciler) reconcileTCPRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) (map[string]string, []routeOutcome, error) {
+	domain := strings.Trim(strings.TrimSpace(r.Config.AccessDomain), ".")
+
+	var wanted []string
+	ports := map[string]string{}
+	var outcomes []routeOutcome
+	var errs []error
+	for _, port := range box.Spec.Access.Ports {
+		if port.Protocol != ProtocolTCP {
+			continue
+		}
+		name := routeName(box, port.Name)
+		if !r.routeAPIAvailable(tcpRouteGVK) {
+			outcomes = append(outcomes, routeOutcome{reason: reasonRouteAPIMissing,
+				message: fmt.Sprintf("%s is not served by this cluster; install the Gateway API CRDs to expose port %s",
+					tcpRouteGVK.Kind, port.Name)})
+			continue
+		}
+		wanted = append(wanted, name)
+		route := r.desiredTCPRoute(box, name, port)
+		out, err := r.applyRoute(ctx, route, r.Config.AccessTCPGateway)
+		outcomes = append(outcomes, out)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if domain != "" {
+			host := publishedHost(box, port.Name, domain)
+			ports[port.Name] = publishedTCPEndpoint(host, r.Config.AccessPublicPort)
+		}
+	}
+	if r.routeAPIAvailable(tcpRouteGVK) {
+		errs = append(errs, r.pruneRoutes(ctx, box, tcpRouteGVK, wanted))
 	}
 	return ports, outcomes, errors.Join(errs...)
 }
@@ -278,14 +340,33 @@ func routeName(box *devpilotv1alpha1.DevBox, portName string) string {
 	return box.Name + "-" + portName
 }
 
+// routeVisibility normalizes a DevBoxPort.Visibility value into the lowercase
+// route annotation value ("private" by default, or "public").
+func routeVisibility(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), devpilotv1alpha1.PortVisibilityPublic) {
+		return visibilityPublic
+	}
+	return visibilityPrivate
+}
+
 // routeObject starts a route owned by the DevBox and labelled so the operator
 // can find and prune its own routes without touching anyone else's.
-func routeObject(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind, name string) *unstructured.Unstructured {
+func routeObject(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind, name, visibility string) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(gvk)
 	obj.SetNamespace(box.Namespace)
 	obj.SetName(name)
 	obj.SetLabels(map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name})
+	annotations := map[string]string{}
+	if visibility != "" {
+		annotations[AnnotationVisibility] = visibility
+	}
+	if box.Spec.Access.AutoWake {
+		annotations[AnnotationAutoWake] = annotationValueTrue
+	}
+	if len(annotations) > 0 {
+		obj.SetAnnotations(annotations)
+	}
 	controller, blockOwnerDeletion := true, true
 	obj.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion:         devpilotv1alpha1.GroupVersion.String(),
@@ -298,38 +379,59 @@ func routeObject(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind, name
 	return obj
 }
 
+func gatewayParentRef(gw types.NamespacedName, section string) map[string]any {
+	parent := map[string]any{
+		"group":        gatewayAPIGroup,
+		"kind":         "Gateway",
+		fieldName:      gw.Name,
+		fieldNamespace: gw.Namespace,
+	}
+	if trimmed := strings.TrimSpace(section); trimmed != "" {
+		parent["sectionName"] = trimmed
+	}
+	return parent
+}
+
+func serviceBackendRef(serviceName string, port int32) map[string]any {
+	return map[string]any{
+		"group":   "",
+		"kind":    "Service",
+		fieldName: serviceName,
+		fieldPort: int64(port),
+		"weight":  int64(1),
+	}
+}
+
 // desiredHTTPRoute renders the route for one HTTP or gRPC access port. Fields
 // the API server would default (group, kind, weight) are spelled out so the
 // applied intent equals the stored object and a re-apply is a no-op.
 func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind,
 	name, host string, port devpilotv1alpha1.DevBoxPort) *unstructured.Unstructured {
-	obj := routeObject(box, gvk, name)
-	parent := map[string]any{
-		"group":        gatewayAPIGroup,
-		"kind":         "Gateway",
-		fieldName:      r.Config.AccessHTTPGateway.Name,
-		fieldNamespace: r.Config.AccessHTTPGateway.Namespace,
-	}
-	if section := strings.TrimSpace(r.Config.AccessHTTPSection); section != "" {
-		parent["sectionName"] = section
-	}
-	backend := map[string]any{
-		"group":   "",
-		"kind":    "Service",
-		fieldName: box.Name,
-		"port":    int64(port.Port),
-		"weight":  int64(1),
-	}
-	rule := map[string]any{"backendRefs": []any{backend}}
+	obj := routeObject(box, gvk, name, routeVisibility(port.Visibility))
+	parent := gatewayParentRef(r.Config.AccessHTTPGateway, r.Config.AccessHTTPSection)
+	backend := serviceBackendRef(box.Name, port.Port)
+	rule := map[string]any{fieldBackendRefs: []any{backend}}
 	if gvk == httpRouteGVK {
 		rule["matches"] = []any{map[string]any{
 			"path": map[string]any{"type": "PathPrefix", "value": "/"},
 		}}
 	}
-	obj.Object["spec"] = map[string]any{
-		"parentRefs": []any{parent},
-		"hostnames":  []any{host},
-		"rules":      []any{rule},
+	obj.Object[fieldSpec] = map[string]any{
+		fieldParentRefs: []any{parent},
+		"hostnames":     []any{host},
+		fieldRules:      []any{rule},
+	}
+	return obj
+}
+
+// desiredTCPRoute renders the Gateway API v1alpha2 TCPRoute for one TCP access port.
+func (r *DevBoxReconciler) desiredTCPRoute(box *devpilotv1alpha1.DevBox, name string, port devpilotv1alpha1.DevBoxPort) *unstructured.Unstructured {
+	obj := routeObject(box, tcpRouteGVK, name, routeVisibility(port.Visibility))
+	parent := gatewayParentRef(r.Config.AccessTCPGateway, r.Config.AccessTCPSection)
+	backend := serviceBackendRef(box.Name, port.Port)
+	obj.Object[fieldSpec] = map[string]any{
+		fieldParentRefs: []any{parent},
+		fieldRules:      []any{map[string]any{fieldBackendRefs: []any{backend}}},
 	}
 	return obj
 }
@@ -337,22 +439,22 @@ func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk sc
 // desiredSSHRoute renders the DevBox's SSHRoute: the gateway admits the user's
 // keys under <devbox>-<namespace> and logs in to the access Service as root.
 func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKeys []string) *unstructured.Unstructured {
-	obj := routeObject(box, sshRouteGVK, box.Name)
+	obj := routeObject(box, sshRouteGVK, box.Name, "")
 	keys := make([]any, 0, len(userKeys))
 	for _, key := range userKeys {
 		keys = append(keys, key)
 	}
-	obj.Object["spec"] = map[string]any{
-		"parentRefs": []any{map[string]any{
+	obj.Object[fieldSpec] = map[string]any{
+		fieldParentRefs: []any{map[string]any{
 			fieldName:      r.Config.AccessSSHGateway.Name,
 			fieldNamespace: r.Config.AccessSSHGateway.Namespace,
 		}},
-		"rules": []any{map[string]any{
+		fieldRules: []any{map[string]any{
 			"matches":        []any{map[string]any{"username": publishedSSHUsername(box)}},
 			"authorizedKeys": keys,
-			"backendRefs": []any{map[string]any{
+			fieldBackendRefs: []any{map[string]any{
 				fieldName:  box.Name,
-				"port":     int64(SSHPort),
+				fieldPort:  int64(SSHPort),
 				"username": SSHBackendUser,
 			}},
 		}},

@@ -5,50 +5,107 @@
 ```bash
 kubectl -n devbox-system get deploy,pods
 kubectl get devbox -A -o wide
+kubectl get devboxtemplate
 kubectl get devboxcommit,devboxoperation -A
 kubectl get imageprewarm
-kubectl describe devbox <name>            # 事件、Conditions、stopReason
+kubectl describe devbox <name>            # 事件、Conditions、stopReason、diagnostics
 kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 ```
 
-关键可观测字段：`status.phase` / `startingStep`（启动卡在哪个阶段）、`status.message`、`status.imageCacheState`、`AccessReady`、`Preempted`、`RetentionExpiring`、`DevBoxCommit.status.message`、`ImagePrewarm.status.{desired,warmed,inProgress,failed}Nodes`。
+关键可观测字段：`status.phase` / `startingStep`（启动卡在哪个阶段）、`status.stopReason`、`status.message`、`status.imageCacheState`、`status.diagnostics`（根盘占比、OOM 次数、GPU 活跃态）、`AccessReady`、`Preempted`、`RetentionExpiring`、`DiskPressure`、`OOMKilled`、`DevBoxCommit.status.message`、`DevBoxOperation.status.snapshotName`、`ImagePrewarm.status.{desired,warmed,inProgress,failed}Nodes`。
 
-常见 Event：`Preempted`、`IdleShutdown`、`ShutdownRetentionExpiring`、`Released`、`LargeModelCache`、`ImageResolutionFailed`。
+常见 Event：`Preempted`、`IdleShutdown`、`MaxRunDurationShutdown`、`ScheduledShutdown`、`ScheduledStart`、`ShutdownRetentionExpiring`、`Released`、`LargeModelCache`、`ImageResolutionFailed`、`DiskPressure`、`OOMKilled`。
+
+## `kubectl-devbox` CLI 常用命令
+
+通过 `make build-cli` 构建 `bin/kubectl-devbox`（放入 `PATH` 即可作为 `kubectl devbox` 插件调用，支持全局 `-n`/`--namespace`、`--kubeconfig`、`--context`、`-o table|json|yaml`）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `kubectl devbox list [-A] [-l selector]` | 列出 DevBox（别名 `ls`）：`NAME / PHASE / READY / STOP_REASON / NODE / SSH / AGE` |
+| `kubectl devbox status <name>` | 查看阶段、镜像摘要、根盘/Docker 盘、端点、诊断、保留期、计量汇总与 Conditions |
+| `kubectl devbox start\|stop <name> [--wait]` | 声明式开关机并可选等待目标状态 |
+| `kubectl devbox restart\|rebase\|reset-rootdisk <name> [--wait]` | 创建对应 `DevBoxOperation`（`rebase` 支持 `--image`；`reset-rootdisk` 交互确认或 `--yes`） |
+| `kubectl devbox snapshot <name> [--name <snap>] [--consistency Sync\|Freeze\|OfflineOnly] [--wait]` | 创建根盘快照并输出 `status.snapshotName` |
+| `kubectl devbox restore <name> --snapshot <snap> [--wait]` | 从快照回滚已停机/失败 DevBox 的根盘 |
+| `kubectl devbox clone <src> <dst> --snapshot <snap> [--image <img>] [--stopped] [--wait]` | 基于源实例与快照 CoW 克隆新 DevBox，自动锁定 `source.status.activeImageDigest` |
+| `kubectl devbox commit <name> --repo <reg/proj/repo> --tag <tag> [--consistency ...] [--rebase] [--wait]` | 发起镜像固化并打印推送摘要与完整镜像地址 |
+| `kubectl devbox ssh <name> [--port-forward] [--write-ssh-config] [-- <ssh-args>]` | 通过网关或自动 `port-forward` 登录；`--write-ssh-config` 幂等写入 `~/.ssh/config`（`Host devbox-<name>`）供 VS Code / Cursor / JetBrains Remote-SSH 直连 |
+| `kubectl devbox port-forward <name> [ports...] [--pod]` | 转发 SSH 与 `access.ports`（别名 `pf`） |
+| `kubectl devbox logs <name> [-f] [--tail N] [--since 10m] [-p]` | 查看 DevBox Pod 日志 |
+
+## Prometheus 业务指标与运行时诊断
+
+在 Helm 中启用 `metrics.enabled: true` 与 `metrics.serviceMonitor.enabled: true` 即可自动对接 Prometheus Operator。除 controller-runtime 默认指标外，Operator 暴露以下业务指标：
+
+| 指标名 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `devbox_instances` | Gauge | `namespace`, `phase`, `stop_reason` | 实时按命名空间、阶段与停机原因统计 DevBox 数量（基于 Informer 缓存实时抓取，无残留） |
+| `devbox_allocated_resources` | Gauge | `namespace`, `resource` | `Starting`/`Running` 状态 DevBox 已分配资源总量（CPU 核数、内存字节、GPU 卡数） |
+| `devbox_image_prewarm_nodes` | Gauge | `name`, `state` | `ImagePrewarm` 节点分布（`desired` / `warmed` / `in_progress` / `failed`） |
+| `devbox_startup_duration_seconds` | Histogram | `image_cache_state` | DevBox 从启动到 `Running` 耗时分布 |
+| `devbox_lifecycle_events_total` | Counter | `event` | 生命周期事件计数（`idle_shutdown` / `max_run_duration` / `scheduled_stop` / `scheduled_start` / `retention_released` 等） |
+| `devbox_commit_duration_seconds` | Histogram | `mode`, `status` | `DevBoxCommit` 耗时分布 |
+| `devbox_commit_layer_bytes` | Histogram | `mode` | `DevBoxCommit` 生成的增量层体积分布 |
+
+**运行时诊断（`--diagnostics-interval` / Helm `diagnostics.interval`）**：
+
+- 开启周期采样（如 `5m`）或在闲置检查触发时，控制器调用 `devbox-init --diagnostics` 采集根盘使用率、已用/总字节数、Cgroup v2 OOM 击杀计数与多厂商 GPU 活跃状态，写入 `status.diagnostics`。
+- 根盘使用率 ≥ 90% 时置 `DiskPressure=True` Condition 并发出 Warning 事件；检测到新子进程 OOM 时置 `OOMKilled=True` 并更新 `lastOOMAt`。
 
 ## 容量、存储与安全
 
 - **根盘扩容**：在线扩容依赖 StorageClass `allowVolumeExpansion: true`；缩容不被允许。
-- **停机回收**：到期前确认 `voltrash` 回收站是否已部署；`retention.reclaim: delete` 会直接删除卷。
-- **清空根盘**：`ResetRootDisk` 会清空整个根盘，包括 `/workspace`，通过 `spec.volumes` 挂载的共享 PVC 不受影响。
-- **推送凭证**：只应存在于 `<project>-build` 或项目命名空间；构建结束临时副本 `<commit>-registry` 会自动删除。
+- **快照与克隆**：通过 `DevBoxOperation` `type: Snapshot` 创建的 `VolumeSnapshot` 不挂载操作对象的 `OwnerReference`，在 `ttlSecondsAfterFinished` 清理操作记录后仍保留，请按团队策略定期清理过期快照。
+- **停机回收**：到期前确认 `voltrash` 回收站是否已部署；`retention.reclaim: delete` 会直接删除卷；关键实例可设 `spec.lifecycle.retentionExempt: true`。
+- **清空根盘**：`ResetRootDisk` 会清空整个根盘，包括 `/workspace` 与 `/var/lib/devbox/.post-create-done` 标记（下次开机重新执行 `postCreateCommand`），通过 `spec.volumes` 挂载的共享 PVC 不受影响。
+- **推送凭证**：只应存在于 `<project>-build` 或项目命名空间；构建结束临时副本自动清理。
 - **HostKey 轮换**：删除 `<name>-hostkey` Secret 会轮换 SSH HostKey，客户端需要清理 `known_hosts`。
 - **容器权限**：`overlay-nri` 切根后业务进程与 SSH 会话无 `CAP_SYS_ADMIN`；不要在容器内依赖 `mount`。
 
 ## 常见问题排查
 
-**修改 `spec.image` 被拒绝**
+**删除 DevBox 被拒绝或一直停在 `Terminating`**
+实例开启了 `spec.lifecycle.deletionProtection: true`（Webhook 拦截删除，控制器同时持有 `devbox.scclabs.dev/deletion-protection` Finalizer）。确认可删除后先将其置为 `false` 再执行删除：
+```bash
+kubectl patch devbox <name> --type=merge -p '{"spec":{"lifecycle":{"deletionProtection":false}}}'
+kubectl delete devbox <name>
+```
+
+**修改 `spec.image` 或 `spec.templateRef` 被拒绝**
 根盘已绑定 `status.activeImageDigest`。保留环境切换底座：关机后创建 `rebaseDevBox: true` 的离线 `DevBoxCommit`；只换底座不要旧改动：`DevBoxOperation` `type: Rebase`（可选 `targetImage`）；连根盘也不要：关机后 `type: ResetRootDisk`，再改 `spec.image` 开机。
 
-**`ResetRootDisk` 失败，`DevBoxNotStopped`**
+**`ImageRegistryForbidden`（创建或 Rebase 失败）**
+集群启用了 `--allowed-image-registries`（Helm `defaults.allowedImageRegistries`），镜像仓库不在允许列表内。请使用受信任仓库镜像或由管理员更新白名单。
+
+**`fromSnapshot` 克隆开机失败（摘要不匹配）**
+快照注解 `devbox.scclabs.dev/base-digest` 记录了制作快照时的基础镜像摘要。如果克隆 DevBox 显式写了 `@sha256:...` 且与快照摘要不一致，控制器会拒绝启动以防 `overlay-nri` 报错；建议使用无摘要标签（控制器会自动锁定快照摘要）或使用 `kubectl devbox clone`。
+
+**`DevBoxOperation` `Snapshot` 失败（`SnapshotClassUnavailable` / `SnapshotAlreadyExists` / `DevBoxNotStopped`）**
+- `SnapshotClassUnavailable`：在 `defaults.snapshotClassByStorageClass` 中补充根盘 StorageClass 到 `VolumeSnapshotClass` 的映射。
+- `SnapshotAlreadyExists`：同命名空间已存在非本次操作创建的同名 `VolumeSnapshot`，更换 `snapshotName` 或省略由系统生成。
+- `DevBoxNotStopped`：`consistency: OfflineOnly` 要求先停机再执行快照。
+
+**`ResetRootDisk` / `RestoreRootDisk` 失败，`DevBoxNotStopped`**
 只允许在 `Stopped` / `Failed` 阶段执行。先关机，等 `status.phase` 变为 `Stopped` 后新建一个操作对象（spec 不可变，失败对象不会重试）。
 
-**Pod 很快 `Failed`，`the devbox command exited successfully`**
-镜像的 `spec.command` 是短命令，DevBox 需要一个前台常驻 PID 1。移除短命令或改为长驻进程（如 `sleep infinity`）。
+**Pod 启动即 `Failed`（钩子失败或短命令退出）**
+查看 `kubectl devbox logs <name>`：(a) 若 `postCreateCommand` 或 `postStartCommand` 返回非零或超出 `--hook-timeout`（默认 `5m`），`devbox-init` 会 fail-visible 退出；(b) 若 `spec.command` 是短命令，请移除短命令或改为长驻进程（如 `sleep infinity`）。
 
 **`DevBoxCommit` 一直 `Pending`**
 (a) 同一 DevBox 已有更早的提交在执行；(b) `OfflineOnly` 但 DevBox 未关机；(c) 根盘 StorageClass 没有映射 `VolumeSnapshotClass`，等待停机后离线提交。`kubectl describe devboxcommit` 查看 `status.message`。
 
-**在线提交 `FreezeUnsupported`**
+**在线提交或在线快照 `FreezeUnsupported`**
 `consistency: Freeze` 要求根盘 CSI 驱动位于 `--freeze-csi-drivers`（如 `loop.csi.scclabs.dev`）；普通块存储请使用 `Sync` 或 `OfflineOnly`。
 
 **重新开机卡在 `Starting`**
 常见于 RWO 卷尚未 detach（节点被突然回收、或离线 Commit Job 仍持有 PVC）。确认旧 Pod / Job 已结束，必要时等待卷强制 detach。
 
 **`RootDiskStorageClassRequired`**
-未设置 `--default-root-disk-storage-class`，且 DevBox 未写 `spec.rootDisk.storageClassName`。Operator 不会回退到集群默认 StorageClass。
+未设置 `--default-root-disk-storage-class`，且 DevBox / 模板均未写 `rootDisk.storageClassName`。Operator 不会回退到集群默认 StorageClass。
 
 **SSH / SFTP 连不上**
-确认 `access.ssh.authorizedKeys` 非空、Pod 为 `Running`；未配置网关时用 `port-forward svc/<name> 2222:22`。HostKey 轮换后客户端需清理 `known_hosts`。内置 SSH 服务已原生集成纯 Go SFTP 子系统与本地端口转发（`ssh -L`，仅限回环），开箱兼容现代 `scp` / `sftp` 与 VS Code / Cursor / JetBrains 文件传输，根盘 100% 写满时仍可登录删文件自救。
+确认 `access.ssh.authorizedKeys` 非空、Pod 为 `Running`（启用 SSH 时自动带 TCP `:22` 就绪探针）；未配置网关时用 `kubectl devbox ssh <name>` 或 `port-forward svc/<name> 2222:22`。HostKey 轮换后客户端需清理 `known_hosts`。开启非 root `spec.security` 后 SFTP 通过独立降权进程运行，需确认目标目录对 `runAsUser`/`fsGroup` 可访问。
 
 **`import torch` 很慢或首次启动很久**
 查看 `status.imageCacheState`：`ColdPulling` 说明节点无缓存。确认 `stickyNodeAffinity` 开启、节点 containerd 保留压缩层（`discard_unpacked_layers = false`）、`ImagePrewarm` 已覆盖常用底座、镜像体积达到阈值时 `prepull` 生效。

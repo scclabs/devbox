@@ -1,0 +1,125 @@
+{{- if (.Values.webhook).enabled }}
+{{- $ns := include "devbox.namespace" . }}
+{{- $fullname := include "devbox.fullname" . }}
+{{- $svcName := printf "%s-webhook-service" $fullname }}
+{{- $cm := (.Values.webhook.certManager) | default dict }}
+{{- $cmEnabled := eq (toString $cm.enabled) "true" }}
+{{- $cmIssuer := $cm.issuerRef | default dict }}
+{{- $certName := default (printf "%s-serving-cert" $fullname) $cm.certificateName }}
+{{- $failurePolicy := default "Fail" .Values.webhook.failurePolicy }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $svcName }}
+  namespace: {{ $ns }}
+  labels:
+    control-plane: controller-manager
+    {{- include "devbox.labels" . | nindent 4 }}
+spec:
+  selector:
+    control-plane: controller-manager
+    {{- include "devbox.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: webhook
+      port: 443
+      protocol: TCP
+      targetPort: {{ .Values.webhook.port | default 9443 }}
+{{- if and $cmEnabled $cmIssuer.name }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $certName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+  {{- with $cm.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  secretName: {{ .Values.webhook.secretName }}
+  dnsNames:
+    - {{ printf "%s.%s.svc" $svcName $ns }}
+    - {{ printf "%s.%s.svc.cluster.local" $svcName $ns }}
+  issuerRef:
+    kind: {{ default "Issuer" $cmIssuer.kind }}
+    name: {{ $cmIssuer.name }}
+    {{- with $cmIssuer.group }}
+    group: {{ . }}
+    {{- end }}
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ $fullname }}-mutating-webhook-configuration
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+  {{- if $cmEnabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" $ns $certName }}
+  {{- end }}
+webhooks:
+  - name: mdevbox-v1alpha1.kb.io
+    admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: {{ $svcName }}
+        namespace: {{ $ns }}
+        path: /mutate-devbox-scclabs-dev-v1alpha1-devbox
+        port: 443
+      {{- with .Values.webhook.caBundle }}
+      caBundle: {{ . | quote }}
+      {{- end }}
+    failurePolicy: {{ $failurePolicy }}
+    rules:
+      - apiGroups:
+          - devbox.scclabs.dev
+        apiVersions:
+          - v1alpha1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - devboxes
+    sideEffects: None
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ $fullname }}-validating-webhook-configuration
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+  {{- if $cmEnabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" $ns $certName }}
+  {{- end }}
+webhooks:
+  - name: vdevbox-v1alpha1.kb.io
+    admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: {{ $svcName }}
+        namespace: {{ $ns }}
+        path: /validate-devbox-scclabs-dev-v1alpha1-devbox
+        port: 443
+      {{- with .Values.webhook.caBundle }}
+      caBundle: {{ . | quote }}
+      {{- end }}
+    failurePolicy: {{ $failurePolicy }}
+    rules:
+      - apiGroups:
+          - devbox.scclabs.dev
+        apiVersions:
+          - v1alpha1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - devboxes
+    sideEffects: None
+{{- end }}

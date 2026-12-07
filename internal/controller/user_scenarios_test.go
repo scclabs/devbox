@@ -469,7 +469,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 			{
 				Name:                  "finetune-workspace",
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "team-finetune-workspace"},
-				MountPath:             "/workspace",
+				MountPath:             testTplWorkDir,
 				ReadOnly:              false,
 			},
 		}
@@ -526,7 +526,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		}))
 		Expect(main.VolumeMounts).To(ContainElement(corev1.VolumeMount{
 			Name:      "finetune-workspace",
-			MountPath: "/workspace",
+			MountPath: testTplWorkDir,
 			ReadOnly:  false,
 		}))
 		Expect(main.Env).To(ContainElements(

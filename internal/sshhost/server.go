@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -49,6 +50,8 @@ const (
 	// defaultMaxAuthTries caps authentication attempts per connection.
 	defaultMaxAuthTries = 6
 )
+
+var shouldDropCredentials = needsCredentialDrop
 
 // Config describes the built-in server. It exists because a devbox image may
 // carry no sshd at all (the NVIDIA PyTorch images ship none), and the user must
@@ -96,6 +99,33 @@ type Config struct {
 	// Banner, when set, returns an optional warning banner printed to
 	// interactive PTY login shells (never to exec or SFTP channels).
 	Banner func() string
+	// AllowAgentForwarding enables OpenSSH auth-agent-req@openssh.com agent
+	// forwarding on session channels. Defaults to false.
+	AllowAgentForwarding bool
+	// AllowReversePortForwarding enables loopback-only tcpip-forward and
+	// cancel-tcpip-forward reverse port forwarding on SSH connections.
+	// Defaults to false.
+	AllowReversePortForwarding bool
+	// MaxReverseForwards caps concurrent reverse port forwards per SSH
+	// connection. Non-positive values default to defaultMaxReverseForwards (16).
+	MaxReverseForwards int
+	// WorkDir is the preferred starting working directory for shell, exec, and
+	// SFTP sessions when it points to an existing directory; otherwise HOME is
+	// used.
+	WorkDir string
+	// RunAsUser, RunAsGroup, and SupplementalGroups optionally switch process
+	// credentials on Linux for spawned shell/exec sessions and SFTP helpers.
+	RunAsUser          *int64
+	RunAsGroup         *int64
+	SupplementalGroups []int64
+	// SFTPCommand, when set, is executed with dropped credentials to serve SFTP
+	// over stdio when RunAsUser/RunAsGroup requires switching identities on
+	// Linux (e.g. []string{"/proc/self/exe", "--sftp-server"}).
+	SFTPCommand []string
+	// AgentSocketBaseDir overrides the preferred base directory for per-session
+	// agent forwarding sockets (defaults to /run/devbox with fallback to
+	// os.TempDir()).
+	AgentSocketBaseDir string
 }
 
 // Load fills the key material from disk. The operator writes both files into a
@@ -163,6 +193,9 @@ func Serve(ctx context.Context, cfg Config) error {
 		// Reporting a running server that nobody can log in to is worse than a
 		// visible failure: the user would find out only when their key is refused.
 		return errors.New("no authorized keys; set spec.access.ssh.authorizedKeys first")
+	}
+	if err := validateCredentialIDs(cfg.RunAsUser, cfg.RunAsGroup, cfg.SupplementalGroups); err != nil {
+		return err
 	}
 	if cfg.Shell == "" {
 		cfg.Shell = "/bin/bash"
@@ -262,13 +295,21 @@ func handle(ctx context.Context, conn net.Conn, server *ssh.ServerConfig, cfg Co
 	}
 	_ = conn.SetDeadline(time.Time{})
 	defer func() { _ = sshConn.Close() }()
-	go ssh.DiscardRequests(reqs)
+
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+
+	revFwd := newReverseForwarder(connCtx, sshConn, cfg, logf)
+	defer revFwd.CloseAll()
+	stopRev := context.AfterFunc(connCtx, revFwd.CloseAll)
+	defer stopRev()
+	go revFwd.handleGlobalRequests(reqs)
 
 	for newChannel := range chans {
 		switch newChannel.ChannelType() {
 		case "session":
 		case "direct-tcpip":
-			go forward(ctx, newChannel, cfg)
+			go forward(connCtx, newChannel, cfg)
 			continue
 		default:
 			_ = newChannel.Reject(ssh.UnknownChannelType, "only sessions and local port forwarding are supported")
@@ -279,15 +320,16 @@ func handle(ctx context.Context, conn net.Conn, server *ssh.ServerConfig, cfg Co
 			logf("Could not accept SSH channel", "err", acceptErr.Error())
 			continue
 		}
-		go session(ctx, channel, requests, sshConn.User(), cfg)
+		go session(connCtx, sshConn, channel, requests, cfg)
 	}
 }
 
 // session serves one channel. It keeps reading requests after the shell starts,
 // because window-change arrives for the whole life of the session; a session
 // that stopped reading would leave resized terminals at their original size.
-func session(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Request, user string, cfg Config) {
+func session(ctx context.Context, sshConn ssh.Conn, channel ssh.Channel, requests <-chan *ssh.Request, cfg Config) {
 	logf := logger(cfg)
+	user := sshConn.User()
 	defer func() { _ = channel.Close() }()
 
 	var (
@@ -296,9 +338,12 @@ func session(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Requ
 		ptyReq   bool
 		spec     sessionSpec
 		started  bool
+		agentFwd *agentForwarder
 		finished = make(chan struct{})
 		termFile = &terminal{}
 	)
+	defer func() { agentFwd.Close() }()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -329,6 +374,19 @@ func session(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Requ
 					termFile.resize(newDims)
 				}
 				_ = req.Reply(true, nil)
+			case agentForwardRequestType:
+				if !cfg.AllowAgentForwarding || started || agentFwd != nil {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				fwd, err := startAgentForwarder(ctx, sshConn, cfg, logf)
+				if err != nil {
+					logf("Could not start SSH agent forwarding", "user", user, "err", err.Error())
+					_ = req.Reply(false, nil)
+					continue
+				}
+				agentFwd = fwd
+				_ = req.Reply(true, nil)
 			case "shell", "exec":
 				if started {
 					_ = req.Reply(false, nil)
@@ -337,13 +395,21 @@ func session(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Requ
 				started = true
 				_ = req.Reply(true, nil)
 				notifyActivity(cfg)
-				spec = sessionSpec{term: term, dims: dims, user: user, pty: ptyReq}
+				spec = sessionSpec{
+					term:      term,
+					dims:      dims,
+					user:      user,
+					pty:       ptyReq,
+					agentSock: agentFwd.SocketPath(),
+				}
 				if req.Type == "exec" {
 					spec.command = parseString(req.Payload)
 				}
+				fwd := agentFwd
 				go func() {
 					defer close(finished)
 					code := runShell(ctx, channel, termFile, spec, cfg, logf)
+					fwd.Close()
 					_ = sendExitStatus(channel, uint32(code))
 				}()
 			case "subsystem":
@@ -354,13 +420,15 @@ func session(ctx context.Context, channel ssh.Channel, requests <-chan *ssh.Requ
 				started = true
 				_ = req.Reply(true, nil)
 				notifyActivity(cfg)
+				fwd := agentFwd
 				go func() {
 					defer close(finished)
-					code := runSFTP(channel, cfg, logf)
+					code := runSFTP(ctx, channel, user, cfg, logf)
+					fwd.Close()
 					_ = sendExitStatus(channel, uint32(code))
 				}()
 			default:
-				// Agent forwarding and X11 are not offered.
+				// X11 and other unsupported session requests are rejected.
 				_ = req.Reply(false, nil)
 			}
 		}
@@ -376,6 +444,8 @@ type sessionSpec struct {
 	// pty records that the client sent pty-req, which is what makes a session
 	// interactive even when it left the size at zero.
 	pty bool
+	// agentSock is the per-session SSH_AUTH_SOCK path when agent forwarding is enabled.
+	agentSock string
 }
 
 // runShell starts the shell, pumps bytes both ways and returns the exit status,
@@ -389,32 +459,28 @@ func runShell(
 		shell, args = "/bin/sh", []string{"-c", spec.command}
 	}
 
-	cmd := sessionCommand(ctx, cfg.Wrapper, shell, args)
-	cmd.Env = append([]string{
-		"TERM=" + termOrDefault(spec.term),
-		"USER=" + spec.user,
-		"LOGNAME=" + spec.user,
-		"HOME=/root",
-	}, cfg.Env...)
-	// Sessions start in the user's home, which is what a login shell does. A
-	// missing directory (a distroless image, or the test host) leaves the
-	// inherited working directory rather than failing every command.
-	cmd.Dir = workDir(cfg.Env)
+	cmd := sessionCommand(ctx, cfg, shell, args)
+	cmd.Env = resolveSessionEnv(cfg.Env, spec, cfg)
+	// Sessions start in configured WorkDir when it exists, falling back to the
+	// user's home. A missing directory (a distroless image, or the test host)
+	// leaves the inherited working directory rather than failing every command.
+	cmd.Dir = resolveWorkDir(cfg.WorkDir, cmd.Env)
+	cred, credErr := applyCredential(cmd, cfg)
+	if credErr != nil {
+		logf("Could not configure session credentials", "user", spec.user, "err", credErr.Error())
+		return 1
+	}
 
 	if !spec.pty && spec.command != "" {
 		// No PTY: a plain command run, where stderr stays separate from stdout.
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = wrapActivityReader(channel, cfg), channel, channel.Stderr()
-		waitFn, err := prepareCommandWait(cfg, cmd, cmd.Start)
-		if err != nil {
-			return exitCode(err, logf, spec)
-		}
-		return exitCode(waitFn(), logf, spec)
+		err := runPipedCommand(ctx, cmd, cfg, wrapActivityReader(channel, cfg), channel, channel.Stderr())
+		return exitCode(err, logf, spec)
 	}
 
 	var ptmx *os.File
-	waitFn, err := prepareCommandWait(cfg, cmd, func() error {
+	waitFn, err := prepareCommandWait(ctx, cfg, cmd, func() error {
 		var startErr error
-		ptmx, startErr = pty.Start(cmd)
+		ptmx, startErr = startPTY(cmd, cred)
 		return startErr
 	})
 	if err != nil {
@@ -459,9 +525,14 @@ func runShell(
 // runSFTP serves the built-in pure-Go SFTP subsystem over channel so modern
 // scp (OpenSSH >= 9.0), sftp, and IDE file transfer work without an image
 // sftp-server binary and without writing temp files to a full root disk.
-func runSFTP(channel ssh.Channel, cfg Config, logf func(string, ...any)) int {
+func runSFTP(ctx context.Context, channel ssh.Channel, user string, cfg Config, logf func(string, ...any)) int {
+	sftpEnv := resolveSessionEnv(cfg.Env, sessionSpec{user: user}, cfg)
+	dir := resolveWorkDir(cfg.WorkDir, sftpEnv)
+	if shouldDropCredentials(cfg) {
+		return runSFTPSubprocess(ctx, channel, user, dir, sftpEnv, cfg, logf)
+	}
 	var opts []sftp.ServerOption
-	if dir := workDir(cfg.Env); dir != "" {
+	if dir != "" {
 		opts = append(opts, sftp.WithServerWorkingDirectory(dir))
 	}
 	rwc := &activityReadWriteCloser{ReadWriteCloser: channel, onActivity: cfg.OnActivity}
@@ -479,6 +550,72 @@ func runSFTP(channel ssh.Channel, cfg Config, logf func(string, ...any)) int {
 		return 1
 	}
 	return 0
+}
+
+func runSFTPSubprocess(
+	ctx context.Context,
+	channel ssh.Channel,
+	user, dir string,
+	env []string,
+	cfg Config,
+	logf func(string, ...any),
+) int {
+	if len(cfg.SFTPCommand) == 0 {
+		logf("Refusing in-process SFTP with dropped credentials and no SFTPCommand configured", "user", user)
+		return 1
+	}
+	cmd := commandForConfig(ctx, cfg, cfg.SFTPCommand[0], cfg.SFTPCommand[1:]...)
+	cmd.Env = env
+	cmd.Dir = dir
+	if _, err := applyCredential(cmd, cfg); err != nil {
+		logf("Could not configure SFTP credentials", "user", user, "err", err.Error())
+		return 1
+	}
+	err := runPipedCommand(
+		ctx,
+		cmd,
+		cfg,
+		wrapActivityReader(channel, cfg),
+		&activityWriter{w: channel, onActivity: cfg.OnActivity},
+		channel.Stderr(),
+	)
+	return exitCode(err, logf, sessionSpec{user: user, command: "sftp"})
+}
+
+type stdioReadWriteCloser struct {
+	io.Reader
+	io.WriteCloser
+}
+
+// ServeSFTPStdio serves the pure-Go SFTP subsystem over an arbitrary stdio pair.
+// Used by `devbox-init --sftp-server` when SFTP runs in a credential-dropped
+// child process.
+func ServeSFTPStdio(r io.Reader, w io.WriteCloser, workDir string) error {
+	var opts []sftp.ServerOption
+	if dir := resolveWorkDir(workDir, nil); dir != "" {
+		opts = append(opts, sftp.WithServerWorkingDirectory(dir))
+	}
+	srv, err := sftp.NewServer(&stdioReadWriteCloser{Reader: r, WriteCloser: w}, opts...)
+	if err != nil {
+		return err
+	}
+	if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+type activityWriter struct {
+	w          io.Writer
+	onActivity func()
+}
+
+func (a *activityWriter) Write(p []byte) (int, error) {
+	n, err := a.w.Write(p)
+	if n > 0 && a.onActivity != nil {
+		a.onActivity()
+	}
+	return n, err
 }
 
 func notifyActivity(cfg Config) {
@@ -528,28 +665,156 @@ func (a *activityReadWriteCloser) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func prepareCommandWait(cfg Config, cmd *exec.Cmd, start func() error) (func() error, error) {
-	if cfg.PrepareWait != nil {
-		return cfg.PrepareWait(cmd, start)
+// runPipedCommand connects cmd's stdio through explicit os.Pipe pairs so
+// os/exec never allocates internal pipes or copy goroutines that would leak
+// when cfg.PrepareWait reaps the child without calling cmd.Wait. Both stdout
+// and stderr pipes are drained completely before waitFn returns.
+func runPipedCommand(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	cfg Config,
+	stdin io.Reader,
+	stdout io.Writer,
+	stderr io.Writer,
+) error {
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return err
 	}
-	if err := start(); err != nil {
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return err
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return err
+	}
+
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+
+	waitFn, err := prepareCommandWait(ctx, cfg, cmd, cmd.Start)
+	// Close the child ends in the parent immediately so EOF propagates as soon
+	// as the child exits (or clean up all ends on start failure).
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if err != nil {
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return err
+	}
+
+	var closeStdinOnce, closeStdoutOnce, closeStderrOnce sync.Once
+	closeStdin := func() { closeStdinOnce.Do(func() { _ = stdinW.Close() }) }
+	closeStdout := func() { closeStdoutOnce.Do(func() { _ = stdoutR.Close() }) }
+	closeStderr := func() { closeStderrOnce.Do(func() { _ = stderrR.Close() }) }
+	defer closeStdin()
+	defer closeStdout()
+	defer closeStderr()
+
+	stopIO := context.AfterFunc(ctx, func() {
+		closeStdin()
+		closeStdout()
+		closeStderr()
+	})
+	defer stopIO()
+
+	go func() {
+		_, _ = io.Copy(stdinW, stdin)
+		closeStdin()
+	}()
+
+	var outWG sync.WaitGroup
+	outWG.Go(func() {
+		defer closeStdout()
+		_, _ = io.Copy(stdout, stdoutR)
+	})
+	outWG.Go(func() {
+		defer closeStderr()
+		_, _ = io.Copy(stderr, stderrR)
+	})
+
+	outWG.Wait()
+	return waitFn()
+}
+
+func commandForConfig(ctx context.Context, cfg Config, name string, args ...string) *exec.Cmd {
+	if cfg.PrepareWait != nil {
+		// PrepareWait bypasses cmd.Wait; avoid exec.CommandContext so os/exec
+		// does not start a watchCtx goroutine that only cmd.Wait cleans up.
+		return exec.Command(name, args...)
+	}
+	return exec.CommandContext(ctx, name, args...)
+}
+
+func prepareCommandWait(
+	ctx context.Context, cfg Config, cmd *exec.Cmd, start func() error,
+) (func() error, error) {
+	if cfg.PrepareWait == nil {
+		if err := start(); err != nil {
+			return nil, err
+		}
+		return cmd.Wait, nil
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return cmd.Wait, nil
+	waitFn, err := cfg.PrepareWait(cmd, start)
+	if err != nil {
+		return nil, err
+	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	var (
+		killMu sync.Mutex
+		exited bool
+	)
+	killDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(killDone)
+		killMu.Lock()
+		defer killMu.Unlock()
+		if !exited && pid > 0 {
+			// Signal by captured PID rather than cmd.Process.Kill so this
+			// never races with cmd.Process.Release inside PrepareWait's waitFn.
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	return func() error {
+		waitErr := waitFn()
+		killMu.Lock()
+		exited = true
+		killMu.Unlock()
+		if !stopCancel() {
+			<-killDone
+		}
+		return waitErr
+	}, nil
 }
 
 // sessionCommand constructs the session's exec.Cmd, allocating a fresh slice
 // when Wrapper is configured so concurrent sessions never mutate shared
 // backing arrays.
-func sessionCommand(ctx context.Context, wrapper []string, shell string, args []string) *exec.Cmd {
-	if len(wrapper) == 0 {
-		return exec.CommandContext(ctx, shell, args...)
+func sessionCommand(ctx context.Context, cfg Config, shell string, args []string) *exec.Cmd {
+	if len(cfg.Wrapper) == 0 {
+		return commandForConfig(ctx, cfg, shell, args...)
 	}
-	wrappedArgs := make([]string, 0, len(wrapper)+len(args))
-	wrappedArgs = append(wrappedArgs, wrapper[1:]...)
+	wrappedArgs := make([]string, 0, len(cfg.Wrapper)+len(args))
+	wrappedArgs = append(wrappedArgs, cfg.Wrapper[1:]...)
 	wrappedArgs = append(wrappedArgs, shell)
 	wrappedArgs = append(wrappedArgs, args...)
-	return exec.CommandContext(ctx, wrapper[0], wrappedArgs...)
+	return commandForConfig(ctx, cfg, cfg.Wrapper[0], wrappedArgs...)
 }
 
 // terminal owns the PTY of a running session so a window-change that arrives
@@ -585,25 +850,6 @@ func keysEqual(a, b ssh.PublicKey) bool {
 		return false
 	}
 	return bytes.Equal(a.Marshal(), b.Marshal())
-}
-
-// workDir resolves the directory a session starts in: the last HOME entry in
-// env when it exists, as a login shell would use, and "" otherwise so the
-// inherited directory stands.
-func workDir(env []string) string {
-	var home string
-	for _, entry := range env {
-		if value, found := strings.CutPrefix(entry, "HOME="); found && value != "" {
-			home = value
-		}
-	}
-	if home == "" {
-		return ""
-	}
-	if info, err := os.Stat(home); err == nil && info.IsDir() {
-		return home
-	}
-	return ""
 }
 
 // logger returns a non-nil sink so call sites never repeat the nil check.

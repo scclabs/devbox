@@ -18,7 +18,9 @@ package controller
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -28,9 +30,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -39,7 +43,9 @@ const (
 	testGatewayNamespace = "gateways"
 	testHTTPGateway      = "web"
 	testSSHGateway       = "ssh"
+	testTCPGateway       = "tcp"
 	testHTTPSection      = "http"
+	testTCPSection       = "tcp-listener"
 	testSSHHost          = "ssh.example.com:2222"
 )
 
@@ -95,7 +101,7 @@ var _ = Describe("DevBox northbound routes", func() {
 	newRoutedBox := func(name string, keys ...string) *devpilotv1alpha1.DevBox {
 		box := newSSHDevBox(name, namespace, keys...)
 		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
-			{Name: "api", Port: 3000, Protocol: ProtocolHTTP},
+			{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
 			{Name: "infer", Port: 50051, Protocol: ProtocolGRPC},
 		}
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
@@ -121,7 +127,7 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(route.GetLabels()).To(HaveKeyWithValue(LabelDevBoxName, "demo"))
 		Expect(metav1.IsControlledBy(route, box)).To(BeTrue())
 		hosts, _, _ := unstructured.NestedStringSlice(route.Object, "spec", "hostnames")
-		expectedAPIHost := publishedHost(box, "api", testAccessDomain)
+		expectedAPIHost := publishedHost(box, testPortAPI, testAccessDomain)
 		expectedInferHost := publishedHost(box, "infer", testAccessDomain)
 		Expect(hosts).To(Equal([]string{expectedAPIHost}))
 		parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
@@ -146,7 +152,7 @@ var _ = Describe("DevBox northbound routes", func() {
 		By("publishing the addresses those routes serve")
 		Expect(box.Status.Endpoints).NotTo(BeNil())
 		Expect(box.Status.Endpoints.SSH).To(Equal("ssh://" + publishedSSHUsername(box) + "@" + testSSHHost))
-		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("api",
+		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue(testPortAPI,
 			"https://"+expectedAPIHost+":7443/"))
 		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("infer",
 			"grpcs://"+expectedInferHost+":7443/"))
@@ -234,7 +240,7 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(metav1.IsControlledBy(route, box)).To(BeTrue())
 		hosts, _, _ := unstructured.NestedStringSlice(route.Object, "spec", "hostnames")
-		Expect(hosts).To(Equal([]string{publishedHost(box, "api", testAccessDomain)}))
+		Expect(hosts).To(Equal([]string{publishedHost(box, testPortAPI, testAccessDomain)}))
 		parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
 		Expect(parents).To(HaveLen(1))
 		Expect(parents[0]).To(HaveKeyWithValue(fieldName, testHTTPGateway))
@@ -288,4 +294,210 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(box.Status.Endpoints.SSH).To(Equal("someone@else"))
 		Expect(meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady)).To(BeNil())
 	})
+
+	It("projects port visibility and auto-wake annotations onto routes and skips TCP ports in HTTP routing", func() {
+		const visWakeBox = "vis-wake"
+		box := newSSHDevBox(visWakeBox, namespace, testClientKey())
+		box.Spec.Access.AutoWake = true
+		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
+			{Name: "priv", Port: 3000, Protocol: ProtocolHTTP},
+			{Name: "pub", Port: 50051, Protocol: ProtocolGRPC, Visibility: devpilotv1alpha1.PortVisibilityPublic},
+			{Name: "raw", Port: 5432, Protocol: ProtocolTCP, Visibility: devpilotv1alpha1.PortVisibilityPublic},
+		}
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+
+		box = reconcileBox(box)
+
+		httpRoute, err := getRoute(httpRouteGVK, namespace, visWakeBox+"-priv")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(httpRoute.GetAnnotations()).To(HaveKeyWithValue(AnnotationVisibility, visibilityPrivate))
+		Expect(httpRoute.GetAnnotations()).To(HaveKeyWithValue(AnnotationAutoWake, annotationValueTrue))
+
+		grpcRoute, err := getRoute(grpcRouteGVK, namespace, visWakeBox+"-pub")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(grpcRoute.GetAnnotations()).To(HaveKeyWithValue(AnnotationVisibility, visibilityPublic))
+		Expect(grpcRoute.GetAnnotations()).To(HaveKeyWithValue(AnnotationAutoWake, annotationValueTrue))
+
+		sshRoute, err := getRoute(sshRouteGVK, namespace, visWakeBox)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sshRoute.GetAnnotations()).To(HaveKeyWithValue(AnnotationAutoWake, annotationValueTrue))
+
+		// TCP port must not produce an HTTPRoute.
+		_, err = getRoute(httpRouteGVK, namespace, visWakeBox+"-raw")
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		// Toggling AutoWake off removes devbox.scclabs.dev/auto-wake via SSA.
+		box.Spec.Access.AutoWake = false
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+		_ = reconcileBox(box)
+
+		httpRoute, err = getRoute(httpRouteGVK, namespace, visWakeBox+"-priv")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(httpRoute.GetAnnotations()).To(HaveKeyWithValue(AnnotationVisibility, visibilityPrivate))
+		Expect(httpRoute.GetAnnotations()).NotTo(HaveKey(AnnotationAutoWake))
+
+		sshRoute, err = getRoute(sshRouteGVK, namespace, visWakeBox)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sshRoute.GetAnnotations()).NotTo(HaveKey(AnnotationAutoWake))
+	})
 })
+
+func newTCPRouteTestHarness(t *testing.T, includeTCPRoute bool) (*DevBoxReconciler, client.Client, *meta.DefaultRESTMapper) {
+	t.Helper()
+
+	s := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+
+	gvs := []schema.GroupVersion{httpRouteGVK.GroupVersion(), sshRouteGVK.GroupVersion()}
+	if includeTCPRoute {
+		gvs = append(gvs, tcpRouteGVK.GroupVersion())
+	}
+	mapper := meta.NewDefaultRESTMapper(gvs)
+	mapper.Add(httpRouteGVK, meta.RESTScopeNamespace)
+	mapper.Add(grpcRouteGVK, meta.RESTScopeNamespace)
+	mapper.Add(sshRouteGVK, meta.RESTScopeNamespace)
+	if includeTCPRoute {
+		mapper.Add(tcpRouteGVK, meta.RESTScopeNamespace)
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapper).Build()
+	rec := &DevBoxReconciler{
+		Client: fc,
+		Scheme: s,
+		Config: Config{
+			AccessHTTPGateway: types.NamespacedName{Namespace: testGatewayNamespace, Name: testHTTPGateway},
+			AccessTCPGateway:  types.NamespacedName{Namespace: testGatewayNamespace, Name: testTCPGateway},
+			AccessTCPSection:  testTCPSection,
+			AccessDomain:      testAccessDomain,
+			AccessPublicPort:  9443,
+		},
+	}
+	return rec, fc, mapper
+}
+
+func TestTCPRouteReconciliationAndPruning(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tcpPortRedis = "redis"
+		tcpBoxName   = "tcp-demo"
+	)
+
+	rec, fc, mapper := newTCPRouteTestHarness(t, true)
+	if !slices.Contains(rec.ownedRouteKinds(mapper), tcpRouteGVK) {
+		t.Fatalf("ownedRouteKinds() missing %v", tcpRouteGVK)
+	}
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      tcpBoxName,
+			Namespace: "team-tcp",
+			UID:       types.UID("uid-tcp-1"),
+		},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image: testUbuntuImage,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				AutoWake: true,
+				Ports: []devpilotv1alpha1.DevBoxPort{
+					{Name: "pg", Port: 5432, Protocol: ProtocolTCP, Visibility: devpilotv1alpha1.PortVisibilityPublic},
+					{Name: tcpPortRedis, Port: 6379, Protocol: ProtocolTCP},
+				},
+			},
+		},
+	}
+
+	if err := rec.reconcileRoutes(t.Context(), box); err != nil {
+		t.Fatalf("reconcileRoutes() error = %v", err)
+	}
+
+	pgRoute := &unstructured.Unstructured{}
+	pgRoute.SetGroupVersionKind(tcpRouteGVK)
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: box.Namespace, Name: tcpBoxName + "-pg"}, pgRoute); err != nil {
+		t.Fatalf("get TCPRoute pg: %v", err)
+	}
+	if got := pgRoute.GetAnnotations()[AnnotationVisibility]; got != visibilityPublic {
+		t.Fatalf("TCPRoute pg visibility = %q, want %q", got, visibilityPublic)
+	}
+	if got := pgRoute.GetAnnotations()[AnnotationAutoWake]; got != annotationValueTrue {
+		t.Fatalf("TCPRoute pg auto-wake = %q, want %q", got, annotationValueTrue)
+	}
+	parents, _, _ := unstructured.NestedSlice(pgRoute.Object, fieldSpec, fieldParentRefs)
+	if len(parents) != 1 {
+		t.Fatalf("TCPRoute parentRefs = %v, want 1 entry", parents)
+	}
+	parentMap := parents[0].(map[string]any)
+	if parentMap[fieldName] != testTCPGateway || parentMap["sectionName"] != testTCPSection {
+		t.Fatalf("TCPRoute parentRef = %v, want name=%s sectionName=%s", parentMap, testTCPGateway, testTCPSection)
+	}
+	rules, _, _ := unstructured.NestedSlice(pgRoute.Object, fieldSpec, fieldRules)
+	backends, _, _ := unstructured.NestedSlice(rules[0].(map[string]any), fieldBackendRefs)
+	if len(backends) != 1 || backends[0].(map[string]any)[fieldPort] != int64(5432) {
+		t.Fatalf("TCPRoute backendRefs = %v, want port 5432", backends)
+	}
+
+	redisRoute := &unstructured.Unstructured{}
+	redisRoute.SetGroupVersionKind(tcpRouteGVK)
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: box.Namespace, Name: tcpBoxName + "-" + tcpPortRedis}, redisRoute); err != nil {
+		t.Fatalf("get TCPRoute redis: %v", err)
+	}
+	if got := redisRoute.GetAnnotations()[AnnotationVisibility]; got != visibilityPrivate {
+		t.Fatalf("TCPRoute redis visibility = %q, want default %q", got, visibilityPrivate)
+	}
+
+	expectedPGHost := publishedHost(box, "pg", testAccessDomain)
+	expectedRedisHost := publishedHost(box, tcpPortRedis, testAccessDomain)
+	if box.Status.Endpoints == nil ||
+		box.Status.Endpoints.Ports["pg"] != tcpEndpointPrefix+expectedPGHost+":9443" ||
+		box.Status.Endpoints.Ports[tcpPortRedis] != tcpEndpointPrefix+expectedRedisHost+":9443" {
+		t.Fatalf("unexpected TCP endpoints: %+v", box.Status.Endpoints)
+	}
+
+	// Without AccessPublicPort, publish tcp://<host> without a port and prune removed port.
+	rec.Config.AccessPublicPort = 0
+	box.Spec.Access.Ports = box.Spec.Access.Ports[:1]
+	if err := rec.reconcileRoutes(t.Context(), box); err != nil {
+		t.Fatalf("reconcileRoutes(prune) error = %v", err)
+	}
+	if box.Status.Endpoints == nil || box.Status.Endpoints.Ports["pg"] != tcpEndpointPrefix+expectedPGHost {
+		t.Fatalf("expected portless tcp endpoint, got %+v", box.Status.Endpoints)
+	}
+	if _, stillHas := box.Status.Endpoints.Ports[tcpPortRedis]; stillHas {
+		t.Fatalf("removed redis port still in endpoints: %+v", box.Status.Endpoints)
+	}
+	staleRedis := &unstructured.Unstructured{}
+	staleRedis.SetGroupVersionKind(tcpRouteGVK)
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: box.Namespace, Name: tcpBoxName + "-" + tcpPortRedis}, staleRedis); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale TCPRoute to be pruned, got %v", err)
+	}
+}
+
+func TestTCPRouteMissingCRDReportsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	rec, _, mapper := newTCPRouteTestHarness(t, false)
+	if slices.Contains(rec.ownedRouteKinds(mapper), tcpRouteGVK) {
+		t.Fatal("ownedRouteKinds should omit TCPRoute when CRD is absent")
+	}
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "tcp-missing", Namespace: "team-tcp", UID: types.UID("uid-tcp-2")},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image: testUbuntuImage,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				Ports: []devpilotv1alpha1.DevBoxPort{{Name: "pg", Port: 5432, Protocol: ProtocolTCP}},
+			},
+		},
+	}
+	if err := rec.reconcileRoutes(t.Context(), box); err != nil {
+		t.Fatalf("reconcileRoutes(missing TCPRoute CRD) error = %v", err)
+	}
+	cond := meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonRouteAPIMissing {
+		t.Fatalf("AccessReady condition = %+v, want False/%s", cond, reasonRouteAPIMissing)
+	}
+}

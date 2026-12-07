@@ -34,6 +34,14 @@ rules:
   - apiGroups:
       - devbox.scclabs.dev
     resources:
+      - devboxtemplates
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - devbox.scclabs.dev
+    resources:
       - devboxes/finalizers
       - devboxcommits/finalizers
       - devboxoperations/finalizers
@@ -163,6 +171,27 @@ rules:
       - volumesnapshots/status
     verbs:
       - get
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - storageclasses
+    verbs:
+      - get
+      - list
+      - watch
+  # Optional tenant isolation NetworkPolicy per DevBox workload Pod.
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
   # Northbound access: the operator owns the routes that attach DevBox access
   # Services to the configured Gateway API Gateway and sshgw SSHGateway, and
   # reads the SSHGateway's address to publish it.
@@ -171,6 +200,7 @@ rules:
     resources:
       - httproutes
       - grpcroutes
+      - tcproutes
     verbs:
       - create
       - delete
@@ -199,4 +229,22 @@ rules:
       - get
       - list
       - watch
+  {{- $metrics := .Values.metrics | default dict }}
+  {{- if eq (toString $metrics.enabled) "true" }}
+  # Controller-runtime secures the HTTPS /metrics endpoint via
+  # WithAuthenticationAndAuthorization, which creates TokenReview and
+  # SubjectAccessReview requests on each scrape.
+  - apiGroups:
+      - authentication.k8s.io
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups:
+      - authorization.k8s.io
+    resources:
+      - subjectaccessreviews
+    verbs:
+      - create
+  {{- end }}
 {{- end }}

@@ -18,9 +18,12 @@ package initroot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -34,8 +37,20 @@ const DefaultRootDisk = "/mnt/.devbox-rootdisk"
 // entrypoint of its own.
 var DefaultCommand = []string{"sleep", "infinity"}
 
+const devboxInitBinaryName = "devbox-init"
+
+var (
+	runtimeDirPath = "/run/devbox"
+	currentEUID    = os.Geteuid
+	lchownEntry    = os.Lchown
+	fileOwnerUID   = statOwnerUID
+)
+
 // BootOptions is the configuration for one unprivileged container start.
 type BootOptions struct {
+	// Context optionally bounds pre-supervision steps such as lifecycle hooks;
+	// nil defaults to context.Background().
+	Context context.Context
 	// Root is the raw root disk mountPath used for the fail-closed check
 	// (defaults to DefaultRootDisk).
 	Root string
@@ -43,6 +58,25 @@ type BootOptions struct {
 	GracePeriod time.Duration
 	// Command is the user process to supervise.
 	Command Command
+	// WorkDir is the preferred working directory for hooks, the managed command,
+	// and built-in SSH/SFTP sessions.
+	WorkDir string
+	// RunAsUser, RunAsGroup, and SupplementalGroups optionally switch the
+	// credentials of hooks, the managed command, and SSH/SFTP sessions on Linux.
+	RunAsUser          *int64
+	RunAsGroup         *int64
+	SupplementalGroups []int64
+	// PostCreateCommand executes once per persistent root disk (guarded by
+	// PostCreateMarker) before the managed command starts.
+	PostCreateCommand []string
+	// PostStartCommand executes on every boot after PostCreateCommand and before
+	// the managed command starts.
+	PostStartCommand []string
+	// PostCreateMarker overrides the persistent marker path written after
+	// PostCreateCommand exits 0 (defaults to DefaultPostCreateMarker).
+	PostCreateMarker string
+	// HookTimeout bounds each lifecycle hook execution (defaults to 5m).
+	HookTimeout time.Duration
 	// SSH serves interactive sessions once the container is up. Nil leaves
 	// the container without a built-in server.
 	SSH *SSHOptions
@@ -55,10 +89,11 @@ type BootOptions struct {
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
-	// VerifyRootFn, Starter, and SyncFn are injectable for tests.
+	// VerifyRootFn, Starter, SyncFn, and HookRunner are injectable for tests.
 	VerifyRootFn func(root string) error
 	Starter      Starter
 	SyncFn       func() error
+	HookRunner   HookRunner
 }
 
 func (o BootOptions) logf(msg string, kv ...any) {
@@ -68,15 +103,18 @@ func (o BootOptions) logf(msg string, kv ...any) {
 }
 
 // Boot verifies that host-side overlay-nri intercepted the container (failing
-// closed if the raw rootdisk mount is still exposed), starts the built-in SSH
-// server if configured, supervises the user command, and syncs dirty pages on
-// shutdown.
+// closed if the raw rootdisk mount is still exposed), runs optional lifecycle
+// hooks, starts the built-in SSH server if configured, supervises the user
+// command, and syncs dirty pages on shutdown.
 func Boot(opts BootOptions) (int, error) {
 	if opts.Root == "" {
 		opts.Root = DefaultRootDisk
 	}
 	if !filepath.IsAbs(opts.Root) {
 		return 1, fmt.Errorf("root disk path %q must be absolute", opts.Root)
+	}
+	if err := validateCredentialIDs(opts.RunAsUser, opts.RunAsGroup, opts.SupplementalGroups); err != nil {
+		return 1, err
 	}
 	if opts.VerifyRootFn == nil {
 		opts.VerifyRootFn = VerifyOverlayRoot
@@ -90,10 +128,29 @@ func Boot(opts BootOptions) (int, error) {
 	if opts.Command.Env == nil {
 		opts.Command.Env = os.Environ()
 	}
+	opts.Command.Env = SanitizeEnv(opts.Command.Env)
+	opts.Command.Env = ApplyNonRootHomeEnv(opts.Command.Env, opts.RunAsUser, opts.WorkDir)
 	opts.Command.Env = ApplyCPUThreadEnvDefaults(opts.Command.Env, "")
+
+	if opts.Command.Dir == "" {
+		opts.Command.Dir = opts.WorkDir
+	}
+	if opts.Command.RunAsUser == nil {
+		opts.Command.RunAsUser = opts.RunAsUser
+	}
+	if opts.Command.RunAsGroup == nil {
+		opts.Command.RunAsGroup = opts.RunAsGroup
+	}
+	if len(opts.Command.SupplementalGroups) == 0 && len(opts.SupplementalGroups) > 0 {
+		opts.Command.SupplementalGroups = opts.SupplementalGroups
+	}
 
 	if err := opts.VerifyRootFn(opts.Root); err != nil {
 		return 1, err
+	}
+	hardenRuntimeDir(opts.logf)
+	if err := ensureNonRootWorkDir(opts.WorkDir, opts.RunAsUser, opts.RunAsGroup); err != nil {
+		opts.logf("Could not prepare non-root working directory", "path", opts.WorkDir, "err", err.Error())
 	}
 	if opts.Docker != nil {
 		if err := SetupDocker(*opts.Docker); err != nil {
@@ -101,7 +158,15 @@ func Boot(opts BootOptions) (int, error) {
 		}
 	}
 
-	accessCtx, stopAccess := context.WithCancel(context.Background())
+	bootCtx := opts.Context
+	if bootCtx == nil {
+		bootCtx = context.Background()
+	}
+	if err := runLifecycleHooks(bootCtx, opts); err != nil {
+		return 1, err
+	}
+
+	accessCtx, stopAccess := context.WithCancel(bootCtx)
 	defer stopAccess()
 
 	monitor := NewMonitor(opts.StatePath)
@@ -111,6 +176,18 @@ func Boot(opts BootOptions) (int, error) {
 		sshOpts := *opts.SSH
 		if sshOpts.Env == nil {
 			sshOpts.Env = opts.Command.Env
+		}
+		if sshOpts.WorkDir == "" {
+			sshOpts.WorkDir = opts.WorkDir
+		}
+		if sshOpts.RunAsUser == nil {
+			sshOpts.RunAsUser = opts.RunAsUser
+		}
+		if sshOpts.RunAsGroup == nil {
+			sshOpts.RunAsGroup = opts.RunAsGroup
+		}
+		if len(sshOpts.SupplementalGroups) == 0 && len(opts.SupplementalGroups) > 0 {
+			sshOpts.SupplementalGroups = opts.SupplementalGroups
 		}
 		if sshOpts.OnActivity == nil {
 			sshOpts.OnActivity = monitor.RecordSSHActivity
@@ -131,4 +208,127 @@ func Boot(opts BootOptions) (int, error) {
 		Flush: opts.SyncFn,
 		Logf:  opts.Logf,
 	})
+}
+
+// hardenRuntimeDir resets /run/devbox and /run/devbox/devbox-init to 0:0 0755
+// when running as UID 0 so kubelet's fsGroup (2775) cannot leave the shared
+// emptyDir or installed init binary writable by non-root user processes.
+func hardenRuntimeDir(logf LogFunc) {
+	if currentEUID() != 0 || runtimeDirPath == "" {
+		return
+	}
+	for _, target := range []string{runtimeDirPath, filepath.Join(runtimeDirPath, devboxInitBinaryName)} {
+		info, err := os.Lstat(target)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := lchownEntry(target, 0, 0); err != nil && logf != nil {
+			logf("Could not chown runtime path", "path", target, "err", err.Error())
+		}
+		if err := os.Chmod(target, 0o755); err != nil && logf != nil {
+			logf("Could not chmod runtime path", "path", target, "err", err.Error())
+		}
+	}
+}
+
+// protectedWorkDirPaths lists system directories that ensureNonRootWorkDir
+// must never chown. Entries mapped to true also protect every nested path
+// beneath them.
+var protectedWorkDirPaths = map[string]bool{
+	"/":             false,
+	"/bin":          false,
+	"/sbin":         false,
+	"/lib":          false,
+	"/lib64":        false,
+	"/usr":          false,
+	"/etc":          false,
+	"/var":          false,
+	"/proc":         true,
+	"/sys":          true,
+	"/dev":          true,
+	"/run":          true,
+	fallbackTmpHome: false,
+	defaultRootHome: false,
+	"/boot":         false,
+	"/opt":          false,
+}
+
+func isProtectedWorkDir(clean string) bool {
+	if _, exact := protectedWorkDirPaths[clean]; exact {
+		return true
+	}
+	for prefix, recursive := range protectedWorkDirPaths {
+		if recursive && strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureNonRootWorkDir ensures a non-root user's working directory exists and
+// is owned by runAsUser when containerd auto-created an empty root-owned
+// WorkingDir. System directories, symlinks, non-empty directories, and
+// non-root-owned directories are never chowned.
+func ensureNonRootWorkDir(workDir string, runAsUser, runAsGroup *int64) error {
+	if currentEUID() != 0 || workDir == "" || runAsUser == nil || *runAsUser <= 0 {
+		return nil
+	}
+	clean := filepath.Clean(workDir)
+	if !filepath.IsAbs(clean) || isProtectedWorkDir(clean) {
+		return nil
+	}
+
+	uid := int(*runAsUser)
+	gid := uid
+	if runAsGroup != nil && *runAsGroup >= 0 {
+		gid = int(*runAsGroup)
+	}
+
+	info, err := os.Lstat(clean)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(clean, 0o755); mkErr != nil {
+			return fmt.Errorf("create working directory %s: %w", clean, mkErr)
+		}
+		if chownErr := lchownEntry(clean, uid, gid); chownErr != nil {
+			return fmt.Errorf("chown working directory %s: %w", clean, chownErr)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lstat working directory %s: %w", clean, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	ownerUID, ok := fileOwnerUID(info)
+	if !ok || ownerUID != 0 {
+		return nil
+	}
+	empty, err := isDirEmpty(clean)
+	if err != nil {
+		return fmt.Errorf("read working directory %s: %w", clean, err)
+	}
+	if !empty {
+		return nil
+	}
+	if err := lchownEntry(clean, uid, gid); err != nil {
+		return fmt.Errorf("chown working directory %s: %w", clean, err)
+	}
+	return nil
+}
+
+func isDirEmpty(dir string) (bool, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	names, err := f.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(names) == 0, nil
 }

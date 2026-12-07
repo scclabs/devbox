@@ -1,0 +1,22 @@
+{{- $wake := .Values.wake | default dict }}
+{{- if eq (toString $wake.enabled) "true" }}
+{{- $wakeSvc := $wake.service | default dict }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "devbox.fullname" . }}-wake
+  namespace: {{ include "devbox.namespace" . }}
+  labels:
+    control-plane: controller-manager
+    {{- include "devbox.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: controller-manager
+    {{- include "devbox.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: wake
+      port: {{ $wakeSvc.port | default 8082 }}
+      protocol: TCP
+      targetPort: {{ $wake.port | default 8082 }}
+{{- end }}

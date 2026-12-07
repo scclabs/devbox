@@ -45,6 +45,20 @@ type SSHOptions struct {
 	AuthorizedKeysPath string
 	// Shell is the interactive login shell; empty means /bin/bash.
 	Shell string
+	// WorkDir is the preferred starting directory for SSH and SFTP sessions.
+	WorkDir string
+	// AllowAgentForwarding enables auth-agent-req@openssh.com agent forwarding.
+	AllowAgentForwarding bool
+	// AllowReversePortForwarding enables loopback-only tcpip-forward reverse forwarding.
+	AllowReversePortForwarding bool
+	// RunAsUser, RunAsGroup, and SupplementalGroups optionally switch credentials
+	// for spawned SSH/SFTP sessions on Linux.
+	RunAsUser          *int64
+	RunAsGroup         *int64
+	SupplementalGroups []int64
+	// SFTPCommand overrides the helper argv spawned when dropping credentials
+	// for SFTP on Linux; defaults to ["/proc/self/exe", "--sftp-server"].
+	SFTPCommand []string
 	// Env is the environment sessions inherit. Nil inherits this process's.
 	Env []string
 	// OnActivity is called on authenticated SSH/SFTP/forward traffic.
@@ -70,6 +84,8 @@ func (o *SSHOptions) Resolve() {
 	if o.Env == nil {
 		o.Env = os.Environ()
 	}
+	o.Env = SanitizeEnv(o.Env)
+	o.Env = ApplyNonRootHomeEnv(o.Env, o.RunAsUser, o.WorkDir)
 }
 
 // startSSH loads the key material and serves in the background.
@@ -85,15 +101,27 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 		serve = sshhost.Serve
 	}
 
+	sftpCmd := o.SFTPCommand
+	if len(sftpCmd) == 0 && (o.RunAsUser != nil || o.RunAsGroup != nil || len(o.SupplementalGroups) > 0) {
+		sftpCmd = []string{"/proc/self/exe", "--sftp-server"}
+	}
+
 	cfg := sshhost.Config{
-		Addr:               o.Listen,
-		Shell:              o.Shell,
-		Env:                o.Env,
-		Logf:               logf,
-		AuthorizedKeysPath: o.AuthorizedKeysPath,
-		PrepareWait:        PrepareCommandWait,
-		OnActivity:         o.OnActivity,
-		Banner:             o.Banner,
+		Addr:                       o.Listen,
+		Shell:                      o.Shell,
+		WorkDir:                    o.WorkDir,
+		AllowAgentForwarding:       o.AllowAgentForwarding,
+		AllowReversePortForwarding: o.AllowReversePortForwarding,
+		RunAsUser:                  o.RunAsUser,
+		RunAsGroup:                 o.RunAsGroup,
+		SupplementalGroups:         o.SupplementalGroups,
+		SFTPCommand:                sftpCmd,
+		Env:                        o.Env,
+		Logf:                       logf,
+		AuthorizedKeysPath:         o.AuthorizedKeysPath,
+		PrepareWait:                PrepareCommandWait,
+		OnActivity:                 o.OnActivity,
+		Banner:                     o.Banner,
 	}
 	if err := cfg.Load(o.HostKeyPath, o.AuthorizedKeysPath); err != nil {
 		logf("Could not load SSH key material; the built-in server stays off", "err", err.Error())

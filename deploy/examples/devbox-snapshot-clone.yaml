@@ -1,0 +1,51 @@
+# Step 1: Create a first-class VolumeSnapshot of an existing DevBox root disk.
+# The controller annotates the snapshot with devbox.scclabs.dev/base-image and
+# devbox.scclabs.dev/base-digest so cloned DevBoxes automatically pin the exact
+# base image digest without overlay-nri digest drift.
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxOperation
+metadata:
+  name: pytorch-dev-snap-v1
+  namespace: default
+spec:
+  devBoxName: pytorch-dev
+  type: Snapshot
+  snapshotName: pytorch-dev-checkpoint-v1
+  consistency: Sync
+  ttlSecondsAfterFinished: 86400
+---
+# Step 2: CoW-clone a new DevBox from the ready VolumeSnapshot in the same namespace.
+# (Or run: kubectl devbox clone pytorch-dev pytorch-dev-clone --snapshot pytorch-dev-checkpoint-v1 --wait)
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBox
+metadata:
+  name: pytorch-dev-clone
+  namespace: default
+spec:
+  displayName: "PyTorch DevBox Clone"
+  image: nvcr.io/nvidia/pytorch:25.08-py3
+  resources:
+    limits:
+      cpu: "8"
+      memory: 32Gi
+      nvidia.com/gpu: "1"
+  rootDisk:
+    size: 100Gi
+    storageClassName: block-nvme
+    fromSnapshot: pytorch-dev-checkpoint-v1
+  access:
+    ssh:
+      authorizedKeys:
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
+---
+# Step 3 (optional): Roll back a Stopped/Failed DevBox root disk to the snapshot.
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxOperation
+metadata:
+  name: pytorch-dev-restore-v1
+  namespace: default
+spec:
+  devBoxName: pytorch-dev
+  type: RestoreRootDisk
+  snapshotName: pytorch-dev-checkpoint-v1
+  ttlSecondsAfterFinished: 86400

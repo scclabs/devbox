@@ -100,7 +100,7 @@ var _ = BeforeSuite(func() {
 	// on the dev cluster provide the real one through the NVIDIA operator.
 	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &nodev1.RuntimeClass{
 		ObjectMeta: metav1.ObjectMeta{Name: testRuntimeNvidia},
-		Handler:    "nvidia",
+		Handler:    testRuntimeNvidia,
 	}))).To(Succeed())
 
 	// Envtest ships no storage class, and the API server only allows a claim

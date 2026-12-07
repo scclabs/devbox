@@ -3,17 +3,18 @@
 ## 系统架构
 
 ```text
-DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs.dev/v1alpha1)
-   │  开关机 / 抢占中断 / 闲置停机 / 计量段 / GC         │  停机直读 (Stopped) / CSI 快照克隆 (Running)
-   ▼                                                  ▼
-┌──────────────────── GPU 节点 ────────────────────┐ ┌────────────── 隔离构建任务 (Commit Job) ──────────────┐
-│ overlay-nri (宿主机 NRI + OCI CreateContainer)    │ │ 非特权 Pod (privileged: false，无 containerd.sock)     │
-│  ├─ 校验 .meta/base-image.json 锁定镜像摘要        │ │  ├─ 只读挂载 rootdisk PVC 或快照恢复的临时 PVC          │
-│  ├─ mount overlay (userxattr + redirect_dir=nofollow) │  ├─ 扫描 upper/（直接读 user.overlay.* 或解析 disk.img） │
-│  └─ openat2 安全 MS_MOVE 迁移 GPU 驱动与卷挂载    │ │  ├─ 转换 0:0 whiteout 与 opaque xattr                │
-│ DevBox Pod (RuntimeDefault Seccomp, 无 SYS_ADMIN)│ │  ├─ 剔除 /tmp、缓存与平台注入密钥，流式压缩 zstd/gzip  │
-│  ├─ initContainer: 注入无特权 devbox-init         │ │  └─ go-containerregistry 远端追加层推送至 Harbor       │
-│  └─ devbox 容器: Fail-Closed 校验 → SSH / CMD    │ └──────────────────────────────────────────────────────┘
+DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1alpha1)        DevBoxCommit (devbox.scclabs.dev/v1alpha1)
+                                          │ 开关机 / FinOps 定时&限长 / 抢占 / 诊断     │ 停机直读 (Stopped) / CSI 快照克隆 (Running)
+                                          │ Auto-Wake / NetworkPolicy / 计量段          ▼
+                                          ▼                                         ┌────────────── 隔离构建任务 (Commit Job) ──────────────┐
+┌──────────────────── 算力节点 ────────────────────┐ │ 非特权 Pod (privileged: false，无 containerd.sock)     │
+│ overlay-nri (宿主机 NRI + OCI CreateContainer)    │ │  ├─ 只读挂载 rootdisk PVC 或快照恢复的临时 PVC          │
+│  ├─ 校验 .meta/base-image.json 锁定镜像摘要        │ │  ├─ 扫描 upper/（直接读 user.overlay.* 或解析 disk.img） │
+│  ├─ mount overlay (userxattr + redirect_dir=nofollow) │  ├─ 转换 0:0 whiteout 与 opaque xattr                │
+│  └─ openat2 安全 MS_MOVE 迁移 GPU 驱动与卷挂载    │ │  ├─ 剔除 /tmp、缓存与平台注入密钥，流式压缩 zstd/gzip  │
+│ DevBox Pod (RuntimeDefault Seccomp, 无 SYS_ADMIN)│ │  └─ go-containerregistry 远端追加层推送至 Harbor       │
+│  ├─ initContainer: 注入无特权 devbox-init         │ └──────────────────────────────────────────────────────┘
+│  └─ devbox 容器: Fail-Closed → Hooks → SSH / CMD │
 └────────────────────────┬─────────────────────────┘
                          │ ReadWriteOnce 块存储 (block-nvme / block-vast-cs)
                          │ 或外部 scclabs/loop-csi 共享存储稀疏 disk.img (loop.csi.scclabs.dev)
@@ -23,20 +24,22 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 
 控制器（默认 2 副本，Leader Election）：
 
-| Reconciler | 协调对象 |
+| 组件 / Reconciler | 职责 |
 | --- | --- |
-| `DevBoxReconciler` | Pod、rootdisk PVC、SSH HostKey Secret、共享 Service、可选北向路由、计量段、闲置关机、保留期回收 |
+| `DevBoxReconciler` | 模板合并（`DevBoxTemplate`）、Pod、rootdisk/docker PVC、SSH HostKey Secret、共享 Service、可选租户 `NetworkPolicy`、北向路由（HTTP/gRPC/TCP/SSH）、计量段、FinOps（闲置/最长运行/定时/保留）、删除保护 Finalizer 与运行时诊断 |
 | `DevBoxCommitReconciler` | VolumeSnapshot、只读克隆 PVC、隔离构建 Job、可选 Rebase、凭证隔离 |
-| `DevBoxOperationReconciler` | 一次性运维操作（`Restart` / `ResetRootDisk` / `Rebase` / `RestoreRootDisk`） |
+| `DevBoxOperationReconciler` | 一次性运维操作（`Restart` / `ResetRootDisk` / `Rebase` / `RestoreRootDisk` / `Snapshot`） |
 | `ImagePrewarmReconciler` | 集群级 0-GPU 分批镜像预热与哨兵 Pod |
+| `WakeServer`（可选） | `--wake-bind-address` 启用的 Scale-to-Zero HTTP 唤醒代理（`/healthz`、`/wake/{namespace}/{name}`） |
+| `DevBoxStateCollector` + Metrics | 向 controller-runtime Prometheus Registry 暴露实例、资源分配、预热、启动耗时、生命周期与 Commit 业务指标 |
 
 **选择 OverlayFS + 块存储的原因**：容器初始 `/` 本身已是一层内核 overlay（`s_stack_depth=1`），把容器初始 `/` 作为只读 `lowerdir`、PVC 上的 `upper/` 作为可写层再叠一层，`s_stack_depth=2` 恰好等于 Linux 的 `FILESYSTEM_MAX_STACK_DEPTH`，因此获得内核原生读写与 page cache 性能，无 FUSE 开销、无守护进程单点故障。共享文件系统（NFS / CephFS / VAST NFS）不支持 `trusted.overlay.*` xattr 与 `RENAME_WHITEOUT`，不能作为原生 overlay 的 `upperdir`；只有共享存储的集群可外挂 [loop-csi](#共享存储根盘)。
 
 主要设计约束：
 
-- `upper/` 是相对于锁定基础镜像的增量层，因此基础镜像摘要首次启动即写入 `.meta/base-image.json` 并强校验；切换基础镜像必须走 `Rebase` 或 `ResetRootDisk`。
-- 开发机以容器内 `root` 运行是用户需求（`apt install`），安全边界靠 `privileged: false`、Pod 级 `seccompProfile: RuntimeDefault`、`capabilities.drop: ALL`（完全不授予 `CAP_SYS_ADMIN` 与 `CAP_MKNOD`）、`automountServiceAccountToken: false`、CRD/Webhook 禁配 `NVIDIA_*` / `LD_*` / control-plane toleration 与零 `hostPath` 共同保证。
-- 网关选择、保留期、默认 StorageClass 等是集群策略，放在 Helm values / Manager flags 中，不进入 `DevBox` spec；`DevBox` 与 `workspace` 完全解耦，规格由标准 `corev1.ResourceRequirements` 表达。
+- `upper/` 是相对于锁定基础镜像的增量层，因此基础镜像摘要首次启动即写入 `.meta/base-image.json` 并强校验；切换基础镜像必须走 `Rebase` 或 `ResetRootDisk`。通过 `DevBoxOperation` `type: Snapshot` 生成的快照会自动标注 `devbox.scclabs.dev/base-image` 与 `devbox.scclabs.dev/base-digest`，后续 `rootDisk.fromSnapshot` 克隆首次开机自动锁定该摘要，避免基础镜像 tag 漂移触发校验失败。
+- 开发机默认以容器内 `root` 运行（方便 `apt install`），也可通过 `spec.security` 指定非 root `runAsUser`/`runAsGroup`/`fsGroup`/`supplementalGroups` 由 `devbox-init` 对用户进程、生命周期钩子、SSH 与独立 `--sftp-server` 降权执行；安全边界靠 `privileged: false`、Pod 级 `seccompProfile: RuntimeDefault`、`capabilities.drop: ALL`（全程不含 `CAP_SYS_ADMIN` 与 `CAP_MKNOD`）、`automountServiceAccountToken: false`、CRD/Webhook 禁配保留变量与越权容忍、可选租户 `NetworkPolicy` 与零 `hostPath` 共同保证。
+- 网关选择、保留期、默认/上限闲置时间、镜像仓库白名单、GPU/RDMA 映射与默认 StorageClass 属于集群策略，放在 Helm values / Manager flags 中，不进入 `DevBox` spec；`DevBox` 与 `workspace` 完全解耦，规格由标准 `corev1.ResourceRequirements` 表达。
 
 ## 持久化原理
 
@@ -53,19 +56,22 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
     └── opaque-dirs.json    # 兼容旧卷的 opaque 目录清单
 ```
 
-`/workspace` 不是单独的挂载：它与 `/root`、`/opt` 一样位于 `upper/` 中，因此会随 Commit 打包，也会随 Rebase / `ResetRootDisk` 一起清空。需要独立生命周期的目录请通过 `spec.volumes` 挂载 PVC（例如 `mountPath: /workspace`）。旧版本根盘遗留的 `workspace/` 会在下次开机时自动迁移到 `upper/workspace`。
+`/workspace` 不是单独的挂载：它与 `/root`、`/opt` 一样位于 `upper/` 中，因此会随 Commit 打包，也会随 Rebase / `ResetRootDisk` 一起清空。需要独立生命周期的目录请通过 `spec.volumes` 挂载 PVC（例如 `mountPath: /workspace`），或按需使用 `configMap`/`secret`/`emptyDir` 与 `subPath`。旧版本根盘遗留的 `workspace/` 会在下次开机时自动迁移到 `upper/workspace`。
 
 ### 启动与持久化流程（`overlay-nri` + `devbox-init`）
 
-1. Operator 在 Pod 上声明 `overlay.nri.scclabs.dev/mount.devbox: /mnt/.devbox-rootdisk`、`base-image.devbox`、`base-digest.devbox`（Rebase 时追加 `reset.devbox: "true"`；Webhook 注入内存时追加 `shm-size-percent.devbox`），并通过 `devbox-init` initContainer 注入静态二进制 `/run/devbox/devbox-init`。
+1. Operator 解析可选 `DevBoxTemplate` 与 `fromSnapshot` 摘要锁定，在 Pod 上声明 `overlay.nri.scclabs.dev/mount.devbox: /mnt/.devbox-rootdisk`、`base-image.devbox`、`base-digest.devbox`（Rebase 时追加 `reset.devbox: "true"`；Webhook 注入内存时追加 `shm-size-percent.devbox`），并通过 `devbox-init` initContainer 注入静态二进制 `/run/devbox/devbox-init`。
 2. 宿主机上的 `overlay-nri` 通过 containerd NRI `CreateContainer` 拦截该容器：从容器可见挂载表中移除原始 `/mnt/.devbox-rootdisk`，并注入 OCI `CreateContainer` hook（在 `runc` 执行 `pivot_root`、应用 `RuntimeDefault` Seccomp 与裁剪 capabilities 之前运行）。
 3. OCI `CreateContainer` hook 在宿主机侧以 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 校验 `.meta/base-image.json` 镜像摘要（Rebase 时清空旧 `upper/`、`work/`；存量旧卷首次启动自动将 `trusted.overlay.*` 迁移为 `user.overlay.*`），按需调整 `/dev/shm` 大小。
 4. hook 将原始镜像 rootfs 只读 bind 作为 `lowerdir`，以 `metacopy=off,index=off,redirect_dir=nofollow,userxattr` 挂载持久化 OverlayFS：
    - `metacopy=off`：`chmod` / `chown` 会把完整文件内容落进 `upper/`，保证后续非特权 `devbox-commit` 打包到完整数据。
    - `index=off`：允许同一块 PVC 在不同节点间迁移，避免跨节点 `ESTALE`。
    - `redirect_dir=nofollow,userxattr`：显式禁止目录重定向，同时启用 `user.overlay.*` 扩展属性命名空间，使非特权 `devbox-commit` 可直接读取 opaque 目录与 whiteout 标记，无需 `CAP_SYS_ADMIN` 维护索引文件。
-5. hook 解析 `/proc/self/mountinfo`，通过 `openat2(RESOLVE_IN_ROOT)` 定位并替换冲突符号链接，将 `rootfs` 的直接子挂载（含 `nvidia-container-toolkit` 注入的 `nvidia-smi`、`libcuda.so.*`、`/dev/nvidia*`，以及 `/dev/shm`、`/etc/hosts`、额外 PVC 卷）`MS_MOVE` 至 `merged` 中，再将 `merged` 覆盖到 `rootfs`，交由 `runc` 完成 `pivot_root` 与 `RuntimeDefault` Seccomp 锁定。
-6. 容器内 PID 1 启动 `devbox-init`（全程无 `CAP_SYS_ADMIN` / `CAP_MKNOD` 且受 `RuntimeDefault` Seccomp 约束）：先执行 Fail-Closed 检查（若 `/mnt/.devbox-rootdisk` 仍挂载说明 `overlay-nri` 未生效，立即非零退出），随后拉起内置 SSH 与用户命令，回收僵尸进程并转发信号。
+5. hook 解析 `/proc/self/mountinfo`，通过 `openat2(RESOLVE_IN_ROOT)` 定位并替换冲突符号链接，将 `rootfs` 的直接子挂载（含 GPU 驱动与设备节点、`/dev/shm`、`/etc/hosts`、额外 PVC/ConfigMap/Secret/emptyDir 卷）`MS_MOVE` 至 `merged` 中，再将 `merged` 覆盖到 `rootfs`，交由 `runc` 完成 `pivot_root` 与 `RuntimeDefault` Seccomp 锁定。
+6. 容器内 PID 1 启动 `devbox-init`（全程无 `CAP_SYS_ADMIN` / `CAP_MKNOD` 且受 `RuntimeDefault` Seccomp 约束）：
+   - 执行 Fail-Closed 检查（若 `/mnt/.devbox-rootdisk` 仍挂载说明 `overlay-nri` 未生效，立即非零退出）并防御性剥离 `LD_PRELOAD`/`LD_AUDIT`/`LD_LIBRARY_PATH`。
+   - 若配置了 `postCreateCommand` 且 `/var/lib/devbox/.post-create-done` 不存在，在受限时限内执行并在成功退出后原子落盘标记文件（随 OverlayFS `upper/` 持久化）；随后执行可选 `postStartCommand`。
+   - 拉起内置 SSH（支持 Agent / 回环反向转发、自定义 `shell`、`workingDir` 与非 root 降权 + 独立 `--sftp-server`）与受管用户命令，回收僵尸进程并转发信号。
 
 ### 优雅停机与刷盘
 
@@ -76,6 +82,12 @@ DevBox (devbox.scclabs.dev/v1alpha1)                DevBoxCommit (devbox.scclabs
 - **Rebase**：下次启动时校验新底座镜像就绪，原子清理旧 `upper/`、`work/`、`merged/` 并重写 `.meta/base-image.json`，`status.rebaseCount + 1`。
 - **`ResetRootDisk`**：删除 PVC，下次开机重建全新根盘，同时清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage`。这是不经过 Commit 更换 `spec.image` 或 `storageClassName` 的途径。
 - `spec.volumes` 挂载的共享 PVC 在两种清理下都不受影响。
+
+## 多厂商加速器（GPU / NPU）与 RDMA
+
+- **通用 GPU / 加速器映射（`--gpu-resources` / Helm `defaults.gpuResources`）**：默认为 `nvidia.com/gpu=nvidia`，支持逗号分隔多厂商资源与可选 `RuntimeClass` 映射（例如 `nvidia.com/gpu=nvidia,amd.com/gpu,huawei.com/Ascend910`，省略 `=runtimeClass` 时不强制设置 `runtimeClassName`，并兼容 `nvidia.com/mig-*`）。仅在未申请任何已配置 GPU 资源（且无 `instance-type` 注入注解）时设置 `NVIDIA_VISIBLE_DEVICES=void`。
+- **多厂商闲置/活跃检测**：`devbox-init` 的 `--check-idle` 与 `--diagnostics` 统一检测 NVIDIA（`/dev/nvidia[0-9]+`）、AMD ROCm（`/dev/kfd`、`/dev/dri/renderD[0-9]+`）及华为昇腾 NPU（`/dev/davinci[0-9]+`）设备句柄活跃度，避免误杀异构算力训练任务。
+- **按需 RDMA（`--enable-rdma` / `--rdma-resources`）**：默认关闭。开启后，仅当 DevBox 请求了 `--rdma-resources`（默认 `rdma/hca`）中的扩展资源时，控制器才为主容器追加 `IPC_LOCK` 能力，并允许从 `DevBox.metadata.annotations` 透传 Multus 网络注解 `k8s.v1.cni.cncf.io/networks` 到 Pod。
 
 ## 共享存储根盘
 

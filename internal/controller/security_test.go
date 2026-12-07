@@ -68,7 +68,7 @@ func TestRegistrySSRFValidation(t *testing.T) {
 			t.Errorf("expected host %q to be rejected", host)
 		}
 	}
-	for _, host := range []string{"nvcr.io", "cr.dev1.bz1.paratera.com", "ghcr.io"} {
+	for _, host := range []string{testRegistryNVCR, "cr.dev1.bz1.paratera.com", "ghcr.io"} {
 		if err := validateRegistryHost(host); err != nil {
 			t.Errorf("expected host %q to be allowed, got %v", host, err)
 		}
@@ -106,7 +106,7 @@ func TestValidateImageConfigEnv(t *testing.T) {
 		}
 	}
 	// Official NVIDIA images carry NVIDIA_VISIBLE_DEVICES and LD_LIBRARY_PATH.
-	if err := validateImageConfigEnv("nvcr.io/nvidia/pytorch:25.08-py3", []string{
+	if err := validateImageConfigEnv(testTplImage, []string{
 		"PATH=/usr/local/bin:/usr/bin",
 		"NVIDIA_VISIBLE_DEVICES=all",
 		"LD_LIBRARY_PATH=/usr/local/cuda/lib64",
@@ -167,7 +167,7 @@ func TestRegistryResolverRejectsOversizedConfigResponse(t *testing.T) {
 }
 
 func TestExecFlusherRefusesUnmanagedPod(t *testing.T) {
-	flusher := &ExecFlusher{Config: &rest.Config{Host: "https://127.0.0.1:6443"}}
+	flusher := &ExecFlusher{Config: &rest.Config{Host: testLoopbackAPIServer}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foreign-pod", Namespace: "sec-ns"}}
 	if err := flusher.Flush(context.Background(), pod); !errors.Is(err, errResourceNotOwned) {
 		t.Fatalf("expected errResourceNotOwned, got %v", err)

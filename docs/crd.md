@@ -3,6 +3,7 @@
 | CRD | Scope | 简称 | 用途 |
 | --- | --- | --- | --- |
 | `DevBox` | Namespaced | `dbox` | 一台持久化交互式开发机 |
+| `DevBoxTemplate` | Cluster | `dboxtpl` | 集群级可复用开发机默认模板 |
 | `DevBoxCommit` | Namespaced | `dcommit` | 一次不可变的镜像固化任务 |
 | `DevBoxOperation` | Namespaced | `dboxop` | 一次不可变的运维操作 |
 | `ImagePrewarm` | Cluster | `ipw` | 集群级 0-GPU 镜像预热 |
@@ -16,24 +17,41 @@
 | 字段 | 类型 / 取值 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `displayName` | string，≤128 | — | 控制台展示名 |
-| `desiredState` | `Running` \| `Stopped` | `Running` | 声明式开关机。闲置超时与抢占也会由控制器以独立 fieldManager 改写为 `Stopped` |
-| `image` | string，必填 | — | 基础镜像。首次启动把解析出的不可变摘要写入 `status.activeImageDigest` |
+| `templateRef.name` | string，1–253 | — | 引用集群级 `DevBoxTemplate`，以模板 `defaults` 填充本对象省略字段（显式字段始终优先） |
+| `desiredState` | `Running` \| `Stopped` | `Running` | 声明式开关机。闲置超时、最长运行限制、定时停机与抢占也会由控制器以独立 fieldManager（`devbox-lifecycle`）改写为 `Stopped`；定时开机与 Auto-Wake 改写为 `Running` |
+| `image` | string | — | 基础镜像（当设置了 `templateRef.name` 且模板提供 `defaults.image` 时可省略）。首次启动把解析出的不可变摘要写入 `status.activeImageDigest`；若集群配置了 `--allowed-image-registries`，须满足仓库白名单 |
 | `imagePullSecrets` | []LocalObjectReference，≤16 | — | 同命名空间拉取凭证 |
 | `command` / `args` | []string，≤64 / ≤128 | — | 覆盖镜像 ENTRYPOINT/CMD；无常驻命令时兜底 `sleep infinity` |
+| `workingDir` | string，≤512 | — | 主容器进程、生命周期钩子与交互式 SSH/SFTP 会话的默认工作目录；须为规范化绝对路径 |
 | `env` | []EnvVar，≤128 | — | 追加环境变量；`DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH` 为保留/禁用名 |
-| `resources` | `corev1.ResourceRequirements` | 见说明 | 只写 `limits` 时自动镜像为 `requests`（Guaranteed QoS）；`nvidia.com/gpu > 0` 自动 `runtimeClassName: nvidia`；整段留空时：带 `workspace.scclabs.dev/instance-type` 注解/标签则留给外部 Pod Mutating Webhook 注入，否则应用 `4 CPU / 8Gi` |
+| `envFrom` | []EnvFromSource，≤16 | — | 从同命名空间 `ConfigMap` 或 `Secret` 批量注入环境变量；每项须二选一且名称非空，禁止引用受管 `*-hostkey`/`*-registry` Secret，禁止 `DEVBOX_`、`NVIDIA_`、`LD_` 前缀（`devbox-init` 亦会防御性剥离 `LD_PRELOAD`/`LD_AUDIT`/`LD_LIBRARY_PATH`） |
+| `resources` | `corev1.ResourceRequirements` | 见说明 | 只写 `limits` 时自动镜像为 `requests`（Guaranteed QoS）；根据 `--gpu-resources`（默认 `nvidia.com/gpu=nvidia`）自动匹配加速器 `RuntimeClass`（支持 NVIDIA MIG 及 AMD/昇腾等自定义扩展资源）；开启 `--enable-rdma` 且申请 `--rdma-resources`（默认 `rdma/hca`）时授予 `IPC_LOCK` 并透传 `k8s.v1.cni.cncf.io/networks`；整段留空时：带 `workspace.scclabs.dev/instance-type` 注解/标签则留给外部 Pod Mutating Webhook 注入，否则应用 `4 CPU / 8Gi` |
 | `shmSizePercent` | int，1–100 | `50` | 内存型 `emptyDir` `/dev/shm` 占容器内存上限的百分比。已知内存上限时写入 `sizeLimit`；由 Webhook 注入内存时通过 `overlay.nri.scclabs.dev/shm-size-percent.devbox` 调整 |
 | `zone` | string | — | 映射为 `topology.kubernetes.io/zone`，与 `nodeSelector` 合并，冲突以 `nodeSelector` 为准 |
 | `rootDisk.size` | Quantity | `100Gi` | 根盘大小；只允许扩容（CEL） |
 | `rootDisk.storageClassName` | string | Operator 默认值 | 必须为 RWO 块存储；根盘 PVC 存在期间不可变（需 Webhook） |
-| `rootDisk.fromSnapshot` | string | — | 可选：首次创建根盘 PVC 时从同命名空间已就绪的 `VolumeSnapshot` 秒级 CoW 克隆 |
-| `volumes` | []DevBoxVolume，≤32 | — | 额外挂载（`persistentVolumeClaim` 或只读内存 `secret` 二选一），**不进入 Commit**；名称不得为 `devbox-init`、`rootdisk`、`docker-data`、`shm`、`ssh-hostkey`；禁止引用受管 PVC（`*-rootdisk`/`*-docker`/`managed-by=devbox`）与受管 Secret（`*-hostkey`/`*-registry`/`managed-by=devbox`）；`mountPath` 必须为规范化绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/mnt/.devbox-docker`、`/run/devbox`、`/run/devbox-ssh`、`/run/devbox-docker`、`/dev/shm`、`/proc`、`/sys`、`/dev` |
-| `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-nri` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)`。内层容器禁用 `--device-cgroup-rule`、带 `DriverOpts` 的 volume 与外部日志驱动（仅支持 `json-file`/`local`/`none`），`--oom-score-adj < 0`、`--ulimit`、`--shm-size` 与 `docker update` 自动钳制在当前 Pod 边界内 |
-| `docker.dataDisk.size` | Quantity | `50Gi`（声明 `dataDisk` 时） | 可选持久化 Docker 数据块盘（`<name>-docker` PVC，采用 `overlay2` 驱动，跨关机与跨节点持久保留镜像、容器 `upperdir` 与 Volume）；仅允许扩容（CEL）。省略整段 `dataDisk` 时走无状态宿主机 `containerd` 极速模式 |
+| `rootDisk.fromSnapshot` | string，≤253 | — | 可选：首次创建根盘 PVC 时从同命名空间已就绪的 `VolumeSnapshot` 秒级 CoW 克隆。若快照携带 `devbox.scclabs.dev/base-digest` 注解，首次开机自动锁定该摘要防止 `overlay-nri` 摘要漂移（若 `spec.image` 显式指定了不同摘要则报错） |
+| `volumes` | []DevBoxVolume，≤32 | — | 额外挂载（`persistentVolumeClaim` / `secret` / `configMap` / `emptyDir` 四选一，可选相对路径 `subPath`），**不进入 Commit**；`secret` 与 `configMap` 始终只读；名称不得为 `devbox-init`、`rootdisk`、`docker-data`、`shm`、`ssh-hostkey`；禁止引用受管 PVC（`*-rootdisk`/`*-docker`/`managed-by=devbox`）与受管 Secret（`*-hostkey`/`*-registry`/`managed-by=devbox`）；`mountPath` 须为规范化非根绝对路径、不可重复、不可遮蔽 `/mnt/.devbox-rootdisk`、`/mnt/.devbox-docker`、`/run/devbox`、`/run/devbox-ssh`、`/run/devbox-docker`、`/dev/shm`、`/proc`、`/sys`、`/dev` |
+| `docker.enabled` | bool | `false` | 按需启用内置 Pod 级 Docker Engine（需集群部署 `scclabs/docker-nri` 且开启 `--enable-docker`）；未开启时 `Ready=False (Reason=DockerDisabled)` |
+| `docker.dataDisk.size` | Quantity | `50Gi`（声明 `dataDisk` 时） | 可选持久化 Docker 数据块盘（`<name>-docker` PVC，`overlay2` 驱动，跨关机与跨节点持久保留镜像、容器与 Volume）；仅允许扩容（CEL）。省略整段 `dataDisk` 时走无状态宿主机 `containerd` 极速模式 |
 | `docker.dataDisk.storageClassName` | string | 继承根盘 StorageClass | 必须为 RWO 块存储；`<name>-docker` PVC 存在期间不可变（需 Webhook） |
 | `access.ssh.authorizedKeys` | []string，≤64 | — | 非空即启用内置 SSH（22 端口）；留空关闭 |
-| `access.ports` | []DevBoxPort，≤16 | — | 额外 HTTP/gRPC 端口；`name` ≤15 字符且不得为 `ssh`，端口号唯一，`protocol` 为 `HTTP`（默认）或 `GRPC` |
-| `lifecycle.idleShutdownMinutes` | int，≥0 | `0` | 超过该时长无活跃心跳则自动关机；`0` 关闭 |
+| `access.ssh.shell` | string，≤256 | `/bin/bash` | 覆盖内置 SSH 登录 shell（如 `/bin/zsh`），须为规范化非根绝对路径 |
+| `access.ssh.allowAgentForwarding` | bool | `false` | 按需启用 SSH Agent 转发（`auth-agent-req@openssh.com`），每会话独占 `0600` Unix Socket 并在退出时自动清理 |
+| `access.ssh.allowReversePortForwarding` | bool | `false` | 按需启用 SSH 反向端口转发（`ssh -R`），强制仅允许回环绑定（`127.0.0.1` / `::1`）且单连接限流 16 条 |
+| `access.ports` | []DevBoxPort，≤16 | — | 额外暴露端口：`name` ≤15 字符且不得为 `ssh`，端口号唯一；`protocol` 为 `HTTP`（默认）、`GRPC` 或 `TCP`；`visibility` 为 `Private`（默认）或 `Public`（通过注解 `devbox.scclabs.dev/visibility` 下发至路由） |
+| `access.autoWake` | bool | `false` | 允许自动唤醒代理（`--wake-bind-address`）在收到流量时将 `Stopped` DevBox 唤醒为 `Running`，并在 Service 与路由上标注 `devbox.scclabs.dev/auto-wake: "true"` |
+| `security.runAsUser` / `runAsGroup` | *int64，≥0 | —（容器内 root） | 可选非 root UID/GID；`devbox-init` 仍在容器 UID 0 监听 22 端口并读取 `0600` HostKey，对用户主进程、生命周期钩子、SSH 会话及独立 `--sftp-server` 子进程自动降权执行 |
+| `security.fsGroup` / `supplementalGroups` | *int64 / []int64（≤64，≥0） | — | 下发至 Pod 级 `SecurityContext`，使挂载卷对非 root 组可写 |
+| `readinessProbe` / `startupProbe` | *DevBoxProbe | 见说明 | 仅支持 `httpGet` 或 `tcpSocket` 二选一（`host` 仅限空、`127.0.0.1` 或 `localhost`；`startupProbe.successThreshold` 须为 1）。未配置 `readinessProbe` 且启用 SSH 时，控制器自动附加 TCP `:22` 就绪探针 |
+| `lifecycle.idleShutdownMinutes` | int，≥0 | `0`（受集群默认/上限约束） | 超过该时长无活跃则自动关机；`0` 表示跟随 `--default-idle-shutdown-minutes`（默认 `0` 关闭），超过 `--max-idle-shutdown-minutes` 时由 Webhook 拒绝且运行时自动钳制 |
+| `lifecycle.maxRunDurationMinutes` | int，≥0 | `0` | 单次连续运行最长分钟数，到期自动关机（`stopReason: MaxRunDuration`）；`0` 关闭 |
+| `lifecycle.autoStopAt` | *metav1.Time | — | 一次性自动关机时间点（RFC 3339），到期自动关机（`stopReason: Scheduled`）；超过该时间后手动重新开机不会重复触发 |
+| `lifecycle.schedule` | `{startCron, stopCron, timeZone}` | — | 周期性定时开关机：标准 5 段 Cron（至少填一项）+ IANA 时区（默认 `UTC`，禁止 `Local`）；手动开关机覆盖当前周期直至下一个 Cron 触发点 |
+| `lifecycle.retentionExempt` | bool | `false` | 豁免停机保留期自动回收（清除 `scheduledReleaseTime` 与 `RetentionExpiring`） |
+| `lifecycle.deletionProtection` | bool | `false` | 防止误删：Webhook `ValidateDelete` 返回 Forbidden，控制器同时维护 `devbox.scclabs.dev/deletion-protection` Finalizer 实现双重兜底，须先置为 `false` 方可删除 |
+| `lifecycle.postCreateCommand` | []string，≤64 | — | 根盘首次初始化后在主进程前执行一次，退出码 0 后在 OverlayFS 上层原子写入 `/var/lib/devbox/.post-create-done`；失败则显式报错中止启动 |
+| `lifecycle.postStartCommand` | []string，≤64 | — | 每次开机在 `postCreateCommand` 之后、主进程之前执行（受 `--hook-timeout` 约束，默认 `5m`） |
 | `nodeSelector` | map | — | 透传给 Pod，也是选择 GPU 型号的方式 |
 | `tolerations` | []Toleration，≤64 | — | 透传给 Pod（禁止空 key `Exists` 及 `control-plane`/`master` 容忍） |
 | `scheduling.stickyNodeAffinity` | *bool | `true` | 优先调度回 `status.lastNodeName`（软亲和，weight 80）复用节点镜像缓存 |
@@ -47,7 +65,7 @@
 | 字段 | 说明 |
 | --- | --- |
 | `phase` | `Pending` / `Starting` / `Running` / `Stopping` / `Stopped` / `Failed` |
-| `stopReason` | 仅在 `Stopped` 时：`UserStopped` / `IdleTimeout` / `Preempted` |
+| `stopReason` | 仅在 `Stopped` 时：`UserStopped` / `IdleTimeout` / `Preempted` / `MaxRunDuration` / `Scheduled` |
 | `startingStep` | 仅在 `Starting` 时：`AllocatingResources` / `MountingStorage` / `PrepullingImage` / `PullingImage` / `StartingContainers` |
 | `activeImage` / `activeImageDigest` | 当前使用的基础镜像与锁定的不可变摘要 |
 | `pendingRebaseImage` | 下次启动时生效的 Rebase 目标镜像 |
@@ -59,10 +77,11 @@
 | `imageSizeBytes` | 基础镜像 Manifest 各层压缩大小之和 |
 | `prepullPodName` / `prepulledNode` | 两阶段预拉取期间的临时 Pod 与已完成预拉取的节点 |
 | `serviceName` | 共享 ClusterIP Service 名（有接入端口时等于 DevBox 名），跨开关机保留 |
-| `endpoints.ssh` / `endpoints.ports` | 北向访问地址；仅在 Operator 配置了网关时由它单写 |
+| `endpoints.ssh` / `endpoints.ports` | 北向访问地址（含 `tcp://`）；仅在 Operator 配置了网关时由它单写 |
 | `stoppedAt` / `nonRunningSince` / `scheduledReleaseTime` | 停机时间、连续非运行起点、预计回收时间 |
 | `archivedUsageSeconds` / `totalUsageSeconds` / `segments[]` | 计量台账；`segments` 最多 256 条，超出部分归档到 `archivedUsageSeconds` |
-| `conditions[]` | `Ready`、`RootDiskReady`、`AccessReady`（仅配置网关时）、`Preempted`、`RetentionExpiring` |
+| `diagnostics` | 周期性运行时诊断快照：`rootDiskPercent`、`rootDiskUsedBytes`、`rootDiskTotalBytes`、`oomKills`、`lastOOMAt`、`gpuActive`、`sampledAt` |
+| `conditions[]` | `Ready`、`RootDiskReady`、`AccessReady`（仅配置网关时）、`Preempted`、`RetentionExpiring`、`DiskPressure`（根盘 ≥ 90%）、`OOMKilled`（检测到子进程 OOM） |
 
 `kubectl get devbox` 默认输出 `Phase`、`Ready`、`SSH`；`-o wide` 另显示 `State`、`StopReason`、`Node`、`Image`、`Ports`。
 
@@ -70,15 +89,30 @@
 
 | 字段 | 可变性 | 说明 |
 | --- | --- | --- |
-| `resources` / `shmSizePercent` / `env` / `command` / `args` | 可改 | 重建 Pod 生效，根盘保留 |
-| `volumes` / `docker` / `nodeSelector` / `tolerations` / `scheduling` / `zone` | 可改 | 重建 Pod 生效 |
-| `access.ssh.authorizedKeys` | 可改 | 热更新 Secret；从空到非空（或反向）会重建 Pod |
-| `access.ports` | 可改 | 同步更新 Service 与路由，必要时重建 Pod |
+| `resources` / `shmSizePercent` / `env` / `envFrom` / `command` / `args` / `workingDir` | 可改 | 重建 Pod 生效，根盘保留 |
+| `volumes` / `docker` / `security` / `readinessProbe` / `startupProbe` / `lifecycle.post*Command` / `nodeSelector` / `tolerations` / `scheduling` / `zone` | 可改 | 重建 Pod 生效 |
+| `access.ssh.authorizedKeys` | 可改 | 热更新 Secret；从空到非空（或反向）或修改 `shell`/`allowAgentForwarding`/`allowReversePortForwarding` 会重建 Pod |
+| `access.ports` / `access.autoWake` | 可改 | 同步更新 Service 与路由，必要时重建 Pod |
+| `lifecycle.idleShutdownMinutes` / `maxRunDurationMinutes` / `autoStopAt` / `schedule` / `retentionExempt` / `deletionProtection` | 可改 | 控制器在线生效，不重建 Pod |
 | `rootDisk.size` / `docker.dataDisk.size` | 仅扩容 | CEL 拒绝缩容；需 StorageClass `allowVolumeExpansion` |
 | `rootDisk.storageClassName` / `docker.dataDisk.storageClassName` | 卷存在期间不可变 | 需 Webhook 校验；先 `ResetRootDisk` 才能更换或移除 `dataDisk` |
-| `image` | 绑定摘要后锁定 | 需 Webhook 校验；先 Commit + Rebase、`Rebase` 或 `ResetRootDisk` |
+| `image` / `templateRef`（当 `spec.image` 为空） | 绑定摘要后锁定 | 需 Webhook 校验；先 Commit + Rebase、`Rebase` 或 `ResetRootDisk` |
 
-未启用 Webhook 时，最后两项由 CRD CEL 无法覆盖的保护不生效（`rootDisk.size` 单调性与其余 CEL 规则始终生效）。
+未启用 Webhook 时，涉及 `status` 对比的锁定规则不生效，但 `rootDisk.size` 单调性等 CEL 规则与 `deletionProtection` Finalizer 仍始终生效。
+
+---
+
+## DevBoxTemplate
+
+集群级资源（简称 `dboxtpl`），用于沉淀团队统一的基础镜像、资源规格、端口、挂载、安全与生命周期默认值。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `spec.displayName` | string，≤128 | 模板展示名称 |
+| `spec.description` | string，≤1024 | 模板用途与工具链说明 |
+| `spec.defaults` | `DevBoxTemplateDefaults` | 可选默认项：`image`、`imagePullSecrets`、`command`、`args`、`workingDir`、`env`、`envFrom`、`resources`、`shmSizePercent`、`rootDisk`、`volumes`、`access`、`docker`、`lifecycle`、`nodeSelector`、`tolerations`、`scheduling`、`security`、`readinessProbe`、`startupProbe` |
+
+**合并规则**：控制器在调谐 `DevBox` 时于内存中解析 `spec.templateRef.name`（不回写用户 `DevBox.spec`），DevBox 显式设置的字段始终覆盖模板默认值；`nodeSelector` 按 key 合并、`env`/`volumes`/`ports`/`imagePullSecrets`/`tolerations` 按键或名称合并且 DevBox 条目优先。
 
 ---
 
@@ -118,7 +152,7 @@
 
 - **默认排除**：`tmp/**`、`var/tmp/**`、`run/**`、`var/run/**`、`proc/**`、`sys/**`、`dev/**`、`.old_root/**`、`etc/hosts`、`etc/hostname`、`etc/resolv.conf`、`etc/profile.d/zz-devbox-docker.sh`、`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`，以及 `cleanPackageCache: true` 时的 `var/cache/apt/archives/*.deb` 及 pip / uv / npm 缓存。
 - **Rebase 与并发约束**：同一 DevBox 串行提交；Rebase 仅离线允许（在线提交若有 Pod 持有根盘以 `RebaseOnLiveCommit` 失败）；`consistency: Freeze` 遇到不在 `--freeze-csi-drivers` 的驱动以 `FreezeUnsupported` 失败；模型缓存 ≥ 5 GiB 发出 `LargeModelCache` Warning 事件；离线提交期间请勿开机，以免 RWO Multi-Attach 阻塞。
-- **推送凭证隔离**：持久副本保存在 `<project>-build`（`--build-namespace-suffix`，默认 `-build`），成员无读取权限；构建时临时复制到同命名空间 `<commit>-registry`，结束即删除。
+- **推送凭证隔离**：持久副本保存在 `<project>-build`（`--build-namespace-suffix`，默认 `-build`），成员无读取权限；构建时通过静态 `VolumeSnapshotContent` 桥接至 `<project>-build` 执行，不在租户命名空间落盘推送凭证。
 
 ---
 
@@ -130,21 +164,24 @@
 | --- | --- | --- |
 | `Restart` | `desiredState: Running` 且阶段为 `Running` / `Failed` | 删除并重建 Pod，根盘完整保留；存在 `status.pendingRebaseImage` 时一并完成 Rebase |
 | `ResetRootDisk` | 阶段为 `Stopped` / `Failed` | 删除 `<name>-rootdisk` PVC，清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage`；下次开机按当前 `spec.image` 重建根盘 |
-| `Rebase` | 无 | 把 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动清空 `upper/` 并切换底座；运行中的 DevBox 立即重建 Pod |
+| `Rebase` | 无（受 `--allowed-image-registries` 校验） | 把 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动清空 `upper/` 并切换底座；运行中的 DevBox 立即重建 Pod |
 | `RestoreRootDisk` | 阶段为 `Stopped` / `Failed` | 校验同命名空间 `snapshotName` `VolumeSnapshot` 就绪后，删除旧 `<name>-rootdisk` PVC 并以该快照为 `DataSource` 原名重建根盘实现秒级回滚 |
+| `Snapshot` | `OfflineOnly` 要求已停机；`Sync`/`Freeze` 支持在线 | 在线时先执行 `devbox-init --sync`（`Freeze` 需驱动在 `--freeze-csi-drivers` 中），创建独立 `VolumeSnapshot`（省略 `snapshotName` 时生成 `<devbox>-snap-<op>` 并写入 `status.snapshotName`），并附加 `devbox.scclabs.dev/base-image` 与 `devbox.scclabs.dev/base-digest` 注解以便 CoW 克隆防漂移；快照不挂 `OwnerReference`，不会随 `ttlSecondsAfterFinished` 被级联删除 |
 
-- `targetImage` 仅允许 `type: Rebase`；`snapshotName` 仅允许且必填于 `type: RestoreRootDisk`；同一 DevBox 上的操作按创建顺序串行执行（`Running` / `Pending`）。
-- 前置条件不满足时直接进入 `Failed`（`DevBoxNotRunning` / `DevBoxNotStopped` / `DevBoxNotFound`），不污染 `DevBox.status.phase`。
+- `targetImage` 仅允许 `type: Rebase`；`snapshotName` 在 `RestoreRootDisk` 时必填、`Snapshot` 时可选、其余禁止；`consistency`（`Sync` | `Freeze` | `OfflineOnly`，控制器默认 `Sync`）仅允许 `type: Snapshot`；同一 DevBox 上的操作按创建顺序串行执行（`Running` / `Pending`）。
+- 前置条件不满足时直接进入 `Failed`（`DevBoxNotRunning` / `DevBoxNotStopped` / `DevBoxNotFound` / `SnapshotClassUnavailable` / `SnapshotAlreadyExists` / `FreezeUnsupported` / `ImageRegistryForbidden`），不污染 `DevBox.status.phase`。
 
 ```yaml
 apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBoxOperation
 metadata:
-  generateName: pytorch-dev-restart-
+  generateName: pytorch-dev-snap-
 spec:
   devBoxName: pytorch-dev
-  type: Restart
-  ttlSecondsAfterFinished: 3600
+  type: Snapshot
+  snapshotName: pytorch-dev-checkpoint-v1
+  consistency: Sync
+  ttlSecondsAfterFinished: 86400
 ```
 
 ---
@@ -173,19 +210,20 @@ spec:
 
 CEL 规则（始终生效）：
 
-1. `rootDisk.size` 大于 0 且单调不减。
-2. `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH` 环境变量不得被覆盖。
-3. `tolerations` 禁止空 key `Exists` 及 `control-plane`/`master` 污点容忍。
-4. `volumes[]` 保留名、`mountPath` 规范化与唯一性、不得遮蔽 Operator 路径；支持 `persistentVolumeClaim` 或只读 `secret` 二选一，并禁止引用受管 PVC 与受管 Secret。
-5. `access.ports[]` 名称不为 `ssh`、端口唯一；配置 `authorizedKeys` 时不得占用 22。
-6. `shmSizePercent` 取值 1–100。
-7. `DevBoxCommit.spec`、`DevBoxOperation.spec` 不可变；`rebaseDevBox` 不能与 `Freeze` 组合；`targetImage` 只允许 `Rebase`；`snapshotName` 仅允许且必填于 `RestoreRootDisk`。
+1. `spec.image` 与 `spec.templateRef.name` 至少设置其一。
+2. `rootDisk.size`、`docker.dataDisk.size` 大于 0 且单调不减。
+3. `spec.env` 禁止覆盖 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH`；`spec.envFrom` 禁止引用 `*-hostkey`/`*-registry` Secret 及 `DEVBOX_`/`NVIDIA_`/`LD_` 前缀。
+4. `tolerations` 禁止空 key `Exists` 及 `control-plane`/`master` 污点容忍。
+5. `volumes[]` 保留名、`mountPath` 规范化与唯一性、不得遮蔽 Operator 路径；`persistentVolumeClaim`/`secret`/`configMap`/`emptyDir` 四选一，`subPath` 须为规范化相对路径，并禁止引用受管 PVC 与受管 Secret。
+6. `workingDir` 与 `access.ssh.shell` 须为规范化绝对路径；`access.ports[]` 名称不为 `ssh`、端口唯一、配置 `authorizedKeys` 时不得占用 22、`protocol` 为 `HTTP`/`GRPC`/`TCP`、`visibility` 为 `Private`/`Public`。
+7. `readinessProbe` / `startupProbe` 须在 `httpGet` 与 `tcpSocket` 二选一、仅限回环 `host`，`startupProbe.successThreshold` 须为 1；`security.*` ID 须非负；`lifecycle.schedule` 至少填一个 Cron；`shmSizePercent` 取值 1–100。
+8. `DevBoxCommit.spec`、`DevBoxOperation.spec` 不可变；`rebaseDevBox` 不能与 `Freeze` 组合；`targetImage` 仅限 `Rebase`；`snapshotName` 在 `RestoreRootDisk` 必填、`Snapshot` 可选、其余禁止；`consistency` 仅限 `Snapshot`。
 
-Validating Webhook 额外执行（读取 `status`）：
+Admission Webhook 额外执行（由 Helm Chart `webhook.enabled: true` 一键部署）：
 
-1. `rootDisk.storageClassName` 在根盘 PVC 存在期间不可变（允许把省略值回填为 `status.rootDisk.storageClassName`）。
-2. `docker.dataDisk` 在 `<name>-docker` PVC 存在期间不可移除，且 `docker.dataDisk.storageClassName` 不可变（支持把省略值回填为 `status.dockerDisk.storageClassName`）；需先停机执行 `ResetRootDisk`。
-3. 已绑定 `status.activeImageDigest` 时拒绝直接修改 `spec.image`；控制器自身的 Rebase 除外。
+1. **Mutating（Defaulter）**：补齐默认 `desiredState`、`prepull`、`rootDisk.size`、`docker.dataDisk.size`、端口默认 `protocol: HTTP` / `visibility: Private`，并在未引用 `templateRef` 且省略 `idleShutdownMinutes` 时填充 `--default-idle-shutdown-minutes`。
+2. **Validating（Create / Update）**：校验 `--allowed-image-registries`、校验 `idleShutdownMinutes <= --max-idle-shutdown-minutes`、校验 5 段 Cron 表达式与 IANA `timeZone`、`rootDisk.storageClassName` / `docker.dataDisk` 存在期间不可变、已绑定 `status.activeImageDigest` 时锁定 `spec.image`（及无显式 `image` 时的 `templateRef`）。
+3. **Validating（Delete）**：`spec.lifecycle.deletionProtection: true` 时返回 `Forbidden` 阻断删除。
 
 ---
 
@@ -197,39 +235,44 @@ Validating Webhook 额外执行（读取 `status`）：
 创建 (desiredState=Running)
         │
         ▼
-    [Pending]（创建/等待 rootdisk PVC、HostKey Secret、Service）
+    [Pending]（解析模板、创建/等待 rootdisk PVC、HostKey Secret、Service、可选 NetworkPolicy）
         │
         ▼
    [Starting]（AllocatingResources → MountingStorage → PrepullingImage → PullingImage → StartingContainers）
    ╱    │    ╲
-  ╱     │     ╲ 真实故障（Pod 失败/退出、镜像解析失败）
+  ╱     │     ╲ 真实故障（Pod 失败/退出、镜像解析失败、钩子失败）
  ╱      ▼      ▼
 抢占、  [Running]  [Failed]（desiredState 保持 Running，保留现场 Pod）
 驱逐、    │
-节点下线  │ desiredState=Stopped 或闲置超时
+节点下线  │ desiredState=Stopped / 闲置超时 / 最长运行时间 / 定时停机
  ╲        ▼
   ╲   [Stopping]（SIGTERM：进程 20s 退出 + syncfs 刷盘，Pod 宽限期 30s）
    ╲      │
     ▼     ▼
-     [Stopped]（stopReason: UserStopped | IdleTimeout | Preempted）
+     [Stopped]（stopReason: UserStopped | IdleTimeout | Preempted | MaxRunDuration | Scheduled）
         │  ▲
-        │  └─ desiredState=Running 重新开机
+        │  └─ desiredState=Running / schedule.startCron / Auto-Wake 重新开机
         ▼
-  连续停机满 retention.daysAfterStop（默认 15 天）→ 自动释放
+  连续停机满 retention.daysAfterStop（默认 15 天，未设 retentionExempt）→ 自动释放
 ```
 
-### 开关机、抢占与保留期
+### FinOps 自动化、防误删与计量
 
 ```bash
-kubectl patch devbox pytorch-dev --type=merge -p '{"spec":{"desiredState":"Stopped"}}'
-kubectl patch devbox pytorch-dev --type=merge -p '{"spec":{"desiredState":"Running"}}'
+kubectl devbox stop pytorch-dev --wait
+kubectl devbox start pytorch-dev --wait
 ```
 
-- **闲置超时与抢占**：以独立 `fieldManager: devbox-lifecycle` 的 SSA 把 `spec.desiredState` 改写为 `Stopped`，`status.stopReason` 记录原因；被抢占时另设 `Preempted=True` Condition 与 `Warning Preempted` Event。控制器不会自动拉起被抢占的实例。
-- **真实故障**：不改写 `desiredState`，保持 `Failed` 并闭合计量段（`NodeFailure`），保留现场 Pod 供排障，不计入停机保留倒计时。
-- **闲置关机**：`spec.lifecycle.idleShutdownMinutes > 0` 时，自开机或最近一次 `devbox.scclabs.dev/last-active`（RFC 3339）心跳起超过阈值触发复核：控制器单次调用 `devbox-init --check-idle` 检查容器内 GPU 设备占用（`/dev/nvidia[0-9]*`）、Cgroup CPU/IO 活跃度与 SSH/SFTP 交互时间，若仍有后台训练或交互则自动刷新 `last-active` 推迟关机，确认闲置后自动关机。
-- **停机保留**：由 `--retention-days-after-stop`（默认 15 天，`0` 关闭）控制；到期前 72h / 24h 设置 `RetentionExpiring=True` 并发出预警 Event；到期后按 `retention.reclaim` 处理根盘（`trash` 打上 `voltrash.scclabs.dev/expire-at` 并解除 OwnerReference 交给 `voltrash` 回收站；`delete` 直接删除）。
-- **计量台账**：每次进入 `Running` 开启一条 `status.segments[]`，停机/故障/释放时闭合，记录 `nodeName`、`startTime`、`endTime`、`durationSeconds`、`endReason`（`UserStopped` / `IdleTimeout` / `Preempted` / `NodeFailure` / `Released`）与资源快照。`segments` 最多 256 条，超出归档至 `archivedUsageSeconds`，`totalUsageSeconds` 严格单调递增。
+- **闲置关机（含集群默认与上限）**：有效阈值由 `spec.lifecycle.idleShutdownMinutes`、`--default-idle-shutdown-minutes` 与 `--max-idle-shutdown-minutes` 共同决定。达到阈值后控制器单次执行 `devbox-init --check-idle` 检查多厂商加速器占用（NVIDIA `/dev/nvidia[0-9]+`、AMD ROCm `/dev/kfd` & `/dev/dri/renderD*`、Ascend `/dev/davinci[0-9]+`）、Cgroup CPU/IO 活跃度与 SSH/SFTP 交互时间，同时顺带刷新 `status.diagnostics`；若仍有后台训练或交互则自动刷新 `devbox.scclabs.dev/last-active` 推迟关机，否则自动停机（`stopReason: IdleTimeout`）。
+- **最长运行限制与定时开关机**：
+  - `maxRunDurationMinutes`：当前打开的运行计量段持续超过上限即自动关机（`stopReason: MaxRunDuration`，Event `MaxRunDurationShutdown`）。
+  - `autoStopAt`：到达指定时间点且当前会话早于该时间点启动时自动关机（`stopReason: Scheduled`，Event `ScheduledShutdown`）。
+  - `schedule`（`startCron` / `stopCron` / `timeZone`）：按 IANA 时区计算最近触发点，支持工作日早开晚关；手动干预后不会在当前周期内被反向拉回。
+- **Scale-to-Zero Auto-Wake**：开启 `--wake-bind-address`（Helm `wake.enabled: true`）且 DevBox 设置 `spec.access.autoWake: true` 时，外部网关或入口请求 `GET/POST /wake/{namespace}/{name}?wait=true&timeout=120s` 即可自动唤醒已停机实例并刷新 `last-active`（未开启 `autoWake` 的实例 fail-closed 返回 `403`）。
+- **抢占与故障**：抢占/驱逐以 `fieldManager: devbox-lifecycle` 改写 `desiredState=Stopped` 并记 `Preempted=True`；真实故障保持 `desiredState=Running` 与 `Phase=Failed` 并闭合计量段（`NodeFailure`），保留现场 Pod 供排障。
+- **停机保留与豁免**：由 `--retention-days-after-stop`（默认 15 天，`0` 关闭）控制；`retentionExempt: true` 可豁免单台实例自动释放。到期前 72h / 24h 发出 `RetentionExpiring=True` 预警，到期后按 `retention.reclaim` 交 `voltrash` 回收站或直接删除。
+- **删除保护**：`deletionProtection: true` 同时启用 Webhook `ValidateDelete` 拦截与控制器 `devbox.scclabs.dev/deletion-protection` Finalizer，即使未部署 Webhook 也能防止实例被误删。
+- **计量台账**：每次进入 `Running` 开启一条 `status.segments[]`，停机/故障/释放时闭合，记录 `nodeName`、`startTime`、`endTime`、`durationSeconds`、`endReason`（`UserStopped` / `IdleTimeout` / `Preempted` / `MaxRunDuration` / `Scheduled` / `NodeFailure` / `Released`）与资源快照。`segments` 最多 256 条，超出归档至 `archivedUsageSeconds`，`totalUsageSeconds` 严格单调递增。
 
 ```bash
 kubectl get devbox pytorch-dev -o jsonpath='{range .status.segments[*]}{.id}{"\t"}{.startTime}{"\t"}{.endTime}{"\t"}{.durationSeconds}s{"\t"}{.endReason}{"\n"}{end}'

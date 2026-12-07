@@ -20,6 +20,10 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const testInitImage = "ghcr.io/scclabs/devbox-init:v0.1.0"
@@ -40,7 +44,7 @@ func TestParseSnapshotClassMapping(t *testing.T) {
 		},
 		{
 			name: "blank input yields empty map",
-			raw:  "   ",
+			raw:  testBlankSpaces,
 			want: map[string]string{},
 		},
 		{
@@ -289,7 +293,7 @@ func TestConfigPingGroupRange(t *testing.T) {
 		wantErr bool
 	}{
 		{raw: "", want: ""},
-		{raw: "   ", want: ""},
+		{raw: testBlankSpaces, want: ""},
 		{raw: testRootOnlyPingGroupRange, want: testRootOnlyPingGroupRange},
 		{raw: DisablePingGroupRange, want: DisablePingGroupRange},
 		{raw: "  1   0 ", want: DisablePingGroupRange},
@@ -355,16 +359,206 @@ func TestConfigDockerOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseNodeSelector() error = %v", err)
 	}
-	want := map[string]string{testDockerLabelKey: testDockerLabelVal, "gpu": testGPUModelVal}
+	want := map[string]string{testDockerLabelKey: testDockerLabelVal, testTplLabelGPU: testGPUModelVal}
 	if !reflect.DeepEqual(sel, want) {
 		t.Fatalf("ParseNodeSelector() = %v, want %v", sel, want)
 	}
-	if empty, err := ParseNodeSelector("   "); err != nil || empty != nil {
+	if empty, err := ParseNodeSelector(testBlankSpaces); err != nil || empty != nil {
 		t.Fatalf("ParseNodeSelector(blank) = (%v, %v), want (nil, nil)", empty, err)
 	}
 	for _, bad := range []string{"missing-equals", "=val", "key=", "a=1,a=2"} {
 		if _, err := ParseNodeSelector(bad); err == nil {
 			t.Fatalf("ParseNodeSelector(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestParseGPUResourcesAndRuntimeClass(t *testing.T) {
+	t.Parallel()
+
+	defaultCfg := Config{}
+	if got := defaultCfg.GPUResourcesMapping(); got != DefaultGPUResourcesFlag {
+		t.Fatalf("GPUResourcesMapping() default = %q, want %q", got, DefaultGPUResourcesFlag)
+	}
+
+	emptyMap, err := ParseGPUResources("  ")
+	if err != nil {
+		t.Fatalf("ParseGPUResources(blank) error = %v", err)
+	}
+	if emptyMap == nil || len(emptyMap) != 0 {
+		t.Fatalf("ParseGPUResources(blank) = %#v, want non-nil empty map", emptyMap)
+	}
+	if got := (Config{GPUResources: emptyMap}).EffectiveGPUResources(); len(got) != 0 {
+		t.Fatalf("EffectiveGPUResources(empty) = %v, want empty", got)
+	}
+
+	parsed, err := ParseGPUResources(" nvidia.com/gpu = nvidia , amd.com/gpu , huawei.com/Ascend910=ascend , nvidia.com/gpu=nvidia ")
+	if err != nil {
+		t.Fatalf("ParseGPUResources() error = %v", err)
+	}
+	want := map[corev1.ResourceName]string{
+		defaultGPUResourceName: defaultGPURuntimeClass,
+		testAMDGPU:             "",
+		testAscendNPU:          testRuntimeAscend,
+	}
+	if !reflect.DeepEqual(parsed, want) {
+		t.Fatalf("ParseGPUResources() = %v, want %v", parsed, want)
+	}
+	cfg := Config{InitImage: testInitImage, GPUResources: parsed}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() rejected valid GPUResources: %v", err)
+	}
+	wantMapping := "amd.com/gpu,huawei.com/Ascend910=ascend,nvidia.com/gpu=nvidia"
+	if got := cfg.GPUResourcesMapping(); got != wantMapping {
+		t.Fatalf("GPUResourcesMapping() = %q, want %q", got, wantMapping)
+	}
+
+	rc, hasGPU := cfg.GPURuntimeClass(corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{testAscendNPU: apiresource.MustParse("1")},
+	})
+	if !hasGPU || rc != testRuntimeAscend {
+		t.Fatalf("GPURuntimeClass(ascend) = (%q, %v), want (\"ascend\", true)", rc, hasGPU)
+	}
+	rc, hasGPU = cfg.GPURuntimeClass(corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{testAMDGPU: apiresource.MustParse("2")},
+	})
+	if !hasGPU || rc != "" {
+		t.Fatalf("GPURuntimeClass(amd) = (%q, %v), want (\"\", true)", rc, hasGPU)
+	}
+	rc, hasGPU = cfg.GPURuntimeClass(corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceCPU: apiresource.MustParse("4")},
+	})
+	if hasGPU || rc != "" {
+		t.Fatalf("GPURuntimeClass(cpu) = (%q, %v), want (\"\", false)", rc, hasGPU)
+	}
+
+	for _, bad := range []string{"=nvidia", "nvidia.com/gpu=a,nvidia.com/gpu=b", "bad key=rc"} {
+		if _, err := ParseGPUResources(bad); err == nil {
+			t.Fatalf("ParseGPUResources(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestConfigRDMAResources(t *testing.T) {
+	t.Parallel()
+
+	defaultCfg := Config{}
+	if got := defaultCfg.EffectiveRDMAResources(); !reflect.DeepEqual(got, DefaultRDMAResources) {
+		t.Fatalf("EffectiveRDMAResources() default = %v, want %v", got, DefaultRDMAResources)
+	}
+
+	empty := ParseResourceNameList(" ")
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("ParseResourceNameList(blank) = %#v, want non-nil empty slice", empty)
+	}
+	parsed := ParseResourceNameList(" rdma/hca , rdma/roce_gdr , rdma/hca ")
+	want := []corev1.ResourceName{corev1.ResourceName(DefaultRDMAResourcesFlag), "rdma/roce_gdr"}
+	if !reflect.DeepEqual(parsed, want) {
+		t.Fatalf("ParseResourceNameList() = %v, want %v", parsed, want)
+	}
+
+	cfg := Config{EnableRDMA: true, RDMAResources: parsed}
+	if !cfg.HasRDMARequest(corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{"rdma/roce_gdr": apiresource.MustParse("1")},
+	}) {
+		t.Fatal("HasRDMARequest() = false, want true for configured RDMA resource")
+	}
+	if cfg.HasRDMARequest(corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceName(DefaultRDMAResourcesFlag): apiresource.MustParse("0")},
+	}) {
+		t.Fatal("HasRDMARequest(0) = true, want false")
+	}
+}
+
+func TestConfigIdleShutdownWakeTCPAndDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	cfg := Config{
+		InitImage:                  testInitImage,
+		DefaultIdleShutdownMinutes: 60,
+		MaxIdleShutdownMinutes:     240,
+		WakeBindAddress:            ":8090",
+		AccessTCPGateway:           types.NamespacedName{Namespace: "gateway", Name: "tcp-gw"},
+		AccessTCPSection:           "tcp",
+		EnableTenantNetworkPolicy:  true,
+		DiagnosticsInterval:        5 * time.Minute,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() valid v0.9.0 config returned error: %v", err)
+	}
+	if !cfg.NorthboundEnabled() {
+		t.Fatal("NorthboundEnabled() = false with AccessTCPGateway set, want true")
+	}
+	if !cfg.WakeProxyEnabled() {
+		t.Fatal("WakeProxyEnabled() = false for :8090, want true")
+	}
+	if (Config{WakeBindAddress: "0"}).WakeProxyEnabled() {
+		t.Fatal("WakeProxyEnabled() = true for \"0\", want false")
+	}
+	if got := cfg.EffectiveIdleShutdownMinutes(0); got != 60 {
+		t.Fatalf("EffectiveIdleShutdownMinutes(0) = %d, want 60", got)
+	}
+	if got := cfg.EffectiveIdleShutdownMinutes(120); got != 120 {
+		t.Fatalf("EffectiveIdleShutdownMinutes(120) = %d, want 120", got)
+	}
+	if got := cfg.EffectiveIdleShutdownMinutes(400); got != 240 {
+		t.Fatalf("EffectiveIdleShutdownMinutes(400) = %d, want 240", got)
+	}
+
+	invalidConfigs := []Config{
+		{InitImage: testInitImage, DefaultIdleShutdownMinutes: -1},
+		{InitImage: testInitImage, MaxIdleShutdownMinutes: -5},
+		{InitImage: testInitImage, DefaultIdleShutdownMinutes: 300, MaxIdleShutdownMinutes: 120},
+		{InitImage: testInitImage, DiagnosticsInterval: -time.Second},
+		{InitImage: testInitImage, WakeBindAddress: "invalid-no-port"},
+		{InitImage: testInitImage, WakeBindAddress: ":0"},
+		{InitImage: testInitImage, WakeBindAddress: ":70000"},
+	}
+	for i, bad := range invalidConfigs {
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("invalidConfigs[%d] (%+v) unexpectedly passed Validate()", i, bad)
+		}
+	}
+}
+
+func TestConfigImageRegistryAllowed(t *testing.T) {
+	t.Parallel()
+
+	if !(Config{}).ImageRegistryAllowed("anything.example.com/team/img:v1") {
+		t.Fatal("empty allowlist must allow any image")
+	}
+
+	cfg := Config{
+		AllowedImageRegistries: []string{
+			testRegistryNVCR,
+			"https://ghcr.io/scclabs/",
+			"docker.io/library",
+			"cr.local:5000/team-a",
+		},
+	}
+	allowed := []string{
+		testTplImage,
+		"ghcr.io/scclabs/devbox:v0.9.0",
+		"ubuntu:24.04",
+		"docker.io/library/alpine:3.20",
+		"cr.local:5000/team-a/my-img:v1",
+	}
+	for _, img := range allowed {
+		if !cfg.ImageRegistryAllowed(img) {
+			t.Fatalf("ImageRegistryAllowed(%q) = false, want true", img)
+		}
+	}
+
+	denied := []string{
+		"nvcr.io.evil.com/nvidia/pytorch:25.08",
+		"ghcr.io/scclabs-evil/devbox:v0.9.0",
+		"pytorch/pytorch:2.4.0",
+		"cr.local:5000/team-b/my-img:v1",
+		":::invalid-ref",
+	}
+	for _, img := range denied {
+		if cfg.ImageRegistryAllowed(img) {
+			t.Fatalf("ImageRegistryAllowed(%q) = true, want false", img)
 		}
 	}
 }

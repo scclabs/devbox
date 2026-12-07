@@ -1,0 +1,17 @@
+{{- $rbac := .Values.rbac | default dict }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- if and (eq (toString $rbac.create) "true") (eq (toString $metrics.enabled) "true") }}
+# ClusterRole granting read-only access to the controller's secured /metrics
+# endpoint. Bind a Prometheus or scraper ServiceAccount to this ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "devbox.fullname" . }}-metrics-reader
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+rules:
+  - nonResourceURLs:
+      - "/metrics"
+    verbs:
+      - get
+{{- end }}

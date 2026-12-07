@@ -295,7 +295,7 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(container.Resources.Limits).To(HaveKey(corev1.ResourceEphemeralStorage))
 			var scratchVol *corev1.Volume
 			for i := range job.Spec.Template.Spec.Volumes {
-				if job.Spec.Template.Spec.Volumes[i].Name == "scratch" {
+				if job.Spec.Template.Spec.Volumes[i].Name == testScratchVolName {
 					scratchVol = &job.Spec.Template.Spec.Volumes[i]
 				}
 			}

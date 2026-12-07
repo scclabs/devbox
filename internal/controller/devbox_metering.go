@@ -54,6 +54,10 @@ func (r *DevBoxReconciler) settleMetering(ctx context.Context, box *devpilotv1al
 			reason = devpilotv1alpha1.EndReasonPreempted
 		case devpilotv1alpha1.StopReasonIdleTimeout:
 			reason = devpilotv1alpha1.EndReasonIdleTimeout
+		case devpilotv1alpha1.StopReasonMaxRunDuration:
+			reason = devpilotv1alpha1.EndReasonMaxRunDuration
+		case devpilotv1alpha1.StopReasonScheduled:
+			reason = devpilotv1alpha1.EndReasonScheduled
 		}
 		closeSegment(box, now, reason)
 	case devpilotv1alpha1.PhaseFailed:

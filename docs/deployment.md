@@ -4,7 +4,7 @@
 
 1. Kubernetes ≥ 1.28，节点 containerd 开启 NRI（`/var/run/nri/nri.sock`）并部署 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) DaemonSet。
 2. 一个 `ReadWriteOnce` 块存储 StorageClass（如 Ceph RBD `block-nvme`、VAST Block `block-vast-cs`；或使用 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)）。根盘**不能**使用节点本地盘，否则节点回收即数据丢失。
-3. 如需在线提交，StorageClass 对应的 `VolumeSnapshotClass`（如 `csi-rbdplugin-snapclass`、`vast-snapshot-cs`）。
+3. 如需在线提交或 `DevBoxOperation` `type: Snapshot` 快照克隆，配置 StorageClass 对应的 `VolumeSnapshotClass`（如 `csi-rbdplugin-snapclass`、`vast-snapshot-cs`）。
 4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
 5. 如需让开发机内 `free` / `lscpu` / `iostat` / `top` / `uptime` 仅展示本 Pod Cgroup v2 配额与归属块盘，在节点部署 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri) DaemonSet 并在 Operator 开启 `resourceView.enabled: true`（`--enable-resource-view`）。
 6. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
@@ -13,12 +13,12 @@
 
 ```bash
 helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
-  --version 0.8.2 \
+  --version 0.9.0 \
   --namespace devbox-system --create-namespace \
   --set defaults.rootDiskStorageClass=block-nvme
 ```
 
-`defaults.rootDiskStorageClass` 必须设置（或每个 `DevBox` 显式写 `spec.rootDisk.storageClassName`），否则根盘创建会以 `RootDiskStorageClassRequired` 失败——Operator 不会静默回退到集群默认 StorageClass。
+`defaults.rootDiskStorageClass` 必须设置（或每个 `DevBox` / `DevBoxTemplate` 显式写 `rootDisk.storageClassName`），否则根盘创建会以 `RootDiskStorageClassRequired` 失败——Operator 不会静默回退到集群默认 StorageClass。
 
 ## Helm values
 
@@ -40,23 +40,35 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `defaults.rootDiskAccessMode` | `"ReadWriteOnce"` | `--root-disk-access-mode`（`ReadWriteOnce` / `ReadWriteOncePod`） |
 | `defaults.snapshotClassByStorageClass` | `block-nvme: csi-rbdplugin-snapclass`、`block-vast-cs: vast-snapshot-cs` | `--registry-default-snapshot-class` |
 | `defaults.freezeCSIDrivers` | `loop.csi.scclabs.dev`、`loop.devbox.scclabs.dev` | `--freeze-csi-drivers` |
-| `defaults.pingGroupRange` | `"0 2147483647"` | `--devbox-ping-group-range`（`"0 0"` 仅 root，`"1 0"` 显式禁用，`""`/`null` 不注入；仅对新建/重启 Pod 生效） |
+| `defaults.pingGroupRange` | `"0 2147483647"` | `--devbox-ping-group-range`（`"0 0"` 仅 root，`"1 0"` 显式禁用，`""`/`null` 不注入） |
+| `defaults.idleShutdownMinutes` | `0` | `--default-idle-shutdown-minutes`（集群默认闲置关机分钟数，`0` 关闭） |
+| `defaults.maxIdleShutdownMinutes` | `0` | `--max-idle-shutdown-minutes`（集群最大允许闲置关机分钟数，`0` 不限制） |
+| `defaults.allowedImageRegistries` | `[]` | `--allowed-image-registries`（允许拉取的镜像仓库域名或前缀列表，如 `["nvcr.io","ghcr.io/scclabs/"]`） |
+| `defaults.gpuResources` | `"nvidia.com/gpu=nvidia"` | `--gpu-resources`（逗号分隔的 `resourceName[=runtimeClass]` 映射，支持多厂商 GPU/NPU） |
 | `docker.enabled` | `false` | `--enable-docker`（需集群已部署 `scclabs/docker-nri`） |
 | `docker.storageLimit` | `50Gi` | `--docker-storage-limit`（无状态模式单 Pod 默认内置 Docker 存储配额） |
-| `docker.nodeSelector` | `""` | `--docker-node-selector`（`"k=v,..."`；仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器，用户显式 `spec.nodeSelector` 优先） |
-| `resourceView.enabled` | `false` | `--enable-resource-view`（需集群已部署 `scclabs/resview-nri`，使 `free`/`lscpu`/`iostat` 只看本 Pod 资源） |
+| `docker.nodeSelector` | `""` | `--docker-node-selector`（`"k=v,..."`；仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器） |
+| `resourceView.enabled` | `false` | `--enable-resource-view`（需集群已部署 `scclabs/resview-nri`） |
+| `rdma.enabled` / `rdma.resources` | `false` / `"rdma/hca"` | `--enable-rdma` / `--rdma-resources`（启用后对申请对应资源的 DevBox 授予 `IPC_LOCK` 并透传 `k8s.v1.cni.cncf.io/networks`） |
+| `diagnostics.interval` | `""` | `--diagnostics-interval`（周期采样根盘水位、OOM 与 GPU 活跃状态，如 `"5m"`；空或 `"0"` 关闭） |
+| `networkPolicy.tenant.enabled` | `false` | `--enable-tenant-network-policy`（为每个 DevBox Pod 托管租户隔离 `NetworkPolicy`，阻断 `169.254.0.0/16`） |
+| `wake.enabled` / `wake.port` / `wake.service.port` | `false` / `8082` / `8082` | 启用 Scale-to-Zero 自动唤醒代理（`--wake-bind-address=:8082`）并创建 ClusterIP Service `<fullname>-wake` |
 | `admissionPolicy.nri.enabled` / `exemptUsers` | `false` / `[]` | K8s ≥ 1.30 `ValidatingAdmissionPolicy`，禁止非控制器主体在 Pod 上注入 NRI 注解 |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |
+| `access.tcpGateway` / `tcpSection` | `""` / `""` | `--access-tcp-gateway` / `--access-tcp-section`（`protocol: TCP` 端口 `TCPRoute` 绑定） |
 | `access.sshGateway` / `sshTrustedKeys` | `""` / `""` | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` |
 | `access.domain` / `scheme` / `publicPort` / `sshHost` | `""` / `""` / `0` / `""` | `--access-domain` / `--access-scheme` / `--access-public-port` / `--access-ssh-host` |
 | `access.gateway.create` | `false` | 由 Chart 创建 Gateway |
 | `access.gateway.name` / `gatewayClassName` / `port` | `devbox` / `agentgateway` / `2233` | Chart 创建的 Gateway |
 | `access.gateway.tls.enabled` / `tls.secretName` | `false` / `<name>-tls` | Gateway listener TLS |
 | `access.gateway.tls.certManager.enabled` / `issuerRef` / `dnsNames` | `false` / `ClusterIssuer` + 空名 / 由 hostname 推导 | cert-manager 证书 |
-| `webhook.enabled` / `webhook.port` / `webhook.secretName` | `false` / `9443` / `webhook-server-cert` | 准入 Webhook |
-| `metrics.enabled` / `metrics.service.port` | `true` / `8443` | metrics Service |
-| `rbac.create` / `rbac.memberRoles` | `true` / `true` | 控制器 ClusterRole、项目聚合角色 |
+| `webhook.enabled` / `port` / `secretName` / `failurePolicy` | `false` / `9443` / `webhook-server-cert` / `Fail` | 内置渲染 Webhook Service、`MutatingWebhookConfiguration` 与 `ValidatingWebhookConfiguration` |
+| `webhook.certManager.enabled` / `certificateName` / `issuerRef` / `webhook.caBundle` | `false` / `<fullname>-serving-cert` / `Issuer` + 空名 / `""` | cert-manager 自动注入 CA（填 `issuerRef.name` 时同时创建 `Certificate`）或手工传入 base64 `caBundle` |
+| `metrics.enabled` / `metrics.service.port` | `true` / `8443` | metrics HTTPS Service |
+| `metrics.serviceMonitor.*` | `enabled: false`、`interval: 30s`、`insecureSkipVerify: true`、`labels: {}` | 内置渲染 Prometheus Operator `ServiceMonitor`（支持 `namespace`、`scrapeTimeout`、`bearerTokenFile`、`serverName`、`tlsConfig`） |
+| `rbac.create` / `rbac.memberRoles` | `true` / `true` | 控制器 ClusterRole、项目聚合角色（含 `devboxtemplates` 只读） |
 | `leaderElection.enabled` | `true` | `--leader-elect` |
+| `controller.kubeAPIQPS` / `kubeAPIBurst` / `maxConcurrentReconciles` | `50` / `100` / `10` | 客户端限流与单控制器最大并发调谐数 |
 | `namespaceOverride` | `""` | 运行命名空间 |
 | `imagePullSecrets` | `[]` | 控制器拉取凭证 |
 | `env` / `extraArgs` | `[]` | 追加环境变量和参数 |
@@ -96,6 +108,14 @@ extraArgs:
 | `--commit-scratch-size-limit` | `64Gi` | Commit 构建 Job `/scratch` emptyDir 与临时存储上限 |
 | `--retention-reclaim` | `trash` | `trash` / `delete` |
 | `--retention-days-after-stop` | `15` | `0` 关闭 |
+| `--default-idle-shutdown-minutes` | `0` | 集群默认闲置关机分钟数，`0` 关闭 |
+| `--max-idle-shutdown-minutes` | `0` | 集群最大允许闲置关机分钟数，`0` 不限制 |
+| `--allowed-image-registries` | 空 | 逗号分隔的允许基础镜像仓库域名或前缀（如 `nvcr.io,ghcr.io/scclabs/`） |
+| `--enable-tenant-network-policy` | `false` | 为每个 DevBox Pod 托管租户隔离 `NetworkPolicy` |
+| `--gpu-resources` | `nvidia.com/gpu=nvidia` | 逗号分隔的 `resourceName[=runtimeClass]` 加速器映射 |
+| `--enable-rdma` / `--rdma-resources` | `false` / `rdma/hca` | 开启 RDMA 支持及 RDMA 扩展资源名列表 |
+| `--diagnostics-interval` | `0` | 周期性容器内诊断采样间隔（如 `5m`），`0` 关闭 |
+| `--wake-bind-address` | 空 | Auto-Wake HTTP 代理监听地址（如 `:8082`），空或 `0` 关闭 |
 | `--build-namespace-suffix` | `-build` | 凭证隔离命名空间后缀 |
 | `--prewarm-namespace` | 空 | 回退 `DEVBOX_NAMESPACE`，再回退 `devbox-system` |
 | `--prepull-threshold` | `20Gi` | `0` 关闭自动预拉取 |
@@ -105,10 +125,11 @@ extraArgs:
 | `--enable-docker` | `false` | 允许创建 `spec.docker.enabled: true` 的 DevBox Pod |
 | `--docker-storage-limit` | `50Gi` | 无状态模式单 Pod 默认内置 Docker 存储配额 |
 | `--docker-node-selector` | 空 | `key=value,...`，仅对启用内置 Docker 的 DevBox Pod 注入 |
-| `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"` 与 `resview.nri.scclabs.dev/single-process-oom.devbox: "true"`（需节点部署 `scclabs/resview-nri`） |
+| `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"` 与 `single-process-oom.devbox: "true"` |
 | `--kube-api-qps` / `--kube-api-burst` | `50` / `100` | Kubernetes API 客户端 QPS 与 Burst 上限 |
-| `--max-concurrent-reconciles` | `10` | 每个控制器的最大并发调谐 worker 数（`DevBox`/`DevBoxCommit`/`ImagePrewarm`/`DevBoxOperation` 均使用该值） |
+| `--max-concurrent-reconciles` | `10` | 每个控制器的最大并发调谐 worker 数 |
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |
+| `--access-tcp-gateway` / `--access-tcp-section` | 空 | TCP 端口 `TCPRoute` 绑定网关与监听器 |
 | `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址 |
 | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由与网关公钥 |
 
@@ -125,14 +146,22 @@ extraArgs:
 | `--install <path>` | — | 把自身拷到指定路径后退出（initContainer 用） |
 | `--root` | `/mnt/.devbox-rootdisk` | Fail-Closed 校验的根盘挂载路径（若仍挂载则拒绝启动） |
 | `--grace-period` | `20s` | SIGTERM 后受管命令的退出窗口 |
-| `--sync`（兼容别名 `--flush`） | `false` | 执行无特权 `sync(2)` 后退出（在线提交前） |
+| `--sync`（兼容别名 `--flush`） | `false` | 执行无特权 `sync(2)` 后退出（在线提交/快照前） |
 | `--noop` | `false` | 立即退出 0（0-GPU 拉取 Pod） |
 | `--hold` | `false` | 阻塞到 SIGTERM（ImagePrewarm 哨兵） |
+| `--sftp-server` | `false` | 内部 stdio SFTP 子进程模式（用于非 root UID 降权执行 SFTP） |
 | `--ssh-listen` | 空 | 内置 SSH 监听地址，如 `:22` |
-| `--ssh-host-key` / `--ssh-authorized-keys` / `--ssh-shell` | `<ssh-dir>/…` / `<ssh-dir>/authorized_keys` / `/bin/bash` | SSH 配置 |
-| `--docker` | `false` | 创建 `/var/run/docker.sock -> /run/devbox-docker/docker.sock` 与 `/etc/profile.d/zz-devbox-docker.sh` |
+| `--ssh-host-key` / `--ssh-authorized-keys` / `--ssh-shell` | `<ssh-dir>/…` / `<ssh-dir>/authorized_keys` / `/bin/bash` | SSH 密钥与登录 shell 配置 |
+| `--ssh-allow-agent-forwarding` | `false` | 允许 SSH Agent 转发（`auth-agent-req@openssh.com`） |
+| `--ssh-allow-reverse-port-forwarding` | `false` | 允许回环 SSH 反向端口转发（`tcpip-forward`） |
+| `--workdir` | 空 | 生命周期钩子、主进程与 SSH/SFTP 会话的首选工作目录 |
+| `--run-as-user` / `--run-as-group` / `--supplemental-groups` | 空 | 可选非 root UID / GID / 附加 GID（逗号分隔），在 Linux 上对子进程与 SSH/SFTP 降权 |
+| `--post-create-cmd` / `--post-start-cmd` | 空 | JSON 字符串数组格式的生命周期钩子命令 |
+| `--post-create-marker` / `--hook-timeout` | `/var/lib/devbox/.post-create-done` / `5m` | `postCreateCommand` 原子标记文件路径与单个钩子超时上限 |
+| `--docker` | `false` | 校验 `docker-nri` socket 挂载并配置 `/var/run/docker.sock` 与登录 shell PATH |
 | `--docker-mount` | `/run/devbox-docker` | `--docker` 启用时由 `docker-nri` 挂载的目录 |
-| `--check-idle <duration>` | `0` | 检查容器内活跃度（GPU/CPU/IO/SSH）并在 stdout 输出 JSON 后退出 |
+| `--check-idle <duration>` | `0` | 检查容器内活跃度（多厂商 GPU/CPU/IO/SSH）并在 stdout 输出 JSON 后退出 |
+| `--diagnostics` | `false` | 读取 tmpfs 诊断状态并结合实时加速器检测，输出 `RuntimeState` JSON 后退出 |
 | `--state-path` | `/run/devbox/state.json` | 内存态活跃度与诊断状态文件路径 |
 | `--` | — | 其后为受管的用户命令 |
 
@@ -157,16 +186,20 @@ extraArgs:
 | `--dry-run` | `false` | 只生成层不推送 |
 | `--upload-chunk-size` | 内置值 | 分块上传大小，`0` 表示单请求 |
 
-## 启用准入 Webhook 与 CRD 升级
+## 启用内置 Webhook、ServiceMonitor、Auto-Wake 与 CRD 升级
 
-- **Webhook**：Chart 只在 `webhook.enabled: true` 时让管理器提供 Webhook 服务，并挂载 `webhook.secretName` 指向的 TLS Secret（`tls.crt` / `tls.key`）。`ValidatingWebhookConfiguration` / `MutatingWebhookConfiguration` 需按集群实际服务名与命名空间从 [`config/webhook/manifests.yaml`](../config/webhook/manifests.yaml) 自行注册（cert-manager 可负责证书注入）。未启用时，镜像锁定与 `storageClassName` 不可变这两条保护不生效。
-- **CRD 升级**：Chart 把 CRD 放在 `crds/`：Helm 只在首次安装时创建，**升级不会更新，卸载也不会删除**。升级包含 CRD 变更的版本时，需要手工 `kubectl apply -f config/crd/bases/`。
+- **内置准入 Webhook**：Helm Chart 已内置渲染 `<fullname>-webhook-service`、`MutatingWebhookConfiguration`（`CREATE`/`UPDATE`）与 `ValidatingWebhookConfiguration`（`CREATE`/`UPDATE`/`DELETE`），无需再手工套用 `config/webhook/manifests.yaml`：
+  - **推荐（cert-manager）**：设置 `webhook.enabled=true`、`webhook.certManager.enabled=true` 与 `webhook.certManager.issuerRef.name=<issuer>`，Chart 自动创建 `Certificate` 并注入 `cert-manager.io/inject-ca-from`。若集群已提前创建证书，可省略 `issuerRef.name` 并按需指定 `webhook.certManager.certificateName` 与 `webhook.secretName`。
+  - **自定义 CA**：保持 `webhook.certManager.enabled=false`，预先创建包含 `tls.crt`/`tls.key` 的 Secret（`webhook.secretName`），并通过 `webhook.caBundle` 传入 base64 编码的 PEM CA。
+- **内置 Prometheus `ServiceMonitor`**：开启 `metrics.enabled=true` 与 `metrics.serviceMonitor.enabled=true` 即可渲染 `monitoring.coreos.com/v1` `ServiceMonitor`，可通过 `metrics.serviceMonitor.labels` 匹配 Prometheus 实例的 `serviceMonitorSelector`，生产环境建议将 `insecureSkipVerify` 设为 `false` 并配置 `serverName` 与 `tlsConfig`。
+- **内置 Scale-to-Zero Auto-Wake**：开启 `wake.enabled=true` 后，控制器在 `wake.port`（默认 `8082`）启动唤醒代理，Chart 同步创建 ClusterIP Service `<fullname>-wake`（端口 `wake.service.port`，默认 `8082`），供内部网关/入口调用 `/wake/{namespace}/{name}` 与 `/healthz`。
+- **CRD 升级**：Chart 把 CRD 放在 `crds/`：Helm 只在首次安装时创建，**升级不会更新，卸载也不会删除**。升级包含 CRD 变更的版本（例如升级至 `0.9.0` 新增 `DevBoxTemplate` 及字段扩展）时，须先执行 `kubectl apply -f config/crd/bases/`（或 `kubectl apply --server-side -f charts/devbox/crds/`）。
 - **本地部署**：
 
 ```bash
-make install                                   # 安装 CRD
+make install                                   # 安装 / 更新 CRD
 make deploy IMG=<registry>/devbox:<tag>        # Kustomize 部署控制器
-make helm-install VERSION=<tag> HELM_EXTRA_ARGS='--set defaults.rootDiskStorageClass=block-nvme'
+make helm-install VERSION=0.9.0 HELM_EXTRA_ARGS='--set defaults.rootDiskStorageClass=block-nvme'
 ```
 
 本地运行时 `make run` 使用当前 kubeconfig，需要已安装 CRD，并显式传入 `--devbox-init-image`、`--devbox-commit-image` 与 `--default-root-disk-storage-class`。

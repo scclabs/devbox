@@ -91,6 +91,17 @@ func main() {
 	var accessHTTPSection string
 	var accessSSHGateway string
 	var sshGatewayTrustedKeys string
+	var accessTCPGateway string
+	var accessTCPSection string
+	var wakeBindAddress string
+	var defaultIdleShutdownMinutes int
+	var maxIdleShutdownMinutes int
+	var allowedImageRegistries string
+	var enableTenantNetworkPolicy bool
+	var gpuResources string
+	var enableRDMA bool
+	var rdmaResources string
+	var diagnosticsInterval time.Duration
 	var pingGroupRange string
 	var enableDocker bool
 	var dockerStorageLimit string
@@ -177,6 +188,35 @@ func main() {
 	flag.StringVar(&accessSSHHost, "access-ssh-host", "",
 		"Public SSH gateway address, optionally with port (for example gw.example.com:2222), "+
 			"published in status.endpoints.ssh. Empty uses the first address the SSHGateway reports.")
+	flag.StringVar(&accessTCPGateway, "access-tcp-gateway", "",
+		"Gateway API Gateway, as <namespace>/<name>, that DevBox protocol=TCP ports attach to "+
+			"via TCPRoute. Empty disables operator-managed TCP routing.")
+	flag.StringVar(&accessTCPSection, "access-tcp-section", "",
+		"Listener (sectionName) on --access-tcp-gateway that TCPRoutes bind to. "+
+			"Empty binds to every compatible listener.")
+	flag.StringVar(&wakeBindAddress, "wake-bind-address", "",
+		"HTTP listen address for the DevBox auto-wake proxy (e.g. :8090). "+
+			"Empty or 0 disables the wake proxy.")
+	flag.IntVar(&defaultIdleShutdownMinutes, "default-idle-shutdown-minutes", 0,
+		"Cluster-wide default idle shutdown threshold in minutes when "+
+			"spec.lifecycle.idleShutdownMinutes is omitted. 0 disables.")
+	flag.IntVar(&maxIdleShutdownMinutes, "max-idle-shutdown-minutes", 0,
+		"Cluster-wide maximum allowed spec.lifecycle.idleShutdownMinutes. 0 disables the cap.")
+	flag.StringVar(&allowedImageRegistries, "allowed-image-registries", "",
+		"Optional comma-separated allowed registry hosts or repository prefixes for DevBox "+
+			"base images (e.g. nvcr.io,ghcr.io/scclabs/). Empty permits any registry.")
+	flag.BoolVar(&enableTenantNetworkPolicy, "enable-tenant-network-policy", false,
+		"Manage a tenant isolation NetworkPolicy for each DevBox workload Pod.")
+	flag.StringVar(&gpuResources, "gpu-resources", controller.DefaultGPUResourcesFlag,
+		"Comma-separated GPU/accelerator resource to RuntimeClass mappings "+
+			"(resourceName[=runtimeClass], e.g. nvidia.com/gpu=nvidia,amd.com/gpu).")
+	flag.BoolVar(&enableRDMA, "enable-rdma", false,
+		"Enable RDMA support for DevBoxes requesting configured --rdma-resources.")
+	flag.StringVar(&rdmaResources, "rdma-resources", controller.DefaultRDMAResourcesFlag,
+		"Comma-separated extended Kubernetes resource names treated as RDMA devices.")
+	flag.DurationVar(&diagnosticsInterval, "diagnostics-interval", 0,
+		"Interval for periodic in-container runtime diagnostics sampling (e.g. 5m). "+
+			"0 disables periodic diagnostics.")
 	flag.StringVar(&pingGroupRange, "devbox-ping-group-range", controller.DefaultPingGroupRange,
 		"Inclusive GID range (\"<min> <max>\") set on DevBox pods via the net.ipv4.ping_group_range safe sysctl "+
 			"so ping works without CAP_NET_RAW. Narrow to \"0 0\" for root-only ping, \"1 0\" to explicitly "+
@@ -229,11 +269,12 @@ func main() {
 		setupLog.Error(err, "Failed to parse --prepull-threshold")
 		os.Exit(1)
 	}
-	var gatewayRefs [3]types.NamespacedName
+	var gatewayRefs [4]types.NamespacedName
 	for i, ref := range []struct{ flag, value string }{
 		{"--access-http-gateway", accessHTTPGateway},
 		{"--access-ssh-gateway", accessSSHGateway},
 		{"--ssh-gateway-trusted-keys", sshGatewayTrustedKeys},
+		{"--access-tcp-gateway", accessTCPGateway},
 	} {
 		parsed, parseErr := controller.ParseObjectRef(ref.value)
 		if parseErr != nil {
@@ -250,6 +291,11 @@ func main() {
 	parsedDockerNodeSelector, err := controller.ParseNodeSelector(dockerNodeSelector)
 	if err != nil {
 		setupLog.Error(err, "Failed to parse --docker-node-selector")
+		os.Exit(1)
+	}
+	parsedGPUResources, err := controller.ParseGPUResources(gpuResources)
+	if err != nil {
+		setupLog.Error(err, "Failed to parse --gpu-resources")
 		os.Exit(1)
 	}
 	retentionDays := int32(retentionDaysAfterStop)
@@ -274,6 +320,17 @@ func main() {
 		AccessHTTPSection:           accessHTTPSection,
 		AccessSSHGateway:            gatewayRefs[1],
 		SSHGatewayTrustedKeys:       gatewayRefs[2],
+		AccessTCPGateway:            gatewayRefs[3],
+		AccessTCPSection:            accessTCPSection,
+		WakeBindAddress:             wakeBindAddress,
+		DefaultIdleShutdownMinutes:  int32(defaultIdleShutdownMinutes),
+		MaxIdleShutdownMinutes:      int32(maxIdleShutdownMinutes),
+		AllowedImageRegistries:      controller.ParseStringList(allowedImageRegistries),
+		EnableTenantNetworkPolicy:   enableTenantNetworkPolicy,
+		GPUResources:                parsedGPUResources,
+		EnableRDMA:                  enableRDMA,
+		RDMAResources:               controller.ParseResourceNameList(rdmaResources),
+		DiagnosticsInterval:         diagnosticsInterval,
 		PingGroupRange:              &parsedPingGroupRange,
 		EnableDocker:                enableDocker,
 		DockerStorageLimit:          dockerStorageLimit,
@@ -305,7 +362,15 @@ func main() {
 		"accessPublicPort", operatorConfig.AccessPublicPort,
 		"accessHTTPGateway", operatorConfig.AccessHTTPGateway.String(),
 		"accessSSHGateway", operatorConfig.AccessSSHGateway.String(),
+		"accessTCPGateway", operatorConfig.AccessTCPGateway.String(),
 		"sshGatewayTrustedKeys", operatorConfig.SSHGatewayTrustedKeys.String(),
+		"wakeBindAddress", operatorConfig.WakeBindAddress,
+		"defaultIdleShutdownMinutes", operatorConfig.DefaultIdleShutdownMinutes,
+		"maxIdleShutdownMinutes", operatorConfig.MaxIdleShutdownMinutes,
+		"enableTenantNetworkPolicy", operatorConfig.EnableTenantNetworkPolicy,
+		"gpuResources", operatorConfig.GPUResourcesMapping(),
+		"enableRDMA", operatorConfig.EnableRDMA,
+		"diagnosticsInterval", operatorConfig.DiagnosticsInterval.String(),
 		"pingGroupRange", operatorConfig.EffectivePingGroupRange(),
 		"enableDocker", operatorConfig.EnableDocker,
 		"dockerStorageLimit", operatorConfig.EffectiveDockerStorageLimit(),
@@ -425,12 +490,14 @@ func main() {
 		setupLog.Error(err, "Failed to register field indexes")
 		os.Exit(1)
 	}
+	controller.RegisterDevBoxMetrics(mgr.GetClient())
 
 	if err := (&controller.DevBoxReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
 		Config:                  operatorConfig,
 		IdleChecker:             &controller.ExecIdleChecker{Config: mgr.GetConfig()},
+		DiagnosticsChecker:      &controller.PodDiagnosticsChecker{Config: mgr.GetConfig()},
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devbox")
@@ -449,7 +516,11 @@ func main() {
 	}
 	// nolint:goconst
 	if enableWebhooks {
-		if err := webhookv1alpha1.SetupDevBoxWebhookWithManager(mgr); err != nil {
+		if err := webhookv1alpha1.SetupDevBoxWebhookWithOptions(mgr, webhookv1alpha1.DevBoxWebhookOptions{
+			AllowedImageRegistries:     operatorConfig.AllowedImageRegistries,
+			DefaultIdleShutdownMinutes: operatorConfig.DefaultIdleShutdownMinutes,
+			MaxIdleShutdownMinutes:     operatorConfig.MaxIdleShutdownMinutes,
+		}); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "DevBox")
 			os.Exit(1)
 		}
@@ -468,10 +539,21 @@ func main() {
 		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
 		Config:                  operatorConfig,
+		Flusher:                 &controller.ExecFlusher{Config: mgr.GetConfig()},
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devboxoperation")
 		os.Exit(1)
+	}
+	if operatorConfig.WakeProxyEnabled() {
+		wakeServer := controller.NewWakeServer(
+			mgr.GetClient(), mgr.GetAPIReader(), operatorConfig.WakeBindAddress,
+		)
+		if err := mgr.Add(wakeServer); err != nil {
+			setupLog.Error(err, "Failed to register auto-wake server",
+				"wakeBindAddress", operatorConfig.WakeBindAddress)
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 

@@ -82,7 +82,6 @@ var _ = Describe("ImagePrewarm Controller", func() {
 	}
 
 	It("rolls out prewarm pods respecting maxConcurrency, nodeSelector, and tolerations", func() {
-		const testBoolTrue = "true"
 		selector := map[string]string{namespace + "/gpu-present": testBoolTrue}
 		toleration := corev1.Toleration{Key: namespace + "/gpu", Operator: corev1.TolerationOpExists}
 		taints := make([]corev1.Taint, 0, 2)
@@ -157,7 +156,7 @@ var _ = Describe("ImagePrewarm Controller", func() {
 	})
 
 	It("creates --hold sentinel pods when pinImage is true", func() {
-		selector := map[string]string{namespace + "/pin": "true"}
+		selector := map[string]string{namespace + "/pin": testBoolTrue}
 		nodeName := namespace + "-pin-node"
 		createTestNode(nodeName, true, selector, nil, nil)
 
@@ -190,7 +189,7 @@ var _ = Describe("ImagePrewarm Controller", func() {
 	})
 
 	It("marks Degraded on failed pods, cleans up expired TTL resources, and deletes owned pods on deletion", func() {
-		selector := map[string]string{namespace + "/ttl": "true"}
+		selector := map[string]string{namespace + "/ttl": testBoolTrue}
 		createTestNode(namespace+"-ttl-node", true, selector, nil, nil)
 
 		key := createPrewarm(&devpilotv1alpha1.ImagePrewarm{
@@ -253,7 +252,7 @@ var _ = Describe("ImagePrewarm Controller", func() {
 		}
 		Expect(k8sClient.Create(ctx, srcSecret)).To(Succeed())
 
-		selector := map[string]string{namespace + "/priv": "yes"}
+		selector := map[string]string{namespace + "/priv": testLabelYes}
 		createTestNode(namespace+"-priv-node", true, selector, nil, nil)
 
 		key := createPrewarm(&devpilotv1alpha1.ImagePrewarm{
@@ -306,7 +305,7 @@ var _ = Describe("ImagePrewarm Controller", func() {
 			Data:       map[string][]byte{"password": []byte("s3cret")},
 		})).To(Succeed())
 
-		selector := map[string]string{namespace + "/prune": "yes"}
+		selector := map[string]string{namespace + "/prune": testLabelYes}
 		createTestNode(namespace+"-prune-node", true, selector, nil, nil)
 		key := createPrewarm(&devpilotv1alpha1.ImagePrewarm{
 			ObjectMeta: metav1.ObjectMeta{Name: namespace + "-prune"},

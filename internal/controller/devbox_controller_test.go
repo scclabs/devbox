@@ -68,7 +68,7 @@ const (
 func newTestResolver() *fakeResolver {
 	return &fakeResolver{info: ImageInfo{
 		Digest:     testDigest,
-		Entrypoint: []string{"/opt/nvidia/nvidia_entrypoint.sh"},
+		Entrypoint: []string{testNvidiaEP},
 		Cmd:        []string{testPython, "-m", "torch.distributed.run"},
 	}}
 }
@@ -557,7 +557,7 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(box.Status.RootDisk.StorageClassName).To(Equal(testStorageClassNVMe))
 
 		By("keeping the existing PVC intact even when the operator default changes")
-		r.Config.DefaultRootDiskStorageClass = "block-vast-cs"
+		r.Config.DefaultRootDiskStorageClass = testStorageClassVast
 		markClaimBound(pvcKey)
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())

@@ -32,10 +32,10 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-// ExecFlusher reaches the devbox-init that runs as PID 1 of the DevBox pod.
-// Re-executing /proc/1/exe with --sync invokes an unprivileged sync() so dirty
-// pages in the overlay upper layer reach the root disk before the CSI snapshot
-// is taken.
+// ExecFlusher invokes devbox-init inside the DevBox pod so dirty pages in the
+// overlay upper layer reach the root disk before a CSI snapshot is taken.
+// Overlay-NRI pods execute InitBinaryPath with --sync (unprivileged sync());
+// legacy pre-NRI pods fall back to /proc/1/exe with --flush.
 type ExecFlusher struct {
 	// Config builds the exec clients. Nil means rest.InClusterConfig is used
 	// through a client built per cluster; the manager config is preferred.
@@ -46,19 +46,39 @@ type ExecFlusher struct {
 	clients execClientCache
 }
 
-// flushCommand is the argv handed to the DevBox container.
-// Pods assembled by overlay-nri use --sync (unprivileged syncfs); pre-existing
-// v0.7.x pods created before rolling upgrade have no overlay-nri annotation and
-// continue using --flush so their .meta/opaque-dirs.json is refreshed too.
-func flushCommand(pod *corev1.Pod) []string {
-	if pod != nil && pod.Annotations[devpilotv1alpha1.AnnotationOverlayMount] != "" {
-		return []string{selfExePath, "--sync"}
-	}
-	return []string{selfExePath, "--flush"}
+// legacySelfExePath reaches PID 1 (devbox-init) on legacy pre-NRI pods whose
+// /run/devbox mount was hidden behind .old_root after pivot_root.
+const legacySelfExePath = "/proc/1/exe"
+
+// podUsesOverlayNRI reports whether pod was assembled by host-side overlay-nri
+// rather than a legacy pre-NRI pivot_root container.
+func podUsesOverlayNRI(pod *corev1.Pod) bool {
+	return pod != nil && pod.Annotations[devpilotv1alpha1.AnnotationOverlayMount] != ""
 }
 
-// selfExePath is PID 1 of the main container, which is always devbox-init.
-const selfExePath = "/proc/1/exe"
+// devboxExecBinary returns the devbox-init path invoked over pods/exec.
+// Unprivileged overlay-nri pods drop CAP_SYS_PTRACE, so runc exec cannot stat
+// /proc/1/exe, whereas InitBinaryPath (/run/devbox/devbox-init) lives in the
+// merged rootfs and is hardened to 0:0 0755. Legacy pre-NRI pods without the
+// overlay-nri annotation fall back to legacySelfExePath.
+func devboxExecBinary(pod *corev1.Pod) string {
+	if podUsesOverlayNRI(pod) {
+		return InitBinaryPath
+	}
+	return legacySelfExePath
+}
+
+// flushCommand is the argv handed to the DevBox container.
+// Pods assembled by overlay-nri invoke InitBinaryPath with --sync (unprivileged
+// syncfs); pre-existing v0.7.x pods created before rolling upgrade have no
+// overlay-nri annotation and continue using legacySelfExePath with --flush so
+// their .meta/opaque-dirs.json is refreshed too.
+func flushCommand(pod *corev1.Pod) []string {
+	if podUsesOverlayNRI(pod) {
+		return []string{InitBinaryPath, "--sync"}
+	}
+	return []string{legacySelfExePath, "--flush"}
+}
 
 // Flush runs the sync/flush helper in the main container of the pod. Anything
 // other than a zero exit is reported so the commit fails instead of

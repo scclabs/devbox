@@ -59,6 +59,27 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- join "," $pairs -}}
 {{- end }}
 
+{{/* Rendered "resource[=runtimeClass],..." mapping for GPU/accelerator resources. */}}
+{{- define "devbox.gpuResources" -}}
+{{- $defaults := .Values.defaults | default dict -}}
+{{- $v := $defaults.gpuResources -}}
+{{- if kindIs "map" $v -}}
+{{- $pairs := list -}}
+{{- range $k, $rc := $v -}}
+{{- if $rc -}}
+{{- $pairs = append $pairs (printf "%s=%s" $k $rc) -}}
+{{- else -}}
+{{- $pairs = append $pairs $k -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $pairs -}}
+{{- else if kindIs "slice" $v -}}
+{{- join "," $v -}}
+{{- else if not (kindIs "invalid" $v) -}}
+{{- toString $v -}}
+{{- end -}}
+{{- end }}
+
 {{/* Target namespace for namespaced resources. */}}
 {{- define "devbox.namespace" -}}
 {{- .Values.namespaceOverride | default .Release.Namespace -}}
