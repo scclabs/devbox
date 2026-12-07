@@ -37,12 +37,22 @@ func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error)
 // startReaper is a no-op outside Linux.
 func startReaper() {}
 
+// drainReaper is a no-op outside Linux.
+func drainReaper() {}
+
+// applyNoNewPrivs is a no-op outside Linux.
+func applyNoNewPrivs(*int64) error { return nil }
+
 func configureHookCmd(cmd *exec.Cmd, hookCmd Command) error {
 	if err := validateCredentialIDs(hookCmd.RunAsUser, hookCmd.RunAsGroup, hookCmd.SupplementalGroups); err != nil {
 		return err
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return nil
+}
+
+func startHookCmd(cmd *exec.Cmd, _ Command) error {
+	return cmd.Start()
 }
 
 func killProcessGroup(pid int) {

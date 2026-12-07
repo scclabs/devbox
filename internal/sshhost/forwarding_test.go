@@ -591,7 +591,7 @@ func TestResolveWorkDirAndNonRootSessionEnv(t *testing.T) {
 	// Unknown non-root UID with HOME=/root falls back to WorkDir, or /tmp when WorkDir is empty.
 	unknownUID := int64(999991)
 	envWithWorkDir := resolveSessionEnv(
-		[]string{"PATH=/usr/bin", "HOME=" + defaultRootHome},
+		[]string{testPathEnv, "HOME=" + defaultRootHome},
 		sessionSpec{user: testUser, agentSock: "/tmp/ag/agent.sock"},
 		Config{RunAsUser: &unknownUID, WorkDir: testWorkDirPath},
 	)
@@ -614,7 +614,7 @@ func TestResolveWorkDirAndNonRootSessionEnv(t *testing.T) {
 	// Explicit non-root HOME in base env must be preserved.
 	envExplicit := resolveSessionEnv(
 		[]string{"HOME=/home/custom"},
-		sessionSpec{user: "dev"},
+		sessionSpec{user: testDevUser},
 		Config{RunAsUser: &unknownUID, WorkDir: testWorkDirPath},
 	)
 	if got := lastEnvValue(envExplicit, testHomeEnvKey); got != "/home/custom" {
@@ -629,6 +629,16 @@ func TestResolveWorkDirAndNonRootSessionEnv(t *testing.T) {
 		RunAsUser:      &neg,
 	}); err == nil {
 		t.Fatal("expected Serve to reject negative RunAsUser")
+	}
+	maxID := int64(math.MaxUint32)
+	if err := validateCredentialIDs(&maxID, nil, nil); err == nil {
+		t.Fatal("expected validateCredentialIDs to reject runAsUser == MaxUint32")
+	}
+	if err := validateCredentialIDs(nil, &maxID, nil); err == nil {
+		t.Fatal("expected validateCredentialIDs to reject runAsGroup == MaxUint32")
+	}
+	if err := validateCredentialIDs(nil, nil, []int64{maxID}); err == nil {
+		t.Fatal("expected validateCredentialIDs to reject supplemental group == MaxUint32")
 	}
 	tooBig := int64(math.MaxUint32) + 1
 	if err := validateCredentialIDs(nil, &tooBig, nil); err == nil {
@@ -765,4 +775,203 @@ func TestCreateAgentSocketChownsSocketBeforeDirAndPropagatesError(t *testing.T) 
 	if entries, readErr := os.ReadDir(shortBase); readErr != nil || len(entries) != 0 {
 		t.Fatalf("leftover entries after dir chown failure: %v (err=%v)", entries, readErr)
 	}
+}
+
+type failingAcceptListener struct {
+	err    error
+	closed atomic.Bool
+}
+
+func (l *failingAcceptListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l *failingAcceptListener) Close() error {
+	l.closed.Store(true)
+	return nil
+}
+func (l *failingAcceptListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP(loopbackIPv4), Port: 12345}
+}
+
+func TestReverseForwarderAcceptErrorReleasesListenerAndQuotaSlot(t *testing.T) {
+	global := newServerLimits(Config{MaxReverseForwardsGlobal: 1})
+	limits := newConnLimits(global, Config{})
+	rf := newReverseForwarder(context.Background(), nil, Config{MaxReverseForwards: 1}, limits, nil, func(string, ...any) {})
+
+	// Simulate handleStart having registered the listener and acquired 1 global slot.
+	if !global.reverseListeners.tryAcquire() {
+		t.Fatal("failed to acquire initial global reverse listener slot")
+	}
+	ln := &failingAcceptListener{err: errors.New("simulated EMFILE accept failure")}
+	key := reverseForwardKey{addr: loopbackIPv4, port: 12345}
+	rf.mu.Lock()
+	rf.listeners[key] = ln
+	rf.mu.Unlock()
+
+	rf.serveListener(key, ln, loopbackIPv4, 12345)
+
+	if !ln.closed.Load() {
+		t.Fatal("serveListener did not close listener after non-ErrClosed accept error")
+	}
+	rf.mu.Lock()
+	remaining := len(rf.listeners)
+	rf.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("serveListener leaked per-connection listener slot: remaining=%d", remaining)
+	}
+	if !global.reverseListeners.tryAcquire() {
+		t.Fatal("serveListener leaked global reverse listener semaphore slot")
+	}
+	global.reverseListeners.release()
+}
+
+func TestServeReversePortForwardingEnforcesGlobalLimit(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	addr := serve(t, Config{
+		HostKey:                    host,
+		AuthorizedKeys:             []ssh.PublicKey{client.PublicKey()},
+		AllowReversePortForwarding: true,
+		MaxReverseForwards:         2,
+		MaxReverseForwardsGlobal:   2,
+	})
+
+	dialClient := func() *ssh.Client {
+		c, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+			User:            testUser,
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+			HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+			Timeout:         5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	c1 := dialClient()
+	c2 := dialClient()
+
+	ln1, err := c1.Listen("tcp", testLoopbackListen)
+	if err != nil {
+		t.Fatalf("c1 listen 1: %v", err)
+	}
+	ln2, err := c1.Listen("tcp", testLoopbackListen)
+	if err != nil {
+		_ = ln1.Close()
+		t.Fatalf("c1 listen 2: %v", err)
+	}
+	defer func() { _ = ln2.Close() }()
+
+	// Global limit (2) is full, so c2 must be rejected.
+	if extra, extraErr := c2.Listen("tcp", testLoopbackListen); extraErr == nil {
+		_ = extra.Close()
+		_ = ln1.Close()
+		t.Fatal("expected c2 reverse forward to be rejected when MaxReverseForwardsGlobal=2 is full")
+	}
+
+	// Closing ln1 frees 1 global slot so c2 can bind cleanly.
+	addr1 := ln1.Addr().String()
+	_ = ln1.Close()
+	waitPortClosed(t, addr1)
+
+	ln3, err := c2.Listen("tcp", testLoopbackListen)
+	if err != nil {
+		t.Fatalf("c2 listen after global slot freed: %v", err)
+	}
+	_ = ln3.Close()
+}
+
+func TestServeAgentForwardingEnforcesBridgeConcurrencyLimit(t *testing.T) {
+	shortBase, err := os.MkdirTemp("/tmp", "dbx-ag-lim-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
+
+	conn := dialWithConfig(t, Config{
+		AllowAgentForwarding:   true,
+		AgentSocketBaseDir:     shortBase,
+		MaxAgentBridgesPerConn: 1,
+		MaxAgentBridgesGlobal:  1,
+	})
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyring := agent.NewKeyring()
+	if err := keyring.Add(agent.AddedKey{PrivateKey: priv, Comment: "limit-test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.ForwardToAgent(conn, keyring); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := conn.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+	if err := agent.RequestAgentForwarding(sess); err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Start(`echo "$SSH_AUTH_SOCK"; read dummy || true`); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockPath := strings.TrimSpace(line)
+
+	// Hold the single allowed agent bridge slot open.
+	firstConn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		t.Fatalf("first unix dial: %v", err)
+	}
+	ag1 := agent.NewClient(firstConn)
+	if keys, listErr := ag1.List(); listErr != nil || len(keys) != 1 {
+		_ = firstConn.Close()
+		t.Fatalf("first agent List = (%v, %v), want 1 key", keys, listErr)
+	}
+
+	// Second concurrent connection exceeds MaxAgentBridgesPerConn=1 and must be closed.
+	secondConn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err == nil {
+		defer func() { _ = secondConn.Close() }()
+		_ = secondConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 16)
+		if _, readErr := secondConn.Read(buf); readErr == nil {
+			t.Fatal("expected excess concurrent agent connection to be closed")
+		}
+	}
+
+	// Closing firstConn releases the slot so a subsequent agent request succeeds.
+	_ = firstConn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		thirdConn, dErr := net.DialTimeout("unix", sockPath, 2*time.Second)
+		if dErr == nil {
+			keys, lErr := agent.NewClient(thirdConn).List()
+			_ = thirdConn.Close()
+			if lErr == nil && len(keys) == 1 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("agent bridge concurrency slot did not recover after first connection closed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	_ = stdin.Close()
+	_ = sess.Wait()
 }

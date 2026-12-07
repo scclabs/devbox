@@ -41,3 +41,5 @@ func startPTY(cmd *exec.Cmd, _ *processCred) (*os.File, error) {
 func chownPathIfRoot(string, *int64, *int64) error { return nil }
 
 func needsCredentialDrop(Config) bool { return false }
+
+func startWithNoNewPrivs(_ Config, start func() error) error { return start() }

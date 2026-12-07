@@ -4,7 +4,7 @@ metadata:
   name: commit-pytorch-flashattn-v1
   namespace: default
 spec:
-  devBoxName: kcs-pytorch-dev
+  devBoxName: pytorch-dev
   destination:
     repository: registry.example.com/team/pytorch-flashattn  # 完整的 registry/project/repo，不含 tag
     tags:

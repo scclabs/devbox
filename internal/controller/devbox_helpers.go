@@ -17,18 +17,27 @@ limitations under the License.
 package controller
 
 import (
+	"container/list"
 	"context"
+	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -41,11 +50,20 @@ const (
 	// indexActiveOpByDevBox indexes non-terminal (Pending/Running) DevBoxOperations
 	// by spec.devBoxName for O(1) serialization and restore checks.
 	indexActiveOpByDevBox = "status.activeOpByDevBox"
+	// indexRouteByDevBox indexes Gateway/SSH routes by their DevBox owner label
+	// for O(1) route pruning per DevBox.
+	indexRouteByDevBox = "metadata.devboxRouteName"
 )
+
+type routeIndexKey struct {
+	indexer any
+	gvk     schema.GroupVersionKind
+}
 
 var (
 	fieldIndexMu    sync.Mutex
 	fieldIndexCache = map[any]struct{}{}
+	routeIndexCache = map[routeIndexKey]struct{}{}
 )
 
 // RegisterFieldIndexes registers the controller-runtime FieldIndexers used by
@@ -86,6 +104,42 @@ func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) erro
 	}
 	if indexer != nil && reflect.ValueOf(indexer).Comparable() {
 		fieldIndexCache[indexer] = struct{}{}
+	}
+	return nil
+}
+
+// RegisterRouteFieldIndexes registers the indexRouteByDevBox field index for
+// every route GVK present in kinds. Repeated calls on the same indexer and GVK
+// are safe no-ops.
+func RegisterRouteFieldIndexes(
+	ctx context.Context, indexer client.FieldIndexer, kinds []schema.GroupVersionKind,
+) error {
+	if indexer == nil || len(kinds) == 0 {
+		return nil
+	}
+	fieldIndexMu.Lock()
+	defer fieldIndexMu.Unlock()
+	comparableIndexer := reflect.ValueOf(indexer).Comparable()
+	for _, gvk := range kinds {
+		rk := routeIndexKey{indexer: indexer, gvk: gvk}
+		if comparableIndexer {
+			if _, exists := routeIndexCache[rk]; exists {
+				continue
+			}
+		}
+		tmpl := &unstructured.Unstructured{}
+		tmpl.SetGroupVersionKind(gvk)
+		if err := indexer.IndexField(ctx, tmpl, indexRouteByDevBox, func(obj client.Object) []string {
+			if name := obj.GetLabels()[LabelDevBoxName]; name != "" {
+				return []string{name}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("index %s by %s: %w", gvk.Kind, indexRouteByDevBox, err)
+		}
+		if comparableIndexer {
+			routeIndexCache[rk] = struct{}{}
+		}
 	}
 	return nil
 }
@@ -171,6 +225,221 @@ func isQuotaExceeded(err error) bool {
 // timeNow is the single clock read by the controller.
 func timeNow() time.Time {
 	return time.Now().UTC()
+}
+
+// nowUTC returns the current UTC time wrapped as a metav1.Time.
+func nowUTC() metav1.Time {
+	return metav1.NewTime(timeNow())
+}
+
+// gvkAvailable reports whether gvk is registered in mapper.
+func gvkAvailable(mapper meta.RESTMapper, gvk schema.GroupVersionKind) bool {
+	if mapper == nil {
+		return false
+	}
+	_, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	return err == nil
+}
+
+// snapshotAPIAvailable reports whether the CSI VolumeSnapshot CRD is installed
+// in the cluster RESTMapper.
+func snapshotAPIAvailable(mapper meta.RESTMapper) bool {
+	return gvkAvailable(mapper, snapshotv1.SchemeGroupVersion.WithKind("VolumeSnapshot"))
+}
+
+// applyDesiredState transitions spec.desiredState (and optional annotations
+// owned by fieldManager) atomically via Server-Side Apply and updates box's
+// in-memory Spec.DesiredState, Annotations, Generation, and ResourceVersion.
+func applyDesiredState(
+	ctx context.Context,
+	c client.Client,
+	box *devpilotv1alpha1.DevBox,
+	desired devpilotv1alpha1.DesiredState,
+	fieldManager string,
+	extraAnnotations map[string]string,
+) error {
+	patch := &unstructured.Unstructured{}
+	patch.SetGroupVersionKind(devpilotv1alpha1.GroupVersion.WithKind(kindDevBox))
+	patch.SetNamespace(box.Namespace)
+	patch.SetName(box.Name)
+	if len(extraAnnotations) > 0 {
+		patch.SetAnnotations(maps.Clone(extraAnnotations))
+	}
+	patch.Object["spec"] = map[string]any{
+		"desiredState": string(desired),
+	}
+	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(patch),
+		client.FieldOwner(fieldManager), client.ForceOwnership); err != nil {
+		return fmt.Errorf("set desiredState=%s on devbox %s: %w", desired, box.Name, err)
+	}
+	box.Spec.DesiredState = desired
+	if len(extraAnnotations) > 0 {
+		if box.Annotations == nil {
+			box.Annotations = make(map[string]string, len(extraAnnotations))
+		}
+		maps.Copy(box.Annotations, extraAnnotations)
+	}
+	if gen := patch.GetGeneration(); gen > 0 {
+		box.Generation = gen
+	}
+	if rv := patch.GetResourceVersion(); rv != "" {
+		box.ResourceVersion = rv
+	}
+	return nil
+}
+
+// reconcileFinishedTTL deletes a terminal resource once ttlSeconds have elapsed
+// since completionTime, or returns the remaining duration as RequeueAfter.
+func reconcileFinishedTTL(
+	ctx context.Context,
+	c client.Client,
+	obj client.Object,
+	resourceKind string,
+	phase string,
+	ttlSeconds *int32,
+	completionTime *metav1.Time,
+) (ctrl.Result, error) {
+	if ttlSeconds == nil || completionTime == nil {
+		return ctrl.Result{}, nil
+	}
+	ttl := time.Duration(*ttlSeconds) * time.Second
+	remaining := completionTime.Add(ttl).Sub(timeNow())
+	if remaining <= 0 {
+		logf.FromContext(ctx).Info("Deleted expired resource",
+			"kind", resourceKind, "name", obj.GetName(), "phase", phase)
+		if err := c.Delete(ctx, obj); err != nil && !isNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("delete expired %s %s: %w",
+				strings.ToLower(resourceKind), obj.GetName(), err)
+		}
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: remaining}, nil
+}
+
+// inFlightGroup coalesces concurrent calls for the same key so only one
+// execution runs while other callers wait on its result (respecting ctx).
+type inFlightGroup[T any] struct {
+	mu    sync.Mutex
+	calls map[string]*inFlightCall[T]
+}
+
+type inFlightCall[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
+}
+
+func (g *inFlightGroup[T]) Do(ctx context.Context, key string, fn func() (T, error)) (T, error) {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*inFlightCall[T])
+	}
+	if c, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+	}
+	c := &inFlightCall[T]{done: make(chan struct{})}
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn()
+	}()
+
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
+// boundedLRU is a goroutine-safe fixed-capacity LRU map.
+type boundedLRU[K comparable, V any] struct {
+	mu    sync.Mutex
+	cap   int
+	order *list.List
+	items map[K]*list.Element
+}
+
+type lruEntry[K comparable, V any] struct {
+	key K
+	val V
+}
+
+func newBoundedLRU[K comparable, V any](capacity int) *boundedLRU[K, V] {
+	if capacity <= 0 {
+		capacity = 1
+	}
+	return &boundedLRU[K, V]{
+		cap:   capacity,
+		order: list.New(),
+		items: make(map[K]*list.Element),
+	}
+}
+
+func (l *boundedLRU[K, V]) Get(key K) (V, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if elem, ok := l.items[key]; ok {
+		l.order.MoveToFront(elem)
+		return elem.Value.(*lruEntry[K, V]).val, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (l *boundedLRU[K, V]) Set(key K, val V) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if elem, ok := l.items[key]; ok {
+		elem.Value.(*lruEntry[K, V]).val = val
+		l.order.MoveToFront(elem)
+		return
+	}
+	if l.order.Len() >= l.cap {
+		if oldest := l.order.Back(); oldest != nil {
+			l.order.Remove(oldest)
+			delete(l.items, oldest.Value.(*lruEntry[K, V]).key)
+		}
+	}
+	elem := l.order.PushFront(&lruEntry[K, V]{key: key, val: val})
+	l.items[key] = elem
+}
+
+func (l *boundedLRU[K, V]) Delete(key K) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if elem, ok := l.items[key]; ok {
+		l.order.Remove(elem)
+		delete(l.items, key)
+	}
+}
+
+func (l *boundedLRU[K, V]) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.items)
+}
+
+func (l *boundedLRU[K, V]) Purge() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.order.Init()
+	clear(l.items)
 }
 
 // DefaultMaxConcurrentReconciles is the default per-controller worker count.

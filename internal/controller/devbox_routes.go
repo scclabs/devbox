@@ -22,24 +22,31 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get
 
 // The northbound side of a DevBox: the operator attaches the shared access
 // Service to the cluster's configured HTTP and SSH gateways. The DevBox spec
@@ -51,9 +58,7 @@ const (
 	// operator owns for this DevBox has been accepted by its gateway.
 	ConditionAccessReady = devpilotv1alpha1.ConditionAccessReady
 
-	// accessFieldManager owns the routes under server-side apply. Forcing
-	// ownership lets the operator adopt routes another projector created under
-	// the same names, so connection strings survive the hand-over.
+	// accessFieldManager owns the routes under server-side apply.
 	accessFieldManager = "devbox"
 
 	// SSHBackendUser is the account the gateway logs in to the devbox as.
@@ -69,7 +74,16 @@ const (
 	reasonRouteRejected    = "RouteRejected"
 	reasonRouteAPIMissing  = "RouteAPIUnavailable"
 	reasonRouteApplyFailed = "RouteApplyFailed"
+	reasonResourceConflict = "ResourceConflict"
 	reasonNoAuthorizedKeys = "NoAuthorizedKeys"
+
+	// gatewayMetadataCacheTTL bounds how long gateway trusted keys and gateway
+	// addresses are cached in memory to avoid repeating uncached API reads
+	// across thousands of concurrent DevBox reconciles.
+	gatewayMetadataCacheTTL = 30 * time.Second
+	// gatewayMetadataNegativeCacheTTL bounds short-TTL negative caching for
+	// NotFound ConfigMaps and unprogrammed Gateways to prevent thundering herds.
+	gatewayMetadataNegativeCacheTTL = 5 * time.Second
 
 	// field* are recurring keys in unstructured route objects.
 	fieldName        = "name"
@@ -85,9 +99,45 @@ var (
 	httpRouteGVK  = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "HTTPRoute"}
 	grpcRouteGVK  = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "GRPCRoute"}
 	tcpRouteGVK   = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1alpha2", Kind: "TCPRoute"}
+	gatewayGVK    = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"}
 	sshRouteGVK   = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHRoute"}
 	sshGatewayGVK = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHGateway"}
 )
+
+type gatewayKeysSnapshot struct {
+	lines []string
+	ids   map[string]struct{}
+}
+
+type tcpGatewayInfo struct {
+	host string
+	port int32
+}
+
+type routeMetadataCache struct {
+	mu         sync.RWMutex
+	keysRef    types.NamespacedName
+	keysVal    gatewayKeysSnapshot
+	keysErr    error
+	keysExp    time.Time
+	keysFlight inFlightGroup[gatewayKeysSnapshot]
+	sshGWRef   types.NamespacedName
+	sshAddrVal string
+	sshAddrExp time.Time
+	sshFlight  inFlightGroup[string]
+	tcpGWRef   types.NamespacedName
+	tcpSection string
+	tcpInfoVal tcpGatewayInfo
+	tcpInfoExp time.Time
+	tcpFlight  inFlightGroup[tcpGatewayInfo]
+}
+
+func (r *DevBoxReconciler) metadataCache() *routeMetadataCache {
+	r.routeCacheOnce.Do(func() {
+		r.routeCache = &routeMetadataCache{}
+	})
+	return r.routeCache
+}
 
 // requeueAfterRouteError paces retries of a failed route apply. The workload is
 // unaffected, so there is no reason to hammer the API server.
@@ -233,10 +283,13 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 		wanted[gvk] = append(wanted[gvk], name)
 		host := publishedHost(box, port.Name, domain)
 		route := r.desiredHTTPRoute(box, gvk, name, host, port)
-		out, err := r.applyRoute(ctx, route, r.Config.AccessHTTPGateway)
+		out, err := r.applyRoute(ctx, box, route, r.Config.AccessHTTPGateway)
 		outcomes = append(outcomes, out)
 		if err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if out.reason == reasonResourceConflict {
 			continue
 		}
 		ports[port.Name] = publishedURL(host, r.Config.AccessPublicPort, scheme)
@@ -254,6 +307,8 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 // removes stale TCPRoutes when ports are removed or switch protocol.
 func (r *DevBoxReconciler) reconcileTCPRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) (map[string]string, []routeOutcome, error) {
 	domain := strings.Trim(strings.TrimSpace(r.Config.AccessDomain), ".")
+	var tcpInfo tcpGatewayInfo
+	var tcpInfoLoaded bool
 
 	var wanted []string
 	ports := map[string]string{}
@@ -272,15 +327,37 @@ func (r *DevBoxReconciler) reconcileTCPRoutes(ctx context.Context, box *devpilot
 		}
 		wanted = append(wanted, name)
 		route := r.desiredTCPRoute(box, name, port)
-		out, err := r.applyRoute(ctx, route, r.Config.AccessTCPGateway)
+		out, err := r.applyRoute(ctx, box, route, r.Config.AccessTCPGateway)
 		outcomes = append(outcomes, out)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if domain != "" {
-			host := publishedHost(box, port.Name, domain)
-			ports[port.Name] = publishedTCPEndpoint(host, r.Config.AccessPublicPort)
+		if out.reason == reasonResourceConflict {
+			continue
+		}
+		if !tcpInfoLoaded {
+			tcpInfo = r.tcpGatewayEndpointInfo(ctx)
+			tcpInfoLoaded = true
+		}
+		host := strings.TrimSpace(r.Config.AccessTCPHost)
+		if host == "" {
+			host = tcpInfo.host
+		}
+		if host == "" && domain != "" {
+			host = publishedHost(box, port.Name, domain)
+		}
+		if host == "" {
+			continue
+		}
+		tcpPort := r.Config.AccessTCPPublicPort
+		if tcpPort <= 0 {
+			tcpPort = int(tcpInfo.port)
+		}
+		if _, _, err := net.SplitHostPort(host); err == nil {
+			ports[port.Name] = host
+		} else {
+			ports[port.Name] = publishedTCPEndpoint(host, tcpPort)
 		}
 	}
 	if r.routeAPIAvailable(tcpRouteGVK) {
@@ -303,14 +380,14 @@ func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv
 		return "", nil, r.pruneRoutes(ctx, box, sshRouteGVK, nil)
 	}
 
-	gatewayKeys, err := r.gatewayTrustedKeys(ctx)
+	gatewaySnap, err := r.gatewayTrustedKeysSnapshot(ctx)
 	if err != nil {
 		return "", &routeOutcome{reason: reasonRouteApplyFailed, message: err.Error()}, err
 	}
 	// The gateway's own keys log in to the backend; they are not client keys,
 	// and routing a client through them would let anyone holding the gateway
 	// identity in through the front door too.
-	userKeys := userAuthorizedKeys(box, gatewayKeys)
+	userKeys := userAuthorizedKeysWithSkip(box, gatewaySnap.ids)
 	if len(userKeys) == 0 {
 		if pruneErr := r.pruneRoutes(ctx, box, sshRouteGVK, nil); pruneErr != nil {
 			return "", nil, pruneErr
@@ -320,9 +397,12 @@ func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv
 	}
 
 	route := r.desiredSSHRoute(box, userKeys)
-	out, err := r.applyRoute(ctx, route, r.Config.AccessSSHGateway)
+	out, err := r.applyRoute(ctx, box, route, r.Config.AccessSSHGateway)
 	if err != nil {
 		return "", &out, err
+	}
+	if out.reason == reasonResourceConflict {
+		return "", &out, nil
 	}
 	host, err := r.sshGatewayAddress(ctx)
 	if err != nil {
@@ -462,17 +542,106 @@ func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKey
 	return obj
 }
 
-// applyRoute server-side applies a route and reads back whether its gateway
-// accepted it. The applied object comes back with its current status, so no
-// second read is needed.
-func (r *DevBoxReconciler) applyRoute(ctx context.Context, route *unstructured.Unstructured, gateway types.NamespacedName) (routeOutcome, error) {
+// applyRoute verifies ownership, skips Server-Side Apply when the cached route
+// already matches desired intent (zero etcd writes in steady state), and never
+// adopts or overwrites a pre-existing route owned by another object or user.
+func (r *DevBoxReconciler) applyRoute(
+	ctx context.Context,
+	box *devpilotv1alpha1.DevBox,
+	route *unstructured.Unstructured,
+	gateway types.NamespacedName,
+) (routeOutcome, error) {
+	gvk := route.GroupVersionKind()
 	kind, name := route.GetKind(), route.GetName()
+	key := client.ObjectKey{Namespace: route.GetNamespace(), Name: name}
+
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(gvk)
+	found := false
+	err := r.Get(ctx, key, existing)
+	if err == nil {
+		found = true
+	} else if isNotFound(err) {
+		// On cache miss (initial create or unlabelled foreign route hidden by
+		// the managed-by cache selector), verify live via APIReader before SSA.
+		if r.APIReader != nil {
+			live := &unstructured.Unstructured{}
+			live.SetGroupVersionKind(gvk)
+			liveErr := r.APIReader.Get(ctx, key, live)
+			if liveErr == nil {
+				existing = live
+				found = true
+			} else if !isNotFound(liveErr) {
+				return routeOutcome{reason: reasonRouteApplyFailed,
+					message: fmt.Sprintf("get %s %s: %v", kind, name, liveErr)}, fmt.Errorf("get %s %s: %w", kind, name, liveErr)
+			}
+		}
+	} else {
+		return routeOutcome{reason: reasonRouteApplyFailed,
+			message: fmt.Sprintf("get %s %s: %v", kind, name, err)}, fmt.Errorf("get %s %s: %w", kind, name, err)
+	}
+
+	if found {
+		if !isOwnedByDevBox(existing, box) {
+			return routeOutcome{
+				reason: reasonResourceConflict,
+				message: fmt.Sprintf("%s %s/%s already exists and is not owned by devbox %s",
+					kind, existing.GetNamespace(), name, box.Name),
+			}, nil
+		}
+		if routeMatchesDesired(existing, route) {
+			return routeAcceptance(existing, gateway), nil
+		}
+	}
+
 	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(route),
 		client.FieldOwner(accessFieldManager), client.ForceOwnership); err != nil {
 		return routeOutcome{reason: reasonRouteApplyFailed,
 			message: fmt.Sprintf("apply %s %s: %v", kind, name, err)}, fmt.Errorf("apply %s %s: %w", kind, name, err)
 	}
 	return routeAcceptance(route, gateway), nil
+}
+
+func routeMatchesDesired(existing, desired *unstructured.Unstructured) bool {
+	if existing == nil || desired == nil {
+		return false
+	}
+	el, dl := existing.GetLabels(), desired.GetLabels()
+	if el[LabelManagedBy] != dl[LabelManagedBy] || el[LabelDevBoxName] != dl[LabelDevBoxName] {
+		return false
+	}
+	ea, da := existing.GetAnnotations(), desired.GetAnnotations()
+	if ea[AnnotationVisibility] != da[AnnotationVisibility] || ea[AnnotationAutoWake] != da[AnnotationAutoWake] {
+		return false
+	}
+	return equality.Semantic.DeepEqual(existing.Object[fieldSpec], desired.Object[fieldSpec])
+}
+
+// devBoxRoutePredicate suppresses route watch churn unless the route's deletion
+// state, Spec Generation, or status.parents changed.
+func devBoxRoutePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				return true
+			}
+			oldU, okOld := e.ObjectOld.(*unstructured.Unstructured)
+			newU, okNew := e.ObjectNew.(*unstructured.Unstructured)
+			if !okOld || !okNew {
+				return true
+			}
+			oldParents, _, _ := unstructured.NestedSlice(oldU.Object, "status", "parents")
+			newParents, _, _ := unstructured.NestedSlice(newU.Object, "status", "parents")
+			return !equality.Semantic.DeepEqual(oldParents, newParents)
+		},
+	}
 }
 
 // routeAcceptance reads the route's status for the operator's parent. Gateway
@@ -527,19 +696,24 @@ func routeCondition(conditions []any, condType string) (status, reason, message 
 }
 
 // pruneRoutes deletes the operator's routes of one kind that are no longer
-// wanted. Only routes labelled as the operator's own for this DevBox are
-// candidates, so a route a user or another projector created is never taken.
+// wanted. Only routes controlled by this DevBox are removed, so a route a user
+// or another projector created is never deleted.
 func (r *DevBoxReconciler) pruneRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind, keep []string) error {
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
-	if err := r.List(ctx, list, client.InNamespace(box.Namespace),
-		client.MatchingLabels{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name}); err != nil {
+	opts := []client.ListOption{client.InNamespace(box.Namespace)}
+	if r.UseFieldIndex {
+		opts = append(opts, client.MatchingFields{indexRouteByDevBox: box.Name})
+	} else {
+		opts = append(opts, client.MatchingLabels{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name})
+	}
+	if err := r.List(ctx, list, opts...); err != nil {
 		return fmt.Errorf("list %s for devbox %s: %w", gvk.Kind, box.Name, err)
 	}
 	var errs []error
 	for i := range list.Items {
 		route := &list.Items[i]
-		if slices.Contains(keep, route.GetName()) || !route.GetDeletionTimestamp().IsZero() {
+		if slices.Contains(keep, route.GetName()) || !route.GetDeletionTimestamp().IsZero() || !isOwnedByDevBox(route, box) {
 			continue
 		}
 		if err := r.Delete(ctx, route); client.IgnoreNotFound(err) != nil {
@@ -552,18 +726,65 @@ func (r *DevBoxReconciler) pruneRoutes(ctx context.Context, box *devpilotv1alpha
 }
 
 // gatewayTrustedKeys reads the public keys the SSH gateway logs in to backends
-// with. It reads past the cache: one ConfigMap in the gateway's namespace is
-// not worth a cluster-wide ConfigMap informer.
+// with, cached briefly in memory with singleflight coalescing so thousands of
+// concurrent reconciles do not hammer the API server with uncached ConfigMap
+// reads. NotFound responses are cached for a short negative TTL (5s); transient
+// API errors are never cached.
 func (r *DevBoxReconciler) gatewayTrustedKeys(ctx context.Context) ([]string, error) {
+	snap, err := r.gatewayTrustedKeysSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return snap.lines, nil
+}
+
+func (r *DevBoxReconciler) gatewayTrustedKeysSnapshot(ctx context.Context) (gatewayKeysSnapshot, error) {
 	ref := r.Config.SSHGatewayTrustedKeys
 	if ref.Name == "" {
-		return nil, nil
+		return gatewayKeysSnapshot{}, nil
 	}
-	cm := &corev1.ConfigMap{}
-	if err := r.reader().Get(ctx, ref, cm); err != nil {
-		return nil, fmt.Errorf("read SSH gateway keys %s: %w", ref, err)
+	mc := r.metadataCache()
+	now := timeNow()
+	mc.mu.RLock()
+	if mc.keysRef == ref && now.Before(mc.keysExp) {
+		snap, cachedErr := mc.keysVal, mc.keysErr
+		mc.mu.RUnlock()
+		return snap, cachedErr
 	}
-	return authorizedKeyLines(cm.Data[GatewayTrustedKeysKey]), nil
+	mc.mu.RUnlock()
+
+	return mc.keysFlight.Do(ctx, ref.String(), func() (gatewayKeysSnapshot, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		cm := &corev1.ConfigMap{}
+		if err := r.reader().Get(fetchCtx, ref, cm); err != nil {
+			wrapped := fmt.Errorf("read SSH gateway keys %s: %w", ref, err)
+			if isNotFound(err) {
+				mc.mu.Lock()
+				mc.keysRef = ref
+				mc.keysVal = gatewayKeysSnapshot{}
+				mc.keysErr = wrapped
+				mc.keysExp = timeNow().Add(gatewayMetadataNegativeCacheTTL)
+				mc.mu.Unlock()
+			}
+			return gatewayKeysSnapshot{}, wrapped
+		}
+		lines := authorizedKeyLines(cm.Data[GatewayTrustedKeysKey])
+		ids := make(map[string]struct{}, len(lines))
+		for _, line := range lines {
+			if id := keyIdentity(line); id != "" {
+				ids[id] = struct{}{}
+			}
+		}
+		snap := gatewayKeysSnapshot{lines: lines, ids: ids}
+		mc.mu.Lock()
+		mc.keysRef = ref
+		mc.keysVal = snap
+		mc.keysErr = nil
+		mc.keysExp = timeNow().Add(gatewayMetadataCacheTTL)
+		mc.mu.Unlock()
+		return snap, nil
+	})
 }
 
 // sshGatewayAddress is where clients connect: the configured override, or the
@@ -575,16 +796,149 @@ func (r *DevBoxReconciler) sshGatewayAddress(ctx context.Context) (string, error
 	if !r.routeAPIAvailable(sshGatewayGVK) {
 		return "", nil
 	}
-	gw := &unstructured.Unstructured{}
-	gw.SetGroupVersionKind(sshGatewayGVK)
-	if err := r.reader().Get(ctx, r.Config.AccessSSHGateway, gw); err != nil {
-		return "", client.IgnoreNotFound(fmt.Errorf("read SSHGateway %s: %w", r.Config.AccessSSHGateway, err))
+	ref := r.Config.AccessSSHGateway
+	mc := r.metadataCache()
+	now := timeNow()
+	mc.mu.RLock()
+	if mc.sshGWRef == ref && now.Before(mc.sshAddrExp) {
+		addr := mc.sshAddrVal
+		mc.mu.RUnlock()
+		return addr, nil
 	}
-	addrs, _, _ := unstructured.NestedStringSlice(gw.Object, "status", "addresses")
-	if len(addrs) == 0 {
-		return "", nil
+	mc.mu.RUnlock()
+
+	return mc.sshFlight.Do(ctx, ref.String(), func() (string, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		gw := &unstructured.Unstructured{}
+		gw.SetGroupVersionKind(sshGatewayGVK)
+		if err := r.reader().Get(fetchCtx, ref, gw); err != nil {
+			if isNotFound(err) {
+				mc.mu.Lock()
+				mc.sshGWRef = ref
+				mc.sshAddrVal = ""
+				mc.sshAddrExp = timeNow().Add(gatewayMetadataNegativeCacheTTL)
+				mc.mu.Unlock()
+				return "", nil
+			}
+			return "", fmt.Errorf("read SSHGateway %s: %w", ref, err)
+		}
+		addrs, _, _ := unstructured.NestedStringSlice(gw.Object, "status", "addresses")
+		if len(addrs) == 0 || strings.TrimSpace(addrs[0]) == "" {
+			mc.mu.Lock()
+			mc.sshGWRef = ref
+			mc.sshAddrVal = ""
+			mc.sshAddrExp = timeNow().Add(gatewayMetadataNegativeCacheTTL)
+			mc.mu.Unlock()
+			return "", nil
+		}
+		addr := strings.TrimSpace(addrs[0])
+		mc.mu.Lock()
+		mc.sshGWRef = ref
+		mc.sshAddrVal = addr
+		mc.sshAddrExp = timeNow().Add(gatewayMetadataCacheTTL)
+		mc.mu.Unlock()
+		return addr, nil
+	})
+}
+
+// tcpGatewayEndpointInfo looks up the Gateway API Gateway referenced by
+// Config.AccessTCPGateway to discover its status address and listener port when
+// --access-tcp-host / --access-tcp-public-port are unset. Missing CRDs,
+// NotFound, and RBAC Forbidden responses degrade gracefully to empty values.
+func (r *DevBoxReconciler) tcpGatewayEndpointInfo(ctx context.Context) tcpGatewayInfo {
+	if strings.TrimSpace(r.Config.AccessTCPHost) != "" && r.Config.AccessTCPPublicPort > 0 {
+		return tcpGatewayInfo{}
 	}
-	return addrs[0], nil
+	ref := r.Config.AccessTCPGateway
+	if ref.Name == "" || !r.routeAPIAvailable(gatewayGVK) {
+		return tcpGatewayInfo{}
+	}
+	section := strings.TrimSpace(r.Config.AccessTCPSection)
+	mc := r.metadataCache()
+	now := timeNow()
+	mc.mu.RLock()
+	if mc.tcpGWRef == ref && mc.tcpSection == section && now.Before(mc.tcpInfoExp) {
+		info := mc.tcpInfoVal
+		mc.mu.RUnlock()
+		return info
+	}
+	mc.mu.RUnlock()
+
+	info, err := mc.tcpFlight.Do(ctx, ref.String()+"/"+section, func() (tcpGatewayInfo, error) {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		gw := &unstructured.Unstructured{}
+		gw.SetGroupVersionKind(gatewayGVK)
+		if getErr := r.reader().Get(fetchCtx, ref, gw); getErr != nil {
+			if isNotFound(getErr) || apierrors.IsForbidden(getErr) || meta.IsNoMatchError(getErr) {
+				mc.mu.Lock()
+				mc.tcpGWRef = ref
+				mc.tcpSection = section
+				mc.tcpInfoVal = tcpGatewayInfo{}
+				mc.tcpInfoExp = timeNow().Add(gatewayMetadataNegativeCacheTTL)
+				mc.mu.Unlock()
+				return tcpGatewayInfo{}, nil
+			}
+			return tcpGatewayInfo{}, getErr
+		}
+		out := extractTCPGatewayInfo(gw, section)
+		ttl := gatewayMetadataCacheTTL
+		if out.host == "" && out.port == 0 {
+			ttl = gatewayMetadataNegativeCacheTTL
+		}
+		mc.mu.Lock()
+		mc.tcpGWRef = ref
+		mc.tcpSection = section
+		mc.tcpInfoVal = out
+		mc.tcpInfoExp = timeNow().Add(ttl)
+		mc.mu.Unlock()
+		return out, nil
+	})
+	if err != nil {
+		return tcpGatewayInfo{}
+	}
+	return info
+}
+
+func extractTCPGatewayInfo(gw *unstructured.Unstructured, section string) tcpGatewayInfo {
+	var info tcpGatewayInfo
+	addrs, _, _ := unstructured.NestedSlice(gw.Object, "status", "addresses")
+	for _, raw := range addrs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if val, _ := m["value"].(string); strings.TrimSpace(val) != "" {
+			info.host = strings.TrimSpace(val)
+			break
+		}
+	}
+	listeners, _, _ := unstructured.NestedSlice(gw.Object, fieldSpec, "listeners")
+	var firstTCPPort int32
+	for _, raw := range listeners {
+		l, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		lName, _ := l[fieldName].(string)
+		lProto, _ := l["protocol"].(string)
+		lPort, okPort, _ := unstructured.NestedInt64(l, fieldPort)
+		if !okPort || lPort <= 0 || lPort > 65535 {
+			continue
+		}
+		if section != "" && lName == section {
+			info.port = int32(lPort)
+			return info
+		}
+		if firstTCPPort == 0 && strings.EqualFold(lProto, "TCP") {
+			firstTCPPort = int32(lPort)
+		}
+	}
+	if section == "" {
+		info.port = firstTCPPort
+	}
+	return info
 }
 
 // authorizedKeyLines splits an authorized_keys document into its key lines.
@@ -634,12 +988,18 @@ func looksLikeSSHKeyType(token string) bool {
 // userAuthorizedKeys returns the spec's keys minus the gateway's own. A key
 // projected into the spec by an earlier gateway integration is not a user key.
 func userAuthorizedKeys(box *devpilotv1alpha1.DevBox, gatewayKeys []string) []string {
+	skip := make(map[string]struct{}, len(gatewayKeys))
+	for _, key := range gatewayKeys {
+		if id := keyIdentity(key); id != "" {
+			skip[id] = struct{}{}
+		}
+	}
+	return userAuthorizedKeysWithSkip(box, skip)
+}
+
+func userAuthorizedKeysWithSkip(box *devpilotv1alpha1.DevBox, skip map[string]struct{}) []string {
 	if box.Spec.Access.SSH == nil {
 		return nil
-	}
-	skip := map[string]struct{}{}
-	for _, key := range gatewayKeys {
-		skip[keyIdentity(key)] = struct{}{}
 	}
 	var out []string
 	seen := map[string]struct{}{}

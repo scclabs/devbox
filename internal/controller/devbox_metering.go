@@ -28,10 +28,10 @@ import (
 
 const (
 	// maxUsageSegments caps status.segments. A devbox that starts and stops
-	// for months would otherwise grow the object past the etcd request limit;
-	// the oldest closed segment is dropped first, keeping the most recent
-	// usage history.
-	maxUsageSegments = 256
+	// for months would otherwise grow the object past the etcd request limit
+	// and bloat informer memory; the oldest closed segment is folded into
+	// status.archivedUsageSeconds first, keeping totalUsageSeconds monotonic.
+	maxUsageSegments = 32
 )
 
 // settleMetering keeps status.segments in step with the phase: a running devbox
@@ -42,10 +42,16 @@ const (
 // It runs on every reconcile, the failing ones included, so an eviction is
 // still metered.
 func (r *DevBoxReconciler) settleMetering(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) {
+	r.settleMeteringWithPod(ctx, box, nil, now)
+}
+
+func (r *DevBoxReconciler) settleMeteringWithPod(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, now time.Time,
+) {
 	switch box.Status.Phase {
 	case devpilotv1alpha1.PhaseRunning:
 		if openUsageSegment(box) == nil {
-			openSegment(box, now, r.segmentResources(ctx, box))
+			openSegment(box, now, r.segmentResourcesWithPod(ctx, box, pod))
 		}
 	case devpilotv1alpha1.PhaseStopped:
 		reason := devpilotv1alpha1.EndReasonUserStopped
@@ -85,8 +91,15 @@ func totalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
 // pod is read rather than the spec because an instance-type webhook fills the
 // resources in at admission and leaves spec.resources empty; the spec is the
 // fallback when the pod cannot be read.
-func (r *DevBoxReconciler) segmentResources(ctx context.Context, box *devpilotv1alpha1.DevBox) corev1.ResourceList {
-	if pod, err := r.currentPod(ctx, box); err == nil && pod != nil {
+func (r *DevBoxReconciler) segmentResourcesWithPod(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod,
+) corev1.ResourceList {
+	if pod == nil {
+		if live, err := r.currentPod(ctx, box); err == nil {
+			pod = live
+		}
+	}
+	if pod != nil {
 		for _, c := range pod.Spec.Containers {
 			if c.Name != MainContainerName {
 				continue
@@ -96,7 +109,7 @@ func (r *DevBoxReconciler) segmentResources(ctx context.Context, box *devpilotv1
 			}
 		}
 	}
-	return effectiveSegmentResources(containerResources(box))
+	return effectiveSegmentResources(containerResourcesWithConfig(r.Config, box))
 }
 
 // effectiveSegmentResources returns a snapshot of the container resource limits

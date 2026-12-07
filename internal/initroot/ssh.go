@@ -23,10 +23,9 @@ import (
 	"github.com/scclabs/devbox/internal/sshhost"
 )
 
-// SSHDir is where the operator binds the per-DevBox host key Secret. It sits
-// outside /run/devbox on purpose: migrateSubmounts deliberately leaves that
-// prefix out of the merged root, so a key mounted there would be invisible to
-// the server after pivot_root.
+// SSHDir is where the operator mounts the per-DevBox host key Secret. It sits
+// outside /run/devbox so key material stays isolated from the runtime helper
+// binary and state directory.
 const SSHDir = "/run/devbox-ssh"
 
 // DefaultSSHListen is the port the built-in server takes. Port 22 rather than a
@@ -90,10 +89,10 @@ func (o *SSHOptions) Resolve() {
 
 // startSSH loads the key material and serves in the background.
 //
-// It runs after pivot_root, so a session's working directory and every path it
-// touches are the persistent root, not the image's throwaway one. A failure is
-// logged and otherwise ignored: a broken SSH endpoint must not stop the user's
-// own process, which is still reachable through the pod's other means.
+// Host-side overlay-nri has already assembled the persistent root before PID 1
+// starts, so every session working directory and path hits the persistent root.
+// A failure is logged and otherwise ignored: a broken SSH endpoint must not
+// stop the user's own process, which is still reachable through other means.
 func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 	o.Resolve()
 	serve := o.Serve
@@ -122,6 +121,7 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 		PrepareWait:                PrepareCommandWait,
 		OnActivity:                 o.OnActivity,
 		Banner:                     o.Banner,
+		AgentSocketBaseDir:         ResolveStateDir(),
 	}
 	if err := cfg.Load(o.HostKeyPath, o.AuthorizedKeysPath); err != nil {
 		logf("Could not load SSH key material; the built-in server stays off", "err", err.Error())

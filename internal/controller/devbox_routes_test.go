@@ -220,9 +220,10 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(cond.Reason).To(Equal(reasonNoAuthorizedKeys))
 	})
 
-	// Routes kubeport projected carry the same names, so taking them over must
-	// keep every connection string valid and leave no second writer behind.
-	It("adopts a route another projector created under the same name", func() {
+	// A foreign route occupying a DevBox's deterministic route name must never
+	// be overwritten or adopted (C3 ownership guard); the DevBox surfaces
+	// ResourceConflict and omits the conflicting endpoint.
+	It("refuses to overwrite a foreign route occupying a DevBox route name", func() {
 		box := newRoutedBox("adopt", testClientKey())
 		stale := &unstructured.Unstructured{}
 		stale.SetGroupVersionKind(httpRouteGVK)
@@ -238,12 +239,16 @@ var _ = Describe("DevBox northbound routes", func() {
 		box = reconcileBox(box)
 		route, err := getRoute(httpRouteGVK, namespace, "adopt-api")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(metav1.IsControlledBy(route, box)).To(BeTrue())
+		Expect(metav1.IsControlledBy(route, box)).To(BeFalse())
 		hosts, _, _ := unstructured.NestedStringSlice(route.Object, "spec", "hostnames")
-		Expect(hosts).To(Equal([]string{publishedHost(box, testPortAPI, testAccessDomain)}))
-		parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
-		Expect(parents).To(HaveLen(1))
-		Expect(parents[0]).To(HaveKeyWithValue(fieldName, testHTTPGateway))
+		Expect(hosts).To(Equal([]string{"legacy.example.com"}))
+		if box.Status.Endpoints != nil {
+			Expect(box.Status.Endpoints.Ports).NotTo(HaveKey(testPortAPI))
+		}
+		cond := meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonResourceConflict))
 	})
 
 	// The gateway's key lets it log in to the backend: it goes into the
@@ -370,11 +375,12 @@ func newTCPRouteTestHarness(t *testing.T, includeTCPRoute bool) (*DevBoxReconcil
 		Client: fc,
 		Scheme: s,
 		Config: Config{
-			AccessHTTPGateway: types.NamespacedName{Namespace: testGatewayNamespace, Name: testHTTPGateway},
-			AccessTCPGateway:  types.NamespacedName{Namespace: testGatewayNamespace, Name: testTCPGateway},
-			AccessTCPSection:  testTCPSection,
-			AccessDomain:      testAccessDomain,
-			AccessPublicPort:  9443,
+			AccessHTTPGateway:   types.NamespacedName{Namespace: testGatewayNamespace, Name: testHTTPGateway},
+			AccessTCPGateway:    types.NamespacedName{Namespace: testGatewayNamespace, Name: testTCPGateway},
+			AccessTCPSection:    testTCPSection,
+			AccessDomain:        testAccessDomain,
+			AccessPublicPort:    8443,
+			AccessTCPPublicPort: 9443,
 		},
 	}
 	return rec, fc, mapper
@@ -457,8 +463,9 @@ func TestTCPRouteReconciliationAndPruning(t *testing.T) {
 		t.Fatalf("unexpected TCP endpoints: %+v", box.Status.Endpoints)
 	}
 
-	// Without AccessPublicPort, publish tcp://<host> without a port and prune removed port.
-	rec.Config.AccessPublicPort = 0
+	// Without AccessTCPPublicPort (even while HTTP AccessPublicPort stays set),
+	// publish tcp://<host> without inheriting the HTTP port and prune removed port.
+	rec.Config.AccessTCPPublicPort = 0
 	box.Spec.Access.Ports = box.Spec.Access.Ports[:1]
 	if err := rec.reconcileRoutes(t.Context(), box); err != nil {
 		t.Fatalf("reconcileRoutes(prune) error = %v", err)

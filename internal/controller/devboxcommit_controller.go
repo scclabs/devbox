@@ -64,6 +64,9 @@ type DevBoxCommitReconciler struct {
 	Flusher RootDiskFlusher
 	// Recorder publishes warning Events such as large model cache detection.
 	Recorder events.EventRecorder
+	// OnDevBoxPatched notifies DevBoxReconciler's rvFence after out-of-band
+	// DevBox status patches (e.g. scheduleRebase).
+	OnDevBoxPatched func(*devpilotv1alpha1.DevBox)
 	// UseFieldIndex enables O(1) indexed lookups via RegisterFieldIndexes.
 	UseFieldIndex bool
 	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
@@ -78,7 +81,7 @@ type DevBoxCommitReconciler struct {
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
-// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch
@@ -144,10 +147,16 @@ func isTerminalCommitPhase(phase devpilotv1alpha1.CommitPhase) bool {
 // status patch; checking APIReader at the entry point stops resolveSource or
 // patchCommitStatus from regressing Succeeded/Failed back to Snapshotting.
 func (r *DevBoxCommitReconciler) syncFreshTerminalStatus(
-	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, forceCheck bool,
 ) (bool, error) {
-	if r.APIReader == nil || commit.Status.Phase == "" || isTerminalCommitPhase(commit.Status.Phase) {
-		return isTerminalCommitPhase(commit.Status.Phase), nil
+	if isTerminalCommitPhase(commit.Status.Phase) {
+		return true, nil
+	}
+	if r.APIReader == nil {
+		return false, nil
+	}
+	if !forceCheck && commit.Status.Phase == "" && !controllerutil.ContainsFinalizer(commit, CommitFinalizer) {
+		return false, nil
 	}
 	fresh := &devpilotv1alpha1.DevBoxCommit{}
 	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(commit), fresh); err != nil {
@@ -174,7 +183,7 @@ func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !commit.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.finalize(ctx, commit)
 	}
-	if terminal, err := r.syncFreshTerminalStatus(ctx, commit); err != nil {
+	if terminal, err := r.syncFreshTerminalStatus(ctx, commit, false); err != nil {
 		return ctrl.Result{}, err
 	} else if terminal {
 		// Terminal commits release their owned Job, clone PVC, and snapshot
@@ -234,19 +243,15 @@ func observeCommitCompletion(commit *devpilotv1alpha1.DevBoxCommit) {
 func (r *DevBoxCommitReconciler) reconcileCommitTTL(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
 ) (ctrl.Result, error) {
-	if commit.Spec.TTLSecondsAfterFinished == nil || commit.Status.CompletionTime == nil {
-		return ctrl.Result{}, nil
-	}
-	ttl := time.Duration(*commit.Spec.TTLSecondsAfterFinished) * time.Second
-	remaining := commit.Status.CompletionTime.Add(ttl).Sub(timeNow())
-	if remaining <= 0 {
-		logf.FromContext(ctx).Info("Deleting expired DevBoxCommit", "commit", commit.Name, "phase", commit.Status.Phase)
-		if err := r.Delete(ctx, commit); err != nil && !isNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("delete expired devboxcommit %s: %w", commit.Name, err)
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{RequeueAfter: remaining}, nil
+	return reconcileFinishedTTL(
+		ctx,
+		r.Client,
+		commit,
+		"DevBoxCommit",
+		string(commit.Status.Phase),
+		commit.Spec.TTLSecondsAfterFinished,
+		commit.Status.CompletionTime,
+	)
 }
 
 // reconcileCommit advances the commit by one step: pick the source path, start
@@ -280,12 +285,17 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 		return ctrl.Result{RequeueAfter: requeueWhileCommitting}, nil
 	}
 
-	job, source, waiting := r.buildJobFor(ctx, commit, box)
+	job, source, waiting, err := r.buildJobFor(ctx, commit, box)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if isTerminalCommitPhase(commit.Status.Phase) {
+		return ctrl.Result{}, nil
+	}
 	if waiting {
 		return ctrl.Result{RequeueAfter: requeueWhileSnapshotting}, nil
 	}
 	if job == nil {
-		var err error
 		if job, err = r.ensureBuildJob(ctx, commit, box, source); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -319,48 +329,49 @@ func (r *DevBoxCommitReconciler) validateDestinationRepository(commit *devpilotv
 }
 
 // buildJobFor reports the commit's existing build Job plus the volume it reads.
-// The second result is set when the source is not available yet, in which case
-// the caller only waits.
+// Transient API errors are returned for controller-runtime backoff; terminal
+// commit failures return waiting=false and err=nil so no 5s requeue is scheduled.
 func (r *DevBoxCommitReconciler) buildJobFor(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
-) (*batchv1.Job, commitSource, bool) {
-	log := logf.FromContext(ctx)
-
+) (*batchv1.Job, commitSource, bool, error) {
 	targetNS := r.jobNamespace(commit)
 	job := &batchv1.Job{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: buildJobName(commit)}, job); err == nil {
 		if !isOwnedByCommit(job, commit) {
-			_ = r.failCommit(ctx, commit, "ResourceConflict",
+			_ = r.failCommit(ctx, commit, reasonResourceConflict,
 				fmt.Errorf("%w: build job %s/%s", errResourceNotOwned, job.Namespace, job.Name))
-			return nil, commitSource{}, true
+			return nil, commitSource{}, false, nil
 		}
-		return job, commitSource{Namespace: targetNS, Mode: commit.Status.Mode}, false
+		return job, commitSource{Namespace: targetNS, Mode: commit.Status.Mode}, false, nil
 	} else if !isNotFound(err) {
-		log.Error(err, "Could not read the commit build Job", "commit", commit.Name, "namespace", targetNS)
-		return nil, commitSource{}, true
+		return nil, commitSource{}, false, fmt.Errorf("get commit build job %s/%s: %w", targetNS, buildJobName(commit), err)
 	}
 	// If the controller upgraded mid-commit from a legacy project-namespace Job,
 	// keep observing that Job until it finishes rather than launching a second one.
 	if targetNS != commit.Namespace {
 		if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: buildJobName(commit)}, job); err == nil {
 			if !isOwnedByCommit(job, commit) {
-				_ = r.failCommit(ctx, commit, "ResourceConflict",
+				_ = r.failCommit(ctx, commit, reasonResourceConflict,
 					fmt.Errorf("%w: build job %s/%s", errResourceNotOwned, job.Namespace, job.Name))
-				return nil, commitSource{}, true
+				return nil, commitSource{}, false, nil
 			}
-			return job, commitSource{Namespace: commit.Namespace, Mode: commit.Status.Mode}, false
+			return job, commitSource{Namespace: commit.Namespace, Mode: commit.Status.Mode}, false, nil
+		} else if !isNotFound(err) {
+			return nil, commitSource{}, false, fmt.Errorf("get legacy commit build job %s/%s: %w", commit.Namespace, buildJobName(commit), err)
 		}
 	}
 
 	source, waiting, err := r.resolveSource(ctx, commit, box)
 	if err != nil {
-		log.Error(err, "Could not prepare the commit source", "commit", commit.Name)
-		return nil, commitSource{}, true
+		if errors.Is(err, errCommitTerminal) {
+			return nil, commitSource{}, false, nil
+		}
+		return nil, commitSource{}, false, err
 	}
 	if waiting {
-		return nil, commitSource{}, true
+		return nil, commitSource{}, true, nil
 	}
-	return nil, source, false
+	return nil, source, false, nil
 }
 
 // ensureBuildJob creates the isolated build Job that reads the resolved source.
@@ -381,6 +392,7 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 	}
 	if fresh.Status.Phase == devpilotv1alpha1.CommitPhaseSucceeded ||
 		fresh.Status.Phase == devpilotv1alpha1.CommitPhaseFailed {
+		commit.Status = fresh.Status
 		return nil, nil
 	}
 
@@ -400,9 +412,13 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 
 	credential, err := r.syncRegistryCredential(ctx, commit)
 	if err != nil {
-		return nil, r.failCommit(ctx, commit, "RegistryCredentialFailed", err)
+		if isPermanentCommitError(err) {
+			return nil, r.failCommit(ctx, commit, "RegistryCredentialFailed", err)
+		}
+		return nil, err
 	}
-	job, err := r.buildJob(commit, box, source, credential)
+	arch := r.commitTargetArch(ctx, box)
+	job, err := r.buildJobWithArch(commit, box, source, credential, arch)
 	if err != nil {
 		return nil, err
 	}
@@ -429,12 +445,33 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 	return job, nil
 }
 
-// buildJob assembles the isolated build Job. It mounts the source claim
+func (r *DevBoxCommitReconciler) commitTargetArch(ctx context.Context, box *devpilotv1alpha1.DevBox) string {
+	if box != nil {
+		if arch := strings.TrimSpace(box.Spec.NodeSelector[corev1.LabelArchStable]); arch != "" {
+			return arch
+		}
+		nodeName := box.Status.NodeName
+		if nodeName == "" {
+			nodeName = box.Status.LastNodeName
+		}
+		if nodeName != "" && r.Client != nil {
+			node := &corev1.Node{}
+			if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, node); err == nil {
+				if arch := strings.TrimSpace(node.Labels[corev1.LabelArchStable]); arch != "" {
+					return arch
+				}
+			}
+		}
+	}
+	return r.Config.EffectiveArch()
+}
+
+// buildJobWithArch assembles the isolated build Job. It mounts the source claim
 // read-only and gives the container no credentials beyond the registry secret,
 // so a compromised commit binary cannot write the source or assume a cluster
 // role.
-func (r *DevBoxCommitReconciler) buildJob(
-	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, credential string,
+func (r *DevBoxCommitReconciler) buildJobWithArch(
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, credential, arch string,
 ) (*batchv1.Job, error) {
 	backoff := int32(0)
 	runAsNonRoot := false
@@ -487,7 +524,7 @@ func (r *DevBoxCommitReconciler) buildJob(
 						},
 					},
 					Volumes:    r.commitVolumes(source.PVCName, credential),
-					Containers: []corev1.Container{r.commitContainer(commit, box, credential)},
+					Containers: []corev1.Container{r.commitContainer(commit, box, credential, arch)},
 				},
 			},
 		},
@@ -547,9 +584,12 @@ func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []cor
 // commitContainer renders the build container and its flags from the spec, so
 // the binary never has to read the DevBox API itself.
 func (r *DevBoxCommitReconciler) commitContainer(
-	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, credential string,
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, credential, arch string,
 ) corev1.Container {
 	spec := commit.Spec
+	if strings.TrimSpace(arch) == "" {
+		arch = r.Config.EffectiveArch()
+	}
 	args := []string{
 		"--rootdisk=" + initroot.DefaultRootDisk,
 		"--repository=" + spec.Destination.Repository,
@@ -558,6 +598,7 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		fmt.Sprintf("--clean-package-cache=%t", cleanPackageCache(spec)),
 		"--scratch-dir=" + CommitScratchMount,
 		"--result-file=" + CommitResultPath,
+		"--arch=" + arch,
 	}
 	// Pass the operator-tracked base image and digest explicitly so devbox-commit
 	// does not trust a user-tamperable .meta/base-image.json on the root disk.
@@ -805,15 +846,12 @@ func (r *DevBoxCommitReconciler) postCommitPrewarmPullSecrets(
 			Namespace: ns,
 		})
 	}
-	if regSecret := r.Config.RegistrySecret; regSecret != "" {
-		if buildNS := r.buildNamespace(commit); buildNS != "" {
-			sec := &corev1.Secret{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: regSecret}, sec); err == nil {
-				add(buildNS, regSecret)
-			}
-		}
+	// Never attach push credentials from an isolated build namespace to a
+	// cluster-scoped ImagePrewarm: ImagePrewarm only needs pull secrets already
+	// belonging to the DevBox (or the project secret when isolation is off).
+	if regSecret := r.Config.RegistrySecret; regSecret != "" && r.buildNamespace(commit) == "" {
 		sec := &corev1.Secret{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: regSecret}, sec); err == nil {
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: regSecret}, sec); err == nil {
 			add(commit.Namespace, regSecret)
 		}
 	}
@@ -836,31 +874,42 @@ func (r *DevBoxCommitReconciler) scheduleRebase(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, image string,
 ) string {
 	log := logf.FromContext(ctx)
-
-	box := &devpilotv1alpha1.DevBox{}
 	key := types.NamespacedName{Namespace: commit.Namespace, Name: commit.Spec.DevBoxName}
-	if err := r.Get(ctx, key, box); err != nil {
-		log.Error(err, "Could not read the DevBox to schedule its rebase", "devbox", commit.Spec.DevBoxName)
-		return "; could not schedule the rebase on " + commit.Spec.DevBoxName
-	}
 
-	pod, err := findDevBoxPod(ctx, r.Client, box)
-	switch {
-	case err != nil:
-		log.Error(err, "Could not read the DevBox pod to schedule its rebase", "devbox", box.Name)
-		return "; could not schedule the rebase on " + box.Name
-	case pod != nil:
-		log.Info("Skipped rebase scheduling: the root disk is in use", "devbox", box.Name, "pod", pod.Name)
-		return fmt.Sprintf("; %s started before the build finished, so pendingRebaseImage was not set", box.Name)
-	}
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		box := &devpilotv1alpha1.DevBox{}
+		if err := r.reader().Get(ctx, key, box); err != nil {
+			log.Error(err, "Could not read the DevBox to schedule its rebase", "devbox", commit.Spec.DevBoxName)
+			return "; could not schedule the rebase on " + commit.Spec.DevBoxName
+		}
 
-	box.Status.PendingRebaseImage = image
-	if err := r.Status().Update(ctx, box); err != nil {
-		log.Error(err, "Could not schedule the DevBox rebase", "devbox", box.Name)
-		return "; could not schedule the rebase on " + box.Name
+		pod, err := findDevBoxPod(ctx, r.reader(), box)
+		switch {
+		case err != nil:
+			log.Error(err, "Could not read the DevBox pod to schedule its rebase", "devbox", box.Name)
+			return "; could not schedule the rebase on " + box.Name
+		case pod != nil:
+			log.Info("Skipped rebase scheduling: the root disk is in use", "devbox", box.Name, "pod", pod.Name)
+			return fmt.Sprintf("; %s started before the build finished, so pendingRebaseImage was not set", box.Name)
+		}
+
+		before := box.DeepCopy()
+		box.Status.PendingRebaseImage = image
+		if err := r.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			if isConflict(err) && attempt+1 < maxAttempts {
+				continue
+			}
+			log.Error(err, "Could not schedule the DevBox rebase", "devbox", box.Name)
+			return "; could not schedule the rebase on " + box.Name
+		}
+		if r.OnDevBoxPatched != nil {
+			r.OnDevBoxPatched(box)
+		}
+		log.Info("Scheduled the DevBox rebase", "devbox", box.Name, "image", image)
+		return fmt.Sprintf("; %s will rebase onto it on its next start", box.Name)
 	}
-	log.Info("Scheduled the DevBox rebase", "devbox", box.Name, "image", image)
-	return fmt.Sprintf("; %s will rebase onto it on its next start", box.Name)
+	return "; could not schedule the rebase on " + commit.Spec.DevBoxName
 }
 
 // terminationMessage returns the message the commit binary wrote. The kubelet
@@ -947,7 +996,7 @@ func (r *DevBoxCommitReconciler) patchCommitStatus(
 	ctx context.Context, before, after *devpilotv1alpha1.DevBoxCommit,
 ) error {
 	if !isTerminalCommitPhase(after.Status.Phase) {
-		if terminal, err := r.syncFreshTerminalStatus(ctx, after); err != nil {
+		if terminal, err := r.syncFreshTerminalStatus(ctx, after, true); err != nil {
 			return err
 		} else if terminal {
 			return nil
@@ -1046,20 +1095,41 @@ func (r *DevBoxCommitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.UseFieldIndex = true
 
 	mapIsolated := handler.EnqueueRequestsFromMapFunc(requestsForIsolatedBuildObject)
-	return ctrl.NewControllerManagedBy(mgr).
+	isolatedPred := isolatedBuildObjectPredicate()
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&devpilotv1alpha1.DevBoxCommit{}, builder.WithPredicates(generationOrDeletionPredicate())).
 		Owns(&batchv1.Job{}, builder.WithPredicates(jobStatusPredicate())).
-		// The snapshot becomes ready asynchronously, so its status change is the
-		// signal that a restore can start instead of the poll interval.
-		Owns(&snapshotv1.VolumeSnapshot{}).
-		// Watch cross-namespace build Job, VolumeSnapshot, and clone PVC in
-		// <project>-build so isolated commits advance immediately without polling.
-		Watches(&batchv1.Job{}, mapIsolated, builder.WithPredicates(jobStatusPredicate())).
-		Watches(&snapshotv1.VolumeSnapshot{}, mapIsolated).
-		Watches(&corev1.PersistentVolumeClaim{}, mapIsolated).
+		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
+		// Watch cross-namespace build Job and clone PVC in <project><suffix>
+		// (filtered strictly to objects carrying LabelProjectNS so same-namespace
+		// owned objects are not reconciled twice).
+		Watches(&batchv1.Job{}, mapIsolated, builder.WithPredicates(isolatedPred, jobStatusPredicate())).
+		Watches(&corev1.PersistentVolumeClaim{}, mapIsolated, builder.WithPredicates(isolatedPred, devBoxPVCPredicate()))
+	if snapshotAPIAvailable(mgr.GetRESTMapper()) {
+		ctrlBuilder = ctrlBuilder.
+			Owns(&snapshotv1.VolumeSnapshot{}).
+			Watches(&snapshotv1.VolumeSnapshot{}, mapIsolated, builder.WithPredicates(isolatedPred))
+	}
+	return ctrlBuilder.
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
 		Named("devboxcommit").
 		Complete(r)
+}
+
+func isolatedBuildObjectPredicate() predicate.Predicate {
+	match := func(obj client.Object) bool {
+		if obj == nil {
+			return false
+		}
+		lbls := obj.GetLabels()
+		return lbls[LabelManagedBy] == ValueManagedBy && lbls[LabelProjectNS] != "" && lbls[CommitJobLabel] != ""
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return match(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return match(e.Object) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return match(e.ObjectNew) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
 
 func (r *DevBoxCommitReconciler) reader() client.Reader {

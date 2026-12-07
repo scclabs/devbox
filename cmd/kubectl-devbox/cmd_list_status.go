@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,16 +36,26 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
+const (
+	defaultListChunkSize int64 = 500
+	maxListPreallocItems int64 = 100_000
+)
+
 func (a *app) cmdList(ctx context.Context, opts globalOptions, args []string) error {
 	fs := a.newFlagSet("list", "list [flags]", &opts)
 	var (
 		allNamespaces bool
 		selectorStr   string
+		chunkSize     int64
 	)
 	fs.BoolVar(&allNamespaces, "A", false, "List DevBoxes across all namespaces")
 	fs.BoolVar(&allNamespaces, "all-namespaces", false, "List DevBoxes across all namespaces")
 	fs.StringVar(&selectorStr, "l", "", "Label selector to filter DevBoxes")
 	fs.StringVar(&selectorStr, "selector", "", "Label selector to filter DevBoxes")
+	fs.Int64Var(
+		&chunkSize, "chunk-size", defaultListChunkSize,
+		"Number of items per list page (0 disables pagination)",
+	)
 
 	posArgs, dashArgs, err := parseSubcommandFlags(fs, args)
 	if err != nil {
@@ -53,6 +64,9 @@ func (a *app) cmdList(ctx context.Context, opts globalOptions, args []string) er
 	posArgs = append(posArgs, dashArgs...)
 	if len(posArgs) > 0 {
 		return errUsage("list does not accept positional arguments, got %v", posArgs)
+	}
+	if chunkSize < 0 {
+		return errUsage("--chunk-size must be >= 0")
 	}
 	if err := validateOutputFormat(opts.output); err != nil {
 		return err
@@ -75,9 +89,9 @@ func (a *app) cmdList(ctx context.Context, opts globalOptions, args []string) er
 		listOpts = append(listOpts, ctrlclient.InNamespace(ns))
 	}
 
-	list := &devpilotv1alpha1.DevBoxList{}
-	if err := cl.List(ctx, list, listOpts...); err != nil {
-		return fmt.Errorf("list devboxes: %w", err)
+	list, err := listDevBoxes(ctx, cl, listOpts, chunkSize)
+	if err != nil {
+		return err
 	}
 	slices.SortFunc(list.Items, func(x, y devpilotv1alpha1.DevBox) int {
 		if c := cmp.Compare(x.Namespace, y.Namespace); c != 0 {
@@ -102,7 +116,7 @@ func (a *app) cmdList(ctx context.Context, opts globalOptions, args []string) er
 		return nil
 	}
 
-	now := a.now()
+	now := a.getNow()
 	w := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
 	if allNamespaces {
 		_, _ = fmt.Fprintln(w, "NAMESPACE\tNAME\tPHASE\tREADY\tSTOP_REASON\tNODE\tSSH\tAGE")
@@ -127,6 +141,60 @@ func (a *app) cmdList(ctx context.Context, opts globalOptions, args []string) er
 		}
 	}
 	return w.Flush()
+}
+
+func listDevBoxes(
+	ctx context.Context,
+	cl ctrlclient.Client,
+	baseOpts []ctrlclient.ListOption,
+	chunkSize int64,
+) (*devpilotv1alpha1.DevBoxList, error) {
+	list := &devpilotv1alpha1.DevBoxList{}
+	var (
+		continueToken string
+		retried       bool
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("list devboxes: %w", err)
+		}
+		page := &devpilotv1alpha1.DevBoxList{}
+		pageOpts := make([]ctrlclient.ListOption, 0, len(baseOpts)+2)
+		pageOpts = append(pageOpts, baseOpts...)
+		if chunkSize > 0 {
+			pageOpts = append(pageOpts, ctrlclient.Limit(chunkSize))
+			if continueToken != "" {
+				pageOpts = append(pageOpts, ctrlclient.Continue(continueToken))
+			}
+		}
+		if err := cl.List(ctx, page, pageOpts...); err != nil {
+			if continueToken != "" && !retried && apierrors.IsResourceExpired(err) {
+				retried = true
+				list = &devpilotv1alpha1.DevBoxList{}
+				continueToken = ""
+				continue
+			}
+			return nil, fmt.Errorf("list devboxes: %w", err)
+		}
+		if continueToken == "" && list.Items == nil &&
+			page.RemainingItemCount != nil && *page.RemainingItemCount > 0 {
+			rem := min(*page.RemainingItemCount, maxListPreallocItems)
+			wantCap := min(int64(len(page.Items))+rem, maxListPreallocItems)
+			if wantCap > int64(len(page.Items)) {
+				list.Items = make([]devpilotv1alpha1.DevBox, 0, int(wantCap))
+			}
+		}
+		if list.ResourceVersion == "" && page.ResourceVersion != "" {
+			list.ResourceVersion = page.ResourceVersion
+		}
+		list.Items = append(list.Items, page.Items...)
+		next := page.Continue
+		if chunkSize == 0 || next == "" || next == continueToken {
+			break
+		}
+		continueToken = next
+	}
+	return list, nil
 }
 
 func (a *app) cmdStatus(ctx context.Context, opts globalOptions, args []string) error {
@@ -159,7 +227,7 @@ func (a *app) cmdStatus(ctx context.Context, opts globalOptions, args []string) 
 }
 
 func (a *app) renderDevBoxStatus(ctx context.Context, cl ctrlclient.Client, box *devpilotv1alpha1.DevBox) error {
-	now := a.now()
+	now := a.getNow()
 	w := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
 
 	writeKV := func(k, v string) {

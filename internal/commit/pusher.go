@@ -19,7 +19,11 @@ package commit
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -27,11 +31,21 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+
+	"github.com/scclabs/devbox/internal/netutil"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
-// Platform is the base image platform to resolve when the reference is a
-// multi-platform index. DevBox root disks are built on linux/amd64 nodes.
-var Platform = v1.Platform{OS: "linux", Architecture: "amd64"}
+// MaxRegistryMetadataBytes caps HTTP response bodies for registry metadata
+// operations (manifests, image indexes, config blobs, token exchanges, and push
+// API responses) to protect against OOM from malicious or misconfigured servers.
+// Layer blob streaming remains uncapped.
+const MaxRegistryMetadataBytes int64 = 32 << 20
+
+// Platform is the default base image platform to resolve when the reference is
+// a multi-platform index. Defaults to linux/<runtime.GOARCH>; individual Push
+// calls may override it via PushRequest.Platform.
+var Platform = v1.Platform{OS: "linux", Architecture: runtime.GOARCH}
 
 // EnvVar is one environment entry in Changes.
 type EnvVar struct {
@@ -60,6 +74,9 @@ type PushRequest struct {
 	Repository string
 	// Tags are pushed for the resulting manifest.
 	Tags []string
+	// Platform optionally overrides the target platform when resolving a
+	// multi-platform base image index. Nil defaults to Platform.
+	Platform *v1.Platform
 	// UpperDir is the scanned overlay upper/ directory.
 	UpperDir string
 	// Source replaces UpperDir, e.g. with the upper/ tree of a disk.img.
@@ -82,15 +99,30 @@ type PushRequest struct {
 	// Created stamps the config and the new history entry. A zero value means
 	// now. Tests and reproducible rebuilds set it explicitly.
 	Created time.Time
-	// Options are passed to every registry request.
+	// Options are passed to destination registry requests, and also to base
+	// image requests when BaseOptions is nil.
 	Options []remote.Option
-	// NameOptions configure reference parsing, for example name.Insecure for a
-	// plain HTTP registry.
+	// BaseOptions optionally overrides Options for reading the base image so
+	// destination push credentials are never sent to a different base registry.
+	BaseOptions []remote.Option
+	// BaseTransport optionally supplies the underlying SSRF-hardened transport
+	// used for reading the base image. Push wraps it in a metadata size cap
+	// while reading manifests/configs and switches to the uncapped transport
+	// before streaming base layers.
+	BaseTransport http.RoundTripper
+	// NameOptions configure reference parsing for the destination repository
+	// and tags, for example name.Insecure for a plain HTTP registry.
 	NameOptions []name.Option
+	// BaseNameOptions optionally overrides NameOptions when parsing BaseReference.
+	// When nil, NameOptions are inherited for BaseReference unless NameOptions
+	// enable plain HTTP and the base image belongs to a different registry.
+	BaseNameOptions []name.Option
 	// Uploader transfers the increment layer before the manifest is written.
-	// Nil sends it through remote.Write, which is correct but puts the whole
+	// Nil sends it through remote.Pusher, which is correct but puts the whole
 	// layer in one request; see BlobUploader.
 	Uploader BlobUploader
+	// metadataMaxBytes optionally overrides MaxRegistryMetadataBytes in tests.
+	metadataMaxBytes int64
 }
 
 // PushResult reports what was published.
@@ -106,14 +138,19 @@ type PushResult struct {
 	Stats  Stats
 }
 
-// Push builds the increment layer and appends it to the base image manifest.
-//
-// Base layer blobs are already in the registry when an earlier commit used the
-// same base, and they are then only referenced by digest. A repository that has
-// never been written to lacks them, and layer blobs cannot be mounted across
-// registries, so those are transferred once with the caller's uploader; see
-// uploadBlobs.
-func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
+type preparedPush struct {
+	destRepo      name.Repository
+	tagRefs       []name.Tag
+	baseRef       name.Reference
+	baseNameOpts  []name.Option
+	compression   string
+	platform      v1.Platform
+	metaLimit     int64
+	basePlainHTTP bool
+	destPlainHTTP bool
+}
+
+func preparePush(req PushRequest) (*preparedPush, error) {
 	if req.BaseReference == "" {
 		return nil, fmt.Errorf("base image reference is required")
 	}
@@ -123,16 +160,105 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 	if len(req.Tags) == 0 {
 		return nil, fmt.Errorf("at least one destination tag is required")
 	}
-	if req.Compression == "" {
-		req.Compression = CompressionZstd
+	for _, raw := range req.Tags {
+		if policy.HasControlChar(raw) {
+			return nil, fmt.Errorf("invalid destination tag %q: contains control characters", raw)
+		}
+	}
+	tags := cleanTags(req.Tags)
+	if len(tags) == 0 {
+		return nil, fmt.Errorf("no destination tag was usable")
+	}
+	compression := req.Compression
+	if compression == "" {
+		compression = CompressionZstd
 	}
 
-	opts := append([]remote.Option{remote.WithContext(ctx), remote.WithPlatform(Platform)}, req.Options...)
-	base, err := readBase(req, opts)
+	destRepo, err := name.NewRepository(req.Repository, req.NameOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("parse destination repository %q: %w", req.Repository, err)
+	}
+	tagRefs, err := validateTags(destRepo, tags, req.NameOptions)
 	if err != nil {
 		return nil, err
 	}
+	baseNameOpts, err := resolveBaseNameOptions(req, destRepo)
+	if err != nil {
+		return nil, err
+	}
+	baseRef, err := parseBaseRef(req, baseNameOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	platform := Platform
+	if req.Platform != nil {
+		platform = *req.Platform
+	}
+	metaLimit := req.metadataMaxBytes
+	if metaLimit <= 0 {
+		metaLimit = MaxRegistryMetadataBytes
+	}
+
+	return &preparedPush{
+		destRepo:      destRepo,
+		tagRefs:       tagRefs,
+		baseRef:       baseRef,
+		baseNameOpts:  baseNameOpts,
+		compression:   compression,
+		platform:      platform,
+		metaLimit:     metaLimit,
+		basePlainHTTP: nameOptionsAllowHTTP(baseNameOpts),
+		destPlainHTTP: nameOptionsAllowHTTP(req.NameOptions),
+	}, nil
+}
+
+// Push builds the increment layer and appends it to the base image manifest.
+//
+// Base layer blobs are already in the registry when an earlier commit used the
+// same base, and they are then only referenced by digest. A repository that has
+// never been written to lacks them; when base and destination share a registry
+// host, the uploader attempts cross-repository blob mounts before falling back
+// to chunked parallel transfers.
+func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
+	prep, err := preparePush(req)
+	if err != nil {
+		return nil, err
+	}
+
+	baseRT := req.BaseTransport
+	if baseRT == nil {
+		baseRT = netutil.NewSafeRoundTripper(safeTransportOptionsForRepo(prep.baseRef.Context(), prep.basePlainHTTP))
+	}
+	baseMetaTransport := newMetadataCappedTransport(baseRT, prep.metaLimit)
+	baseOpts := []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithPlatform(prep.platform),
+		remote.WithTransport(baseMetaTransport),
+	}
+	if req.BaseOptions != nil {
+		baseOpts = append(baseOpts, req.BaseOptions...)
+	} else {
+		baseOpts = append(baseOpts, req.Options...)
+	}
+
+	base, err := readBase(prep.baseRef, baseOpts)
+	if err != nil {
+		return nil, err
+	}
+	// Manifest, index, and config have been fetched under the metadata response
+	// cap; switch to the uncapped safe RoundTripper so streaming large base
+	// layers during cross-registry pushes is not truncated.
+	baseMetaTransport.allowStreaming()
+
 	docker := base.media == types.DockerManifestSchema2
+	media, err := layerMediaType(prep.compression, docker)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkLayerMedia(docker, media, base.ref, prep.compression); err != nil {
+		return nil, err
+	}
 
 	layer, err := stageLayer(Options{
 		UpperDir:          req.UpperDir,
@@ -140,28 +266,16 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 		OpaqueDirs:        req.OpaqueDirs,
 		ExcludePaths:      req.ExcludePaths,
 		CleanPackageCache: req.CleanPackageCache,
-	}, req.Compression, req.ScratchDir)
+	}, prep.compression, req.ScratchDir)
 	if err != nil {
 		return nil, err
 	}
 	defer layer.Discard()
-
-	media, err := layerMediaType(req.Compression, docker)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkLayerMedia(docker, media, base.ref, req.Compression); err != nil {
-		return nil, err
-	}
 	layer.mediaType = media
 
 	diffID, err := layer.DiffID()
 	if err != nil {
 		return nil, fmt.Errorf("read layer diff id: %w", err)
-	}
-	baseConfig, err := base.image.ConfigFile()
-	if err != nil {
-		return nil, fmt.Errorf("read base config: %w", err)
 	}
 
 	created := req.Created
@@ -169,7 +283,7 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 		created = time.Now()
 	}
 	created = created.Truncate(time.Second)
-	config := applyChanges(baseConfig, req.Changes, created)
+	config := applyChanges(base.config, req.Changes, created)
 
 	image, err := mutate.ConfigFile(base.image, config)
 	if err != nil {
@@ -215,61 +329,178 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 		ManifestDigest: manifestDigest,
 		DiffID:         diffID,
 		LayerSize:      size,
+		Images:         make([]string, 0, len(prep.tagRefs)),
 		Stats:          layer.Stats(),
 	}
 
-	repo, err := name.NewRepository(req.Repository, req.NameOptions...)
-	if err != nil {
-		return nil, fmt.Errorf("parse destination repository %q: %w", req.Repository, err)
-	}
 	if req.DryRun {
-		for _, tag := range req.Tags {
-			if tag = strings.TrimSpace(tag); tag != "" {
-				result.Images = append(result.Images, repo.Tag(tag).Name()+"@"+manifestDigest.String())
-			}
-		}
-		if len(result.Images) == 0 {
-			return nil, fmt.Errorf("no destination tag was usable")
+		for _, ref := range prep.tagRefs {
+			result.Images = append(result.Images, ref.Name()+"@"+manifestDigest.String())
 		}
 		return result, nil
 	}
+
 	if req.Uploader != nil {
-		if err := uploadBlobs(ctx, req, image); err != nil {
+		if err := uploadBlobs(ctx, req, base.ref.Context(), prep.destRepo, image); err != nil {
 			return nil, err
 		}
 	}
-	for _, tag := range req.Tags {
-		tag = strings.TrimSpace(tag)
-		if tag == "" {
-			continue
-		}
-		ref := repo.Tag(tag)
-		if err := remote.Write(ref, image, opts...); err != nil {
-			return nil, fmt.Errorf("push %s: %w", ref, err)
-		}
-		// repo:tag@digest is the form that survives a tag being moved later.
-		result.Images = append(result.Images, ref.Name()+"@"+manifestDigest.String())
+
+	destSafeRT := netutil.NewSafeRoundTripper(safeTransportOptionsForRepo(prep.destRepo, prep.destPlainHTTP))
+	destOpts := make([]remote.Option, 0, 3+len(req.Options))
+	destOpts = append(destOpts,
+		remote.WithContext(ctx),
+		remote.WithPlatform(prep.platform),
+		remote.WithTransport(NewNonHeadCappedTransport(destSafeRT, prep.metaLimit)),
+	)
+	destOpts = append(destOpts, req.Options...)
+
+	images, err := pushImageTags(ctx, prep.tagRefs, image, manifestDigest, destOpts)
+	if err != nil {
+		return nil, err
 	}
-	if len(result.Images) == 0 {
-		return nil, fmt.Errorf("no destination tag was usable")
-	}
+	result.Images = images
 	return result, nil
 }
 
-// baseImage is the image being extended, with its descriptor already read.
+// pushImageTags pushes the full image (config + any remaining blobs + manifest)
+// once for the first tag, then PUTs each additional tag directly without
+// re-HEADing blobs.
+func pushImageTags(
+	ctx context.Context,
+	tagRefs []name.Tag,
+	image v1.Image,
+	manifestDigest v1.Hash,
+	destOpts []remote.Option,
+) ([]string, error) {
+	pusher, err := remote.NewPusher(destOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("create registry pusher: %w", sanitizeHTTPError(err))
+	}
+	images := make([]string, 0, len(tagRefs))
+	firstRef := tagRefs[0]
+	if err := pusher.Push(ctx, firstRef, image); err != nil {
+		return nil, fmt.Errorf("push %s: %w", firstRef, sanitizeHTTPError(err))
+	}
+	// repo:tag@digest is the form that survives a tag being moved later.
+	images = append(images, firstRef.Name()+"@"+manifestDigest.String())
+
+	for _, ref := range tagRefs[1:] {
+		if err := pusher.Put(ctx, ref, image); err != nil {
+			return nil, fmt.Errorf("tag %s: %w", ref, sanitizeHTTPError(err))
+		}
+		images = append(images, ref.Name()+"@"+manifestDigest.String())
+	}
+	return images, nil
+}
+
+func cleanTags(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func validateTags(destRepo name.Repository, tags []string, nameOpts []name.Option) ([]name.Tag, error) {
+	refs := make([]name.Tag, 0, len(tags))
+	for _, tag := range tags {
+		if strings.ContainsAny(tag, "/:@") {
+			return nil, fmt.Errorf("invalid destination tag %q", tag)
+		}
+		ref, err := name.NewTag(destRepo.Name()+":"+tag, nameOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("invalid destination tag %q: %w", tag, err)
+		}
+		if ref.TagStr() != tag || ref.Context().Name() != destRepo.Name() {
+			return nil, fmt.Errorf("invalid destination tag %q", tag)
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+type metadataCappedTransport struct {
+	uncapped     http.RoundTripper
+	capped       http.RoundTripper
+	metadataOnly atomic.Bool
+}
+
+func newMetadataCappedTransport(base http.RoundTripper, maxBytes int64) *metadataCappedTransport {
+	t := &metadataCappedTransport{
+		uncapped: base,
+		capped:   netutil.NewCappedTransport(base, maxBytes),
+	}
+	t.metadataOnly.Store(true)
+	return t
+}
+
+// NewNonHeadCappedTransport wraps base with netutil.NewCappedTransport for
+// non-HEAD requests. HTTP HEAD responses carry the target resource's full
+// Content-Length (e.g. a multi-GB blob) with an empty body and must not be
+// rejected by a response-body cap.
+func NewNonHeadCappedTransport(base http.RoundTripper, maxBytes int64) http.RoundTripper {
+	return newMetadataCappedTransport(base, maxBytes)
+}
+
+func (t *metadataCappedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.metadataOnly.Load() && (req == nil || req.Method != http.MethodHead) {
+		return t.capped.RoundTrip(req)
+	}
+	return t.uncapped.RoundTrip(req)
+}
+
+func (t *metadataCappedTransport) allowStreaming() {
+	t.metadataOnly.Store(false)
+}
+
+func (t *metadataCappedTransport) CloseIdleConnections() {
+	if closer, ok := t.uncapped.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// baseImage is the image being extended, with its descriptor and config already
+// read under the metadata response size cap.
 //
 // No layer blob is fetched: the digest, media type and config all live in the
-// manifest, which is a few kilobytes.
+// manifest and config JSON, which are small metadata documents.
 type baseImage struct {
 	ref    name.Reference
 	image  v1.Image
 	digest v1.Hash
 	media  types.MediaType
+	config *v1.ConfigFile
 }
 
-// readBase resolves the base reference and reads its descriptor.
-func readBase(req PushRequest, opts []remote.Option) (*baseImage, error) {
-	ref, err := name.ParseReference(req.BaseReference, req.NameOptions...)
+func resolveBaseNameOptions(req PushRequest, destRepo name.Repository) ([]name.Option, error) {
+	if req.BaseNameOptions != nil {
+		return req.BaseNameOptions, nil
+	}
+	if !nameOptionsAllowHTTP(req.NameOptions) {
+		return req.NameOptions, nil
+	}
+	baseRef, err := name.ParseReference(req.BaseReference)
+	if err != nil {
+		return nil, fmt.Errorf("parse base reference %q: %w", req.BaseReference, err)
+	}
+	if policy.NormalizeRegistry(baseRef.Context().RegistryStr()) == policy.NormalizeRegistry(destRepo.RegistryStr()) {
+		return req.NameOptions, nil
+	}
+	return nil, nil
+}
+
+func parseBaseRef(req PushRequest, nameOpts []name.Option) (name.Reference, error) {
+	ref, err := name.ParseReference(req.BaseReference, nameOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("parse base reference %q: %w", req.BaseReference, err)
 	}
@@ -282,19 +513,28 @@ func readBase(req PushRequest, opts []remote.Option) (*baseImage, error) {
 		}
 		ref = ref.Context().Digest(digest.String())
 	}
+	return ref, nil
+}
+
+// readBase resolves the base reference and reads its descriptor and config.
+func readBase(ref name.Reference, opts []remote.Option) (*baseImage, error) {
 	image, err := remote.Image(ref, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("read base image %s: %w", ref, err)
+		return nil, fmt.Errorf("read base image %s: %w", ref, sanitizeHTTPError(err))
 	}
 	digest, err := image.Digest()
 	if err != nil {
-		return nil, fmt.Errorf("read base digest: %w", err)
+		return nil, fmt.Errorf("read base digest: %w", sanitizeHTTPError(err))
 	}
 	media, err := image.MediaType()
 	if err != nil {
-		return nil, fmt.Errorf("read base media type: %w", err)
+		return nil, fmt.Errorf("read base media type: %w", sanitizeHTTPError(err))
 	}
-	return &baseImage{ref: ref, image: image, digest: digest, media: media}, nil
+	config, err := image.ConfigFile()
+	if err != nil {
+		return nil, fmt.Errorf("read base config: %w", sanitizeHTTPError(err))
+	}
+	return &baseImage{ref: ref, image: image, digest: digest, media: media, config: config}, nil
 }
 
 // checkLayerMedia rejects a layer a docker manifest cannot describe.
@@ -311,29 +551,109 @@ func checkLayerMedia(docker bool, media types.MediaType, ref name.Reference, com
 
 // uploadBlobs sends every blob of the finished image before the manifest.
 //
-// remote.Write skips a blob it finds by digest, so whatever lands here costs
-// only a HEAD later. That matters because a destination repository starts empty
-// even when the base image is already in the same registry: cross-repository
-// mounts only work within one registry, and a base on nvcr.io cannot be mounted
-// into Harbor at all. remote.Write would then stream each missing layer in a
-// single PATCH — the 3.5 GB and 2.3 GB layers of the PyTorch base among them —
-// which is what the registry proxy cut off after ~11 GB in the M4 verification.
-func uploadBlobs(ctx context.Context, req PushRequest, image v1.Image) error {
+// pusher.Push skips blobs already present in the destination repository by
+// digest. When base and destination share the same registry host, UploadBlobs
+// first attempts cross-repository blob mounts (zero bytes uploaded on 201
+// Created) and transfers remaining blobs concurrently in bounded chunks.
+func uploadBlobs(
+	ctx context.Context, req PushRequest, baseRepo, destRepo name.Repository, image v1.Image,
+) error {
 	layers, err := image.Layers()
 	if err != nil {
 		return fmt.Errorf("read image layers: %w", err)
 	}
+	var mountFrom string
+	if policy.NormalizeRegistry(baseRepo.RegistryStr()) == policy.NormalizeRegistry(destRepo.RegistryStr()) &&
+		baseRepo.RepositoryStr() != destRepo.RepositoryStr() {
+		mountFrom = baseRepo.RepositoryStr()
+	}
+	if batch, ok := req.Uploader.(batchBlobUploader); ok {
+		return batch.UploadBlobs(ctx, req.Repository, mountFrom, layers)
+	}
+	return uploadBlobsConcurrent(ctx, req.Repository, layers, defaultUploadConcurrency, req.Uploader.Upload)
+}
+
+func uploadBlobsConcurrent(
+	ctx context.Context,
+	repository string,
+	layers []v1.Layer,
+	concurrency int,
+	uploadFn func(context.Context, string, v1.Layer) error,
+) error {
+	if len(layers) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	type layerTask struct {
+		idx    int
+		layer  v1.Layer
+		digest v1.Hash
+	}
+	seen := make(map[string]struct{}, len(layers))
+	tasks := make([]layerTask, 0, len(layers))
 	for i, l := range layers {
 		digest, err := l.Digest()
 		if err != nil {
 			return fmt.Errorf("read layer %d digest: %w", i, err)
 		}
-		if err := req.Uploader.Upload(ctx, req.Repository, l); err != nil {
-			return fmt.Errorf("upload layer %d of %d (%s) to %s: %w",
-				i+1, len(layers), digest.String(), req.Repository, err)
+		key := digest.String()
+		if _, dup := seen[key]; dup {
+			continue
 		}
+		seen[key] = struct{}{}
+		tasks = append(tasks, layerTask{idx: i, layer: l, digest: digest})
 	}
-	return nil
+
+	if len(tasks) == 1 || concurrency <= 1 {
+		for _, t := range tasks {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := uploadFn(ctx, repository, t.layer); err != nil {
+				return fmt.Errorf("upload layer %d of %d (%s) to %s: %w",
+					t.idx+1, len(layers), t.digest.String(), repository, err)
+			}
+		}
+		return ctx.Err()
+	}
+
+	workers := min(concurrency, len(tasks))
+	wctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(tasks) || wctx.Err() != nil {
+					return
+				}
+				t := tasks[i]
+				if err := uploadFn(wctx, repository, t.layer); err != nil {
+					wrapped := fmt.Errorf("upload layer %d of %d (%s) to %s: %w",
+						t.idx+1, len(layers), t.digest.String(), repository, err)
+					errOnce.Do(func() {
+						firstErr = wrapped
+						cancel(wrapped)
+					})
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 // applyChanges clones the base config and overlays the requested metadata.

@@ -186,6 +186,7 @@ var _ = Describe("DevBox Controller", func() {
 	})
 
 	It("starts the pod once the claim is bound", func() {
+		r.Config.AllowedPodLabels = []string{LabelKueueQueueName}
 		box := newTestDevBox("bound", namespace)
 		box.Labels = map[string]string{
 			LabelWorkloadRole:      WorkloadRoleHelper,

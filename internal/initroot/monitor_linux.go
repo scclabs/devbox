@@ -18,22 +18,45 @@ limitations under the License.
 
 package initroot
 
-import "golang.org/x/sys/unix"
+import (
+	"math"
+
+	"golang.org/x/sys/unix"
+)
 
 func readDiskUsage(path string) (used, total uint64, percent int) {
 	if path == "" {
 		return 0, 0, 0
 	}
 	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil || st.Blocks == 0 {
+	if err := unix.Statfs(path, &st); err != nil || st.Blocks == 0 || st.Bsize <= 0 {
 		return 0, 0, 0
 	}
-	bsize := uint64(st.Bsize)
-	total = st.Blocks * bsize
-	avail := st.Bavail * bsize
-	if total > avail {
-		used = total - avail
+	return computeDiskUsage(st.Blocks, st.Bavail, uint64(st.Bsize))
+}
+
+func computeDiskUsage(blocks, bavail, bsize uint64) (used, total uint64, percent int) {
+	if blocks == 0 || bsize == 0 {
+		return 0, 0, 0
 	}
-	percent = int((used * 100) / total)
-	return used, total, percent
+	var usedBlocks uint64
+	if blocks > bavail {
+		usedBlocks = blocks - bavail
+	}
+	if blocks > math.MaxUint64/bsize {
+		total = math.MaxUint64
+	} else {
+		total = blocks * bsize
+	}
+	if usedBlocks > math.MaxUint64/bsize {
+		used = math.MaxUint64
+	} else {
+		used = usedBlocks * bsize
+	}
+	if usedBlocks >= blocks {
+		return used, total, 100
+	}
+	// Use float64 scaling so filesystems above 184 PiB never overflow uint64 in used*100.
+	percent = int((float64(usedBlocks) * 100) / float64(blocks))
+	return used, total, min(max(percent, 0), 100)
 }

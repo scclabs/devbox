@@ -24,11 +24,12 @@ spec:
       cpu: "32"
       memory: 128Gi
       nvidia.com/gpu: "4"
-  nodeSelector:
-    nvidia.com/gpu.product: rtx-5090
+  # Optional: target a specific GPU model via standard Kubernetes nodeSelector.
+  # nodeSelector:
+  #   nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
   rootDisk:
     size: 100Gi
-    storageClassName: block-nvme
+    storageClassName: standard-rwo  # 替换为集群中的 RWO 块存储 StorageClass
   volumes:
     - name: base-models
       persistentVolumeClaim:
@@ -43,7 +44,7 @@ spec:
   access:
     ssh:
       authorizedKeys:
-        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"
     ports:
       - name: tensorboard
         port: 6006

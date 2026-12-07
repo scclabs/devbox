@@ -24,7 +24,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +39,7 @@ import (
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 	"github.com/scclabs/devbox/internal/initroot"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 // errRootDiskStorageClassRequired is returned when neither the DevBox spec nor
@@ -106,12 +106,16 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		}
 	}
 	if isNotFound(err) {
-		restoring, checkErr := r.hasActiveRestoreOperation(ctx, box)
-		if checkErr != nil {
-			return nil, checkErr
-		}
-		if restoring {
-			return nil, errRootDiskRestoreInProgress
+		// A brand-new DevBox (no recorded root disk PVC and empty phase) has
+		// never had a root disk to restore, so skip listing DevBoxOperations.
+		if box.Status.RootDiskPVC != "" || box.Status.Phase != "" {
+			restoring, checkErr := r.hasActiveRestoreOperation(ctx, box)
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			if restoring {
+				return nil, errRootDiskRestoreInProgress
+			}
 		}
 		fromSnap := strings.TrimSpace(box.Spec.RootDisk.FromSnapshot)
 		if fromSnap != "" {
@@ -126,8 +130,9 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		logf.FromContext(ctx).Info("Creating root disk claim", "pvc", name, "size", size.String(), "fromSnapshot", fromSnap)
 		if createErr := r.Create(ctx, wanted); createErr != nil {
 			if isAlreadyExists(createErr) {
-				// Another reconcile won the race; read the winner back.
-				if getErr := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); getErr != nil {
+				// Another reconcile won the race or an unlabelled foreign PVC
+				// already occupies the name; read live via APIReader.
+				if getErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); getErr != nil {
 					return nil, fmt.Errorf("get root disk %s: %w", name, getErr)
 				}
 			} else {
@@ -156,7 +161,17 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 
 func (r *DevBoxReconciler) hasActiveRestoreOperation(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
 	if r.UseFieldIndex && r.Client != nil {
-		return hasActiveRestoreOperation(ctx, r.Client, box, client.MatchingFields{indexActiveOpByDevBox: box.Name})
+		active, err := hasActiveRestoreOperation(ctx, r.Client, box, client.MatchingFields{indexActiveOpByDevBox: box.Name})
+		if err != nil || active {
+			return active, err
+		}
+		if r.APIReader != nil {
+			// Server-side label-filtered live check catches an active
+			// RestoreRootDisk that just deleted the PVC before entering the
+			// informer cache without scanning unrelated historical operations.
+			return hasActiveRestoreOperation(ctx, r.APIReader, box, client.MatchingLabels{LabelDevBoxName: box.Name})
+		}
+		return false, nil
 	}
 	return hasActiveRestoreOperation(ctx, r.reader(), box)
 }
@@ -177,7 +192,9 @@ func hasActiveRestoreOperation(
 		if !op.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning {
+		if op.Status.Phase == "" ||
+			op.Status.Phase == devpilotv1alpha1.OperationPhasePending ||
+			op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning {
 			return true, nil
 		}
 	}
@@ -330,7 +347,7 @@ func (r *DevBoxReconciler) ensureDockerDisk(
 		logf.FromContext(ctx).Info("Creating Docker data disk claim", "pvc", name, "size", size.String())
 		if createErr := r.Create(ctx, wanted); createErr != nil {
 			if isAlreadyExists(createErr) {
-				if getErr := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); getErr != nil {
+				if getErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); getErr != nil {
 					return nil, fmt.Errorf("get Docker disk %s: %w", name, getErr)
 				}
 			} else {
@@ -401,7 +418,8 @@ func (r *DevBoxReconciler) dockerDiskPVC(
 }
 
 // effectiveImagePullSecrets merges spec.imagePullSecrets with the operator's
-// RegistrySecret (when configured) in order without duplicates.
+// RegistrySecret (when configured) in order without duplicates, defensively
+// filtering out any operator-managed Secrets from spec.imagePullSecrets.
 func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox) []corev1.LocalObjectReference {
 	if box == nil {
 		return nil
@@ -409,14 +427,18 @@ func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *d
 	seen := make(map[string]struct{}, len(box.Spec.ImagePullSecrets)+1)
 	out := make([]corev1.LocalObjectReference, 0, len(box.Spec.ImagePullSecrets)+1)
 	for _, ref := range box.Spec.ImagePullSecrets {
-		if ref.Name == "" {
+		secName := strings.TrimSpace(ref.Name)
+		if secName == "" {
 			continue
 		}
-		if _, dup := seen[ref.Name]; dup {
+		if _, dup := seen[secName]; dup {
 			continue
 		}
-		seen[ref.Name] = struct{}{}
-		out = append(out, corev1.LocalObjectReference{Name: ref.Name})
+		if r.isForbiddenUserSecretRef(ctx, box.Namespace, secName) {
+			continue
+		}
+		seen[secName] = struct{}{}
+		out = append(out, corev1.LocalObjectReference{Name: secName})
 	}
 	if regSecret := r.Config.RegistrySecret; regSecret != "" && r.reader() != nil {
 		if _, dup := seen[regSecret]; !dup {
@@ -432,6 +454,20 @@ func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *d
 	return out
 }
 
+func (r *DevBoxReconciler) isForbiddenUserSecretRef(ctx context.Context, namespace, secName string) bool {
+	if policy.IsManagedSecretName(secName) || (r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) {
+		return true
+	}
+	if r.reader() == nil {
+		return false
+	}
+	sec := &corev1.Secret{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: secName}, sec); err == nil {
+		return isManagedDevBoxSecret(sec)
+	}
+	return false
+}
+
 func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, info ImageInfo, rebase bool) (*corev1.Pod, error) {
 	if dockerEnabled(box) && !r.Config.EnableDocker {
 		return nil, errDockerDisabled
@@ -439,7 +475,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	if err := r.validateExtraVolumes(ctx, box); err != nil {
 		return nil, err
 	}
-	resources := containerResources(box)
+	resources := containerResourcesWithConfig(r.Config, box)
 	hash, err := r.podSpecHash(box, pvc.Name, info)
 	if err != nil {
 		return nil, err
@@ -451,27 +487,32 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		{Name: "DEVBOX_BASE_IMAGE", Value: info.ImageRef},
 		{Name: "DEVBOX_BASE_IMAGE_DIGEST", Value: info.Digest},
 		{Name: "DEVBOX_ROOT_DISK", Value: RootDiskMountPath},
+		{Name: initroot.EnvStateDir, Value: StateMountPath},
 		{Name: "HOME", Value: "/root"},
 	}
-	// Neutralize any image-baked NVIDIA_VISIBLE_DEVICES=all on CPU-only
-	// DevBoxes (when no GPU is requested and no Pod-level instance-type
-	// webhook will inject GPUs).
-	if !hasGPU && instanceTypeHint(box) == "" {
+	// Always neutralize any image-baked NVIDIA_VISIBLE_DEVICES=all when the
+	// DevBox does not explicitly request a GPU (including when an instance-type
+	// label is present: a GPU webhook that injects GPUs can override this env).
+	if !hasGPU {
 		env = append(env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
 	}
 	env = append(env, box.Spec.Env...)
 
 	// Only explicitly allowlisted scheduling/platform keys propagate from the
 	// DevBox to its Pod; operator-owned keys are always written directly below.
-	labels := filterAllowedMetadata(box.Labels, allowedPodLabels)
+	labels := filterAllowedMetadata(box.Labels, r.Config.AllowedPodLabelSet())
 	labels[LabelManagedBy] = ValueManagedBy
 	labels[LabelDevBoxName] = box.Name
 	labels[LabelPodRole] = PodRoleWorkload
 
-	annotations := filterAllowedMetadata(box.Annotations, allowedPodAnnotations)
-	if r.Config.EnableRDMA {
+	annotations := filterAllowedMetadata(box.Annotations, r.Config.AllowedPodAnnotationSet())
+	if rdmaEnabled {
 		if networks := strings.TrimSpace(box.Annotations[AnnotationMultusNetworks]); networks != "" {
-			annotations[AnnotationMultusNetworks] = networks
+			validated, valErr := validateMultusNetworks(networks, box.Namespace, r.Config.RDMAAllowedNetworks)
+			if valErr != nil {
+				return nil, valErr
+			}
+			annotations[AnnotationMultusNetworks] = validated
 		}
 	}
 	annotations[AnnotationSpecHash] = hash
@@ -613,38 +654,91 @@ func findDevBoxPod(ctx context.Context, reader client.Reader, box *devpilotv1alp
 }
 
 const (
-	managedRegistrySecretSuffix = "-registry"
-	reservedEnvPrefixDevBox     = "DEVBOX_"
-	reservedEnvPrefixNVIDIA     = "NVIDIA_"
-	reservedEnvPrefixLoader     = "LD_"
-	envLDPreload                = "LD_PRELOAD"
-	envLDAudit                  = "LD_AUDIT"
-	envLDLibraryPath            = "LD_LIBRARY_PATH"
-	shmMountPath                = "/dev/shm"
-	loopbackIPv4                = "127.0.0.1"
-	loopbackHostname            = "localhost"
+	shmMountPath   = "/dev/shm"
+	stateSizeLimit = "16Mi"
 )
 
-var (
-	forbiddenControllerEnvNames = map[string]struct{}{
-		envLDPreload:     {},
-		envLDAudit:       {},
-		envLDLibraryPath: {},
+// validateMultusNetworks validates k8s.v1.cni.cncf.io/networks annotation values.
+// Only comma-separated [<namespace>/]<name>[@<iface>] entries are accepted; JSON
+// network specifications are rejected so tenants cannot inject arbitrary IPs,
+// MACs, routes, or CNI args. Cross-namespace NetworkAttachmentDefinitions are
+// denied unless explicitly present in allowed.
+func validateMultusNetworks(raw, boxNamespace string, allowed []string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
 	}
-	forbiddenControllerTolerationKeys = map[string]struct{}{
-		"node-role.kubernetes.io/control-plane": {},
-		"node-role.kubernetes.io/master":        {},
+	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") || strings.ContainsAny(trimmed, "{}\n\r\t") {
+		return "", fmt.Errorf("annotation %s must be a comma-separated list of [<namespace>/]<name>[@<iface>], not JSON", AnnotationMultusNetworks)
 	}
-	operatorOwnedMountPaths = []string{
-		RootDiskMountPath,
-		DockerDataMountPath,
-		InitMountPath,
-		SSHMountPath,
-		DockerMountPath,
-		shmMountPath,
+	var allowedSet map[string]struct{}
+	if len(allowed) > 0 {
+		allowedSet = make(map[string]struct{}, len(allowed))
+		for _, a := range allowed {
+			if v := strings.TrimSpace(a); v != "" {
+				allowedSet[v] = struct{}{}
+			}
+		}
 	}
-	kernelPseudoMountPaths = []string{"/proc", "/sys", "/dev"}
-)
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			return "", fmt.Errorf("annotation %s contains an empty network entry", AnnotationMultusNetworks)
+		}
+		refPart, ifacePart, hasIface := strings.Cut(entry, "@")
+		if hasIface {
+			if err := validateMultusIfaceName(ifacePart); err != nil {
+				return "", fmt.Errorf("annotation %s entry %q: %w", AnnotationMultusNetworks, entry, err)
+			}
+		}
+		var nadNS, nadName string
+		if before, after, hasSlash := strings.Cut(refPart, "/"); hasSlash {
+			if strings.Contains(after, "/") {
+				return "", fmt.Errorf("annotation %s entry %q has invalid network reference", AnnotationMultusNetworks, entry)
+			}
+			nadNS = before
+			nadName = after
+			if len(validation.IsDNS1123Label(nadNS)) > 0 {
+				return "", fmt.Errorf("annotation %s entry %q has invalid namespace %q", AnnotationMultusNetworks, entry, nadNS)
+			}
+		} else {
+			nadNS = boxNamespace
+			nadName = refPart
+		}
+		if nadName == "" || len(validation.IsDNS1123Subdomain(nadName)) > 0 {
+			return "", fmt.Errorf("annotation %s entry %q has invalid network name %q", AnnotationMultusNetworks, entry, nadName)
+		}
+		canonical := nadNS + "/" + nadName
+		if len(allowedSet) > 0 {
+			_, okFull := allowedSet[canonical]
+			_, okBare := allowedSet[nadName]
+			if !okFull && (nadNS != boxNamespace || !okBare) {
+				return "", fmt.Errorf("annotation %s network %q is not in --rdma-allowed-networks", AnnotationMultusNetworks, canonical)
+			}
+		} else if nadNS != boxNamespace {
+			return "", fmt.Errorf("annotation %s cross-namespace network %q is forbidden unless explicitly listed in --rdma-allowed-networks",
+				AnnotationMultusNetworks, canonical)
+		}
+		out = append(out, entry)
+	}
+	return strings.Join(out, ","), nil
+}
+
+func validateMultusIfaceName(iface string) error {
+	if iface == "" || len(iface) > 15 {
+		return fmt.Errorf("interface name %q must be 1-15 characters", iface)
+	}
+	for i := range len(iface) {
+		ch := iface[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+			continue
+		}
+		return fmt.Errorf("interface name %q contains invalid character %q", iface, ch)
+	}
+	return nil
+}
 
 // validateExtraVolumes rejects user volumes, env/envFrom entries, tolerations,
 // probes, and access settings that violate operator security invariants
@@ -655,7 +749,7 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 	ownDocker := dockerDiskClaimName(box)
 	seenMountPaths := make(map[string]string, len(box.Spec.Volumes))
 	for _, extra := range extraVolumes(box) {
-		if extra.SubPath != "" && !isCleanRelativeSubPath(extra.SubPath) {
+		if extra.SubPath != "" && !policy.IsCleanRelativePath(extra.SubPath) {
 			return fmt.Errorf("volume %q has invalid subPath %q: must be a clean relative path without leading '/', '.', or '..'",
 				extra.Name, extra.SubPath)
 		}
@@ -667,15 +761,14 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 			if claim == "" {
 				continue
 			}
-			if strings.HasSuffix(claim, RootDiskPVCSuffix) || strings.HasSuffix(claim, DockerDiskPVCSuffix) ||
-				claim == ownRoot || claim == ownDocker {
+			if policy.IsManagedPVCName(claim) || claim == ownRoot || claim == ownDocker {
 				return fmt.Errorf("volume %q references managed DevBox PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
 			}
-			if r.Client == nil {
+			if r.reader() == nil {
 				continue
 			}
 			pvc := &corev1.PersistentVolumeClaim{}
-			if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: claim}, pvc); err == nil {
+			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: claim}, pvc); err == nil {
 				if isManagedDevBoxPVC(pvc) {
 					return fmt.Errorf("volume %q references devbox-managed PVC %q, which cannot be mounted via spec.volumes", extra.Name, claim)
 				}
@@ -693,6 +786,9 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 			}
 		}
 	}
+	if err := r.validateImagePullSecrets(ctx, box); err != nil {
+		return err
+	}
 	if err := r.validateEnv(ctx, box); err != nil {
 		return err
 	}
@@ -702,17 +798,24 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 	return validateEffectivePodSecurity(box)
 }
 
+func (r *DevBoxReconciler) validateImagePullSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	for i, ref := range box.Spec.ImagePullSecrets {
+		secName := strings.TrimSpace(ref.Name)
+		if secName == "" {
+			continue
+		}
+		if err := r.validateManagedSecretRef(ctx, box.Namespace, secName,
+			fmt.Sprintf("imagePullSecrets[%d]", i), "spec.imagePullSecrets"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *DevBoxReconciler) validateEnv(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
 	for i, entry := range box.Spec.Env {
-		switch {
-		case strings.HasPrefix(entry.Name, reservedEnvPrefixDevBox):
-			return fmt.Errorf("env[%d] name %q must not start with reserved prefix %s", i, entry.Name, reservedEnvPrefixDevBox)
-		case strings.HasPrefix(entry.Name, reservedEnvPrefixNVIDIA):
-			return fmt.Errorf("env[%d] name %q must not start with reserved prefix %s", i, entry.Name, reservedEnvPrefixNVIDIA)
-		default:
-			if _, blocked := forbiddenControllerEnvNames[entry.Name]; blocked {
-				return fmt.Errorf("env[%d] name %q is forbidden in spec.env", i, entry.Name)
-			}
+		if policy.IsForbiddenEnvName(entry.Name) {
+			return fmt.Errorf("env[%d] name %q is forbidden in spec.env", i, entry.Name)
 		}
 		if entry.ValueFrom == nil || entry.ValueFrom.SecretKeyRef == nil {
 			continue
@@ -729,18 +832,11 @@ func (r *DevBoxReconciler) validateEnv(ctx context.Context, box *devpilotv1alpha
 }
 
 func validateVolumeMountPath(volName, mountPath string, seen map[string]string) error {
-	if !isCleanAbsPath(mountPath, false) {
+	if !policy.IsCleanNonRootAbsPath(mountPath) {
 		return fmt.Errorf("volume %q has invalid mountPath %q: must be a clean non-root absolute path", volName, mountPath)
 	}
-	for _, owned := range operatorOwnedMountPaths {
-		if mountPath == owned || strings.HasPrefix(mountPath, owned+"/") || strings.HasPrefix(owned, mountPath+"/") {
-			return fmt.Errorf("volume %q mountPath %q must not shadow or mount inside %s", volName, mountPath, owned)
-		}
-	}
-	for _, sys := range kernelPseudoMountPaths {
-		if mountPath == sys || strings.HasPrefix(mountPath, sys+"/") {
-			return fmt.Errorf("volume %q mountPath %q must not shadow or mount inside %s", volName, mountPath, sys)
-		}
+	if conflict := policy.ForbiddenVolumeMountTarget(mountPath); conflict != "" {
+		return fmt.Errorf("volume %q mountPath %q must not shadow or mount inside %s", volName, mountPath, conflict)
 	}
 	if prev, dup := seen[mountPath]; dup {
 		return fmt.Errorf("volume %q mountPath %q is already used by volume %q", volName, mountPath, prev)
@@ -750,14 +846,11 @@ func validateVolumeMountPath(volName, mountPath string, seen map[string]string) 
 }
 
 func validateEffectivePodSecurity(box *devpilotv1alpha1.DevBox) error {
-	if box.Spec.WorkingDir != "" && !isCleanAbsPath(box.Spec.WorkingDir, true) {
+	if box.Spec.WorkingDir != "" && !policy.IsCleanAbsPath(box.Spec.WorkingDir) {
 		return fmt.Errorf("workingDir %q must be a clean normalized absolute path", box.Spec.WorkingDir)
 	}
 	for i, t := range box.Spec.Tolerations {
-		if t.Key == "" && t.Operator == corev1.TolerationOpExists {
-			return fmt.Errorf("tolerations[%d]: wildcard Exists toleration without a key is forbidden", i)
-		}
-		if _, blocked := forbiddenControllerTolerationKeys[t.Key]; blocked {
+		if policy.IsForbiddenToleration(t.Key, string(t.Operator)) {
 			return fmt.Errorf("tolerations[%d]: tolerating %q is forbidden", i, t.Key)
 		}
 	}
@@ -767,10 +860,16 @@ func validateEffectivePodSecurity(box *devpilotv1alpha1.DevBox) error {
 	if err := validateControllerProbeHost("startupProbe", box.Spec.StartupProbe); err != nil {
 		return err
 	}
-	if box.Spec.Access.SSH != nil && box.Spec.Access.SSH.Shell != "" {
-		sh := box.Spec.Access.SSH.Shell
-		if !isCleanAbsPath(sh, false) || hasWhitespaceOrControl(sh) {
-			return fmt.Errorf("access.ssh.shell %q must be a clean non-root absolute path without whitespace", sh)
+	if box.Spec.Access.SSH != nil {
+		if sh := box.Spec.Access.SSH.Shell; sh != "" {
+			if !policy.IsCleanNonRootAbsPath(sh) || policy.HasWhitespaceOrControl(sh) {
+				return fmt.Errorf("access.ssh.shell %q must be a clean non-root absolute path without whitespace", sh)
+			}
+		}
+		for i, key := range box.Spec.Access.SSH.AuthorizedKeys {
+			if err := policy.ValidateSSHAuthorizedKey(key); err != nil {
+				return fmt.Errorf("access.ssh.authorizedKeys[%d]: %w", i, err)
+			}
 		}
 	}
 	sshOn := sshEnabled(box)
@@ -794,65 +893,23 @@ func validateControllerProbeHost(fieldName string, p *devpilotv1alpha1.DevBoxPro
 	if p == nil {
 		return nil
 	}
-	check := func(host string) error {
-		h := strings.TrimSpace(host)
-		if h == "" || h == loopbackIPv4 || h == loopbackHostname {
-			return nil
-		}
-		return fmt.Errorf("%s host %q must be empty or loopback (%s/%s)", fieldName, host, loopbackIPv4, loopbackHostname)
-	}
 	if p.HTTPGet != nil {
-		if err := check(p.HTTPGet.Host); err != nil {
-			return err
+		if err := policy.ValidateProbeHost(p.HTTPGet.Host); err != nil {
+			return fmt.Errorf("%s: %w", fieldName, err)
 		}
 	}
 	if p.TCPSocket != nil {
-		if err := check(p.TCPSocket.Host); err != nil {
-			return err
+		if err := policy.ValidateProbeHost(p.TCPSocket.Host); err != nil {
+			return fmt.Errorf("%s: %w", fieldName, err)
 		}
 	}
 	return nil
 }
 
-func isCleanAbsPath(p string, allowRoot bool) bool {
-	if !strings.HasPrefix(p, "/") {
-		return false
-	}
-	for _, r := range p {
-		if unicode.IsControl(r) {
-			return false
-		}
-	}
-	if p == "/" {
-		return allowRoot
-	}
-	if strings.HasSuffix(p, "/") || strings.Contains(p, "//") {
-		return false
-	}
-	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "." || seg == ".." {
-			return false
-		}
-	}
-	return true
-}
-
-func hasWhitespaceOrControl(s string) bool {
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *DevBoxReconciler) validateEnvFrom(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
 	for i, src := range box.Spec.EnvFrom {
-		if strings.HasPrefix(src.Prefix, reservedEnvPrefixDevBox) ||
-			strings.HasPrefix(src.Prefix, reservedEnvPrefixNVIDIA) ||
-			strings.HasPrefix(src.Prefix, reservedEnvPrefixLoader) {
-			return fmt.Errorf("envFrom[%d] prefix %q must not start with reserved %s, %s, or %s prefixes",
-				i, src.Prefix, reservedEnvPrefixDevBox, reservedEnvPrefixNVIDIA, reservedEnvPrefixLoader)
+		if policy.IsForbiddenEnvFromPrefix(src.Prefix) {
+			return fmt.Errorf("envFrom[%d] prefix %q must not start with reserved DEVBOX_, NVIDIA_, or LD_ prefixes", i, src.Prefix)
 		}
 		if src.SecretRef == nil {
 			continue
@@ -871,7 +928,7 @@ func (r *DevBoxReconciler) validateEnvFrom(ctx context.Context, box *devpilotv1a
 func (r *DevBoxReconciler) validateManagedSecretRef(
 	ctx context.Context, namespace, secName, refDesc, fieldDesc string,
 ) error {
-	if strings.HasSuffix(secName, SSHSecretSuffix) || strings.HasSuffix(secName, managedRegistrySecretSuffix) ||
+	if policy.IsManagedSecretName(secName) ||
 		(r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) {
 		return fmt.Errorf("%s references managed DevBox Secret %q, which cannot be mounted via %s", refDesc, secName, fieldDesc)
 	}
@@ -887,23 +944,6 @@ func (r *DevBoxReconciler) validateManagedSecretRef(
 		return fmt.Errorf("verify %s secret %q: %w", refDesc, secName, err)
 	}
 	return nil
-}
-
-func isCleanRelativeSubPath(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || strings.Contains(p, "//") {
-		return false
-	}
-	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "." || seg == ".." {
-			return false
-		}
-	}
-	for _, r := range p {
-		if unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
 }
 
 func isManagedDevBoxSecret(sec *corev1.Secret) bool {
@@ -1052,8 +1092,10 @@ func toContainerProbe(p *devpilotv1alpha1.DevBoxProbe) *corev1.Probe {
 	switch {
 	case p.HTTPGet != nil:
 		handler.HTTPGet = p.HTTPGet.DeepCopy()
+		handler.HTTPGet.Host = ""
 	case p.TCPSocket != nil:
 		handler.TCPSocket = p.TCPSocket.DeepCopy()
+		handler.TCPSocket.Host = ""
 	default:
 		return nil
 	}
@@ -1107,11 +1149,13 @@ func containerPort(name string, port int32) corev1.ContainerPort {
 	return corev1.ContainerPort{Name: name, ContainerPort: port, Protocol: corev1.ProtocolTCP}
 }
 
-// volumeMounts lists the main container's mounts. The SSH keys are mounted
-// read-only: the host key is operator state, not a file a session may rewrite.
+// volumeMounts lists the main container's mounts. The helper binary volume and
+// SSH keys are mounted read-only; runtime state lives on a separate small
+// emptyDir at StateMountPath.
 func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 	mounts := []corev1.VolumeMount{
-		{Name: InitVolumeName, MountPath: InitMountPath},
+		{Name: InitVolumeName, MountPath: InitMountPath, ReadOnly: true},
+		{Name: StateVolumeName, MountPath: StateMountPath},
 		{Name: RootDiskVolumeName, MountPath: RootDiskMountPath},
 		{Name: ShmVolumeName, MountPath: shmMountPath},
 	}
@@ -1272,6 +1316,14 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, re
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 		},
 		{
+			Name: StateVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					SizeLimit: new(apiresource.MustParse(stateSizeLimit)),
+				},
+			},
+		},
+		{
 			Name: RootDiskVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
@@ -1340,17 +1392,14 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, re
 // declared on the DevBox, skipping duplicate names and names reserved by the
 // operator's own volumes.
 func extraVolumes(box *devpilotv1alpha1.DevBox) []devpilotv1alpha1.DevBoxVolume {
-	seen := map[string]struct{}{
-		InitVolumeName:       {},
-		RootDiskVolumeName:   {},
-		DockerDiskVolumeName: {},
-		ShmVolumeName:        {},
-		SSHVolumeName:        {},
-	}
+	seen := make(map[string]struct{}, len(box.Spec.Volumes))
 	out := make([]devpilotv1alpha1.DevBoxVolume, 0, len(box.Spec.Volumes))
 	for _, extra := range box.Spec.Volumes {
 		hasSource := extra.PersistentVolumeClaim != nil || extra.Secret != nil ||
 			extra.ConfigMap != nil || extra.EmptyDir != nil
+		if policy.IsReservedVolumeName(extra.Name) {
+			continue
+		}
 		if _, dup := seen[extra.Name]; dup || !hasSource {
 			continue
 		}
@@ -1415,6 +1464,7 @@ func (r *DevBoxReconciler) patchStatus(ctx context.Context, before, after *devpi
 	if err := r.Status().Patch(ctx, after, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("patch DevBox status: %w", err)
 	}
+	r.recordRVFence(after)
 	return nil
 }
 

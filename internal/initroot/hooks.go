@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 )
 
@@ -53,7 +52,7 @@ func runLifecycleHooks(ctx context.Context, opts BootOptions) error {
 		if opts.PostCreateCommand[0] == "" {
 			return errors.New("postCreateCommand executable path is empty")
 		}
-		_, statErr := os.Stat(marker)
+		statErr := statRegularNoFollow(marker)
 		switch {
 		case statErr == nil:
 			opts.logf("Skipped postCreateCommand because marker exists", "marker", marker)
@@ -127,7 +126,9 @@ func runHookCommand(ctx context.Context, name string, hookCmd Command, timeout t
 		return fmt.Errorf("configure %s hook: %w", name, err)
 	}
 
-	waitFn, err := PrepareCommandWait(cmd, cmd.Start)
+	waitFn, err := PrepareCommandWait(cmd, func() error {
+		return startHookCmd(cmd, hookCmd)
+	})
 	if err != nil {
 		return fmt.Errorf("start %s hook %q: %w", name, hookCmd.Path, err)
 	}
@@ -155,38 +156,6 @@ func runHookCommand(ctx context.Context, name string, hookCmd Command, timeout t
 }
 
 func writeMarkerAtomic(marker string) error {
-	dir := filepath.Dir(marker)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".post-create-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.WriteString(time.Now().UTC().Format(time.RFC3339) + "\n"); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, marker); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	payload := []byte(time.Now().UTC().Format(time.RFC3339) + "\n")
+	return writeFileAtomicNoFollow(marker, payload, 0o644, true)
 }

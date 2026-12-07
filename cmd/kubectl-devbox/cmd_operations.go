@@ -25,21 +25,13 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-const (
-	operationTypeSnapshot = "Snapshot"
-	opPhaseSucceeded      = string(devpilotv1alpha1.OperationPhaseSucceeded)
-	opPhaseFailed         = string(devpilotv1alpha1.OperationPhaseFailed)
-	kindDevBoxOperation   = "DevBoxOperation"
-	fieldStatus           = subcmdStatus
-	fieldSnapshotName     = "snapshotName"
-)
+const kindDevBoxOperation = "DevBoxOperation"
 
 type opCommonFlags struct {
 	wait    bool
@@ -129,6 +121,9 @@ func (a *app) cmdResetRootDisk(ctx context.Context, opts globalOptions, args []s
 	if err := validateOutputFormat(opts.output); err != nil {
 		return err
 	}
+	if err := validateWaitTimeout(common.wait, common.timeout); err != nil {
+		return err
+	}
 	ttlPtr, err := common.ttlPtr()
 	if err != nil {
 		return err
@@ -139,7 +134,7 @@ func (a *app) cmdResetRootDisk(ctx context.Context, opts globalOptions, args []s
 		return err
 	}
 	if !yes {
-		if err := a.confirmResetRootDisk(ns, posArgs[0]); err != nil {
+		if err := a.confirmResetRootDisk(ctx, ns, posArgs[0]); err != nil {
 			return err
 		}
 	}
@@ -152,7 +147,10 @@ func (a *app) cmdResetRootDisk(ctx context.Context, opts globalOptions, args []s
 	return a.submitTypedOperation(ctx, cl, opts, common, op)
 }
 
-func (a *app) confirmResetRootDisk(namespace, name string) error {
+func (a *app) confirmResetRootDisk(ctx context.Context, namespace, name string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("aborted reset-rootdisk for %s/%s: %w", namespace, name, err)
+	}
 	_, _ = fmt.Fprintf(
 		a.stderr,
 		"WARNING: This permanently deletes the root disk PVC of DevBox %s/%s.\n"+
@@ -162,13 +160,25 @@ func (a *app) confirmResetRootDisk(namespace, name string) error {
 	if a.stdin == nil {
 		return fmt.Errorf("aborted reset-rootdisk for %s/%s (pass --yes to skip confirmation)", namespace, name)
 	}
-	reader := bufio.NewReader(a.stdin)
-	line, _ := reader.ReadString('\n')
-	answer := strings.TrimSpace(line)
-	if answer == name || strings.EqualFold(answer, "yes") {
-		return nil
+
+	lineCh := make(chan string, 1)
+	go func() {
+		reader := bufio.NewReader(a.stdin)
+		line, _ := reader.ReadString('\n')
+		lineCh <- line
+	}()
+
+	select {
+	case <-ctx.Done():
+		_, _ = fmt.Fprintln(a.stderr)
+		return fmt.Errorf("aborted reset-rootdisk for %s/%s: %w", namespace, name, ctx.Err())
+	case line := <-lineCh:
+		answer := strings.TrimSpace(line)
+		if answer == name || strings.EqualFold(answer, "yes") {
+			return nil
+		}
+		return fmt.Errorf("aborted reset-rootdisk for %s/%s (pass --yes to skip confirmation)", namespace, name)
 	}
-	return fmt.Errorf("aborted reset-rootdisk for %s/%s (pass --yes to skip confirmation)", namespace, name)
 }
 
 func (a *app) cmdRestore(ctx context.Context, opts globalOptions, args []string) error {
@@ -223,86 +233,17 @@ func (a *app) cmdSnapshot(ctx context.Context, opts globalOptions, args []string
 	if len(posArgs) != 1 {
 		return errUsage("snapshot requires exactly one DevBox name")
 	}
-	if err := validateOutputFormat(opts.output); err != nil {
-		return err
-	}
 	consistency = strings.TrimSpace(consistency)
 	if err := validateConsistency(consistency); err != nil {
 		return err
 	}
-	ttlPtr, err := common.ttlPtr()
-	if err != nil {
-		return err
+	spec := devpilotv1alpha1.DevBoxOperationSpec{
+		DevBoxName:   posArgs[0],
+		Type:         devpilotv1alpha1.OperationTypeSnapshot,
+		SnapshotName: strings.TrimSpace(snapName),
+		Consistency:  devpilotv1alpha1.CommitConsistency(consistency),
 	}
-
-	cl, ns, err := a.clientFactory(opts)
-	if err != nil {
-		return err
-	}
-
-	// Use unstructured for Snapshot operations so optional v0.9.0 fields
-	// (spec.consistency and status.snapshotName) round-trip cleanly against
-	// both current and upgraded api/v1alpha1 definitions.
-	opObj := buildSnapshotOperation(ns, posArgs[0], strings.TrimSpace(snapName), consistency, ttlPtr)
-	if err := cl.Create(ctx, opObj); err != nil {
-		return fmt.Errorf("create snapshot operation for %s/%s: %w", ns, posArgs[0], err)
-	}
-
-	if common.wait {
-		key := types.NamespacedName{Namespace: ns, Name: opObj.GetName()}
-		opObj, err = a.waitForUnstructuredOperation(ctx, cl, key, common.timeout)
-		if err != nil {
-			return err
-		}
-	}
-
-	if opts.output == outputJSON || opts.output == outputYAML {
-		return writeFormattedObject(a.stdout, opts.output, opObj)
-	}
-	if common.wait {
-		resolvedSnap, _, _ := unstructured.NestedString(opObj.Object, fieldStatus, fieldSnapshotName)
-		if resolvedSnap == "" {
-			resolvedSnap, _, _ = unstructured.NestedString(opObj.Object, "spec", fieldSnapshotName)
-		}
-		if resolvedSnap != "" {
-			_, _ = fmt.Fprintf(a.stdout, "DevBoxOperation %s/%s succeeded (snapshot: %s)\n",
-				ns, opObj.GetName(), resolvedSnap)
-		} else {
-			_, _ = fmt.Fprintf(a.stdout, "DevBoxOperation %s/%s succeeded\n", ns, opObj.GetName())
-		}
-		return nil
-	}
-	_, _ = fmt.Fprintf(a.stdout, "DevBoxOperation %s/%s created (type=Snapshot)\n", ns, opObj.GetName())
-	return nil
-}
-
-func buildSnapshotOperation(
-	namespace, devboxName, snapName, consistency string, ttl *int32,
-) *unstructured.Unstructured {
-	spec := map[string]any{
-		"devBoxName": devboxName,
-		"type":       operationTypeSnapshot,
-	}
-	if snapName != "" {
-		spec[fieldSnapshotName] = snapName
-	}
-	if consistency != "" {
-		spec[flagConsistency] = consistency
-	}
-	if ttl != nil {
-		spec["ttlSecondsAfterFinished"] = int64(*ttl)
-	}
-	return &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": devpilotv1alpha1.GroupVersion.String(),
-			"kind":       kindDevBoxOperation,
-			"metadata": map[string]any{
-				"name":      makeObjectName(devboxName, subcmdSnapshot),
-				"namespace": namespace,
-			},
-			"spec": spec,
-		},
-	}
+	return a.createTypedOperation(ctx, opts, common, subcmdSnapshot, spec)
 }
 
 func buildTypedOperation(
@@ -329,6 +270,9 @@ func (a *app) createTypedOperation(
 	spec devpilotv1alpha1.DevBoxOperationSpec,
 ) error {
 	if err := validateOutputFormat(opts.output); err != nil {
+		return err
+	}
+	if err := validateWaitTimeout(common.wait, common.timeout); err != nil {
 		return err
 	}
 	ttlPtr, err := common.ttlPtr()
@@ -369,6 +313,17 @@ func (a *app) submitTypedOperation(
 		return writeFormattedObject(a.stdout, opts.output, op)
 	}
 	if common.wait {
+		if op.Spec.Type == devpilotv1alpha1.OperationTypeSnapshot {
+			resolvedSnap := op.Status.SnapshotName
+			if resolvedSnap == "" {
+				resolvedSnap = op.Spec.SnapshotName
+			}
+			if resolvedSnap != "" {
+				_, _ = fmt.Fprintf(a.stdout, "DevBoxOperation %s/%s succeeded (snapshot: %s)\n",
+					op.Namespace, op.Name, resolvedSnap)
+				return nil
+			}
+		}
 		if op.Status.Message != "" {
 			_, _ = fmt.Fprintf(a.stdout, "DevBoxOperation %s/%s succeeded: %s\n",
 				op.Namespace, op.Name, op.Status.Message)
@@ -388,71 +343,19 @@ func (a *app) waitForTypedOperation(
 	key types.NamespacedName,
 	timeout time.Duration,
 ) (*devpilotv1alpha1.DevBoxOperation, error) {
-	var result *devpilotv1alpha1.DevBoxOperation
-	err := a.waitForOperationState(ctx, key, timeout, func(pollCtx context.Context) (string, string, error) {
-		cur := &devpilotv1alpha1.DevBoxOperation{}
-		if err := cl.Get(pollCtx, key, cur); err != nil {
-			return "", "", err
-		}
-		result = cur
-		return string(cur.Status.Phase), cur.Status.Message, nil
-	})
-	return result, err
-}
-
-func (a *app) waitForUnstructuredOperation(
-	ctx context.Context,
-	cl ctrlclient.Client,
-	key types.NamespacedName,
-	timeout time.Duration,
-) (*unstructured.Unstructured, error) {
-	var result *unstructured.Unstructured
-	err := a.waitForOperationState(ctx, key, timeout, func(pollCtx context.Context) (string, string, error) {
-		cur := &unstructured.Unstructured{}
-		cur.SetGroupVersionKind(devpilotv1alpha1.GroupVersion.WithKind(kindDevBoxOperation))
-		if err := cl.Get(pollCtx, key, cur); err != nil {
-			return "", "", err
-		}
-		result = cur
-		phase, _, _ := unstructured.NestedString(cur.Object, fieldStatus, "phase")
-		msg, _, _ := unstructured.NestedString(cur.Object, fieldStatus, "message")
-		return phase, msg, nil
-	})
-	return result, err
-}
-
-func (a *app) waitForOperationState(
-	ctx context.Context,
-	key types.NamespacedName,
-	timeout time.Duration,
-	fetch func(pollCtx context.Context) (phase, message string, err error),
-) error {
-	var lastPhase string
-	return a.pollUntil(ctx, timeout, func(pollCtx context.Context) (bool, error) {
-		phase, msg, err := fetch(pollCtx)
-		if err != nil {
-			return false, fmt.Errorf("poll devboxoperation %s/%s: %w", key.Namespace, key.Name, err)
-		}
-		if phase != "" && phase != lastPhase {
-			_, _ = fmt.Fprintf(a.stderr, "DevBoxOperation %s/%s: %s\n", key.Namespace, key.Name, phase)
-			lastPhase = phase
-		}
-		switch phase {
-		case opPhaseSucceeded:
-			return true, nil
-		case opPhaseFailed:
-			if msg == "" {
-				msg = "operation failed"
-			}
-			return false, fmt.Errorf("devboxoperation %s/%s failed: %s", key.Namespace, key.Name, msg)
-		default:
-			return false, nil
-		}
-	}, func(waitErr error) error {
-		return fmt.Errorf(
-			"timed out waiting for devboxoperation %s/%s (last phase: %s): %w",
-			key.Namespace, key.Name, dashIfEmpty(lastPhase), waitErr,
-		)
+	return waitForTerminalPhase(ctx, a, cl, key, timeout, phaseWaitSpec[
+		*devpilotv1alpha1.DevBoxOperation, *devpilotv1alpha1.DevBoxOperationList,
+	]{
+		displayKind:    kindDevBoxOperation,
+		lowerKind:      "devboxoperation",
+		succeededPhase: string(devpilotv1alpha1.OperationPhaseSucceeded),
+		failedPhase:    string(devpilotv1alpha1.OperationPhaseFailed),
+		defaultErrMsg:  "operation failed",
+		newObj:         func() *devpilotv1alpha1.DevBoxOperation { return &devpilotv1alpha1.DevBoxOperation{} },
+		newList:        func() *devpilotv1alpha1.DevBoxOperationList { return &devpilotv1alpha1.DevBoxOperationList{} },
+		phaseAndMsg: func(cur *devpilotv1alpha1.DevBoxOperation) (string, string) {
+			return string(cur.Status.Phase), cur.Status.Message
+		},
 	})
 }
 

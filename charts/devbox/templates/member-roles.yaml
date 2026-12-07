@@ -1,17 +1,21 @@
 {{- if and .Values.rbac.create .Values.rbac.memberRoles }}
+{{- $prefix := default (include "devbox.fullname" .) .Values.rbac.memberRolesNamePrefix }}
+{{- $roleLabels := .Values.rbac.memberRoleLabels | default dict }}
 {{- /*
-  These two ClusterRoles are aggregated into project members by the
-  workspace.scclabs.dev project operator, which selects them by label. They grant
-  only the devbox API; reading logs and opening a console stays with the
-  project role.
+  Optional end-user ClusterRoles granting access to the DevBox API (with
+  read-only access to cluster-scoped DevBoxTemplates and /status subresources).
+  Configure rbac.memberRoleLabels.{edit,view} to aggregate these roles into
+  Kubernetes built-in roles or an external project operator.
 */ -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: devbox-member-edit
+  name: {{ $prefix }}-member-edit
   labels:
     {{- include "devbox.labels" . | nindent 4 }}
-    workspace.scclabs.dev/aggregate-to-member: edit
+    {{- with $roleLabels.edit }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 rules:
   - apiGroups:
       - devbox.scclabs.dev
@@ -47,10 +51,12 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: devbox-member-view
+  name: {{ $prefix }}-member-view
   labels:
     {{- include "devbox.labels" . | nindent 4 }}
-    workspace.scclabs.dev/aggregate-to-member: view
+    {{- with $roleLabels.view }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 rules:
   - apiGroups:
       - devbox.scclabs.dev

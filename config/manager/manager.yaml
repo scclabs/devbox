@@ -66,8 +66,13 @@ spec:
           # Required at startup; the Helm chart overrides it with the real
           # registry reference via init.image.repository/tag.
           - --devbox-init-image=devbox-init:latest
+          # Optional; set to enable DevBoxCommit build Jobs.
+          # - --devbox-commit-image=devbox-commit:latest
         image: controller:latest
         name: manager
+        env:
+        - name: GOMEMLIMIT
+          value: "204MiB"
         ports:
         - containerPort: 8081
           name: health
@@ -95,11 +100,16 @@ spec:
         resources:
           limits:
             cpu: 500m
-            memory: 128Mi
+            memory: 256Mi
           requests:
-            cpu: 10m
-            memory: 64Mi
-        volumeMounts: []
-      volumes: []
+            cpu: 50m
+            memory: 128Mi
+        volumeMounts:
+        - mountPath: /tmp
+          name: tmp
+      volumes:
+      - emptyDir:
+          sizeLimit: 64Mi
+        name: tmp
       serviceAccountName: controller-manager
       terminationGracePeriodSeconds: 10

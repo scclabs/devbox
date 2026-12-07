@@ -17,18 +17,20 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -44,6 +46,15 @@ func newNetpolTestScheme(t *testing.T) *runtime.Scheme {
 	}
 	return s
 }
+
+const (
+	testNetPolGWHTTP    = "gw-http"
+	testNetPolGWSSH     = "gw-ssh"
+	testNetPolAppLabel  = "app"
+	testNetPolGWVal     = "gateway"
+	testNetPolBlockedV4 = "10.96.0.0/12"
+	testNetPolBlockedV6 = "fd00:1234::/32"
+)
 
 func TestTenantNetworkPolicyRules(t *testing.T) {
 	t.Parallel()
@@ -66,7 +77,15 @@ func TestTenantNetworkPolicyRules(t *testing.T) {
 		},
 	}
 
-	np := tenantNetworkPolicy(box)
+	cfg := Config{
+		AccessHTTPGateway:                types.NamespacedName{Namespace: testNetPolGWHTTP, Name: "main"},
+		AccessSSHGateway:                 types.NamespacedName{Namespace: testNetPolGWSSH, Name: AppProtocolSSH},
+		TenantNetPolGatewayPodSelector:   map[string]string{testNetPolAppLabel: testNetPolGWVal},
+		TenantNetPolBlockedCIDRs:         []string{testNetPolBlockedV4, testNetPolBlockedV6},
+		TenantNetPolAllowedInternalCIDRs: []string{"10.243.147.247/32"},
+	}
+
+	np := tenantNetworkPolicy(box, cfg)
 	if np.Name != box.Name+NetworkPolicySuffix || np.Namespace != box.Namespace {
 		t.Fatalf("unexpected metadata: %s/%s", np.Namespace, np.Name)
 	}
@@ -79,7 +98,19 @@ func TestTenantNetworkPolicyRules(t *testing.T) {
 		t.Fatalf("PolicyTypes = %v, want %v", np.Spec.PolicyTypes, wantTypes)
 	}
 
-	// Ingress: rule 0 = same-namespace pods; rule 1 = any namespace on SSH 22 + 8080 + 5432.
+	assertTenantNetpolIngress(t, np)
+	assertTenantNetpolEgress(t, np)
+
+	// Without any configured gateway namespaces, no wildcard cross-namespace ingress rule is emitted.
+	noGW := tenantNetworkPolicy(box, Config{})
+	if len(noGW.Spec.Ingress) != 1 {
+		t.Fatalf("expected only same-namespace ingress without configured gateways, got %+v", noGW.Spec.Ingress)
+	}
+}
+
+func assertTenantNetpolIngress(t *testing.T, np *networkingv1.NetworkPolicy) {
+	t.Helper()
+	// Ingress: rule 0 = same-namespace pods; rule 1 = scoped gateway namespaces on SSH 22 + 8080 + 5432.
 	if len(np.Spec.Ingress) != 2 {
 		t.Fatalf("Ingress rule count = %d, want 2: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
 	}
@@ -87,8 +118,17 @@ func TestTenantNetworkPolicyRules(t *testing.T) {
 		np.Spec.Ingress[0].From[0].NamespaceSelector != nil {
 		t.Fatalf("Ingress[0] should allow same-namespace pods, got %+v", np.Spec.Ingress[0])
 	}
-	if len(np.Spec.Ingress[1].From) != 1 || np.Spec.Ingress[1].From[0].NamespaceSelector == nil {
-		t.Fatalf("Ingress[1] should allow cross-namespace gateway access, got %+v", np.Spec.Ingress[1])
+	if len(np.Spec.Ingress[1].From) != 2 {
+		t.Fatalf("Ingress[1] should allow 2 scoped gateway namespaces, got %+v", np.Spec.Ingress[1].From)
+	}
+	for i, wantNS := range []string{testNetPolGWHTTP, testNetPolGWSSH} {
+		peer := np.Spec.Ingress[1].From[i]
+		if peer.NamespaceSelector == nil || peer.NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != wantNS {
+			t.Fatalf("Ingress[1].From[%d] NamespaceSelector = %+v, want %s", i, peer.NamespaceSelector, wantNS)
+		}
+		if peer.PodSelector == nil || peer.PodSelector.MatchLabels[testNetPolAppLabel] != testNetPolGWVal {
+			t.Fatalf("Ingress[1].From[%d] PodSelector = %+v, want app=gateway", i, peer.PodSelector)
+		}
 	}
 	ingressPorts := make([]int32, 0, len(np.Spec.Ingress[1].Ports))
 	for _, p := range np.Spec.Ingress[1].Ports {
@@ -100,24 +140,59 @@ func TestTenantNetworkPolicyRules(t *testing.T) {
 	if !slices.Equal(ingressPorts, []int32{SSHPort, 8080, 5432}) {
 		t.Fatalf("Ingress[1] ports = %v, want [22 8080 5432]", ingressPorts)
 	}
+}
 
-	// Egress: rule 0 = DNS UDP/TCP 53; rule 1 = same-namespace pods; rule 2 = 0.0.0.0/0 except 169.254.0.0/16.
-	if len(np.Spec.Egress) != 3 {
-		t.Fatalf("Egress rule count = %d, want 3: %+v", len(np.Spec.Egress), np.Spec.Egress)
+func assertTenantNetpolEgress(t *testing.T, np *networkingv1.NetworkPolicy) {
+	t.Helper()
+	// Egress: rule 0 = kube-system DNS (53/5353); rule 1 = same-namespace pods;
+	// rule 2 = IPv4 external; rule 3 = IPv6 external; rule 4 = allowed internal CIDR.
+	if len(np.Spec.Egress) != 5 {
+		t.Fatalf("Egress rule count = %d, want 5: %+v", len(np.Spec.Egress), np.Spec.Egress)
 	}
-	dnsPorts := np.Spec.Egress[0].Ports
-	if len(dnsPorts) != 2 ||
-		*dnsPorts[0].Protocol != corev1.ProtocolUDP || dnsPorts[0].Port.IntVal != dnsServicePort ||
-		*dnsPorts[1].Protocol != corev1.ProtocolTCP || dnsPorts[1].Port.IntVal != dnsServicePort {
-		t.Fatalf("Egress[0] should allow UDP/TCP 53 DNS, got %+v", np.Spec.Egress[0])
+	dnsRule := np.Spec.Egress[0]
+	if len(dnsRule.To) != 1 || dnsRule.To[0].NamespaceSelector == nil ||
+		dnsRule.To[0].NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != kubeSystemNamespace {
+		t.Fatalf("Egress[0] should scope DNS to kube-system, got %+v", dnsRule.To)
+	}
+	if len(dnsRule.Ports) != 4 {
+		t.Fatalf("Egress[0] should allow UDP/TCP 53 and 5353 DNS, got %+v", dnsRule.Ports)
 	}
 	if len(np.Spec.Egress[1].To) != 1 || np.Spec.Egress[1].To[0].PodSelector == nil {
 		t.Fatalf("Egress[1] should allow same-namespace pods, got %+v", np.Spec.Egress[1])
 	}
-	ipBlock := np.Spec.Egress[2].To[0].IPBlock
-	wantExcept := []string{cloudMetadataLinkLocalCIDR, alibabaMetadataCIDR}
-	if ipBlock == nil || ipBlock.CIDR != "0.0.0.0/0" || !slices.Equal(ipBlock.Except, wantExcept) {
-		t.Fatalf("Egress[2] IPBlock = %+v, want 0.0.0.0/0 except %v", ipBlock, wantExcept)
+	ipv4Block := np.Spec.Egress[2].To[0].IPBlock
+	for _, wantCIDR := range []string{
+		ipv4ThisNetworkCIDR,
+		rfc1918ClassACIDR,
+		cgnatCIDR,
+		alibabaMetadataCIDR,
+		ipv4LoopbackCIDR,
+		cloudMetadataLinkLocalCIDR,
+		rfc1918ClassBCIDR,
+		rfc1918ClassCCIDR,
+		testNetPolBlockedV4,
+	} {
+		if ipv4Block == nil || ipv4Block.CIDR != defaultIPv4EgressCIDR || !slices.Contains(ipv4Block.Except, wantCIDR) {
+			t.Fatalf("Egress[2] IPv4 IPBlock = %+v, missing expected exclusion %s", ipv4Block, wantCIDR)
+		}
+	}
+	ipv6Block := np.Spec.Egress[3].To[0].IPBlock
+	for _, wantCIDR := range []string{
+		ipv6LoopbackCIDR,
+		nat64WellKnownCIDR,
+		nat64LocalUseCIDR,
+		ipv6ULACIDR,
+		awsIPv6MetadataCIDR,
+		ipv6LinkLocalCIDR,
+		testNetPolBlockedV6,
+	} {
+		if ipv6Block == nil || ipv6Block.CIDR != defaultIPv6EgressCIDR || !slices.Contains(ipv6Block.Except, wantCIDR) {
+			t.Fatalf("Egress[3] IPv6 IPBlock = %+v, missing expected exclusion %s", ipv6Block, wantCIDR)
+		}
+	}
+	allowedInternalBlock := np.Spec.Egress[4].To[0].IPBlock
+	if allowedInternalBlock == nil || allowedInternalBlock.CIDR != "10.243.147.247/32" {
+		t.Fatalf("Egress[4] allowed internal IPBlock = %+v, want 10.243.147.247/32", allowedInternalBlock)
 	}
 }
 
@@ -129,7 +204,10 @@ func TestEnsureTenantNetworkPolicyCreateUpdateAndIdempotency(t *testing.T) {
 	r := &DevBoxReconciler{
 		Client: fc,
 		Scheme: s,
-		Config: Config{EnableTenantNetworkPolicy: true},
+		Config: Config{
+			EnableTenantNetworkPolicy:     true,
+			TenantNetPolGatewayNamespaces: []string{testNetPolGWSSH},
+		},
 	}
 
 	box := &devpilotv1alpha1.DevBox{
@@ -187,7 +265,7 @@ func TestEnsureTenantNetworkPolicyCreateUpdateAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestEnsureTenantNetworkPolicyDisabledDeletesOwnedOnly(t *testing.T) {
+func TestEnsureTenantNetworkPolicyDisabledNoClientCallsAndForeignConflict(t *testing.T) {
 	t.Parallel()
 
 	s := newNetpolTestScheme(t)
@@ -198,47 +276,69 @@ func TestEnsureTenantNetworkPolicyDisabledDeletesOwnedOnly(t *testing.T) {
 			UID:       types.UID("uid-netpol-3"),
 		},
 	}
-
-	fc := fake.NewClientBuilder().WithScheme(s).Build()
-	r := &DevBoxReconciler{
-		Client: fc,
-		Scheme: s,
-		Config: Config{EnableTenantNetworkPolicy: true},
-	}
-
-	// Create while enabled, then disable and confirm idempotent deletion.
-	if err := r.ensureTenantNetworkPolicy(t.Context(), box); err != nil {
-		t.Fatalf("create NetworkPolicy: %v", err)
-	}
-	r.Config.EnableTenantNetworkPolicy = false
-	if err := r.ensureTenantNetworkPolicy(t.Context(), box); err != nil {
-		t.Fatalf("delete NetworkPolicy when disabled: %v", err)
-	}
 	key := client.ObjectKey{Namespace: box.Namespace, Name: box.Name + NetworkPolicySuffix}
-	if err := fc.Get(t.Context(), key, &networkingv1.NetworkPolicy{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected owned NetworkPolicy to be deleted, got %v", err)
-	}
-	if err := r.ensureTenantNetworkPolicy(t.Context(), box); err != nil {
-		t.Fatalf("idempotent delete when absent: %v", err)
-	}
-
-	// A foreign (user-created) NetworkPolicy with the same name must never be deleted when disabled,
-	// and must fail with errResourceNotOwned when enabled.
 	foreign := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
 	}
-	if err := fc.Create(t.Context(), foreign); err != nil {
-		t.Fatalf("create foreign NetworkPolicy: %v", err)
-	}
-	if err := r.ensureTenantNetworkPolicy(t.Context(), box); err != nil {
-		t.Fatalf("disabled reconcile should ignore foreign NetworkPolicy, got %v", err)
-	}
-	if err := fc.Get(t.Context(), key, &networkingv1.NetworkPolicy{}); err != nil {
-		t.Fatalf("foreign NetworkPolicy should remain intact when disabled, got %v", err)
+
+	var getCalls atomic.Int32
+	fc := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(foreign).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				getCalls.Add(1)
+				return c.Get(ctx, k, obj, opts...)
+			},
+		}).
+		Build()
+	r := &DevBoxReconciler{
+		Client: fc,
+		Scheme: s,
+		Config: Config{
+			EnableTenantNetworkPolicy:     false,
+			TenantNetPolGatewayNamespaces: []string{testNetPolGWSSH},
+		},
 	}
 
+	// When disabled, ensureTenantNetworkPolicy must return nil immediately
+	// without calling cached r.Get (avoiding starting a NetworkPolicy informer).
+	if err := r.ensureTenantNetworkPolicy(t.Context(), box); err != nil {
+		t.Fatalf("disabled reconcile returned error: %v", err)
+	}
+	if calls := getCalls.Load(); calls != 0 {
+		t.Fatalf("disabled ensureTenantNetworkPolicy issued %d Get calls, want 0", calls)
+	}
+
+	// When enabled, a foreign (user-created) NetworkPolicy must fail closed with errResourceNotOwned.
 	r.Config.EnableTenantNetworkPolicy = true
 	if err := r.ensureTenantNetworkPolicy(t.Context(), box); !errors.Is(err, errResourceNotOwned) {
 		t.Fatalf("enabled reconcile with foreign NetworkPolicy = %v, want errResourceNotOwned", err)
+	}
+}
+
+func TestExternalEgressDefaultPrivateRangeIsolation(t *testing.T) {
+	t.Parallel()
+
+	rules := externalEgressRules(Config{})
+	if len(rules) != 2 {
+		t.Fatalf("default externalEgressRules count = %d, want 2 (IPv4 + IPv6)", len(rules))
+	}
+	v4Except := rules[0].To[0].IPBlock.Except
+	for _, want := range []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "100.100.100.200/32",
+		"127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+	} {
+		if !slices.Contains(v4Except, want) {
+			t.Fatalf("default IPv4 Except = %v, missing %s", v4Except, want)
+		}
+	}
+	v6Except := rules[1].To[0].IPBlock.Except
+	for _, want := range []string{
+		"::1/128", "64:ff9b::/96", "64:ff9b:1::/48", "fc00::/7", "fd00:ec2::254/128", "fe80::/10",
+	} {
+		if !slices.Contains(v6Except, want) {
+			t.Fatalf("default IPv6 Except = %v, missing %s", v6Except, want)
+		}
 	}
 }

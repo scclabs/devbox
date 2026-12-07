@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -304,5 +305,349 @@ func TestWriteRuntimeStateSymlinkAndConcurrencySafe(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".state-") {
 			t.Errorf("leftover temp file in runtime dir: %s", e.Name())
 		}
+	}
+}
+
+func TestMonitorSkipsProcScanOnCPUOnlyPod(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "proc")
+	fdDir := filepath.Join(proc, "77", "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Plant an open /dev/nvidia0 symlink inside proc; a CPU-only pod must NOT
+	// scan /proc/*/fd at all.
+	if err := os.Symlink("/dev/nvidia0", filepath.Join(fdDir, "3")); err != nil {
+		t.Fatal(err)
+	}
+	cpuDev := filepath.Join(dir, "dev-cpu")
+	if err := os.MkdirAll(cpuDev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Control-only nodes (nvidiactl, dri/card0, davinci_manager) still count as CPU-only.
+	if err := os.MkdirAll(filepath.Join(cpuDev, "dri"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"nvidiactl", "davinci_manager", filepath.Join("dri", "card0")} {
+		if err := os.WriteFile(filepath.Join(cpuDev, rel), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	statePath := filepath.Join(dir, "state-cpu.json")
+	m := NewMonitor(statePath)
+	m.CgroupDir = filepath.Join(dir, "no-cg")
+	m.ProcDir = proc
+	m.DevDir = cpuDev
+	m.RootPath = ""
+	m.SampleOnce()
+
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st RuntimeState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.GPUActive {
+		t.Fatal("CPU-only monitor scanned /proc and reported GPUActive=true")
+	}
+
+	// Each real accelerator device node enables /proc/*/fd scanning.
+	for _, devRel := range []string{"nvidia0", "kfd", filepath.Join("dri", "renderD128"), "davinci0"} {
+		gpuDev := filepath.Join(dir, "dev-"+strings.ReplaceAll(devRel, string(filepath.Separator), "_"))
+		full := filepath.Join(gpuDev, devRel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gpuState := filepath.Join(dir, "state-"+filepath.Base(devRel)+".json")
+		gm := NewMonitor(gpuState)
+		gm.CgroupDir = filepath.Join(dir, "no-cg")
+		gm.ProcDir = proc
+		gm.DevDir = gpuDev
+		gm.RootPath = ""
+		gm.SampleOnce()
+
+		raw, err := os.ReadFile(gpuState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gst RuntimeState
+		if err := json.Unmarshal(raw, &gst); err != nil {
+			t.Fatal(err)
+		}
+		if !gst.GPUActive {
+			t.Fatalf("GPU monitor with %s did not detect open accelerator fd", devRel)
+		}
+	}
+}
+
+func TestMonitorDirtyCheckAndBannerCachedState(t *testing.T) {
+	dir := t.TempDir()
+	cg := filepath.Join(dir, "cg")
+	if err := os.MkdirAll(cg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "memory.events"), []byte("oom_kill 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	m := NewMonitor(statePath)
+	m.CgroupDir = cg
+	m.DevDir = filepath.Join(dir, "empty-dev")
+	m.RootPath = ""
+	m.Now = func() time.Time { return now }
+	m.SampleOnce()
+
+	// Backdate mtime to prove unchanged SampleOnce skips temp-file+chmod+rename.
+	oldTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(statePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(15 * time.Second)
+	m.SampleOnce()
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(oldTime) {
+		t.Fatalf("unchanged SampleOnce rewrote state.json: mtime=%v want=%v", info.ModTime(), oldTime)
+	}
+
+	// Mutate cgroup OOM kills on disk; Banner() must read cached state without
+	// synchronously running SampleOnce or rewriting state.json.
+	if err := os.WriteFile(filepath.Join(cg, "memory.events"), []byte("oom_kill 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if banner := m.Banner(); banner != "" {
+		t.Fatalf("Banner() triggered synchronous SampleOnce: got %q, want empty cached state", banner)
+	}
+	info, err = os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(oldTime) {
+		t.Fatalf("Banner() unexpectedly wrote state.json: mtime=%v want=%v", info.ModTime(), oldTime)
+	}
+
+	// Next SampleOnce detects OOMKills change, persists state.json, and Banner reflects it.
+	now = now.Add(15 * time.Second)
+	m.SampleOnce()
+	info, err = os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.ModTime().Equal(oldTime) {
+		t.Fatal("dirty SampleOnce did not persist updated state.json")
+	}
+	if banner := m.Banner(); !strings.Contains(banner, "terminated 2 process(es)") {
+		t.Fatalf("Banner() after SampleOnce = %q, want OOM warning for 2 processes", banner)
+	}
+}
+
+func TestMonitorIOActivityUsesBytesPerSecondRate(t *testing.T) {
+	dir := t.TempDir()
+	cg := filepath.Join(dir, "cg")
+	if err := os.MkdirAll(cg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIO := func(bytes uint64) {
+		line := "252:96 rbytes=" + strings.TrimSpace(strconv.FormatUint(bytes, 10)) + " wbytes=0\n"
+		if err := os.WriteFile(filepath.Join(cg, "io.stat"), []byte(line), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(dir, "state.json")
+	m := NewMonitor(statePath)
+	m.CgroupDir = cg
+	m.DevDir = filepath.Join(dir, "empty-dev")
+	m.RootPath = ""
+	m.Now = func() time.Time { return now }
+
+	writeIO(0)
+	m.SampleOnce()
+
+	// 256 KiB spread over 60s is ~4.3 KiB/s (< ~17.1 KiB/s) -> must NOT count as active I/O.
+	now = now.Add(60 * time.Second)
+	writeIO(256 * 1024)
+	m.SampleOnce()
+	if m.state.LastActiveBy == "io" {
+		t.Fatalf("256 KiB over 60s falsely marked active io: %+v", m.state)
+	}
+
+	// 20 KiB over 1s is 20 KiB/s (>= ~17.1 KiB/s) -> MUST count as active I/O even though delta < 256 KiB.
+	now = now.Add(1 * time.Second)
+	writeIO(256*1024 + 20*1024)
+	m.SampleOnce()
+	if m.state.LastActiveBy != "io" || !m.state.LastActiveAt.Equal(now) {
+		t.Fatalf("20 KiB over 1s should mark active io, got %+v", m.state)
+	}
+}
+
+func TestCheckIdleFailsSafeOnMissingUnreadableOrCorruptState(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	emptyProc := filepath.Join(dir, "empty-proc")
+
+	// 1. Missing state.json must NOT be treated as idle.
+	resMissing := checkIdleWith(filepath.Join(dir, "does-not-exist.json"), emptyProc, 5*time.Minute, now)
+	if !resMissing.Active || resMissing.Reason != stateUnavailableReason {
+		t.Fatalf("checkIdleWith(missing) = %+v, want Active=true Reason=%s", resMissing, stateUnavailableReason)
+	}
+
+	// 2. Unreadable state path (directory) must NOT be treated as idle.
+	unreadableDir := filepath.Join(dir, "as-dir")
+	if err := os.MkdirAll(unreadableDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resUnreadable := checkIdleWith(unreadableDir, emptyProc, 5*time.Minute, now)
+	if !resUnreadable.Active || resUnreadable.Reason != stateUnavailableReason {
+		t.Fatalf("checkIdleWith(unreadable) = %+v, want Active=true Reason=%s", resUnreadable, stateUnavailableReason)
+	}
+
+	// 3. Corrupt JSON must NOT be treated as idle.
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resCorrupt := checkIdleWith(corruptPath, emptyProc, 5*time.Minute, now)
+	if !resCorrupt.Active || resCorrupt.Reason != stateUnavailableReason {
+		t.Fatalf("checkIdleWith(corrupt) = %+v, want Active=true Reason=%s", resCorrupt, stateUnavailableReason)
+	}
+
+	// 4. Empty JSON object with zero LastActiveAt must NOT be treated as idle.
+	zeroPath := filepath.Join(dir, "zero.json")
+	if err := os.WriteFile(zeroPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resZero := checkIdleWith(zeroPath, emptyProc, time.Minute, now)
+	if !resZero.Active || resZero.Reason != stateUnavailableReason {
+		t.Fatalf("checkIdleWith(zero timestamp) = %+v, want Active=true Reason=%s", resZero, stateUnavailableReason)
+	}
+}
+
+func TestMonitorRecordSSHActivityLockFreeThrottleAndStateDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(EnvStateDir, dir)
+	if got, want := DefaultStatePath(), filepath.Join(dir, DefaultRuntimeStateFile); got != want {
+		t.Fatalf("DefaultStatePath() = %q, want %q", got, want)
+	}
+	t.Setenv(EnvStateDir, "relative/path")
+	if got := DefaultStatePath(); got != DefaultRuntimeStatePath {
+		t.Fatalf("DefaultStatePath(relative) = %q, want fallback %q", got, DefaultRuntimeStatePath)
+	}
+	t.Setenv(EnvStateDir, dir)
+
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	m := NewMonitor("")
+	m.state.StartedAt = now
+	m.state.LastActiveAt = now
+	m.CgroupDir = filepath.Join(dir, "no-cg")
+	m.DevDir = filepath.Join(dir, "no-dev")
+	m.RootPath = ""
+	m.Now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	if m.StatePath != filepath.Join(dir, DefaultRuntimeStateFile) {
+		t.Fatalf("NewMonitor(\"\").StatePath = %q, want under DEVBOX_STATE_DIR", m.StatePath)
+	}
+
+	// First SSH activity records t0; a call 500ms later is throttled; a call at +1s updates.
+	t0 := now.Add(10 * time.Second)
+	nowMu.Lock()
+	now = t0
+	nowMu.Unlock()
+	m.RecordSSHActivity()
+	if got := m.lastSSHNS.Load(); got != t0.UnixNano() {
+		t.Fatalf("lastSSHNS after first call = %d, want %d", got, t0.UnixNano())
+	}
+
+	nowMu.Lock()
+	now = t0.Add(500 * time.Millisecond)
+	nowMu.Unlock()
+	m.RecordSSHActivity()
+	if got := m.lastSSHNS.Load(); got != t0.UnixNano() {
+		t.Fatalf("lastSSHNS updated within 1s throttle window: got %d, want %d", got, t0.UnixNano())
+	}
+
+	t1 := t0.Add(time.Second)
+	nowMu.Lock()
+	now = t1
+	nowMu.Unlock()
+	m.RecordSSHActivity()
+	if got := m.lastSSHNS.Load(); got != t1.UnixNano() {
+		t.Fatalf("lastSSHNS did not update after 1s: got %d, want %d", got, t1.UnixNano())
+	}
+
+	m.SampleOnce()
+	raw, err := os.ReadFile(m.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st RuntimeState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.LastActiveBy != "ssh" || !st.LastActiveAt.Equal(t1) {
+		t.Fatalf("persisted state after SSH activity = %+v, want ssh @ %v", st, t1)
+	}
+}
+
+func BenchmarkMonitorRecordSSHActivity(b *testing.B) {
+	m := NewMonitor(filepath.Join(b.TempDir(), "state.json"))
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			m.RecordSSHActivity()
+		}
+	})
+}
+
+func BenchmarkMonitorSampleCPUOnly(b *testing.B) {
+	dir := b.TempDir()
+	cg := filepath.Join(dir, "cg")
+	if err := os.MkdirAll(cg, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "cpu.stat"), []byte("usage_usec 1000000\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "io.stat"), []byte("252:96 rbytes=0 wbytes=0\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "memory.events"), []byte("oom_kill 0\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "memory.max"), []byte("34359738368\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	emptyDev := filepath.Join(dir, "empty-dev")
+	if err := os.MkdirAll(emptyDev, 0o755); err != nil {
+		b.Fatal(err)
+	}
+
+	m := NewMonitor(filepath.Join(dir, "state.json"))
+	m.CgroupDir = cg
+	m.DevDir = emptyDev
+	m.RootPath = ""
+	// Warm initial write + startup accelerator probe so the benchmark measures
+	// steady-state idle sampling on CPU-only pods.
+	m.SampleOnce()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		m.SampleOnce()
 	}
 }

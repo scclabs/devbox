@@ -21,12 +21,15 @@ package initroot
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
-	"os/user"
+	"os/signal"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -38,9 +41,15 @@ import (
 // child's exit status. Instead every spawned pid is registered, and the
 // reaper routes its status to a per-pid channel that Wait reads.
 var (
-	reapMu      sync.Mutex
-	reapWaiters = map[int]chan unix.WaitStatus{}
-	reapOnce    sync.Once
+	reapMu                      sync.Mutex
+	reapWaiters                 = map[int]chan unix.WaitStatus{}
+	reapOnce                    sync.Once
+	wait4Fn                     = unix.Wait4
+	currentEGID                 = os.Getegid
+	currentGroups               = os.Getgroups
+	noNewPrivsAllThreads        atomic.Bool
+	allThreadsPrctlNoNewPrivsFn = defaultAllThreadsPrctlNoNewPrivs
+	threadPrctlNoNewPrivsFn     = defaultThreadPrctlNoNewPrivs
 )
 
 // DefaultStarter spawns the managed command directly in its own process group.
@@ -62,21 +71,32 @@ func DefaultStarter(cmd Command) (Process, error) {
 	argv = append(argv, binPath)
 	argv = append(argv, cmd.Args...)
 
-	reapMu.Lock()
-	defer reapMu.Unlock()
-
-	proc, err := os.StartProcess(binPath, argv, &os.ProcAttr{
-		Dir:   resolveExistingDir(cmd.Dir),
-		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
-		Env:   cmd.Env,
-		Sys:   &syscall.SysProcAttr{Setpgid: true, Credential: cred},
+	startReaper()
+	var (
+		pid    int
+		status chan unix.WaitStatus
+	)
+	err = withThreadNoNewPrivs(cmd.RunAsUser, func() error {
+		reapMu.Lock()
+		defer reapMu.Unlock()
+		proc, startErr := os.StartProcess(binPath, argv, &os.ProcAttr{
+			Dir:   resolveExistingDir(cmd.Dir),
+			Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+			Env:   cmd.Env,
+			Sys:   &syscall.SysProcAttr{Setpgid: true, Credential: cred},
+		})
+		if startErr != nil {
+			return startErr
+		}
+		pid = proc.Pid
+		status = make(chan unix.WaitStatus, 1)
+		reapWaiters[pid] = status
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	status := make(chan unix.WaitStatus, 1)
-	reapWaiters[proc.Pid] = status
-	return &osProcess{pid: proc.Pid, status: status}, nil
+	return &osProcess{pid: pid, status: status}, nil
 }
 
 func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (*syscall.Credential, error) {
@@ -87,13 +107,20 @@ func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (
 		return nil, nil
 	}
 
-	uid := uint32(os.Geteuid())
-	gid := uint32(os.Getegid())
+	curEUID := currentEUID()
+	curEGID := currentEGID()
+	uid := uint32(curEUID)
+	gid := uint32(curEGID)
 	if runAsUser != nil {
 		uid = uint32(*runAsUser)
 		if runAsGroup == nil {
-			if acct, err := user.LookupId(strconv.FormatInt(*runAsUser, 10)); err == nil {
-				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil {
+			if *runAsUser > 0 {
+				// Standardize non-root fallback primary GID to uid (never 0 / root group)
+				// when /etc/passwd does not contain an entry for runAsUser.
+				gid = uid
+			}
+			if acct, err := lookupUserID(strconv.FormatInt(*runAsUser, 10)); err == nil {
+				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil && parsed < math.MaxUint32 {
 					gid = uint32(parsed)
 				}
 			}
@@ -111,8 +138,17 @@ func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (
 		}
 	}
 
-	if os.Geteuid() != 0 && uint32(os.Geteuid()) == uid && uint32(os.Getegid()) == gid && currentProcessHasGroups(groups) {
-		return nil, nil
+	// Skip Credential when the current process already runs with the requested
+	// UID, GID, and group set: for non-root this avoids EPERM from setgroups(2)
+	// without CAP_SETGID, and for root (including CAP_SETUID/CAP_SETGID-dropped
+	// UID-0 containers) it avoids redundant credential syscalls.
+	if uint32(curEUID) == uid && uint32(curEGID) == gid {
+		if curEUID != 0 && currentProcessHasGroups(groups, gid) {
+			return nil, nil
+		}
+		if curEUID == 0 && currentProcessGroupsMatch(groups, gid) {
+			return nil, nil
+		}
 	}
 	return &syscall.Credential{
 		Uid:    uid,
@@ -121,16 +157,53 @@ func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (
 	}, nil
 }
 
-func currentProcessHasGroups(want []uint32) bool {
+func currentProcessHasGroups(want []uint32, primaryGID uint32) bool {
 	if len(want) == 0 {
 		return true
 	}
-	current, err := os.Getgroups()
+	var current []int
+	loaded := false
+	for _, g := range want {
+		if g == primaryGID {
+			continue
+		}
+		if !loaded {
+			var err error
+			current, err = currentGroups()
+			if err != nil {
+				return false
+			}
+			loaded = true
+		}
+		if !slices.ContainsFunc(current, func(c int) bool { return c >= 0 && uint32(c) == g }) {
+			return false
+		}
+	}
+	return true
+}
+
+func currentProcessGroupsMatch(want []uint32, primaryGID uint32) bool {
+	current, err := currentGroups()
 	if err != nil {
 		return false
 	}
+	wantSet := make(map[uint32]struct{}, len(want)+1)
+	wantSet[primaryGID] = struct{}{}
 	for _, g := range want {
-		if !slices.Contains(current, int(g)) {
+		wantSet[g] = struct{}{}
+	}
+	curSet := make(map[uint32]struct{}, len(current)+1)
+	curSet[primaryGID] = struct{}{}
+	for _, g := range current {
+		if g >= 0 {
+			curSet[uint32(g)] = struct{}{}
+		}
+	}
+	if len(curSet) != len(wantSet) {
+		return false
+	}
+	for g := range wantSet {
+		if _, ok := curSet[g]; !ok {
 			return false
 		}
 	}
@@ -147,6 +220,10 @@ func configureHookCmd(cmd *exec.Cmd, hookCmd Command) error {
 		Credential: cred,
 	}
 	return nil
+}
+
+func startHookCmd(cmd *exec.Cmd, hookCmd Command) error {
+	return withThreadNoNewPrivs(hookCmd.RunAsUser, cmd.Start)
 }
 
 func killProcessGroup(pid int) {
@@ -253,20 +330,85 @@ func isNilOrOSFile(v any) bool {
 	return ok
 }
 
+func defaultAllThreadsPrctlNoNewPrivs() error {
+	_, _, errno := syscall.AllThreadsSyscall6(
+		unix.SYS_PRCTL,
+		unix.PR_SET_NO_NEW_PRIVS,
+		1, 0, 0, 0, 0,
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func defaultThreadPrctlNoNewPrivs() error {
+	return unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+}
+
+func shouldSetNoNewPrivs(runAsUser *int64) bool {
+	return (runAsUser != nil && *runAsUser > 0) || currentEUID() > 0
+}
+
+// applyNoNewPrivs sets PR_SET_NO_NEW_PRIVS across all OS threads whenever PID 1
+// runs as non-root (currentEUID > 0) or launches non-root workloads
+// (runAsUser > 0). Because NO_NEW_PRIVS is inherited across fork/execve while
+// CAP_SETUID/CAP_SETGID remain intact in UID-0 PID 1, child processes still
+// drop to Credential cleanly but can never escalate back to UID 0 via
+// setuid-root binaries or file capabilities.
+func applyNoNewPrivs(runAsUser *int64) error {
+	if !shouldSetNoNewPrivs(runAsUser) {
+		return nil
+	}
+	if err := allThreadsPrctlNoNewPrivsFn(); err != nil {
+		if errors.Is(err, syscall.ENOTSUP) {
+			// Fallback for cgo-linked binaries (e.g. go test -race on Linux):
+			// set NO_NEW_PRIVS on this thread now and enforce per-thread
+			// LockOSThread + prctl in withThreadNoNewPrivs at child launch.
+			return threadPrctlNoNewPrivsFn()
+		}
+		return err
+	}
+	noNewPrivsAllThreads.Store(true)
+	return nil
+}
+
+// withThreadNoNewPrivs locks the OS thread and sets PR_SET_NO_NEW_PRIVS before
+// launching a non-root child process whenever process-wide AllThreadsSyscall6
+// has not already applied it (e.g. cgo ENOTSUP fallback or direct callers).
+func withThreadNoNewPrivs(runAsUser *int64, fn func() error) error {
+	if !shouldSetNoNewPrivs(runAsUser) || noNewPrivsAllThreads.Load() {
+		return fn()
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := threadPrctlNoNewPrivsFn(); err != nil {
+		return fmt.Errorf("apply PR_SET_NO_NEW_PRIVS: %w", err)
+	}
+	return fn()
+}
+
 // startReaper drains children reparented to PID 1 so the container never
-// accumulates zombies. It runs once per process lifetime.
+// accumulates zombies. It installs a SIGCHLD handler synchronously, performs
+// an immediate startup drain, and then wakes strictly on SIGCHLD (0 idle
+// wakeups/sec).
 func startReaper() {
 	reapOnce.Do(func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, unix.SIGCHLD)
 		go func() {
-			idle := unix.Timespec{Nsec: 100 * 1000 * 1000}
 			for {
-				reaped := reapOnceAll()
-				if !reaped {
-					_ = unix.Nanosleep(&idle, nil)
-				}
+				reapOnceAll()
+				<-sigCh
 			}
 		}()
 	})
+}
+
+// drainReaper performs a synchronous fallback reap pass on shutdown so no
+// reparented child is ever missed before PID 1 exits.
+func drainReaper() {
+	reapOnceAll()
 }
 
 // reapOnceAll reaps every child that has exited, returning whether it did any
@@ -277,7 +419,7 @@ func reapOnceAll() bool {
 	for {
 		var status unix.WaitStatus
 		reapMu.Lock()
-		pid, err := unix.Wait4(-1, &status, unix.WNOHANG, nil)
+		pid, err := wait4Fn(-1, &status, unix.WNOHANG, nil)
 		if err == nil && pid > 0 {
 			if ch, ok := reapWaiters[pid]; ok {
 				delete(reapWaiters, pid)
@@ -290,9 +432,11 @@ func reapOnceAll() bool {
 		switch {
 		case errors.Is(err, unix.EINTR):
 			continue
-		case err != nil && !errors.Is(err, unix.ECHILD):
+		case err != nil:
+			// Return on any non-EINTR error including unix.ECHILD so an
+			// empty child table never spinlocks PID 1 at 100% CPU.
 			return reapedAny
-		case err == nil && pid <= 0:
+		case pid <= 0:
 			return reapedAny
 		}
 	}

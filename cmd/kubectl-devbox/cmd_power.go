@@ -58,6 +58,9 @@ func (a *app) cmdPower(ctx context.Context, opts globalOptions, args []string, s
 	if err := validateOutputFormat(opts.output); err != nil {
 		return err
 	}
+	if err := validateWaitTimeout(wait, timeout); err != nil {
+		return err
+	}
 
 	cl, ns, err := a.clientFactory(opts)
 	if err != nil {
@@ -103,46 +106,43 @@ func (a *app) waitForDevBoxPhase(
 	var (
 		lastProgress string
 		lastPhase    string
-		result       *devpilotv1alpha1.DevBox
 	)
-	err := a.pollUntil(ctx, timeout, func(pollCtx context.Context) (bool, error) {
-		cur := &devpilotv1alpha1.DevBox{}
-		if err := cl.Get(pollCtx, key, cur); err != nil {
-			return false, fmt.Errorf("poll devbox %s/%s: %w", key.Namespace, key.Name, err)
-		}
-		lastPhase = string(cur.Status.Phase)
-		progress := lastPhase
-		if cur.Status.StartingStep != "" {
-			progress += " (" + string(cur.Status.StartingStep) + ")"
-		}
-		if progress != "" && progress != lastProgress {
-			_, _ = fmt.Fprintf(a.stderr, "DevBox %s/%s: %s\n", key.Namespace, key.Name, progress)
-			lastProgress = progress
-		}
-
-		generationSynced := minGeneration == 0 ||
-			cur.Status.ObservedGeneration == 0 ||
-			cur.Status.ObservedGeneration >= minGeneration
-		if !generationSynced {
-			return false, nil
-		}
-		if cur.Status.Phase == target {
-			result = cur
-			return true, nil
-		}
-		if cur.Status.Phase == devpilotv1alpha1.PhaseFailed {
-			msg := cur.Status.Message
-			if msg == "" {
-				msg = "unknown failure"
+	return watchOrPoll(
+		ctx, a, cl, key, timeout, "devbox",
+		func() *devpilotv1alpha1.DevBox { return &devpilotv1alpha1.DevBox{} },
+		func() *devpilotv1alpha1.DevBoxList { return &devpilotv1alpha1.DevBoxList{} },
+		func(cur *devpilotv1alpha1.DevBox) (bool, error) {
+			lastPhase = string(cur.Status.Phase)
+			progress := lastPhase
+			if cur.Status.StartingStep != "" {
+				progress += " (" + string(cur.Status.StartingStep) + ")"
 			}
-			return false, fmt.Errorf("devbox %s/%s entered Failed phase: %s", key.Namespace, key.Name, msg)
-		}
-		return false, nil
-	}, func(waitErr error) error {
-		return fmt.Errorf(
-			"timed out waiting for devbox %s/%s to reach %s (last phase: %s): %w",
-			key.Namespace, key.Name, target, dashIfEmpty(lastPhase), waitErr,
-		)
-	})
-	return result, err
+			if progress != "" && progress != lastProgress {
+				_, _ = fmt.Fprintf(a.stderr, "DevBox %s/%s: %s\n", key.Namespace, key.Name, progress)
+				lastProgress = progress
+			}
+
+			generationSynced := minGeneration == 0 || cur.Status.ObservedGeneration >= minGeneration
+			if !generationSynced {
+				return false, nil
+			}
+			if cur.Status.Phase == target {
+				return true, nil
+			}
+			if cur.Status.Phase == devpilotv1alpha1.PhaseFailed {
+				msg := cur.Status.Message
+				if msg == "" {
+					msg = "unknown failure"
+				}
+				return false, fmt.Errorf("devbox %s/%s entered Failed phase: %s", key.Namespace, key.Name, msg)
+			}
+			return false, nil
+		},
+		func(waitErr error) error {
+			return fmt.Errorf(
+				"timed out waiting for devbox %s/%s to reach %s (last phase: %s): %w",
+				key.Namespace, key.Name, target, dashIfEmpty(lastPhase), waitErr,
+			)
+		},
+	)
 }

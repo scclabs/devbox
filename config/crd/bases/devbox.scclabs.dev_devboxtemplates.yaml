@@ -189,10 +189,9 @@ spec:
                             anyOf:
                             - type: integer
                             - type: string
-                            default: 50Gi
                             description: |-
                               size is the volume size; online expansion is supported, shrinking is not.
-                              Defaults to 50Gi when omitted.
+                              Defaults to 50Gi when omitted and no DevBoxTemplate overrides it.
                             pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                             x-kubernetes-int-or-string: true
                           storageClassName:
@@ -202,9 +201,9 @@ spec:
                             type: string
                         type: object
                         x-kubernetes-validations:
-                        - message: docker.dataDisk.size must be greater than zero
+                        - message: docker.dataDisk.size must not be negative
                           rule: '!has(self.size) || quantity(self.size).compareTo(quantity(''0''))
-                            > 0'
+                            >= 0'
                       enabled:
                         description: |-
                           enabled exposes an isolated Docker daemon inside the DevBox with GPU and
@@ -485,6 +484,15 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                    x-kubernetes-validations:
+                    - message: defaults.imagePullSecrets entries must have a non-empty
+                        name and at most 16 entries
+                      rule: size(self) <= 16 && self.all(s, has(s.name) && size(s.name)
+                        > 0)
+                    - message: defaults.imagePullSecrets must not reference managed
+                        DevBox hostkey or registry Secrets
+                      rule: self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey')
+                        && !s.name.endsWith('-registry')))
                   lifecycle:
                     description: lifecycle configures default lifecycle automation
                       and FinOps guardrails.
@@ -498,7 +506,9 @@ spec:
                       deletionProtection:
                         description: |-
                           deletionProtection prevents accidental deletion of the DevBox via the
-                          validating admission webhook until this flag is cleared.
+                          validating admission webhook and controller finalizer until cleared.
+                          Pointer-typed so a DevBox can explicitly set false to opt out of a
+                          DevBoxTemplate's deletionProtection: true.
                         type: boolean
                       idleShutdownMinutes:
                         description: idleShutdownMinutes shuts the devbox down after
@@ -678,12 +688,11 @@ spec:
                     - message: probe must specify exactly one of httpGet or tcpSocket
                       rule: '(has(self.httpGet) ? 1 : 0) + (has(self.tcpSocket) ?
                         1 : 0) == 1'
-                    - message: probe host must be empty or loopback (127.0.0.1/localhost)
+                    - message: probe host must be empty; non-empty host is rejected
+                        to prevent kubelet host-loopback SSRF
                       rule: (!has(self.httpGet) || !has(self.httpGet.host) || size(self.httpGet.host)
-                        == 0 || self.httpGet.host == '127.0.0.1' || self.httpGet.host
-                        == 'localhost') && (!has(self.tcpSocket) || !has(self.tcpSocket.host)
-                        || size(self.tcpSocket.host) == 0 || self.tcpSocket.host ==
-                        '127.0.0.1' || self.tcpSocket.host == 'localhost')
+                        == 0) && (!has(self.tcpSocket) || !has(self.tcpSocket.host)
+                        || size(self.tcpSocket.host) == 0)
                   resources:
                     description: resources follows the standard Pod container ResourceRequirements
                       schema.
@@ -1734,12 +1743,14 @@ spec:
                         description: fsGroup sets the Pod-level fsGroup so mounted
                           volumes are writable by this GID.
                         format: int64
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       runAsGroup:
                         description: runAsGroup sets the primary GID for the user
                           process and SSH login sessions.
                         format: int64
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       runAsUser:
@@ -1747,6 +1758,7 @@ spec:
                           runAsUser sets the UID for the user process and SSH login sessions.
                           Omitted runs as UID 0 (root inside the container).
                         format: int64
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       supplementalGroups:
@@ -1754,21 +1766,26 @@ spec:
                           SecurityContext.
                         items:
                           format: int64
+                          maximum: 2147483647
                           minimum: 0
                           type: integer
                         maxItems: 64
                         type: array
                     type: object
                     x-kubernetes-validations:
-                    - message: security.runAsUser must be non-negative
-                      rule: '!has(self.runAsUser) || self.runAsUser >= 0'
-                    - message: security.runAsGroup must be non-negative
-                      rule: '!has(self.runAsGroup) || self.runAsGroup >= 0'
-                    - message: security.fsGroup must be non-negative
-                      rule: '!has(self.fsGroup) || self.fsGroup >= 0'
-                    - message: security.supplementalGroups entries must be non-negative
+                    - message: security.runAsUser must be between 0 and 2147483647
+                      rule: '!has(self.runAsUser) || (self.runAsUser >= 0 && self.runAsUser
+                        <= 2147483647)'
+                    - message: security.runAsGroup must be between 0 and 2147483647
+                      rule: '!has(self.runAsGroup) || (self.runAsGroup >= 0 && self.runAsGroup
+                        <= 2147483647)'
+                    - message: security.fsGroup must be between 0 and 2147483647
+                      rule: '!has(self.fsGroup) || (self.fsGroup >= 0 && self.fsGroup
+                        <= 2147483647)'
+                    - message: security.supplementalGroups entries must be between
+                        0 and 2147483647
                       rule: '!has(self.supplementalGroups) || self.supplementalGroups.all(g,
-                        g >= 0)'
+                        g >= 0 && g <= 2147483647)'
                   shmSizePercent:
                     description: |-
                       shmSizePercent sizes the memory-backed /dev/shm as a percentage (1-100)
@@ -1889,12 +1906,11 @@ spec:
                     - message: probe must specify exactly one of httpGet or tcpSocket
                       rule: '(has(self.httpGet) ? 1 : 0) + (has(self.tcpSocket) ?
                         1 : 0) == 1'
-                    - message: probe host must be empty or loopback (127.0.0.1/localhost)
+                    - message: probe host must be empty; non-empty host is rejected
+                        to prevent kubelet host-loopback SSRF
                       rule: (!has(self.httpGet) || !has(self.httpGet.host) || size(self.httpGet.host)
-                        == 0 || self.httpGet.host == '127.0.0.1' || self.httpGet.host
-                        == 'localhost') && (!has(self.tcpSocket) || !has(self.tcpSocket.host)
-                        || size(self.tcpSocket.host) == 0 || self.tcpSocket.host ==
-                        '127.0.0.1' || self.tcpSocket.host == 'localhost')
+                        == 0) && (!has(self.tcpSocket) || !has(self.tcpSocket.host)
+                        || size(self.tcpSocket.host) == 0)
                   tolerations:
                     description: |-
                       tolerations are passed through to the pod. Wildcard Exists tolerations
@@ -1939,11 +1955,10 @@ spec:
                     maxItems: 64
                     type: array
                     x-kubernetes-validations:
-                    - message: defaults.tolerations must not use wildcard Exists tolerations
-                        or tolerate control-plane nodes
-                      rule: self.all(t, !((!has(t.key) || t.key == '') && has(t.operator)
-                        && t.operator == 'Exists') && !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane',
-                        'node-role.kubernetes.io/master']))
+                    - message: defaults.tolerations must have a non-empty key and
+                        must not tolerate control-plane nodes
+                      rule: self.all(t, has(t.key) && size(t.key) > 0 && !(t.key in
+                        ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master']))
                   volumes:
                     description: volumes are default extra data mounts; they are never
                       captured by a commit.
@@ -2202,8 +2217,9 @@ spec:
                       type: object
                       x-kubernetes-validations:
                       - message: volumes[].name uses a reserved operator volume name
-                        rule: '![''devbox-init'', ''rootdisk'', ''docker-data'', ''shm'',
-                          ''ssh-hostkey''].exists(r, r == self.name)'
+                        rule: '![''devbox-init'', ''devbox-state'', ''rootdisk'',
+                          ''docker-data'', ''shm'', ''ssh-hostkey''].exists(r, r ==
+                          self.name)'
                       - message: volumes[] must specify exactly one of persistentVolumeClaim,
                           secret, configMap, or emptyDir
                         rule: '(has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret)
@@ -2243,10 +2259,12 @@ spec:
                       - message: volumes[].mountPath must not shadow or mount inside
                           operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk,
                           /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker,
-                          /dev/shm, /proc, /sys, /dev)
+                          /run/devbox-state, /dev/shm, /var/lib/devbox, /etc/profile.d,
+                          /proc, /sys, /dev)
                         rule: '![''/mnt/.devbox-rootdisk'', ''/mnt/.devbox-docker'',
                           ''/run/devbox'', ''/run/devbox-ssh'', ''/run/devbox-docker'',
-                          ''/dev/shm''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
+                          ''/run/devbox-state'', ''/dev/shm'', ''/var/lib/devbox'',
+                          ''/etc/profile.d''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
                           + ''/'') || p.startsWith(self.mountPath + ''/'')) && ![''/proc'',
                           ''/sys'', ''/dev''].exists(s, self.mountPath == s || self.mountPath.startsWith(s
                           + ''/''))'

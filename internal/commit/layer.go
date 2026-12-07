@@ -17,6 +17,7 @@ limitations under the License.
 package commit
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -76,20 +77,21 @@ func stageLayer(opts Options, compression string, scratchDir string) (*stagedLay
 	if err != nil {
 		return nil, fmt.Errorf("create scratch file: %w", err)
 	}
-	path := file.Name()
-	staged := &stagedLayer{path: path, compression: compression, mediaType: media}
+	filePath := file.Name()
+	staged := &stagedLayer{path: filePath, compression: compression, mediaType: media}
 
+	bw := bufio.NewWriterSize(file, fileBufferSize)
 	uncompressedHash := sha256.New()
 	compressedHash := sha256.New()
 	counter := &countWriter{}
 	// The diffID is the digest of the tar, so the hash must sit before the
 	// compressor: bytes flow through WriteLayer into the uncompressed digest,
-	// then the compressor, then the compressed digest, then the file.
-	sink := io.MultiWriter(newDigestCounter(compressedHash, counter), file)
+	// then the compressor, then the compressed digest, then the buffered file.
+	sink := io.MultiWriter(newDigestCounter(compressedHash, counter), bw)
 	compressor, err := newCompressor(sink, compression)
 	if err != nil {
 		_ = file.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(filePath)
 		return nil, err
 	}
 
@@ -97,16 +99,21 @@ func stageLayer(opts Options, compression string, scratchDir string) (*stagedLay
 	if err != nil {
 		_ = compressor.Close()
 		_ = file.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(filePath)
 		return nil, err
 	}
 	if err := compressor.Close(); err != nil {
 		_ = file.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(filePath)
 		return nil, fmt.Errorf("flush compressed layer: %w", err)
 	}
+	if err := bw.Flush(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(filePath)
+		return nil, fmt.Errorf("flush scratch file: %w", err)
+	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(filePath)
 		return nil, fmt.Errorf("close scratch file: %w", err)
 	}
 
@@ -130,9 +137,13 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 		_ = os.Remove(rawPath)
 	}()
 
-	stats, keptFiles, err := writeLayer(rawFile, opts)
+	rawBW := bufio.NewWriterSize(rawFile, fileBufferSize)
+	stats, keptFiles, err := writeLayer(rawBW, opts, true)
 	if err != nil {
 		return nil, err
+	}
+	if err := rawBW.Flush(); err != nil {
+		return nil, fmt.Errorf("flush raw tar scratch file: %w", err)
 	}
 	rawInfo, err := rawFile.Stat()
 	if err != nil {
@@ -169,24 +180,31 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 	if err != nil {
 		return nil, fmt.Errorf("create scratch file: %w", err)
 	}
-	path := file.Name()
+	filePath := file.Name()
 
+	bw := bufio.NewWriterSize(file, fileBufferSize)
 	compressedHash := sha256.New()
 	counter := &countWriter{}
-	if _, err := io.Copy(io.MultiWriter(newDigestCounter(compressedHash, counter), file), blob); err != nil {
+	copyBuf := make([]byte, copyBufferSize)
+	if _, err := io.CopyBuffer(io.MultiWriter(newDigestCounter(compressedHash, counter), bw), blob, copyBuf); err != nil {
 		_ = file.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(filePath)
 		return nil, fmt.Errorf("write zstd:chunked layer: %w", err)
 	}
+	if err := bw.Flush(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(filePath)
+		return nil, fmt.Errorf("flush scratch file: %w", err)
+	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(filePath)
 		return nil, fmt.Errorf("close scratch file: %w", err)
 	}
 
 	diffDigest := blob.DiffID()
 	diffID, err := v1.NewHash(diffDigest.String())
 	if err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(filePath)
 		return nil, fmt.Errorf("parse zstd:chunked diff id %q: %w", diffDigest.String(), err)
 	}
 
@@ -197,7 +215,7 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 	maps.Copy(annotations, metadata)
 
 	return &stagedLayer{
-		path:        path,
+		path:        filePath,
 		compression: CompressionZstdChunked,
 		mediaType:   media,
 		digest:      hashOf(compressedHash),

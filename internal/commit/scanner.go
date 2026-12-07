@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -46,6 +47,20 @@ const OpaqueMarker = ".wh..wh..opq"
 
 // whiteoutMode is what the runtime expects of a whiteout entry.
 const whiteoutMode fs.FileMode = 0o600
+
+const (
+	// maxWalkEntries bounds the number of entries scanned in a single layer
+	// build to protect against inode-flood DoS.
+	maxWalkEntries = 1 << 21 // 2M entries
+	// maxUncompressedBytes bounds total regular file payload bytes packaged
+	// into a single layer to protect against sparse-file / disk-fill DoS.
+	maxUncompressedBytes int64 = 256 << 30 // 256 GiB
+
+	copyBufferSize = 1 << 20 // 1 MiB reusable copy buffer
+	fileBufferSize = 4 << 20 // 4 MiB scratch file writer buffer
+
+	paxSchilyXattrPrefix = "SCHILY.xattr."
+)
 
 // Options configures one scan.
 type Options struct {
@@ -83,28 +98,56 @@ type Stats struct {
 	ModelCacheBytes int64 `json:"modelCacheBytes,omitempty"`
 }
 
+type writeLimits struct {
+	maxEntries int
+	maxBytes   int64
+}
+
+var defaultWriteLimits = writeLimits{
+	maxEntries: maxWalkEntries,
+	maxBytes:   maxUncompressedBytes,
+}
+
 // WriteLayer streams upper/ as an uncompressed OCI layer into w.
 //
-// Entries are sorted by path so repeated commits of an unchanged disk produce
-// the same tar, and every entry is normalized to root ownership like image
-// layers conventionally are.
+// Entries are streamed in lexical walk order so repeated commits of an
+// unchanged disk produce identical tar streams. Real numeric UID/GID ownership
+// and safe extended attributes are preserved, while setuid/setgid bits are
+// stripped from non-root entries.
 func WriteLayer(w io.Writer, opts Options) (Stats, error) {
-	stats, _, err := writeLayer(w, opts)
+	stats, _, err := writeLayer(w, opts, false)
 	return stats, err
 }
 
-func writeLayer(w io.Writer, opts Options) (Stats, []string, error) {
+func writeLayer(w io.Writer, opts Options, collectKeptFiles bool) (Stats, []string, error) {
+	return writeLayerWithLimits(w, opts, collectKeptFiles, defaultWriteLimits)
+}
+
+func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limits writeLimits) (Stats, []string, error) {
 	var stats Stats
 	src := opts.Source
+	var closeSrc func()
 	if src == nil {
 		if opts.UpperDir == "" {
 			return stats, nil, errors.New("upper dir is required")
 		}
-		dir := DirSource{Root: opts.UpperDir}
-		if err := dir.Check(); err != nil {
+		dir, err := OpenDirSource(opts.UpperDir)
+		if err != nil {
 			return stats, nil, err
 		}
 		src = dir
+		closeSrc = func() { _ = dir.Close() }
+	} else if dir, ok := src.(*DirSource); ok && dir.handle == nil {
+		if err := dir.Check(); err != nil {
+			return stats, nil, err
+		}
+		if err := dir.open(); err != nil {
+			return stats, nil, fmt.Errorf("open upper dir %s: %w", dir.Root, err)
+		}
+		closeSrc = func() { _ = dir.Close() }
+	}
+	if closeSrc != nil {
+		defer closeSrc()
 	}
 
 	excludes, err := compileExcludes(opts.ExcludePaths, opts.CleanPackageCache)
@@ -116,12 +159,6 @@ func writeLayer(w io.Writer, opts Options) (Stats, []string, error) {
 		return stats, nil, err
 	}
 
-	entries, err := collectEntries(src, excludes)
-	if err != nil {
-		return stats, nil, err
-	}
-	stats.Skipped = len(entries.skipped)
-
 	tw := tar.NewWriter(w)
 	// Close runs twice by design: the explicit call below reports a write error
 	// the caller can act on, while this one still terminates the archive when
@@ -129,20 +166,66 @@ func writeLayer(w io.Writer, opts Options) (Stats, []string, error) {
 	// no-op, so its error carries no information.
 	defer func() { _ = tw.Close() }()
 
-	hardlinks := make(map[uint64]string)
-	var keptFiles []string
-	for _, e := range entries.kept {
-		if err := writeEntry(tw, src, e, opaque, hardlinks, &stats); err != nil {
-			return stats, nil, err
-		}
-		if e.info.Mode().IsRegular() {
-			keptFiles = append(keptFiles, e.rel)
-		}
+	lw := &layerWriter{
+		tw:         tw,
+		src:        src,
+		opaque:     opaque,
+		hardlinks:  make(map[uint64]string),
+		stats:      &stats,
+		limits:     limits,
+		collectAll: collectKeptFiles,
 	}
+
+	var walked int
+	checkEntryLimit := func() error {
+		walked++
+		if limits.maxEntries > 0 && walked > limits.maxEntries {
+			return fmt.Errorf("layer entry count exceeds maximum allowed (%d)", limits.maxEntries)
+		}
+		return nil
+	}
+
+	var walkErr error
+	if fw, ok := src.(filteredWalker); ok {
+		walkErr = fw.WalkFiltered(
+			func(rel string, _ fs.FileMode) bool { return excludes.matched(rel) },
+			func(string) error {
+				stats.Skipped++
+				return checkEntryLimit()
+			},
+			func(rel string, info fs.FileInfo) error {
+				if err := checkEntryLimit(); err != nil {
+					return err
+				}
+				return lw.writeEntry(entry{rel: rel, info: info})
+			},
+		)
+	} else {
+		walkErr = src.Walk(func(rel string, info fs.FileInfo) error {
+			if excludes.matched(rel) {
+				stats.Skipped++
+				if err := checkEntryLimit(); err != nil {
+					return err
+				}
+				if info.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if err := checkEntryLimit(); err != nil {
+				return err
+			}
+			return lw.writeEntry(entry{rel: rel, info: info})
+		})
+	}
+	if walkErr != nil {
+		return stats, nil, walkErr
+	}
+
 	if err := tw.Close(); err != nil {
 		return stats, nil, fmt.Errorf("close tar stream: %w", err)
 	}
-	return stats, keptFiles, nil
+	return stats, lw.keptFiles, nil
 }
 
 // entry is one path discovered in upper/, in walk (lexical) order.
@@ -152,41 +235,43 @@ type entry struct {
 	info fs.FileInfo
 }
 
-type collected struct {
-	kept    []entry
-	skipped []string
-}
-
-// collectEntries walks upper/ once, keeping only what the layer should carry.
-// It never follows symlinks: a symlink out of upper/ is recorded as a link, and
-// its target is irrelevant to the layer.
-func collectEntries(src Source, excludes []excludeRule) (collected, error) {
-	var out collected
-	err := src.Walk(func(rel string, info fs.FileInfo) error {
-		if excludesMatched(excludes, rel) {
-			out.skipped = append(out.skipped, rel)
-			if info.IsDir() {
-				// Skipping a directory means skipping everything below it.
-				return fs.SkipDir
-			}
-			return nil
-		}
-		out.kept = append(out.kept, entry{rel: rel, info: info})
-		return nil
-	})
-	return out, err
+type layerWriter struct {
+	tw         *tar.Writer
+	src        Source
+	opaque     map[string]struct{}
+	hardlinks  map[uint64]string
+	stats      *Stats
+	limits     writeLimits
+	copyBuf    []byte
+	collectAll bool
+	keptFiles  []string
 }
 
 // writeEntry renders one discovered path: a whiteout, an opaque marker, a
 // hardlink, or the file itself.
-func writeEntry(tw *tar.Writer, src Source, e entry, opaque map[string]struct{}, hardlinks map[uint64]string, stats *Stats) error {
+func writeEntry(
+	tw *tar.Writer, src Source, e entry, opaque map[string]struct{},
+	hardlinks map[uint64]string, stats *Stats,
+) error {
+	lw := &layerWriter{
+		tw:        tw,
+		src:       src,
+		opaque:    opaque,
+		hardlinks: hardlinks,
+		stats:     stats,
+		limits:    defaultWriteLimits,
+	}
+	return lw.writeEntry(e)
+}
+
+func (lw *layerWriter) writeEntry(e entry) error {
 	mode := e.info.Mode()
 
 	// A 0:0 character device is OverlayFS's way of recording a deletion.
 	// Writing it through would make the layer carry a bogus device node, and
 	// unpackers without CAP_MKNOD would fail.
-	if src.IsWhiteout(e.rel, e.info) {
-		if err := tw.WriteHeader(&tar.Header{
+	if lw.src.IsWhiteout(e.rel, e.info) {
+		if err := lw.tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeReg,
 			Name:     path.Join(path.Dir(e.rel), WhiteoutPrefix+path.Base(e.rel)),
 			Mode:     int64(whiteoutMode),
@@ -196,22 +281,31 @@ func writeEntry(tw *tar.Writer, src Source, e entry, opaque map[string]struct{},
 		}); err != nil {
 			return fmt.Errorf("write whiteout %s: %w", e.rel, err)
 		}
-		stats.Whiteouts++
+		lw.stats.Whiteouts++
 		return nil
 	}
 
+	uid, gid, hasOwner := lw.src.Owner(e.info)
+
 	if mode.IsDir() {
-		if err := tw.WriteHeader(&tar.Header{
-			Typeflag: tar.TypeDir,
-			Name:     e.rel + "/",
-			Mode:     tarMode(mode),
-			ModTime:  e.info.ModTime(),
-			Format:   tar.FormatPAX,
+		xattrs, err := lw.src.Xattrs(e.rel, e.info)
+		if err != nil {
+			return fmt.Errorf("read xattrs %s: %w", e.rel, err)
+		}
+		if err := lw.tw.WriteHeader(&tar.Header{
+			Typeflag:   tar.TypeDir,
+			Name:       e.rel + "/",
+			Mode:       tarModeForOwner(mode, uid, hasOwner),
+			Uid:        uid,
+			Gid:        gid,
+			ModTime:    e.info.ModTime(),
+			PAXRecords: paxXattrRecords(xattrs),
+			Format:     tar.FormatPAX,
 		}); err != nil {
 			return fmt.Errorf("write directory %s: %w", e.rel, err)
 		}
-		if _, ok := opaque[e.rel]; ok || src.Opaque(e.rel, e.info) {
-			if err := tw.WriteHeader(&tar.Header{
+		if _, ok := lw.opaque[e.rel]; ok || lw.src.Opaque(e.rel, e.info) {
+			if err := lw.tw.WriteHeader(&tar.Header{
 				Typeflag: tar.TypeReg,
 				Name:     path.Join(e.rel, OpaqueMarker),
 				Mode:     int64(whiteoutMode),
@@ -221,31 +315,33 @@ func writeEntry(tw *tar.Writer, src Source, e entry, opaque map[string]struct{},
 			}); err != nil {
 				return fmt.Errorf("write opaque marker %s: %w", e.rel, err)
 			}
-			stats.OpaqueDirs++
+			lw.stats.OpaqueDirs++
 		}
 		return nil
 	}
 
 	switch {
 	case mode&fs.ModeSymlink != 0:
-		target, err := src.Readlink(e.rel, e.info)
+		target, err := lw.src.Readlink(e.rel, e.info)
 		if err != nil {
 			return fmt.Errorf("read symlink %s: %w", e.rel, err)
 		}
-		if err := tw.WriteHeader(&tar.Header{
+		if err := lw.tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeSymlink,
 			Name:     e.rel,
 			Linkname: target,
 			Mode:     int64(mode.Perm()),
+			Uid:      uid,
+			Gid:      gid,
 			ModTime:  e.info.ModTime(),
 			Format:   tar.FormatPAX,
 		}); err != nil {
 			return fmt.Errorf("write symlink %s: %w", e.rel, err)
 		}
-		stats.Files++
+		lw.stats.Files++
 		return nil
 	case mode.IsRegular():
-		return writeRegular(tw, src, e, hardlinks, stats)
+		return lw.writeRegular(e, uid, gid, hasOwner)
 	default:
 		// FIFOs and sockets have no meaning in an image layer and cannot be
 		// created by an unpacker without privileges.
@@ -255,26 +351,41 @@ func writeEntry(tw *tar.Writer, src Source, e entry, opaque map[string]struct{},
 
 // writeRegular writes a file, or a link when an earlier path already carried
 // the same inode. Conda and npm install trees are full of hardlinks.
-func writeRegular(tw *tar.Writer, src Source, e entry, hardlinks map[uint64]string, stats *Stats) error {
-	if ino, ok := src.Inode(e.info); ok {
-		if first, seen := hardlinks[ino]; seen {
-			if err := tw.WriteHeader(&tar.Header{
+func (lw *layerWriter) writeRegular(e entry, uid, gid int, hasOwner bool) error {
+	mode := e.info.Mode()
+	if ino, ok := lw.src.Inode(e.info); ok {
+		if first, seen := lw.hardlinks[ino]; seen {
+			if err := lw.tw.WriteHeader(&tar.Header{
 				Typeflag: tar.TypeLink,
 				Name:     e.rel,
 				Linkname: first,
-				Mode:     tarMode(e.info.Mode()),
+				Mode:     tarModeForOwner(mode, uid, hasOwner),
+				Uid:      uid,
+				Gid:      gid,
 				ModTime:  e.info.ModTime(),
 				Format:   tar.FormatPAX,
 			}); err != nil {
 				return fmt.Errorf("write hardlink %s: %w", e.rel, err)
 			}
-			stats.Hardlinks++
+			lw.stats.Hardlinks++
+			if lw.collectAll {
+				lw.keptFiles = append(lw.keptFiles, e.rel)
+			}
 			return nil
 		}
-		hardlinks[ino] = e.rel
+		lw.hardlinks[ino] = e.rel
 	}
 
-	f, err := src.Open(e.rel, e.info)
+	size := e.info.Size()
+	if size < 0 {
+		return fmt.Errorf("invalid negative size %d for %s", size, e.rel)
+	}
+	if lw.limits.maxBytes > 0 && size > lw.limits.maxBytes-lw.stats.UncompressedBytes {
+		return fmt.Errorf("layer uncompressed size exceeds maximum allowed (%d bytes) at %s",
+			lw.limits.maxBytes, e.rel)
+	}
+
+	f, err := lw.src.Open(e.rel, e.info)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", e.rel, err)
 	}
@@ -282,27 +393,82 @@ func writeRegular(tw *tar.Writer, src Source, e entry, hardlinks map[uint64]stri
 	// copy error that already describes the failure.
 	defer func() { _ = f.Close() }()
 
-	if err := tw.WriteHeader(&tar.Header{
+	var (
+		xattrs map[string][]byte
+		xerr   error
+	)
+	if opened, ok := f.(*openedRegularFile); ok && isDirSource(lw.src) {
+		if opened.hasOwner {
+			uid, gid, hasOwner = opened.uid, opened.gid, true
+		}
+		xattrs, xerr = xattrsFromRegularFile(opened.File, opened.uid, opened.hasOwner)
+	} else if osFile, ok := f.(*os.File); ok && isDirSource(lw.src) {
+		xattrs, xerr = xattrsFromRegularFile(osFile, uid, hasOwner)
+	} else {
+		xattrs, xerr = lw.src.Xattrs(e.rel, e.info)
+	}
+	if xerr != nil {
+		return fmt.Errorf("read xattrs %s: %w", e.rel, xerr)
+	}
+
+	if err := lw.tw.WriteHeader(&tar.Header{
 		Typeflag:   tar.TypeReg,
 		Name:       e.rel,
-		Mode:       tarMode(e.info.Mode()),
-		Size:       e.info.Size(),
+		Mode:       tarModeForOwner(mode, uid, hasOwner),
+		Uid:        uid,
+		Gid:        gid,
+		Size:       size,
 		ModTime:    e.info.ModTime(),
 		AccessTime: e.info.ModTime(),
 		ChangeTime: e.info.ModTime(),
+		PAXRecords: paxXattrRecords(xattrs),
 		Format:     tar.FormatPAX,
 	}); err != nil {
 		return fmt.Errorf("write header %s: %w", e.rel, err)
 	}
-	if _, err := io.CopyN(tw, f, e.info.Size()); err != nil {
-		return fmt.Errorf("write content of %s: %w", e.rel, err)
+
+	if size > 0 {
+		if lw.copyBuf == nil {
+			lw.copyBuf = make([]byte, copyBufferSize)
+		}
+		n, copyErr := io.CopyBuffer(lw.tw, io.LimitReader(f, size), lw.copyBuf)
+		if copyErr != nil {
+			return fmt.Errorf("write content of %s: %w", e.rel, copyErr)
+		}
+		if n != size {
+			return fmt.Errorf("write content of %s: short read %d of %d bytes", e.rel, n, size)
+		}
 	}
-	stats.Files++
-	stats.UncompressedBytes += e.info.Size()
+
+	lw.stats.Files++
+	lw.stats.UncompressedBytes += size
 	if isModelCachePath(e.rel) {
-		stats.ModelCacheBytes += e.info.Size()
+		lw.stats.ModelCacheBytes += size
+	}
+	if lw.collectAll {
+		lw.keptFiles = append(lw.keptFiles, e.rel)
 	}
 	return nil
+}
+
+func isDirSource(src Source) bool {
+	switch src.(type) {
+	case DirSource, *DirSource:
+		return true
+	default:
+		return false
+	}
+}
+
+func paxXattrRecords(xattrs map[string][]byte) map[string]string {
+	if len(xattrs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(xattrs))
+	for k, v := range xattrs {
+		out[paxSchilyXattrPrefix+k] = string(v)
+	}
+	return out
 }
 
 // isModelCachePath reports whether rel sits inside a common ML model weight
@@ -397,16 +563,19 @@ func normalizeOpaqueDirs(dirs []string) (map[string]struct{}, error) {
 	return out, nil
 }
 
-// tarMode maps io/fs FileMode permissions and special bits (setuid, setgid,
-// sticky) to POSIX tar header mode bits so setuid binaries (e.g. sudo) and
-// sticky directories keep their mode in committed layers.
-func tarMode(mode fs.FileMode) int64 {
+// tarModeForOwner maps io/fs FileMode permissions and special bits to POSIX tar
+// header mode bits. Setuid (04000) and setgid (02000) bits are stripped unless
+// the entry is explicitly owned by root (uid == 0), preventing non-root files
+// from gaining elevated privileges in committed images. Sticky (01000) is kept.
+func tarModeForOwner(mode fs.FileMode, uid int, hasOwner bool) int64 {
 	m := int64(mode.Perm())
-	if mode&fs.ModeSetuid != 0 {
-		m |= 0o4000
-	}
-	if mode&fs.ModeSetgid != 0 {
-		m |= 0o2000
+	if hasOwner && uid == 0 {
+		if mode&fs.ModeSetuid != 0 {
+			m |= 0o4000
+		}
+		if mode&fs.ModeSetgid != 0 {
+			m |= 0o2000
+		}
 	}
 	if mode&fs.ModeSticky != 0 {
 		m |= 0o1000

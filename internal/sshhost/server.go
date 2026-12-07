@@ -49,9 +49,164 @@ const (
 	defaultMaxConnections = 64
 	// defaultMaxAuthTries caps authentication attempts per connection.
 	defaultMaxAuthTries = 6
+
+	// Per-connection and global concurrency defaults (security M5).
+	defaultMaxChannelsPerConn       = 64
+	defaultMaxChannelsGlobal        = 256
+	defaultMaxDirectForwardsPerConn = 32
+	defaultMaxDirectForwardsGlobal  = 128
+	defaultMaxReverseForwardsGlobal = 64
+	defaultMaxReverseConnsPerConn   = 32
+	defaultMaxReverseConnsGlobal    = 128
+	defaultMaxAgentBridgesPerConn   = 16
+	defaultMaxAgentBridgesGlobal    = 64
+
+	// pooledCopyBufSize is the 128 KiB pooled buffer size used for SSH tunnels,
+	// PTY streams, and piped SFTP/exec data paths.
+	pooledCopyBufSize = 128 * 1024
 )
 
-var shouldDropCredentials = needsCredentialDrop
+var (
+	shouldDropCredentials = needsCredentialDrop
+
+	copyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, pooledCopyBufSize)
+			return &buf
+		},
+	}
+)
+
+func copyPooled(dst io.Writer, src io.Reader) {
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	_, _ = io.CopyBuffer(dst, src, *bp)
+}
+
+type semaphore chan struct{}
+
+func newSemaphore(limit int) semaphore {
+	return make(chan struct{}, limit)
+}
+
+func (s semaphore) tryAcquire() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case s <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s semaphore) release() {
+	if s == nil {
+		return
+	}
+	<-s
+}
+
+func tryAcquireBoth(global, perConn semaphore) bool {
+	if !global.tryAcquire() {
+		return false
+	}
+	if !perConn.tryAcquire() {
+		global.release()
+		return false
+	}
+	return true
+}
+
+func releaseBoth(global, perConn semaphore) {
+	perConn.release()
+	global.release()
+}
+
+func limitOrDefault(val, def int) int {
+	if val > 0 {
+		return val
+	}
+	return def
+}
+
+type serverLimits struct {
+	channels         semaphore
+	directForwards   semaphore
+	reverseListeners semaphore
+	reverseBridges   semaphore
+	agentBridges     semaphore
+}
+
+func newServerLimits(cfg Config) *serverLimits {
+	return &serverLimits{
+		channels:         newSemaphore(limitOrDefault(cfg.MaxChannelsGlobal, defaultMaxChannelsGlobal)),
+		directForwards:   newSemaphore(limitOrDefault(cfg.MaxDirectForwardsGlobal, defaultMaxDirectForwardsGlobal)),
+		reverseListeners: newSemaphore(limitOrDefault(cfg.MaxReverseForwardsGlobal, defaultMaxReverseForwardsGlobal)),
+		reverseBridges:   newSemaphore(limitOrDefault(cfg.MaxReverseConnsGlobal, defaultMaxReverseConnsGlobal)),
+		agentBridges:     newSemaphore(limitOrDefault(cfg.MaxAgentBridgesGlobal, defaultMaxAgentBridgesGlobal)),
+	}
+}
+
+type connLimits struct {
+	global         *serverLimits
+	channels       semaphore
+	directForwards semaphore
+	reverseBridges semaphore
+	agentBridges   semaphore
+}
+
+func newConnLimits(global *serverLimits, cfg Config) *connLimits {
+	return &connLimits{
+		global:         global,
+		channels:       newSemaphore(limitOrDefault(cfg.MaxChannelsPerConn, defaultMaxChannelsPerConn)),
+		directForwards: newSemaphore(limitOrDefault(cfg.MaxDirectForwardsPerConn, defaultMaxDirectForwardsPerConn)),
+		reverseBridges: newSemaphore(limitOrDefault(cfg.MaxReverseConnsPerConn, defaultMaxReverseConnsPerConn)),
+		agentBridges:   newSemaphore(limitOrDefault(cfg.MaxAgentBridgesPerConn, defaultMaxAgentBridgesPerConn)),
+	}
+}
+
+type connTracker struct {
+	mu     sync.Mutex
+	closed bool
+	conns  map[io.Closer]struct{}
+}
+
+func newConnTracker() *connTracker {
+	return &connTracker{conns: make(map[io.Closer]struct{})}
+}
+
+func (t *connTracker) add(c io.Closer) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.conns[c] = struct{}{}
+	return true
+}
+
+func (t *connTracker) remove(c io.Closer) {
+	t.mu.Lock()
+	delete(t.conns, c)
+	t.mu.Unlock()
+}
+
+func (t *connTracker) closeAll() {
+	t.mu.Lock()
+	t.closed = true
+	closers := make([]io.Closer, 0, len(t.conns))
+	for c := range t.conns {
+		closers = append(closers, c)
+	}
+	clear(t.conns)
+	t.mu.Unlock()
+
+	for _, c := range closers {
+		_ = c.Close()
+	}
+}
 
 // Config describes the built-in server. It exists because a devbox image may
 // carry no sshd at all (the NVIDIA PyTorch images ship none), and the user must
@@ -61,19 +216,16 @@ type Config struct {
 	Addr string
 	// HostKey signs the server side of the handshake.
 	HostKey ssh.Signer
-	// AuthorizedKeys are the only identities that may log in.
+	// AuthorizedKeys are the only identities that may log in when
+	// AuthorizedKeysPath is empty.
 	AuthorizedKeys []ssh.PublicKey
-	// AuthorizedKeysPath, when set, is re-read on every authentication attempt.
-	// That is what lets the operator add a key to the mounted secret without
-	// replacing a running pod, which would drop every GPU process with it.
+	// AuthorizedKeysPath, when set, is authoritative for authentication
+	// (cached by mtime/size/inode and failing closed on read/parse errors).
+	// That is what lets the operator add or revoke keys in the mounted secret
+	// without replacing a running pod, which would drop every GPU process.
 	AuthorizedKeysPath string
 	// Shell is the interactive login shell, /bin/bash by default.
 	Shell string
-	// Wrapper, when non-empty, prefixes every spawned shell or exec command
-	// (e.g. []string{"/proc/self/exe", "--exec-trimmed", "--"}). It is how the
-	// built-in server hands sessions the same trimmed capability set the
-	// supervised entrypoint gets.
-	Wrapper []string
 	// Env is the environment handed to sessions. Callers pass the init
 	// process's own environment so the image's PATH is inherited.
 	Env []string
@@ -83,6 +235,25 @@ type Config struct {
 	// MaxConnections caps concurrent SSH connections. Non-positive values
 	// default to defaultMaxConnections (64).
 	MaxConnections int
+	// MaxChannelsPerConn and MaxChannelsGlobal cap concurrent SSH channels
+	// (sessions + direct forwards) per connection and globally.
+	MaxChannelsPerConn int
+	MaxChannelsGlobal  int
+	// MaxDirectForwardsPerConn and MaxDirectForwardsGlobal cap concurrent
+	// direct-tcpip port forwards per connection and globally.
+	MaxDirectForwardsPerConn int
+	MaxDirectForwardsGlobal  int
+	// MaxReverseForwardsGlobal caps concurrent tcpip-forward listeners across
+	// all SSH connections.
+	MaxReverseForwardsGlobal int
+	// MaxReverseConnsPerConn and MaxReverseConnsGlobal cap concurrent bridged
+	// forwarded-tcpip connections per SSH connection and globally.
+	MaxReverseConnsPerConn int
+	MaxReverseConnsGlobal  int
+	// MaxAgentBridgesPerConn and MaxAgentBridgesGlobal cap concurrent bridged
+	// SSH agent connections per SSH connection and globally.
+	MaxAgentBridgesPerConn int
+	MaxAgentBridgesGlobal  int
 	// Logf receives lifecycle messages.
 	Logf func(msg string, kv ...any)
 	// Ready, when set, receives the bound address once the listener is up.
@@ -154,32 +325,131 @@ func (c *Config) Load(privateKeyPath, authorizedKeysPath string) error {
 	return nil
 }
 
-// allowedKeys returns the keys a connection may authenticate with. A path wins
-// over the in-memory list, so a rotated key file takes effect at the next login
-// rather than at the next pod restart. A read failure falls back to the copy
-// loaded at start: a transient mount problem should not lock the user out.
-func (c Config) allowedKeys() ([]ssh.PublicKey, error) {
-	if c.AuthorizedKeysPath == "" {
-		return c.AuthorizedKeys, nil
+// authorizedKeysCache caches parsed authorized_keys and their pre-marshaled
+// SSH wire bytes by (modTime, size, inode) when AuthorizedKeysPath is
+// configured, bypassing stat-only cache hits within the 1-second mtime
+// granularity window (or when mtime is in the future) so same-second same-size
+// in-place key rotations never serve a revoked key. Always fails closed on
+// read/parse errors so revoked keys are never revived from stale boot-time state.
+type authorizedKeysCache struct {
+	path             string
+	fallback         []ssh.PublicKey // used ONLY when path == ""
+	fallbackWireKeys [][]byte        // pre-marshaled wire bytes for fallback
+	now              func() time.Time
+
+	mu       sync.RWMutex
+	valid    bool
+	info     os.FileInfo
+	modTime  time.Time
+	size     int64
+	keys     []ssh.PublicKey
+	wireKeys [][]byte
+}
+
+func newAuthorizedKeysCache(path string, staticKeys []ssh.PublicKey) *authorizedKeysCache {
+	return &authorizedKeysCache{
+		path:             path,
+		fallback:         staticKeys,
+		fallbackWireKeys: marshalPublicKeys(staticKeys),
+		now:              time.Now,
 	}
-	raw, err := os.ReadFile(c.AuthorizedKeysPath)
-	if err != nil {
-		if len(c.AuthorizedKeys) > 0 {
-			return c.AuthorizedKeys, nil
+}
+
+// marshalPublicKeys pre-encodes each key's wire representation once at load time.
+// Comparing wire bytes rather than strings keeps SSH certificates distinct from
+// the plain public keys they wrap, so an operator listing plain keys never
+// accepts an unconfigured certificate.
+func marshalPublicKeys(keys []ssh.PublicKey) [][]byte {
+	wire := make([][]byte, len(keys))
+	for i, k := range keys {
+		if k != nil {
+			wire[i] = k.Marshal()
 		}
-		return nil, fmt.Errorf("read authorized keys: %w", err)
 	}
+	return wire
+}
+
+func isStableModTime(now, modTime time.Time) bool {
+	return !modTime.After(now) && now.Sub(modTime) > time.Second
+}
+
+func (k *authorizedKeysCache) clearLocked() {
+	k.valid = false
+	k.info = nil
+	k.keys = nil
+	k.wireKeys = nil
+}
+
+func (k *authorizedKeysCache) invalidate() {
+	k.mu.Lock()
+	k.clearLocked()
+	k.mu.Unlock()
+}
+
+func (k *authorizedKeysCache) matchesLocked(info os.FileInfo, modTime time.Time, size int64) bool {
+	return k.valid && k.size == size && k.modTime.Equal(modTime) && os.SameFile(k.info, info)
+}
+
+func (k *authorizedKeysCache) allowedKeys() ([]ssh.PublicKey, [][]byte, error) {
+	if k.path == "" {
+		return k.fallback, k.fallbackWireKeys, nil
+	}
+	info, err := os.Stat(k.path)
+	if err != nil {
+		k.invalidate()
+		return nil, nil, fmt.Errorf("read authorized keys: %w", err)
+	}
+	modTime := info.ModTime()
+	size := info.Size()
+	now := k.now()
+	canCache := isStableModTime(now, modTime)
+
+	if canCache {
+		k.mu.RLock()
+		if k.matchesLocked(info, modTime, size) {
+			keys, wireKeys := k.keys, k.wireKeys
+			k.mu.RUnlock()
+			return keys, wireKeys, nil
+		}
+		k.mu.RUnlock()
+	}
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if canCache && k.matchesLocked(info, modTime, size) {
+		return k.keys, k.wireKeys, nil
+	}
+	raw, err := os.ReadFile(k.path)
+	if err != nil {
+		k.clearLocked()
+		return nil, nil, fmt.Errorf("read authorized keys: %w", err)
+	}
+	postInfo, statErr := os.Stat(k.path)
 	keys, err := AuthorizedKeys(strings.Split(string(raw), "\n"))
 	if err != nil {
-		if len(c.AuthorizedKeys) > 0 {
-			return c.AuthorizedKeys, nil
-		}
-		return nil, err
+		k.clearLocked()
+		return nil, nil, err
+	}
+	wireKeys := marshalPublicKeys(keys)
+	if canCache &&
+		statErr == nil &&
+		postInfo.Size() == int64(len(raw)) &&
+		postInfo.ModTime().Equal(modTime) &&
+		os.SameFile(info, postInfo) &&
+		isStableModTime(k.now(), postInfo.ModTime()) {
+		k.valid = true
+		k.info = postInfo
+		k.modTime = postInfo.ModTime()
+		k.size = postInfo.Size()
+		k.keys = keys
+		k.wireKeys = wireKeys
+	} else {
+		k.clearLocked()
 	}
 	// An empty file is the operator having removed every key, and refusing every
 	// login is the right answer: reviving the keys the pod started with would
 	// keep access open after the user asked for it to be closed.
-	return keys, nil
+	return keys, wireKeys, nil
 }
 
 // Serve accepts connections until ctx is cancelled. Every session gets its own
@@ -201,19 +471,24 @@ func Serve(ctx context.Context, cfg Config) error {
 		cfg.Shell = "/bin/bash"
 	}
 	logf := logger(cfg)
+	keyCache := newAuthorizedKeysCache(cfg.AuthorizedKeysPath, cfg.AuthorizedKeys)
 
 	server := &ssh.ServerConfig{
 		MaxAuthTries: defaultMaxAuthTries,
 		// Key only: a password prompt turns the devbox into an unthrottled brute
 		// force target, and the operator already distributes public keys.
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			allowed, err := cfg.allowedKeys()
+			if key == nil {
+				return nil, errors.New("empty public key")
+			}
+			_, allowedWire, err := keyCache.allowedKeys()
 			if err != nil {
 				logf("Could not read authorized keys", "err", err.Error())
 				return nil, err
 			}
-			for _, candidate := range allowed {
-				if keysEqual(candidate, key) {
+			incomingWire := key.Marshal()
+			for _, candidate := range allowedWire {
+				if len(candidate) > 0 && bytes.Equal(candidate, incomingWire) {
 					logf("Accepted SSH key", "user", conn.User(), "fingerprint", ssh.FingerprintSHA256(key))
 					return nil, nil
 				}
@@ -233,22 +508,23 @@ func Serve(ctx context.Context, cfg Config) error {
 		cfg.Ready(listener.Addr().String())
 	}
 
-	// Cancellation has to unblock the accept loop; nothing else closes the
-	// listener while it waits in Accept.
+	activeConns := newConnTracker()
+	globalLimits := newServerLimits(cfg)
+
+	// Cancellation closes both the listener and every tracked active connection
+	// so Serve never deadlocks waiting for open handshakes or sessions to exit.
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
 		select {
 		case <-ctx.Done():
 			_ = listener.Close()
+			activeConns.closeAll()
 		case <-stop:
 		}
 	}()
 
-	maxConns := cfg.MaxConnections
-	if maxConns <= 0 {
-		maxConns = defaultMaxConnections
-	}
+	maxConns := limitOrDefault(cfg.MaxConnections, defaultMaxConnections)
 	sem := make(chan struct{}, maxConns)
 
 	var wg sync.WaitGroup
@@ -256,9 +532,12 @@ func Serve(ctx context.Context, cfg Config) error {
 		conn, acceptErr := listener.Accept()
 		if acceptErr != nil {
 			if ctx.Err() != nil || errors.Is(acceptErr, net.ErrClosed) {
+				activeConns.closeAll()
 				wg.Wait()
 				return nil
 			}
+			activeConns.closeAll()
+			wg.Wait()
 			return fmt.Errorf("accept: %w", acceptErr)
 		}
 		select {
@@ -270,16 +549,27 @@ func Serve(ctx context.Context, cfg Config) error {
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			handle(ctx, conn, server, cfg)
+			handle(ctx, conn, server, cfg, activeConns, globalLimits)
 		})
 	}
 }
 
 // handle runs the handshake and then one goroutine per session channel until
-// the client goes away.
-func handle(ctx context.Context, conn net.Conn, server *ssh.ServerConfig, cfg Config) {
+// the client goes away or ctx is cancelled.
+func handle(
+	ctx context.Context,
+	conn net.Conn,
+	server *ssh.ServerConfig,
+	cfg Config,
+	activeConns *connTracker,
+	globalLimits *serverLimits,
+) {
 	logf := logger(cfg)
 	defer func() { _ = conn.Close() }()
+	if !activeConns.add(conn) {
+		return
+	}
+	defer activeConns.remove(conn)
 
 	handshakeTimeout := cfg.HandshakeTimeout
 	if handshakeTimeout <= 0 {
@@ -295,41 +585,82 @@ func handle(ctx context.Context, conn net.Conn, server *ssh.ServerConfig, cfg Co
 	}
 	_ = conn.SetDeadline(time.Time{})
 	defer func() { _ = sshConn.Close() }()
+	if !activeConns.add(sshConn) {
+		return
+	}
+	defer activeConns.remove(sshConn)
 
 	connCtx, cancelConn := context.WithCancel(ctx)
-	defer cancelConn()
+	limits := newConnLimits(globalLimits, cfg)
+	var connWG sync.WaitGroup
 
-	revFwd := newReverseForwarder(connCtx, sshConn, cfg, logf)
-	defer revFwd.CloseAll()
+	revFwd := newReverseForwarder(connCtx, sshConn, cfg, limits, &connWG, logf)
 	stopRev := context.AfterFunc(connCtx, revFwd.CloseAll)
-	defer stopRev()
-	go revFwd.handleGlobalRequests(reqs)
+	defer func() {
+		cancelConn()
+		stopRev()
+		revFwd.CloseAll()
+		_ = sshConn.Close()
+		connWG.Wait()
+	}()
+
+	connWG.Go(func() {
+		revFwd.handleGlobalRequests(reqs)
+	})
 
 	for newChannel := range chans {
 		switch newChannel.ChannelType() {
 		case "session":
+			if !tryAcquireBoth(limits.global.channels, limits.channels) {
+				_ = newChannel.Reject(ssh.ResourceShortage, "SSH channel limit reached")
+				continue
+			}
+			channel, requests, acceptErr := newChannel.Accept()
+			if acceptErr != nil {
+				releaseBoth(limits.global.channels, limits.channels)
+				logf("Could not accept SSH channel", "err", acceptErr.Error())
+				continue
+			}
+			connWG.Go(func() {
+				defer releaseBoth(limits.global.channels, limits.channels)
+				session(connCtx, sshConn, channel, requests, cfg, limits)
+			})
 		case "direct-tcpip":
-			go forward(connCtx, newChannel, cfg)
-			continue
+			if !tryAcquireBoth(limits.global.channels, limits.channels) {
+				_ = newChannel.Reject(ssh.ResourceShortage, "SSH channel limit reached")
+				continue
+			}
+			if !tryAcquireBoth(limits.global.directForwards, limits.directForwards) {
+				releaseBoth(limits.global.channels, limits.channels)
+				_ = newChannel.Reject(ssh.ResourceShortage, "direct port forward limit reached")
+				continue
+			}
+			connWG.Go(func() {
+				defer releaseBoth(limits.global.channels, limits.channels)
+				defer releaseBoth(limits.global.directForwards, limits.directForwards)
+				forward(connCtx, newChannel, cfg)
+			})
 		default:
 			_ = newChannel.Reject(ssh.UnknownChannelType, "only sessions and local port forwarding are supported")
-			continue
 		}
-		channel, requests, acceptErr := newChannel.Accept()
-		if acceptErr != nil {
-			logf("Could not accept SSH channel", "err", acceptErr.Error())
-			continue
-		}
-		go session(connCtx, sshConn, channel, requests, cfg)
 	}
 }
 
 // session serves one channel. It keeps reading requests after the shell starts,
 // because window-change arrives for the whole life of the session; a session
 // that stopped reading would leave resized terminals at their original size.
-func session(ctx context.Context, sshConn ssh.Conn, channel ssh.Channel, requests <-chan *ssh.Request, cfg Config) {
+func session(
+	ctx context.Context,
+	sshConn ssh.Conn,
+	channel ssh.Channel,
+	requests <-chan *ssh.Request,
+	cfg Config,
+	limits *connLimits,
+) {
 	logf := logger(cfg)
 	user := sshConn.User()
+	sessCtx, cancelSess := context.WithCancel(ctx)
+	defer cancelSess()
 	defer func() { _ = channel.Close() }()
 
 	var (
@@ -341,17 +672,25 @@ func session(ctx context.Context, sshConn ssh.Conn, channel ssh.Channel, request
 		agentFwd *agentForwarder
 		finished = make(chan struct{})
 		termFile = &terminal{}
+		stdinWG  sync.WaitGroup
 	)
-	defer func() { agentFwd.Close() }()
+	defer func() {
+		cancelSess()
+		if started {
+			_ = channel.Close()
+		}
+		agentFwd.Close()
+		if started {
+			<-finished
+		}
+	}()
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-sessCtx.Done():
 			return
 		case <-finished:
-			// The shell already sent its exit status. Closing the channel here
-			// is what the client reads as EOF: without it `ssh host cmd` blocks
-			// even though the command is long gone.
+			// The shell already sent its exit status and closed the channel.
 			return
 		case req, ok := <-requests:
 			if !ok {
@@ -379,7 +718,7 @@ func session(ctx context.Context, sshConn ssh.Conn, channel ssh.Channel, request
 					_ = req.Reply(false, nil)
 					continue
 				}
-				fwd, err := startAgentForwarder(ctx, sshConn, cfg, logf)
+				fwd, err := startAgentForwarder(sessCtx, sshConn, cfg, limits, logf)
 				if err != nil {
 					logf("Could not start SSH agent forwarding", "user", user, "err", err.Error())
 					_ = req.Reply(false, nil)
@@ -408,9 +747,11 @@ func session(ctx context.Context, sshConn ssh.Conn, channel ssh.Channel, request
 				fwd := agentFwd
 				go func() {
 					defer close(finished)
-					code := runShell(ctx, channel, termFile, spec, cfg, logf)
+					code := runShell(sessCtx, channel, termFile, spec, cfg, logf, &stdinWG)
 					fwd.Close()
 					_ = sendExitStatus(channel, uint32(code))
+					_ = channel.Close()
+					stdinWG.Wait()
 				}()
 			case "subsystem":
 				if started || parseString(req.Payload) != "sftp" {
@@ -423,9 +764,11 @@ func session(ctx context.Context, sshConn ssh.Conn, channel ssh.Channel, request
 				fwd := agentFwd
 				go func() {
 					defer close(finished)
-					code := runSFTP(ctx, channel, user, cfg, logf)
+					code := runSFTP(sessCtx, channel, user, cfg, logf, &stdinWG)
 					fwd.Close()
 					_ = sendExitStatus(channel, uint32(code))
+					_ = channel.Close()
+					stdinWG.Wait()
 				}()
 			default:
 				// X11 and other unsupported session requests are rejected.
@@ -453,13 +796,14 @@ type sessionSpec struct {
 func runShell(
 	ctx context.Context, channel ssh.Channel, termFile *terminal,
 	spec sessionSpec, cfg Config, logf func(string, ...any),
+	stdinWG *sync.WaitGroup,
 ) int {
 	shell, args := cfg.Shell, []string(nil)
 	if spec.command != "" {
 		shell, args = "/bin/sh", []string{"-c", spec.command}
 	}
 
-	cmd := sessionCommand(ctx, cfg, shell, args)
+	cmd := commandForConfig(ctx, cfg, shell, args...)
 	cmd.Env = resolveSessionEnv(cfg.Env, spec, cfg)
 	// Sessions start in configured WorkDir when it exists, falling back to the
 	// user's home. A missing directory (a distroless image, or the test host)
@@ -473,7 +817,7 @@ func runShell(
 
 	if !spec.pty && spec.command != "" {
 		// No PTY: a plain command run, where stderr stays separate from stdout.
-		err := runPipedCommand(ctx, cmd, cfg, wrapActivityReader(channel, cfg), channel, channel.Stderr())
+		err := runPipedCommand(ctx, cmd, cfg, wrapActivityReader(channel, cfg), channel, channel.Stderr(), stdinWG)
 		return exitCode(err, logf, spec)
 	}
 
@@ -494,10 +838,15 @@ func runShell(
 		dims = &pty.Winsize{Cols: 80, Rows: 24}
 	}
 	termFile.attach(ptmx, dims)
-	defer func() {
-		termFile.attach(nil, nil)
-		_ = ptmx.Close()
-	}()
+	defer termFile.close()
+
+	// Unblock PTY read/write immediately on shutdown so Serve never deadlocks
+	// waiting for an interactive shell whose child still holds the slave TTY.
+	stopPTY := context.AfterFunc(ctx, func() {
+		termFile.close()
+		_ = channel.Close()
+	})
+	defer stopPTY()
 
 	// Print optional diagnostic banner (e.g. recent OOM or full-disk warnings)
 	// only on interactive login shells, never on exec or SFTP streams.
@@ -512,12 +861,18 @@ func runShell(
 	// rather than closing the master: closing it sends the shell a SIGHUP, which
 	// kills a command that has already produced its output — `ssh -tt host cmd`
 	// from a script closes its stdin immediately, so the shell must be allowed to
-	// run to completion.
-	go func() {
-		_, _ = io.Copy(ptmx, wrapActivityReader(channel, cfg))
+	// run to completion. Tracked via stdinWG so session() closes channel and
+	// awaits exit before returning (no leaked pooled buffer or OnActivity call).
+	copyStdin := func() {
+		copyPooled(ptmx, wrapActivityReader(channel, cfg))
 		_, _ = ptmx.Write([]byte{ptyEOF})
-	}()
-	_, _ = io.Copy(channel, ptmx)
+	}
+	if stdinWG != nil {
+		stdinWG.Go(copyStdin)
+	} else {
+		go copyStdin()
+	}
+	copyPooled(channel, ptmx)
 
 	return exitCode(waitFn(), logf, spec)
 }
@@ -525,12 +880,23 @@ func runShell(
 // runSFTP serves the built-in pure-Go SFTP subsystem over channel so modern
 // scp (OpenSSH >= 9.0), sftp, and IDE file transfer work without an image
 // sftp-server binary and without writing temp files to a full root disk.
-func runSFTP(ctx context.Context, channel ssh.Channel, user string, cfg Config, logf func(string, ...any)) int {
+func runSFTP(
+	ctx context.Context,
+	channel ssh.Channel,
+	user string,
+	cfg Config,
+	logf func(string, ...any),
+	stdinWG *sync.WaitGroup,
+) int {
 	sftpEnv := resolveSessionEnv(cfg.Env, sessionSpec{user: user}, cfg)
 	dir := resolveWorkDir(cfg.WorkDir, sftpEnv)
 	if shouldDropCredentials(cfg) {
-		return runSFTPSubprocess(ctx, channel, user, dir, sftpEnv, cfg, logf)
+		return runSFTPSubprocess(ctx, channel, user, dir, sftpEnv, cfg, logf, stdinWG)
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = channel.Close()
+	})
+	defer stop()
 	var opts []sftp.ServerOption
 	if dir != "" {
 		opts = append(opts, sftp.WithServerWorkingDirectory(dir))
@@ -559,6 +925,7 @@ func runSFTPSubprocess(
 	env []string,
 	cfg Config,
 	logf func(string, ...any),
+	stdinWG *sync.WaitGroup,
 ) int {
 	if len(cfg.SFTPCommand) == 0 {
 		logf("Refusing in-process SFTP with dropped credentials and no SFTPCommand configured", "user", user)
@@ -578,6 +945,7 @@ func runSFTPSubprocess(
 		wrapActivityReader(channel, cfg),
 		&activityWriter{w: channel, onActivity: cfg.OnActivity},
 		channel.Stderr(),
+		stdinWG,
 	)
 	return exitCode(err, logf, sessionSpec{user: user, command: "sftp"})
 }
@@ -676,6 +1044,7 @@ func runPipedCommand(
 	stdin io.Reader,
 	stdout io.Writer,
 	stderr io.Writer,
+	stdinWG *sync.WaitGroup,
 ) error {
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
@@ -699,6 +1068,12 @@ func runPipedCommand(
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	// Put piped commands in their own process group so cancellation kills the
+	// entire command tree (not just /bin/sh leaving grandchildren holding pipes).
+	cmd.SysProcAttr.Setpgid = true
 
 	waitFn, err := prepareCommandWait(ctx, cfg, cmd, cmd.Start)
 	// Close the child ends in the parent immediately so EOF propagates as soon
@@ -728,19 +1103,24 @@ func runPipedCommand(
 	})
 	defer stopIO()
 
-	go func() {
-		_, _ = io.Copy(stdinW, stdin)
+	copyStdin := func() {
+		copyPooled(stdinW, stdin)
 		closeStdin()
-	}()
+	}
+	if stdinWG != nil {
+		stdinWG.Go(copyStdin)
+	} else {
+		go copyStdin()
+	}
 
 	var outWG sync.WaitGroup
 	outWG.Go(func() {
 		defer closeStdout()
-		_, _ = io.Copy(stdout, stdoutR)
+		copyPooled(stdout, stdoutR)
 	})
 	outWG.Go(func() {
 		defer closeStderr()
-		_, _ = io.Copy(stderr, stderrR)
+		copyPooled(stderr, stderrR)
 	})
 
 	outWG.Wait()
@@ -753,14 +1133,30 @@ func commandForConfig(ctx context.Context, cfg Config, name string, args ...stri
 		// does not start a watchCtx goroutine that only cmd.Wait cleans up.
 		return exec.Command(name, args...)
 	}
-	return exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		pid := cmd.Process.Pid
+		if pid > 0 {
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil {
+				return nil
+			}
+		}
+		return cmd.Process.Kill()
+	}
+	return cmd
 }
 
 func prepareCommandWait(
 	ctx context.Context, cfg Config, cmd *exec.Cmd, start func() error,
 ) (func() error, error) {
+	wrappedStart := func() error {
+		return startWithNoNewPrivs(cfg, start)
+	}
 	if cfg.PrepareWait == nil {
-		if err := start(); err != nil {
+		if err := wrappedStart(); err != nil {
 			return nil, err
 		}
 		return cmd.Wait, nil
@@ -768,7 +1164,7 @@ func prepareCommandWait(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	waitFn, err := cfg.PrepareWait(cmd, start)
+	waitFn, err := cfg.PrepareWait(cmd, wrappedStart)
 	if err != nil {
 		return nil, err
 	}
@@ -786,9 +1182,12 @@ func prepareCommandWait(
 		killMu.Lock()
 		defer killMu.Unlock()
 		if !exited && pid > 0 {
-			// Signal by captured PID rather than cmd.Process.Kill so this
-			// never races with cmd.Process.Release inside PrepareWait's waitFn.
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			// Signal the child's entire process group (-pid) by captured PID
+			// rather than cmd.Process.Kill so grandchildren holding pipes/TTYs
+			// are terminated and this never races with cmd.Process.Release.
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
 		}
 	})
 	return func() error {
@@ -803,22 +1202,9 @@ func prepareCommandWait(
 	}, nil
 }
 
-// sessionCommand constructs the session's exec.Cmd, allocating a fresh slice
-// when Wrapper is configured so concurrent sessions never mutate shared
-// backing arrays.
-func sessionCommand(ctx context.Context, cfg Config, shell string, args []string) *exec.Cmd {
-	if len(cfg.Wrapper) == 0 {
-		return commandForConfig(ctx, cfg, shell, args...)
-	}
-	wrappedArgs := make([]string, 0, len(cfg.Wrapper)+len(args))
-	wrappedArgs = append(wrappedArgs, cfg.Wrapper[1:]...)
-	wrappedArgs = append(wrappedArgs, shell)
-	wrappedArgs = append(wrappedArgs, args...)
-	return commandForConfig(ctx, cfg, cfg.Wrapper[0], wrappedArgs...)
-}
-
 // terminal owns the PTY of a running session so a window-change that arrives
-// after the shell started still reaches it.
+// after the shell started still reaches it and shutdown can close it safely
+// without racing pty.Setsize.
 type terminal struct {
 	mu   sync.Mutex
 	ptmx *os.File
@@ -841,15 +1227,14 @@ func (t *terminal) resize(dims *pty.Winsize) {
 	}
 }
 
-// keysEqual compares two public keys by their wire encoding. Comparing the
-// marshalled form rather than a string is what makes a certificate differ from
-// the plain key it wraps, which is the behaviour we want: the operator lists
-// plain keys, and an accepted certificate must name one of them explicitly.
-func keysEqual(a, b ssh.PublicKey) bool {
-	if a == nil || b == nil {
-		return false
+func (t *terminal) close() {
+	t.mu.Lock()
+	f := t.ptmx
+	t.ptmx = nil
+	t.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
 	}
-	return bytes.Equal(a.Marshal(), b.Marshal())
 }
 
 // logger returns a non-nil sink so call sites never repeat the nil check.
@@ -957,22 +1342,22 @@ const forwardDialTimeout = 10 * time.Second
 
 // forward serves `ssh -L`: VS Code Remote, a Jupyter tunnel and the like reach a
 // port inside the devbox through the session the user already authenticated.
-// Only loopback targets are dialled, so the devbox's SSH port is not a hop into
-// the cluster network with the devbox's network identity.
+// Only literal loopback IP targets are dialled ("localhost" is normalized to
+// 127.0.0.1 with ::1 fallback rather than resolving via /etc/hosts or DNS),
+// so the devbox's SSH port is never an SSRF hop into the cluster network.
 func forward(ctx context.Context, newChannel ssh.NewChannel, cfg Config) {
 	logf := logger(cfg)
 	var req directTCPIP
-	if err := ssh.Unmarshal(newChannel.ExtraData(), &req); err != nil {
+	if err := ssh.Unmarshal(newChannel.ExtraData(), &req); err != nil || req.Port == 0 || req.Port > 65535 {
 		_ = newChannel.Reject(ssh.ConnectionFailed, "malformed direct-tcpip request")
 		return
 	}
-	if !loopbackHost(req.Host) {
+	dialHosts, ok := normalizeForwardHosts(req.Host)
+	if !ok {
 		_ = newChannel.Reject(ssh.Prohibited, "only loopback destinations may be forwarded")
 		return
 	}
-	target := net.JoinHostPort(req.Host, strconv.FormatUint(uint64(req.Port), 10))
-	dialer := net.Dialer{Timeout: forwardDialTimeout}
-	upstream, err := dialer.DialContext(ctx, "tcp", target)
+	upstream, err := dialLoopbackTargets(ctx, dialHosts, req.Port)
 	if err != nil {
 		_ = newChannel.Reject(ssh.ConnectionFailed, err.Error())
 		return
@@ -993,13 +1378,13 @@ func forward(ctx context.Context, newChannel ssh.NewChannel, cfg Config) {
 	defer stop()
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _ = io.Copy(upstream, wrapActivityReader(channel, cfg))
+		copyPooled(upstream, wrapActivityReader(channel, cfg))
 		if tcp, ok := upstream.(*net.TCPConn); ok {
 			_ = tcp.CloseWrite()
 		}
 	})
 	wg.Go(func() {
-		_, _ = io.Copy(channel, upstream)
+		copyPooled(channel, wrapActivityReader(upstream, cfg))
 		_ = channel.CloseWrite()
 	})
 	wg.Wait()
@@ -1007,11 +1392,38 @@ func forward(ctx context.Context, newChannel ssh.NewChannel, cfg Config) {
 	_ = upstream.Close()
 }
 
-// loopbackHost reports whether a forward target names this devbox itself.
-func loopbackHost(host string) bool {
+func dialLoopbackTargets(ctx context.Context, hosts []string, port uint32) (net.Conn, error) {
+	portStr := strconv.FormatUint(uint64(port), 10)
+	dialer := net.Dialer{Timeout: forwardDialTimeout}
+	var lastErr error
+	for _, host := range hosts {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, portStr))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// normalizeForwardHosts maps a loopback forward target to literal loopback IPs
+// so DialContext never performs DNS or /etc/hosts resolution on "localhost".
+func normalizeForwardHosts(host string) ([]string, bool) {
 	if strings.EqualFold(host, "localhost") {
-		return true
+		return []string{loopbackIPv4, loopbackIPv6}, true
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil || !ip.IsLoopback() {
+		return nil, false
+	}
+	return []string{ip.String()}, true
+}
+
+// loopbackHost reports whether a forward target names this devbox itself.
+func loopbackHost(host string) bool {
+	_, ok := normalizeForwardHosts(host)
+	return ok
 }

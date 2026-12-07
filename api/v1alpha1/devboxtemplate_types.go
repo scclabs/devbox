@@ -45,6 +45,8 @@ type DevBoxTemplateDefaults struct {
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="size(self) <= 16 && self.all(s, has(s.name) && size(s.name) > 0)",message="defaults.imagePullSecrets entries must have a non-empty name and at most 16 entries"
+	// +kubebuilder:validation:XValidation:rule="self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey') && !s.name.endsWith('-registry')))",message="defaults.imagePullSecrets must not reference managed DevBox hostkey or registry Secrets"
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// command overrides the default image ENTRYPOINT/CMD.
@@ -130,7 +132,7 @@ type DevBoxTemplateDefaults struct {
 	// and control-plane node tolerations are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:XValidation:rule="self.all(t, !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') && !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master']))",message="defaults.tolerations must not use wildcard Exists tolerations or tolerate control-plane nodes"
+	// +kubebuilder:validation:XValidation:rule="self.all(t, has(t.key) && size(t.key) > 0 && !(t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master']))",message="defaults.tolerations must have a non-empty key and must not tolerate control-plane nodes"
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// scheduling configures default image locality, custom affinity, and pre-pulling.

@@ -16,12 +16,12 @@ spec:
       nvidia.com/gpu: "1"
   rootDisk:
     size: 100Gi
-    storageClassName: block-nvme
+    storageClassName: standard-rwo  # Replace with your cluster's RWO block StorageClass
   access:
     autoWake: true
     ssh:
       authorizedKeys:
-        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"
     ports:
       - name: jupyter
         port: 8888
@@ -55,5 +55,6 @@ spec:
       startCron: "0 9 * * 1-5"
       stopCron: "0 21 * * 1-5"
       timeZone: "Asia/Shanghai"
-    retentionExempt: false
+    # deletionProtection: true blocks accidental deletion AND suppresses
+    # automatic stop-retention reclamation.
     deletionProtection: true

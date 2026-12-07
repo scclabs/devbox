@@ -315,6 +315,11 @@ func (in *DevBoxLifecycle) DeepCopyInto(out *DevBoxLifecycle) {
 		*out = new(DevBoxSchedule)
 		**out = **in
 	}
+	if in.DeletionProtection != nil {
+		in, out := &in.DeletionProtection, &out.DeletionProtection
+		*out = new(bool)
+		**out = **in
+	}
 	if in.PostCreateCommand != nil {
 		in, out := &in.PostCreateCommand, &out.PostCreateCommand
 		*out = make([]string, len(*in))

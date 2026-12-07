@@ -238,18 +238,6 @@ func TestParsePrepullThreshold(t *testing.T) {
 	}
 }
 
-func TestConfigCommitFreezeWindow(t *testing.T) {
-	if got := (Config{}).CommitFreezeWindow(); got != DefaultCommitFreezeTimeout {
-		t.Errorf("CommitFreezeWindow() = %s, want the %s default", got, DefaultCommitFreezeTimeout)
-	}
-	if got := (Config{CommitFreezeTimeout: 5 * time.Second}).CommitFreezeWindow(); got != 5*time.Second {
-		t.Errorf("CommitFreezeWindow() = %s, want 5s", got)
-	}
-	if err := (Config{InitImage: "init", CommitFreezeTimeout: -time.Second}).Validate(); err == nil {
-		t.Error("Validate() accepted a negative freeze timeout")
-	}
-}
-
 func TestConfigRetentionDays(t *testing.T) {
 	t.Parallel()
 

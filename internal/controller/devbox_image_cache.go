@@ -18,21 +18,29 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
-	"github.com/google/go-containerregistry/pkg/name"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 const (
@@ -57,7 +65,339 @@ const (
 
 	stickyNodeAffinityWeight    int32 = 80
 	prepulledNodeAffinityWeight int32 = 100
+	requeueAfterQuotaExceeded         = 30 * time.Second
 )
+
+// NodeImageIndex maintains an inverted in-memory index mapping exact OCI image
+// names and sha256 digests to the set of cluster nodes caching them, plus
+// compact per-node scheduling metadata (Ready, Labels, Taints). It reduces
+// DevBox image-cache locality checks from O(N_nodes * M_images) List scans to
+// O(1) map lookups.
+type NodeImageIndex struct {
+	mu      sync.RWMutex
+	nodes   map[string]*indexedNode
+	byImage map[string]map[string]struct{}
+}
+
+type indexedNode struct {
+	name   string
+	ready  bool
+	labels map[string]string
+	taints []corev1.Taint
+	images map[string]struct{}
+}
+
+// NewNodeImageIndex constructs an empty NodeImageIndex.
+func NewNodeImageIndex() *NodeImageIndex {
+	return &NodeImageIndex{
+		nodes:   make(map[string]*indexedNode),
+		byImage: make(map[string]map[string]struct{}),
+	}
+}
+
+// AttachCache subscribes the index to the Node informer on c.
+func (idx *NodeImageIndex) AttachCache(ctx context.Context, c cache.Cache) error {
+	if idx == nil || c == nil {
+		return nil
+	}
+	inf, err := c.GetInformer(ctx, &corev1.Node{})
+	if err != nil {
+		return fmt.Errorf("get Node informer for NodeImageIndex: %w", err)
+	}
+	if _, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			if node, ok := obj.(*corev1.Node); ok {
+				idx.OnNodeAddOrUpdate(node)
+			}
+		},
+		UpdateFunc: func(_, newObj any) {
+			if node, ok := newObj.(*corev1.Node); ok {
+				idx.OnNodeAddOrUpdate(node)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if node := unwrapNode(obj); node != nil {
+				idx.OnNodeDelete(node.Name)
+			}
+		},
+	}); err != nil {
+		return fmt.Errorf("add NodeImageIndex event handler: %w", err)
+	}
+	return nil
+}
+
+func unwrapNode(obj any) *corev1.Node {
+	if node, ok := obj.(*corev1.Node); ok {
+		return node
+	}
+	if d, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+		if node, ok := d.Obj.(*corev1.Node); ok {
+			return node
+		}
+	}
+	return nil
+}
+
+func extractNodeImageKeys(node *corev1.Node) map[string]struct{} {
+	if node == nil || len(node.Status.Images) == 0 {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(node.Status.Images)*2)
+	for _, img := range node.Status.Images {
+		for _, n := range img.Names {
+			if n == "" {
+				continue
+			}
+			keys[n] = struct{}{}
+			if _, after, ok := strings.Cut(n, "@"); ok && after != "" {
+				keys[after] = struct{}{}
+			}
+		}
+	}
+	return keys
+}
+
+// OnNodeAddOrUpdate updates the index for node with incremental inverted-map diffs.
+func (idx *NodeImageIndex) OnNodeAddOrUpdate(node *corev1.Node) {
+	if idx == nil || node == nil || node.Name == "" {
+		return
+	}
+	newImages := extractNodeImageKeys(node)
+	entry := &indexedNode{
+		name:   node.Name,
+		ready:  nodeReady(node),
+		labels: maps.Clone(node.Labels),
+		taints: slices.Clone(node.Spec.Taints),
+		images: newImages,
+	}
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if prev, exists := idx.nodes[node.Name]; exists {
+		for imgKey := range prev.images {
+			if _, keep := newImages[imgKey]; !keep {
+				if peers := idx.byImage[imgKey]; peers != nil {
+					delete(peers, node.Name)
+					if len(peers) == 0 {
+						delete(idx.byImage, imgKey)
+					}
+				}
+			}
+		}
+		for imgKey := range newImages {
+			if _, had := prev.images[imgKey]; !had {
+				if idx.byImage[imgKey] == nil {
+					idx.byImage[imgKey] = make(map[string]struct{})
+				}
+				idx.byImage[imgKey][node.Name] = struct{}{}
+			}
+		}
+	} else {
+		for imgKey := range newImages {
+			if idx.byImage[imgKey] == nil {
+				idx.byImage[imgKey] = make(map[string]struct{})
+			}
+			idx.byImage[imgKey][node.Name] = struct{}{}
+		}
+	}
+	idx.nodes[node.Name] = entry
+}
+
+// OnNodeDelete removes nodeName and its image entries from the index.
+func (idx *NodeImageIndex) OnNodeDelete(nodeName string) {
+	if idx == nil || nodeName == "" {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	prev, exists := idx.nodes[nodeName]
+	if !exists {
+		return
+	}
+	for imgKey := range prev.images {
+		if peers := idx.byImage[imgKey]; peers != nil {
+			delete(peers, nodeName)
+			if len(peers) == 0 {
+				delete(idx.byImage, imgKey)
+			}
+		}
+	}
+	delete(idx.nodes, nodeName)
+}
+
+func (n *indexedNode) matches(selector map[string]string, tolerations []corev1.Toleration) bool {
+	if n == nil || !n.ready {
+		return false
+	}
+	for k, v := range selector {
+		if n.labels[k] != v {
+			return false
+		}
+	}
+	for _, taint := range n.taints {
+		if taint.Effect != corev1.TaintEffectNoSchedule && taint.Effect != corev1.TaintEffectNoExecute {
+			continue
+		}
+		if !tolerationsTolerate(tolerations, taint) {
+			return false
+		}
+	}
+	return true
+}
+
+func imageLookupTokens(imageRef, imageDigest string) [3]string {
+	var tokens [3]string
+	tokens[0] = imageRef
+	tokens[1] = imageDigest
+	if _, after, ok := strings.Cut(imageDigest, "@"); ok && after != "" {
+		tokens[2] = after
+	}
+	return tokens
+}
+
+// InspectImageCache evaluates cache locality for a DevBox in O(nodes_with_image)
+// instead of scanning every node in the cluster.
+func (idx *NodeImageIndex) InspectImageCache(
+	imageRef, imageDigest, scheduledNode, lastNodeName string,
+	selector map[string]string,
+	tolerations []corev1.Toleration,
+	prepullNever bool,
+) imageCacheSummary {
+	if idx == nil {
+		return imageCacheSummary{}
+	}
+	tokens := imageLookupTokens(imageRef, imageDigest)
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	if idx.nodeHasAnyTokenLocked(scheduledNode, tokens) {
+		return imageCacheSummary{
+			TargetNodeCached:  true,
+			AnyClusterCached:  true,
+			AnyEligibleCached: true,
+		}
+	}
+
+	var summary imageCacheSummary
+	var visited map[string]struct{}
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		peers := idx.byImage[tok]
+		if len(peers) == 0 {
+			continue
+		}
+		for nodeName := range peers {
+			if _, seen := visited[nodeName]; seen {
+				continue
+			}
+			if idx.accumulateNodeCacheLocked(
+				nodeName, scheduledNode, lastNodeName, selector, tolerations, prepullNever, &summary,
+			) {
+				return summary
+			}
+			if visited == nil {
+				visited = make(map[string]struct{}, len(peers))
+			}
+			visited[nodeName] = struct{}{}
+		}
+	}
+	return summary
+}
+
+func (idx *NodeImageIndex) nodeHasAnyTokenLocked(nodeName string, tokens [3]string) bool {
+	if nodeName == "" {
+		return false
+	}
+	target := idx.nodes[nodeName]
+	if target == nil {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok != "" {
+			if _, ok := target.images[tok]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (idx *NodeImageIndex) accumulateNodeCacheLocked(
+	nodeName, scheduledNode, lastNodeName string,
+	selector map[string]string,
+	tolerations []corev1.Toleration,
+	prepullNever bool,
+	summary *imageCacheSummary,
+) bool {
+	node := idx.nodes[nodeName]
+	if node == nil {
+		return false
+	}
+	if node.ready {
+		summary.AnyClusterCached = true
+		if (scheduledNode != "" && !summary.TargetNodeCached) || (prepullNever && lastNodeName == "") {
+			return true
+		}
+	}
+	if scheduledNode != "" && nodeName == scheduledNode {
+		summary.TargetNodeCached = true
+	}
+	if node.matches(selector, tolerations) {
+		summary.AnyEligibleCached = true
+		if lastNodeName != "" && nodeName == lastNodeName {
+			summary.StickyNodeCached = true
+		}
+	}
+	return (lastNodeName == "" || summary.StickyNodeCached) &&
+		summary.AnyClusterCached && summary.AnyEligibleCached &&
+		(scheduledNode == "" || summary.TargetNodeCached)
+}
+
+// EligibleNodes returns sorted eligible Ready node names matching selector and
+// tolerations along with whether each already caches imageRef/imageDigest.
+func (idx *NodeImageIndex) EligibleNodes(
+	selector map[string]string,
+	tolerations []corev1.Toleration,
+	imageRef, imageDigest string,
+) (eligible []string, cached map[string]bool) {
+	if idx == nil {
+		return nil, nil
+	}
+	tokens := imageLookupTokens(imageRef, imageDigest)
+	idx.mu.RLock()
+
+	cached = make(map[string]bool)
+	for _, node := range idx.nodes {
+		if !node.matches(selector, tolerations) {
+			continue
+		}
+		eligible = append(eligible, node.name)
+		for _, tok := range tokens {
+			if tok != "" {
+				if _, ok := node.images[tok]; ok {
+					cached[node.name] = true
+					break
+				}
+			}
+		}
+	}
+	idx.mu.RUnlock()
+	slices.Sort(eligible)
+	return eligible, cached
+}
+
+// NodeCount returns the number of nodes currently tracked in the index.
+func (idx *NodeImageIndex) NodeCount() int {
+	if idx == nil {
+		return 0
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return len(idx.nodes)
+}
 
 type imageCacheSummary struct {
 	AnyEligibleCached bool
@@ -236,23 +576,28 @@ func nodeHasImageWithSuffix(node *corev1.Node, imageRef, imageDigest, digestSuff
 // pinnedImageRef resolves imageRef to an immutable repo@digest reference when
 // digest is available so P2P/Spegel peers and kubelet cache keys align exactly.
 func pinnedImageRef(imageRef, digest string) string {
-	if digest == "" {
-		return imageRef
-	}
-	if strings.Contains(digest, "@") {
-		return digest
-	}
-	ref, err := name.ParseReference(imageRef)
-	if err != nil {
-		return imageRef
-	}
-	return ref.Context().Digest(digest).String()
+	return policy.PinImageDigest(imageRef, digest)
 }
 
-// inspectImageCache scans cluster nodes to classify cache locality for a DevBox.
+// inspectImageCache scans cluster nodes (or queries the O(1) NodeImageIndex
+// when wired) to classify cache locality for a DevBox.
 func (r *DevBoxReconciler) inspectImageCache(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, info ImageInfo, scheduledNode string,
 ) (imageCacheSummary, error) {
+	selector := r.effectiveNodeSelectors(box)
+	prepullNever := box.Spec.Scheduling.Prepull == devpilotv1alpha1.PrepullPolicyNever
+	if r.NodeIndex != nil {
+		return r.NodeIndex.InspectImageCache(
+			info.ImageRef,
+			info.Digest,
+			scheduledNode,
+			box.Status.LastNodeName,
+			selector,
+			box.Spec.Tolerations,
+			prepullNever,
+		), nil
+	}
+
 	digestSuffix := imageDigestSuffix(info.Digest)
 	if scheduledNode != "" {
 		target := &corev1.Node{}
@@ -273,8 +618,6 @@ func (r *DevBoxReconciler) inspectImageCache(
 	if err := r.List(ctx, nodes); err != nil {
 		return imageCacheSummary{}, fmt.Errorf("list nodes for image cache check: %w", err)
 	}
-	selector := r.effectiveNodeSelectors(box)
-	prepullNever := box.Spec.Scheduling.Prepull == devpilotv1alpha1.PrepullPolicyNever
 	var summary imageCacheSummary
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
@@ -346,11 +689,11 @@ func (r *DevBoxReconciler) shouldTwoPhasePrepull(
 	if summary.StickyNodeCached {
 		return false
 	}
-	policy := box.Spec.Scheduling.Prepull
-	if policy == "" {
-		policy = devpilotv1alpha1.PrepullPolicyAuto
+	prepullPolicy := box.Spec.Scheduling.Prepull
+	if prepullPolicy == "" {
+		prepullPolicy = devpilotv1alpha1.PrepullPolicyAuto
 	}
-	switch policy {
+	switch prepullPolicy {
 	case devpilotv1alpha1.PrepullPolicyNever:
 		return false
 	case devpilotv1alpha1.PrepullPolicyAlways:
@@ -422,21 +765,48 @@ func (r *DevBoxReconciler) reconcilePrepull(
 			return false, ctrl.Result{}, err
 		}
 		log.Info("Creating GPU-free prepull pod", "pod", desired.Name, "image", info.ImageRef, "sizeBytes", info.TotalSizeBytes)
-		if err := r.Create(ctx, desired); err != nil && !isAlreadyExists(err) {
-			if isQuotaExceeded(err) {
+		if err := r.Create(ctx, desired); err != nil {
+			if isAlreadyExists(err) {
+				existing := &corev1.Pod{}
+				if getErr := r.reader().Get(ctx, client.ObjectKeyFromObject(desired), existing); getErr != nil {
+					return false, ctrl.Result{}, fmt.Errorf("get existing prepull pod %s: %w", desired.Name, getErr)
+				}
+				if !isOwnedByDevBox(existing, box) {
+					r.setFailed(ctx, box, reasonResourceConflict,
+						fmt.Errorf("%w: prepull pod %s/%s", errResourceNotOwned, existing.Namespace, existing.Name))
+					return false, ctrl.Result{}, nil
+				}
+				prepullPod = existing
+			} else if isQuotaExceeded(err) {
 				r.setQuotaExceeded(ctx, box, desired.Name, err)
-				return false, ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+				return false, ctrl.Result{RequeueAfter: requeueAfterQuotaExceeded}, nil
+			} else {
+				r.setFailed(ctx, box, "PrepullCreateFailed", err)
+				return false, ctrl.Result{}, fmt.Errorf("create prepull pod %s: %w", desired.Name, err)
 			}
-			r.setFailed(ctx, box, "PrepullCreateFailed", err)
-			return false, ctrl.Result{}, fmt.Errorf("create prepull pod %s: %w", desired.Name, err)
+		} else {
+			box.Status.Phase = devpilotv1alpha1.PhaseStarting
+			box.Status.StartingStep = devpilotv1alpha1.StartingStepPrepullingImage
+			box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStatePrepulling
+			box.Status.PrepullPodName = desired.Name
+			box.Status.Message = "Pre-pulling image without locking GPUs"
+			return false, ctrl.Result{}, nil
 		}
-		box.Status.Phase = devpilotv1alpha1.PhaseStarting
-		box.Status.StartingStep = devpilotv1alpha1.StartingStepPrepullingImage
-		box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStatePrepulling
-		box.Status.PrepullPodName = desired.Name
-		box.Status.Message = "Pre-pulling image without locking GPUs"
-		return false, ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
 	}
+
+	if prepullPod.Status.Phase != corev1.PodSucceeded && !r.shouldTwoPhasePrepull(box, info, summary) {
+		// Prepull is no longer needed (e.g., user set prepull: Never, removed
+		// GPUs, or another workload warmed the image); remove any retained
+		// pending/failed prepull pod so startup unblocks immediately.
+		if err := r.deleteOwnedPod(ctx, box, prepullPod.Name); err != nil && !errors.Is(err, errResourceNotOwned) {
+			return false, ctrl.Result{}, err
+		}
+		box.Status.PrepullPodName = ""
+		return true, ctrl.Result{}, nil
+	}
+
+	wantHash := prepullSpecHash(box, info, r.effectiveNodeSelectors(box))
+	drifted := prepullPod.Annotations[AnnotationSpecHash] != "" && prepullPod.Annotations[AnnotationSpecHash] != wantHash
 
 	switch prepullPod.Status.Phase {
 	case corev1.PodSucceeded:
@@ -450,22 +820,64 @@ func (r *DevBoxReconciler) reconcilePrepull(
 		log.Info("Prepull pod completed", "pod", prepullPod.Name, "node", box.Status.PrepulledNode)
 		return true, ctrl.Result{}, nil
 	case corev1.PodFailed:
+		if drifted {
+			// User updated the DevBox spec (image, pull secrets, or scheduling);
+			// remove the stale failed prepull pod so the next reconcile retries.
+			if err := r.deleteOwnedPod(ctx, box, prepullPod.Name); err != nil && !errors.Is(err, errResourceNotOwned) {
+				return false, ctrl.Result{}, err
+			}
+			box.Status.PrepullPodName = ""
+			return false, ctrl.Result{}, nil
+		}
+		// Retain the failed prepull pod so its events and logs stay inspectable
+		// and the controller does not enter a delete-recreate spin loop.
 		msg := podFailureMessage(prepullPod)
-		_ = r.deleteOwnedPod(ctx, box, prepullPod.Name)
-		box.Status.PrepullPodName = ""
+		box.Status.PrepullPodName = prepullPod.Name
 		r.setFailed(ctx, box, "PrepullFailed", fmt.Errorf("%s", msg))
 		return false, ctrl.Result{}, nil
 	default:
+		if drifted {
+			if err := r.deleteOwnedPod(ctx, box, prepullPod.Name); err != nil && !errors.Is(err, errResourceNotOwned) {
+				return false, ctrl.Result{}, err
+			}
+			box.Status.PrepullPodName = ""
+			return false, ctrl.Result{}, nil
+		}
 		box.Status.Phase = devpilotv1alpha1.PhaseStarting
 		box.Status.StartingStep = devpilotv1alpha1.StartingStepPrepullingImage
 		box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStatePrepulling
 		box.Status.PrepullPodName = prepullPod.Name
 		box.Status.Message = "Pre-pulling image without locking GPUs"
-		return false, ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+		return false, ctrl.Result{}, nil
 	}
 }
 
+func prepullSpecHash(box *devpilotv1alpha1.DevBox, info ImageInfo, selectors map[string]string) string {
+	payload := struct {
+		Image       string
+		PullSecrets []corev1.LocalObjectReference
+		NodeSelect  map[string]string
+		Tolerations []corev1.Toleration
+		Affinity    *corev1.Affinity `json:",omitempty"`
+	}{
+		Image:       pinnedImageRef(info.ImageRef, info.Digest),
+		PullSecrets: box.Spec.ImagePullSecrets,
+		NodeSelect:  selectors,
+		Tolerations: box.Spec.Tolerations,
+		Affinity:    box.Spec.Scheduling.Affinity,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
 func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1alpha1.DevBox, info ImageInfo) (*corev1.Pod, error) {
+	if err := r.validateExtraVolumes(ctx, box); err != nil {
+		return nil, err
+	}
 	var target string
 	if stickyNodeAffinityEnabled(box) && box.Status.LastNodeName != "" {
 		target = box.Status.LastNodeName
@@ -481,6 +893,9 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 				LabelDevBoxName:   box.Name,
 				LabelPodRole:      PodRolePrepull,
 				LabelWorkloadRole: WorkloadRoleHelper,
+			},
+			Annotations: map[string]string{
+				AnnotationSpecHash: prepullSpecHash(box, info, selectors),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -521,7 +936,7 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 						},
 					},
 					VolumeMounts: []corev1.VolumeMount{
-						{Name: InitVolumeName, MountPath: InitMountPath},
+						{Name: InitVolumeName, MountPath: InitMountPath, ReadOnly: true},
 					},
 				},
 			},

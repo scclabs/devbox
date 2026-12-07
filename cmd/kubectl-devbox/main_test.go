@@ -26,7 +26,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -207,8 +209,19 @@ func TestRootHelpVersionAndUnknownCommand(t *testing.T) {
 		if code := a.run(context.Background(), []string{testSubcmdHelp, sshBin}); code != 0 {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
-		if !strings.Contains(stdout.String(), "--write-ssh-config") {
+		if !strings.Contains(stdout.String(), "--write-ssh-config") ||
+			!strings.Contains(stdout.String(), "devbox.<namespace>.<name>") {
 			t.Errorf("expected ssh help text, got: %s", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := a.run(context.Background(), []string{testSubcmdHelp, subcmdCommit}); code != 0 {
+			t.Fatalf("commit help exit code = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Rebase DevBox onto the committed image after push") ||
+			strings.Contains(stdout.String(), "offline only") {
+			t.Errorf("unexpected commit --rebase help text: %s", stdout.String())
 		}
 	})
 
@@ -302,5 +315,33 @@ func TestBuildKubectlBaseArgs(t *testing.T) {
 	want := []string{"--kubeconfig=/etc/kc", "--context=dev", "--namespace=ml-team"}
 	if !slices.Equal(got, want) {
 		t.Errorf("buildKubectlBaseArgs = %v, want %v", got, want)
+	}
+}
+
+func TestCLISchemeOnceValueMinimalTypes(t *testing.T) {
+	t.Parallel()
+
+	s1 := cliScheme()
+	s2 := cliScheme()
+	if s1 != s2 {
+		t.Fatalf("cliScheme() did not return singleton instance")
+	}
+	for _, obj := range []struct {
+		name string
+		gvk  schema.GroupVersionKind
+	}{
+		{"PVC", corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim")},
+		{"DevBox", devpilotv1alpha1.GroupVersion.WithKind("DevBox")},
+		{"DevBoxOperation", devpilotv1alpha1.GroupVersion.WithKind("DevBoxOperation")},
+		{"DevBoxCommit", devpilotv1alpha1.GroupVersion.WithKind("DevBoxCommit")},
+		{"DevBoxTemplate", devpilotv1alpha1.GroupVersion.WithKind("DevBoxTemplate")},
+	} {
+		if !s1.Recognizes(obj.gvk) {
+			t.Errorf("cliScheme() missing expected type %s (%v)", obj.name, obj.gvk)
+		}
+	}
+	appsDeploy := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+	if s1.Recognizes(appsDeploy) {
+		t.Errorf("cliScheme() unexpectedly registered full client-go type %v", appsDeploy)
 	}
 }

@@ -19,14 +19,18 @@ package commit
 import (
 	"archive/tar"
 	"context"
+	"errors"
 	"io"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -46,6 +50,7 @@ const (
 	testAuthor     = "alice"
 	testEntrypoint = "/entry"
 	testModelBody  = "print(1)\n"
+	testLinuxOS    = "linux"
 )
 
 // testRegistry serves the in-memory registry over plain HTTP, which
@@ -441,4 +446,405 @@ func countPrefix(values []string, prefix string) int {
 		}
 	}
 	return n
+}
+
+func TestPushExtraTagsOnlyPutManifestsWithoutExtraBlobChecks(t *testing.T) {
+	inner := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	var destBlobHeads atomic.Int32
+	var destManifestPuts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v2/library/multi/") {
+			if r.Method == http.MethodHead && strings.Contains(r.URL.Path, "/blobs/") {
+				destBlobHeads.Add(1)
+			}
+			if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/") {
+				destManifestPuts.Add(1)
+			}
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	base := seedBase(t, host)
+
+	tags := []string{"v1", "v2", "v3", "latest"}
+	res, err := Push(context.Background(), PushRequest{
+		BaseReference: base,
+		Repository:    host + "/library/multi",
+		Tags:          tags,
+		UpperDir:      writeTree(t, map[string]string{testModelPath: testModelBody}),
+		Compression:   CompressionZstd,
+	})
+	if err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	if len(res.Images) != len(tags) {
+		t.Fatalf("pushed images = %d, want %d", len(res.Images), len(tags))
+	}
+	if puts := destManifestPuts.Load(); puts != int32(len(tags)) {
+		t.Errorf("manifest PUT count = %d, want %d", puts, len(tags))
+	}
+	// First Push HEADs base layer + increment layer + config (3 blobs);
+	// extra tags via pusher.Put must NOT re-HEAD blobs per tag (which would be 12).
+	if heads := destBlobHeads.Load(); heads > 4 {
+		t.Errorf("destination blob HEAD count = %d, want <= 4 (extra tags should PUT manifest directly)", heads)
+	}
+	for _, tag := range tags {
+		ref, err := name.ParseReference(host + "/library/multi:" + tag)
+		if err != nil {
+			t.Fatalf("parse %s: %v", tag, err)
+		}
+		img, err := remote.Image(ref)
+		if err != nil {
+			t.Fatalf("read %s: %v", tag, err)
+		}
+		digest, err := img.Digest()
+		if err != nil || digest != res.ManifestDigest {
+			t.Errorf("tag %s digest = %s (%v), want %s", tag, digest, err, res.ManifestDigest)
+		}
+	}
+}
+
+func TestPushIsolatesBaseOptionsFromDestinationCredentials(t *testing.T) {
+	baseInner := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	var baseSawAuth atomic.Bool
+	baseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			baseSawAuth.Store(true)
+		}
+		baseInner.ServeHTTP(w, r)
+	}))
+	defer baseServer.Close()
+	baseHost := strings.TrimPrefix(baseServer.URL, "http://")
+	baseRef := seedBase(t, baseHost)
+
+	destInner := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	var destSawAuth atomic.Bool
+	destServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="dest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		destSawAuth.Store(true)
+		destInner.ServeHTTP(w, r)
+	}))
+	defer destServer.Close()
+	destHost := strings.TrimPrefix(destServer.URL, "http://")
+
+	destAuth := &authn.Basic{Username: "dest-user", Password: "dest-secret-password"}
+	_, err := Push(context.Background(), PushRequest{
+		BaseReference: baseRef,
+		Repository:    destHost + "/team/app",
+		Tags:          []string{"v1"},
+		UpperDir:      writeTree(t, map[string]string{testModelPath: testModelBody}),
+		Compression:   CompressionZstd,
+		Options:       []remote.Option{remote.WithAuth(destAuth)},
+		BaseOptions:   []remote.Option{remote.WithAuth(authn.Anonymous)},
+		Uploader: &RegistryUploader{
+			ChunkSize: 1024,
+			Auth:      destAuth,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	if baseSawAuth.Load() {
+		t.Fatal("destination credentials leaked to base image registry")
+	}
+	if !destSawAuth.Load() {
+		t.Fatal("expected destination registry to receive destination credentials")
+	}
+}
+
+func TestPushHonorsPerRequestPlatformOverride(t *testing.T) {
+	host := testRegistry(t)
+
+	makeArchImage := func(arch string) v1.Image {
+		layer, err := random.Layer(512, types.OCILayer)
+		if err != nil {
+			t.Fatalf("random layer: %v", err)
+		}
+		img, err := mutate.Append(empty.Image, mutate.Addendum{Layer: layer})
+		if err != nil {
+			t.Fatalf("append layer: %v", err)
+		}
+		cfg, err := img.ConfigFile()
+		if err != nil {
+			t.Fatalf("config: %v", err)
+		}
+		cfg.OS = testLinuxOS
+		cfg.Architecture = arch
+		img, err = mutate.ConfigFile(img, cfg)
+		if err != nil {
+			t.Fatalf("set config: %v", err)
+		}
+		return mutate.MediaType(img, types.OCIManifestSchema1)
+	}
+
+	amd64Img := makeArchImage("amd64")
+	arm64Img := makeArchImage("arm64")
+	idx := mutate.AppendManifests(
+		mutate.IndexMediaType(empty.Index, types.OCIImageIndex),
+		mutate.IndexAddendum{
+			Add:        amd64Img,
+			Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: testLinuxOS, Architecture: "amd64"}},
+		},
+		mutate.IndexAddendum{
+			Add:        arm64Img,
+			Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: testLinuxOS, Architecture: "arm64"}},
+		},
+	)
+
+	baseRef, err := name.ParseReference(host + "/base/multiarch:1")
+	if err != nil {
+		t.Fatalf("parse base: %v", err)
+	}
+	if err := remote.WriteIndex(baseRef, idx); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+
+	for _, targetArch := range []string{"amd64", "arm64"} {
+		t.Run(targetArch, func(t *testing.T) {
+			_, err := Push(context.Background(), PushRequest{
+				BaseReference: baseRef.Name(),
+				Repository:    host + "/library/arch-" + targetArch,
+				Tags:          []string{"v1"},
+				Platform:      &v1.Platform{OS: testLinuxOS, Architecture: targetArch},
+				UpperDir:      writeTree(t, map[string]string{testModelPath: testModelBody}),
+				Compression:   CompressionZstd,
+			})
+			if err != nil {
+				t.Fatalf("Push(%s): %v", targetArch, err)
+			}
+			ref, _ := name.ParseReference(host + "/library/arch-" + targetArch + ":v1")
+			pushed, err := remote.Image(ref)
+			if err != nil {
+				t.Fatalf("remote.Image(%s): %v", targetArch, err)
+			}
+			cfg, err := pushed.ConfigFile()
+			if err != nil {
+				t.Fatalf("ConfigFile: %v", err)
+			}
+			if cfg.Architecture != targetArch {
+				t.Errorf("pushed architecture = %q, want %q", cfg.Architecture, targetArch)
+			}
+		})
+	}
+}
+
+func TestPushMetadataCapRejectsOversizedMetadataAndStreamsLargeBaseLayerUncapped(t *testing.T) {
+	baseHost := testRegistry(t)
+	destHost := testRegistry(t)
+
+	// Build a base image whose layer is 32 KiB (> 8 KiB metadata cap).
+	bigBaseLayer, err := random.Layer(32<<10, types.OCILayer)
+	if err != nil {
+		t.Fatalf("random.Layer: %v", err)
+	}
+	img, err := mutate.Append(empty.Image, mutate.Addendum{
+		Layer:   bigBaseLayer,
+		History: v1.History{CreatedBy: "seed"},
+	})
+	if err != nil {
+		t.Fatalf("mutate.Append: %v", err)
+	}
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		t.Fatalf("ConfigFile: %v", err)
+	}
+	cfg.OS = Platform.OS
+	cfg.Architecture = Platform.Architecture
+	img, err = mutate.ConfigFile(img, cfg)
+	if err != nil {
+		t.Fatalf("mutate.ConfigFile: %v", err)
+	}
+	img = mutate.MediaType(img, types.OCIManifestSchema1)
+
+	baseRef, err := name.ParseReference(baseHost + "/base/biglayer:1")
+	if err != nil {
+		t.Fatalf("parse base: %v", err)
+	}
+	if err := remote.Write(baseRef, img); err != nil {
+		t.Fatalf("remote.Write: %v", err)
+	}
+
+	// Cross-registry push with 8 KiB metadata cap must succeed streaming the 32 KiB base layer uncapped.
+	res, err := Push(context.Background(), PushRequest{
+		BaseReference:    baseRef.Name(),
+		Repository:       destHost + "/dest/app",
+		Tags:             []string{"v1"},
+		UpperDir:         writeTree(t, map[string]string{testModelPath: testModelBody}),
+		Compression:      CompressionZstd,
+		Uploader:         &RegistryUploader{ChunkSize: 4096},
+		metadataMaxBytes: 8 << 10,
+	})
+	if err != nil {
+		t.Fatalf("cross-registry Push with 8 KiB metadata cap and 32 KiB layer failed: %v", err)
+	}
+	if len(res.Images) != 1 {
+		t.Fatalf("images = %v, want 1", res.Images)
+	}
+
+	// Tiny metadata cap (64 bytes < manifest/config size) must reject during readBase.
+	_, err = Push(context.Background(), PushRequest{
+		BaseReference:    baseRef.Name(),
+		Repository:       destHost + "/dest/app-tiny",
+		Tags:             []string{"v1"},
+		UpperDir:         writeTree(t, map[string]string{testModelPath: testModelBody}),
+		Compression:      CompressionZstd,
+		metadataMaxBytes: 64,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed") {
+		t.Fatalf("expected metadata size cap error, got %v", err)
+	}
+}
+
+func TestPushPreValidatesAndDedupesTags(t *testing.T) {
+	// Invalid tag fails upfront before contacting any registry.
+	for _, badTag := range []string{"bad tag!", "a/b", "a:b", "a@b", "v1\n"} {
+		_, err := Push(context.Background(), PushRequest{
+			BaseReference: "127.0.0.1:1/unreachable/base:1",
+			Repository:    "127.0.0.1:1/dest/app",
+			Tags:          []string{"v1", badTag},
+			UpperDir:      t.TempDir(),
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid destination tag") {
+			t.Errorf("tag %q: expected upfront invalid destination tag error, got %v", badTag, err)
+		}
+	}
+
+	host := testRegistry(t)
+	base := seedBase(t, host)
+	res, err := Push(context.Background(), PushRequest{
+		BaseReference: base,
+		Repository:    host + "/library/dedup",
+		Tags:          []string{"v1", " v2 ", "v1", "", "v2"},
+		UpperDir:      writeTree(t, map[string]string{testModelPath: testModelBody}),
+		Compression:   CompressionZstd,
+	})
+	if err != nil {
+		t.Fatalf("Push with duplicate tags: %v", err)
+	}
+	if len(res.Images) != 2 {
+		t.Fatalf("pushed images = %v, want 2 deduplicated tags", res.Images)
+	}
+}
+
+func TestUploadBlobsConcurrentDedupesAndReturnsContextErr(t *testing.T) {
+	l1 := layerOf(t, []byte("dup-layer-1"))
+	l2 := layerOf(t, []byte("unique-layer-2"))
+	var calls atomic.Int32
+	if err := uploadBlobsConcurrent(
+		context.Background(),
+		"example.com/repo",
+		[]v1.Layer{l1, l1, l2, l1},
+		4,
+		func(_ context.Context, _ string, _ v1.Layer) error {
+			calls.Add(1)
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("uploadBlobsConcurrent: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("uploadFn calls = %d, want 2 deduplicated layers", got)
+	}
+
+	// Cancelled context must return context.Canceled rather than silent nil.
+	for _, conc := range []int{1, 4} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := uploadBlobsConcurrent(
+			ctx,
+			"example.com/repo",
+			[]v1.Layer{l1, l2},
+			conc,
+			func(_ context.Context, _ string, _ v1.Layer) error { return nil },
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("concurrency=%d cancelled ctx: got %v, want context.Canceled", conc, err)
+		}
+	}
+}
+
+func TestResolveBaseNameOptionsCrossRegistryPlainHTTP(t *testing.T) {
+	inClusterDest, err := name.NewRepository("zot.llmdev.svc.cluster.local:5000/team/app", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cross-registry base must NOT inherit destination name.Insecure.
+	baseOpts, err := resolveBaseNameOptions(PushRequest{
+		BaseReference: "ubuntu:24.04",
+		NameOptions:   []name.Option{name.Insecure},
+	}, inClusterDest)
+	if err != nil {
+		t.Fatalf("resolveBaseNameOptions cross-registry: %v", err)
+	}
+	if nameOptionsAllowHTTP(baseOpts) {
+		t.Fatal("cross-registry base must not inherit name.Insecure")
+	}
+
+	// Same registry (including canonical Docker Hub aliases & trailing dot) keeps NameOptions.
+	dockerDest, err := name.NewRepository("docker.io/team/app", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameOpts, err := resolveBaseNameOptions(PushRequest{
+		BaseReference: "registry-1.docker.io/library/ubuntu:24.04",
+		NameOptions:   []name.Option{name.Insecure},
+	}, dockerDest)
+	if err != nil {
+		t.Fatalf("resolveBaseNameOptions docker alias: %v", err)
+	}
+	if !nameOptionsAllowHTTP(sameOpts) {
+		t.Fatal("expected canonical Docker Hub alias to match same registry")
+	}
+
+	dotOpts, err := resolveBaseNameOptions(PushRequest{
+		BaseReference: "zot.llmdev.svc.cluster.local.:5000/base/img:1",
+		NameOptions:   []name.Option{name.Insecure},
+	}, inClusterDest)
+	if err != nil {
+		t.Fatalf("resolveBaseNameOptions trailing dot: %v", err)
+	}
+	if !nameOptionsAllowHTTP(dotOpts) {
+		t.Fatal("expected trailing-dot host to match same registry")
+	}
+}
+
+type captureBatchUploader struct {
+	mountFrom string
+}
+
+func (c *captureBatchUploader) Upload(context.Context, string, v1.Layer) error { return nil }
+func (c *captureBatchUploader) UploadBlobs(_ context.Context, _, mountFrom string, _ []v1.Layer) error {
+	c.mountFrom = mountFrom
+	return nil
+}
+
+func TestUploadBlobsMatchesCanonicalDockerHubAliasForMount(t *testing.T) {
+	baseRepo, err := name.NewRepository("registry-1.docker.io/library/ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	destRepo, err := name.NewRepository("docker.io/team/ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := mutate.Append(empty.Image, mutate.Addendum{Layer: layerOf(t, []byte("x"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capUploader := &captureBatchUploader{}
+	if err := uploadBlobs(context.Background(), PushRequest{
+		Repository: "docker.io/team/ubuntu",
+		Uploader:   capUploader,
+	}, baseRepo, destRepo, img); err != nil {
+		t.Fatalf("uploadBlobs: %v", err)
+	}
+	if capUploader.mountFrom != "library/ubuntu" {
+		t.Fatalf("mountFrom = %q, want library/ubuntu", capUploader.mountFrom)
+	}
 }

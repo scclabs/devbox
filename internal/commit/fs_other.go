@@ -20,58 +20,98 @@ package commit
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // The commit builder runs on cluster nodes, which are Linux. These fallbacks
 // keep the package and its tests compiling on a developer workstation while
-// enforcing os.OpenRoot confinement; whiteout xattr detection and hardlink
+// enforcing os.OpenRoot confinement; whiteout/PAX xattr detection and hardlink
 // dedup are inactive outside Linux.
+
+type dirHandle struct {
+	osRoot *os.Root
+}
+
+func openDirHandle(rootPath string) (*dirHandle, error) {
+	r, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, err
+	}
+	return &dirHandle{osRoot: r}, nil
+}
+
+func (h *dirHandle) close() error {
+	if h == nil || h.osRoot == nil {
+		return nil
+	}
+	err := h.osRoot.Close()
+	h.osRoot = nil
+	return err
+}
 
 func osStat(name string) (os.FileInfo, error) { return os.Stat(name) }
 
-func readlinkInRoot(rootPath, rel string) (string, error) {
+func withOSRoot[T any](h *dirHandle, rootPath string, fn func(*os.Root) (T, error)) (T, error) {
+	if h != nil && h.osRoot != nil {
+		return fn(h.osRoot)
+	}
 	r, err := os.OpenRoot(rootPath)
 	if err != nil {
-		return "", err
+		var zero T
+		return zero, err
 	}
 	defer func() { _ = r.Close() }()
-	if err := ensureNoSymlinkAncestors(r, rel); err != nil {
-		return "", err
-	}
-	return r.Readlink(rel)
+	return fn(r)
 }
 
-func openRegularInRoot(rootPath, rel string) (*os.File, error) {
-	r, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = r.Close() }()
-	if err := ensureNoSymlinkAncestors(r, rel); err != nil {
-		return nil, err
-	}
-	if info, err := r.Lstat(rel); err != nil {
-		return nil, err
-	} else if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", rel)
-	}
-	f, err := r.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", rel)
-	}
-	return f, nil
+func readlinkInRoot(h *dirHandle, rootPath, rel string) (string, error) {
+	return withOSRoot(h, rootPath, func(r *os.Root) (string, error) {
+		if err := ensureNoSymlinkAncestors(r, rel); err != nil {
+			return "", err
+		}
+		return r.Readlink(rel)
+	})
+}
+
+func openRegularInRoot(h *dirHandle, rootPath, rel string) (*openedRegularFile, error) {
+	return withOSRoot(h, rootPath, func(r *os.Root) (*openedRegularFile, error) {
+		if err := ensureNoSymlinkAncestors(r, rel); err != nil {
+			return nil, err
+		}
+		if info, err := r.Lstat(rel); err != nil {
+			return nil, err
+		} else if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", rel)
+		}
+		f, err := r.Open(rel)
+		if err != nil {
+			return nil, err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, fmt.Errorf("%s is not a regular file", rel)
+		}
+		var uid, gid int
+		var hasOwner bool
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+			uid, gid, hasOwner = int(st.Uid), int(st.Gid), true
+		}
+		return &openedRegularFile{
+			File:     f,
+			uid:      uid,
+			gid:      gid,
+			hasOwner: hasOwner,
+		}, nil
+	})
 }
 
 func ensureNoSymlinkAncestors(r *os.Root, rel string) error {
@@ -103,6 +143,14 @@ func ensureNoSymlinkAncestors(r *os.Root, rel string) error {
 
 func inodeOf(os.FileInfo) (uint64, bool) { return 0, false }
 
-func hasUserOpaqueXattrInRoot(string, string) bool { return false }
+func hasUserOpaqueXattrInRoot(*dirHandle, string, string) bool { return false }
 
-func hasUserWhiteoutXattrInRoot(string, string) bool { return false }
+func hasUserWhiteoutXattrInRoot(*dirHandle, string, string) bool { return false }
+
+func xattrsInRoot(*dirHandle, string, string, fs.FileInfo, int, bool) (map[string][]byte, error) {
+	return nil, nil
+}
+
+func xattrsFromRegularFile(*os.File, int, bool) (map[string][]byte, error) {
+	return nil, nil
+}

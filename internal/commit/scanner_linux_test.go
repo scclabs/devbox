@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -82,5 +83,64 @@ func TestDirSourceReadsUserOverlayXattrs(t *testing.T) {
 	}
 	if seen["etc/deleted.conf"] {
 		t.Errorf("raw whiteout file etc/deleted.conf leaked into tar")
+	}
+}
+
+func TestDirSourceOpenRejectsFIFOWithoutHanging(t *testing.T) {
+	upper := t.TempDir()
+	fifoPath := filepath.Join(upper, "pipe")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	src, err := OpenDirSource(upper)
+	if err != nil {
+		t.Fatalf("OpenDirSource: %v", err)
+	}
+	defer func() { _ = src.Close() }()
+
+	if f, err := src.Open("pipe", nil); err == nil {
+		_ = f.Close()
+		t.Fatal("expected DirSource.Open to reject FIFO")
+	}
+}
+
+func TestDirSourcePreservesSafeUserXattrs(t *testing.T) {
+	upper := t.TempDir()
+	filePath := filepath.Join(upper, "note.txt")
+	if err := os.WriteFile(filePath, []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write note.txt: %v", err)
+	}
+	if err := unix.Setxattr(filePath, "user.custom.tag", []byte("abc"), 0); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP) {
+			t.Skipf("filesystem does not support user.* xattrs: %v", err)
+		}
+		t.Fatalf("set user.custom.tag: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if _, err := WriteLayer(&buf, Options{UpperDir: upper}); err != nil {
+		t.Fatalf("WriteLayer: %v", err)
+	}
+	layer := readLayer(t, buf.Bytes())
+	entry, ok := layer["note.txt"]
+	if !ok {
+		t.Fatal("note.txt missing from layer")
+	}
+	if got := entry.header.PAXRecords["SCHILY.xattr.user.custom.tag"]; got != "abc" {
+		t.Errorf("SCHILY.xattr.user.custom.tag = %q, want abc", got)
+	}
+}
+
+func TestIsOpenat2UnavailableMatchesSeccompEPERMAndENOSYS(t *testing.T) {
+	if !isOpenat2Unavailable(syscall.ENOSYS) {
+		t.Error("expected ENOSYS to trigger openat2 fallback")
+	}
+	if !isOpenat2Unavailable(syscall.EPERM) {
+		t.Error("expected EPERM (seccomp) to trigger openat2 fallback")
+	}
+	for _, err := range []error{syscall.EACCES, syscall.ELOOP, syscall.EXDEV, syscall.ENOENT} {
+		if isOpenat2Unavailable(err) {
+			t.Errorf("did not expect %v to trigger openat2 fallback", err)
+		}
 	}
 }

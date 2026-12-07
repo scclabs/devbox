@@ -19,16 +19,51 @@ limitations under the License.
 package sshhost
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
 	"os/user"
+	"runtime"
 	"slices"
 	"strconv"
 	"syscall"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
+
+var (
+	credGeteuid         = os.Geteuid
+	credGetegid         = os.Getegid
+	credGetgroups       = os.Getgroups
+	credLookupID        = user.LookupId
+	credLchown          = os.Lchown
+	credPrctlNoNewPrivs = defaultCredPrctlNoNewPrivs
+)
+
+func defaultCredPrctlNoNewPrivs() error {
+	return unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+}
+
+func shouldSetNoNewPrivs(runAsUser *int64) bool {
+	return (runAsUser != nil && *runAsUser > 0) || credGeteuid() > 0
+}
+
+// startWithNoNewPrivs locks the launching OS thread and applies
+// PR_SET_NO_NEW_PRIVS before starting non-root child processes so NO_NEW_PRIVS
+// is guaranteed even under cgo ENOTSUP fallback or standalone sshhost.Serve.
+func startWithNoNewPrivs(cfg Config, start func() error) error {
+	if !shouldSetNoNewPrivs(cfg.RunAsUser) {
+		return start()
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := credPrctlNoNewPrivs(); err != nil {
+		return fmt.Errorf("apply PR_SET_NO_NEW_PRIVS: %w", err)
+	}
+	return start()
+}
 
 type processCred struct {
 	cred *syscall.Credential
@@ -42,13 +77,20 @@ func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (
 		return nil, nil
 	}
 
-	uid := uint32(os.Geteuid())
-	gid := uint32(os.Getegid())
+	curEUID := credGeteuid()
+	curEGID := credGetegid()
+	uid := uint32(curEUID)
+	gid := uint32(curEGID)
 	if runAsUser != nil {
 		uid = uint32(*runAsUser)
 		if runAsGroup == nil {
-			if acct, err := user.LookupId(strconv.FormatInt(*runAsUser, 10)); err == nil {
-				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil {
+			if *runAsUser > 0 {
+				// Standardize non-root fallback primary GID to uid (never 0 / root group)
+				// when /etc/passwd does not contain a matching entry.
+				gid = uid
+			}
+			if acct, err := credLookupID(strconv.FormatInt(*runAsUser, 10)); err == nil {
+				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil && parsed < math.MaxUint32 {
 					gid = uint32(parsed)
 				}
 			}
@@ -66,11 +108,16 @@ func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (
 		}
 	}
 
-	// If the container runtime already started devbox-init as the requested
-	// non-root UID/GID, omit Credential so Go does not invoke setgroups(2)
-	// without CAP_SETGID.
-	if os.Geteuid() != 0 && uint32(os.Geteuid()) == uid && uint32(os.Getegid()) == gid && currentProcessHasGroups(groups) {
-		return nil, nil
+	// Skip Credential when the current process already runs with the requested
+	// UID, GID, and group set: for non-root this avoids EPERM from setgroups(2)
+	// without CAP_SETGID, and for root it avoids redundant SFTP subprocess forks.
+	if uint32(curEUID) == uid && uint32(curEGID) == gid {
+		if curEUID != 0 && currentProcessHasGroups(groups, gid) {
+			return nil, nil
+		}
+		if curEUID == 0 && currentProcessGroupsMatch(groups, gid) {
+			return nil, nil
+		}
 	}
 	return &syscall.Credential{
 		Uid:    uid,
@@ -79,16 +126,53 @@ func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (
 	}, nil
 }
 
-func currentProcessHasGroups(want []uint32) bool {
+func currentProcessHasGroups(want []uint32, primaryGID uint32) bool {
 	if len(want) == 0 {
 		return true
 	}
-	current, err := os.Getgroups()
+	var current []int
+	loaded := false
+	for _, g := range want {
+		if g == primaryGID {
+			continue
+		}
+		if !loaded {
+			var err error
+			current, err = credGetgroups()
+			if err != nil {
+				return false
+			}
+			loaded = true
+		}
+		if !slices.ContainsFunc(current, func(c int) bool { return c >= 0 && uint32(c) == g }) {
+			return false
+		}
+	}
+	return true
+}
+
+func currentProcessGroupsMatch(want []uint32, primaryGID uint32) bool {
+	current, err := credGetgroups()
 	if err != nil {
 		return false
 	}
+	wantSet := make(map[uint32]struct{}, len(want)+1)
+	wantSet[primaryGID] = struct{}{}
 	for _, g := range want {
-		if !slices.Contains(current, int(g)) {
+		wantSet[g] = struct{}{}
+	}
+	curSet := make(map[uint32]struct{}, len(current)+1)
+	curSet[primaryGID] = struct{}{}
+	for _, g := range current {
+		if g >= 0 {
+			curSet[uint32(g)] = struct{}{}
+		}
+	}
+	if len(curSet) != len(wantSet) {
+		return false
+	}
+	for g := range wantSet {
+		if _, ok := curSet[g]; !ok {
 			return false
 		}
 	}
@@ -115,9 +199,22 @@ func startPTY(cmd *exec.Cmd, pc *processCred) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if os.Geteuid() == 0 {
-		_ = tty.Chown(int(pc.cred.Uid), int(pc.cred.Gid))
-		_ = tty.Chmod(0o600)
+	if credGeteuid() == 0 {
+		if pc.cred.Uid == math.MaxUint32 || pc.cred.Gid == math.MaxUint32 {
+			_ = tty.Close()
+			_ = ptmx.Close()
+			return nil, fmt.Errorf("pty ownership uid=%d gid=%d cannot be applied", pc.cred.Uid, pc.cred.Gid)
+		}
+		if err := tty.Chown(int(pc.cred.Uid), int(pc.cred.Gid)); err != nil {
+			_ = tty.Close()
+			_ = ptmx.Close()
+			return nil, fmt.Errorf("chown pty slave: %w", err)
+		}
+		if err := tty.Chmod(0o600); err != nil {
+			_ = tty.Close()
+			_ = ptmx.Close()
+			return nil, fmt.Errorf("chmod pty slave: %w", err)
+		}
 	}
 	cmd.Stdin = tty
 	cmd.Stdout = tty
@@ -127,6 +224,7 @@ func startPTY(cmd *exec.Cmd, pc *processCred) (*os.File, error) {
 	}
 	cmd.SysProcAttr.Setsid = true
 	cmd.SysProcAttr.Setctty = true
+	cmd.SysProcAttr.Setpgid = false
 	startErr := cmd.Start()
 	_ = tty.Close()
 	if startErr != nil {
@@ -137,31 +235,48 @@ func startPTY(cmd *exec.Cmd, pc *processCred) (*os.File, error) {
 }
 
 func chownPathIfRoot(target string, runAsUser, runAsGroup *int64) error {
-	if os.Geteuid() != 0 || (runAsUser == nil && runAsGroup == nil) {
+	if credGeteuid() != 0 || (runAsUser == nil && runAsGroup == nil) {
 		return nil
 	}
 	uid := -1
 	gid := -1
-	if runAsUser != nil && *runAsUser >= 0 && *runAsUser <= math.MaxInt32 {
-		uid = int(*runAsUser)
+	if runAsUser != nil {
+		if *runAsUser < 0 || *runAsUser >= math.MaxUint32 {
+			return fmt.Errorf("runAsUser %d cannot be applied with lchown", *runAsUser)
+		}
+		uid = int(uint32(*runAsUser))
 		if runAsGroup == nil {
-			if acct, err := user.LookupId(strconv.FormatInt(*runAsUser, 10)); err == nil {
-				if parsed, parseErr := strconv.ParseInt(acct.Gid, 10, 32); parseErr == nil && parsed >= 0 {
-					gid = int(parsed)
+			if *runAsUser > 0 {
+				// Standardize non-root fallback primary GID to uid (never 0 / root group).
+				gid = uid
+			}
+			if acct, err := credLookupID(strconv.FormatInt(*runAsUser, 10)); err == nil {
+				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil && parsed < math.MaxUint32 {
+					gid = int(uint32(parsed))
 				}
 			}
 		}
 	}
-	if runAsGroup != nil && *runAsGroup >= 0 && *runAsGroup <= math.MaxInt32 {
-		gid = int(*runAsGroup)
+	if runAsGroup != nil {
+		if *runAsGroup < 0 || *runAsGroup >= math.MaxUint32 {
+			return fmt.Errorf("runAsGroup %d cannot be applied with lchown", *runAsGroup)
+		}
+		gid = int(uint32(*runAsGroup))
 	}
 	if uid == -1 && gid == -1 {
 		return nil
 	}
-	return os.Lchown(target, uid, gid)
+	return credLchown(target, uid, gid)
 }
 
 func needsCredentialDrop(cfg Config) bool {
+	if cfg.RunAsUser == nil && cfg.RunAsGroup == nil && len(cfg.SupplementalGroups) == 0 {
+		return false
+	}
 	cred, err := buildCredential(cfg.RunAsUser, cfg.RunAsGroup, cfg.SupplementalGroups)
-	return err == nil && cred != nil
+	if err != nil {
+		// Fail closed: do not serve in-process SFTP when credential config is invalid.
+		return true
+	}
+	return cred != nil
 }

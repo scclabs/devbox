@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ const (
 	testMarker      = "root/persistence-marker"
 	testKeepMe      = "keep me\n"
 	testProfileSh   = "etc/profile.d/x.sh"
+	testEtcHosts    = "etc/hosts"
 	testScript      = "print('hi')\n"
 	testSSHDPath    = "usr/sbin/sshd"
 	testTrainPyPath = "opt/app/train.py"
@@ -191,7 +193,7 @@ func TestWriteLayerEmitsOpaqueMarker(t *testing.T) {
 func TestWriteLayerAppliesDefaultExcludes(t *testing.T) {
 	upper := writeTree(t, map[string]string{
 		"tmp/scratch.log": "noise\n",
-		"etc/hosts":       "10.0.0.1\n",
+		testEtcHosts:      "10.0.0.1\n",
 		testProfileSh:     "export A=1\n",
 		testMarker:        testKeepMe,
 	})
@@ -203,7 +205,7 @@ func TestWriteLayerAppliesDefaultExcludes(t *testing.T) {
 	}
 
 	layer := readLayer(t, buf.Bytes())
-	for _, gone := range []string{"tmp/", "tmp/scratch.log", "etc/hosts"} {
+	for _, gone := range []string{"tmp/", "tmp/scratch.log", testEtcHosts} {
 		if _, ok := layer[gone]; ok {
 			t.Errorf("%s should have been excluded", gone)
 		}
@@ -448,6 +450,28 @@ func TestDefaultExcludesDropUserCredentials(t *testing.T) {
 		"home/alice/.config/gh/hosts.yml",
 		"root/.cache/huggingface/token",
 		"home/alice/.cache/huggingface/token",
+		"root/.cache/huggingface/stored_tokens",
+		"home/alice/.cache/huggingface/stored_tokens",
+		"root/.aws/sso/cache/token.json",
+		"home/alice/.aws/sso/cache/token.json",
+		"var/lib/devbox",
+		"var/lib/devbox/state.json",
+		"root/.npmrc",
+		"home/alice/.npmrc",
+		"root/.pypirc",
+		"home/alice/.pypirc",
+		"root/.pgpass",
+		"home/alice/.pgpass",
+		"root/.config/gcloud/credentials.db",
+		"home/alice/.config/gcloud/application_default_credentials.json",
+		"root/.azure/accessTokens.json",
+		"home/alice/.azure/msal_token_cache.json",
+		"root/.vault-token",
+		"home/alice/.vault-token",
+		"root/.ssh/deploy.key",
+		"home/alice/.ssh/deploy.key",
+		"root/.ssh/authorized_keys",
+		"home/alice/.ssh/authorized_keys",
 	}
 	for _, p := range mustExclude {
 		if !excludesMatched(rules, p) {
@@ -467,6 +491,78 @@ func TestDefaultExcludesDropUserCredentials(t *testing.T) {
 	}
 }
 
+func TestCompileExcludesWildcardStarDirAndTrailingSlash(t *testing.T) {
+	rules, err := compileExcludes([]string{
+		"home/*/scratch/*",
+		"artifacts/",
+		"/cache/",
+		"home/*/tmp/*/",
+		"logs/**/",
+	}, false)
+	if err != nil {
+		t.Fatalf("compileExcludes: %v", err)
+	}
+	for _, wantExcluded := range []string{
+		"home/alice/scratch",
+		"home/alice/scratch/out.log",
+		"home/bob/scratch",
+		"artifacts",
+		"cache",
+		"home/alice/tmp",
+		"home/alice/tmp/a.txt",
+		"logs",
+		"logs/2026/app.log",
+	} {
+		if !excludesMatched(rules, wantExcluded) {
+			t.Errorf("expected %q to be excluded", wantExcluded)
+		}
+	}
+	for _, wantKept := range []string{
+		"home/alice/scratchpad",
+		"home/alice/scratch/nested/deep.log",
+		"artifacts2",
+		"home/alice/tmp2",
+	} {
+		if excludesMatched(rules, wantKept) {
+			t.Errorf("expected %q to be kept", wantKept)
+		}
+	}
+}
+
+func TestPackageCacheRulesCoverNonRootUvAndNpm(t *testing.T) {
+	rules, err := compileExcludes(nil, true)
+	if err != nil {
+		t.Fatalf("compileExcludes: %v", err)
+	}
+	for _, p := range []string{
+		"root/.cache/uv/archive/pkg",
+		"home/alice/.cache/uv/archive/pkg",
+		"root/.npm/_cacache/index-v5/ab",
+		"home/alice/.npm/_cacache/index-v5/ab",
+		"home/bob/.cache/pip/wheels/x.whl",
+	} {
+		if !excludesMatched(rules, p) {
+			t.Errorf("expected package cache path %q to be excluded", p)
+		}
+	}
+}
+
+func TestCompileExcludesRejectsMalformedMultiSegmentPatterns(t *testing.T) {
+	for _, bad := range []string{
+		"[bad",
+		"foo/[bad",
+		"foo/[bad/**",
+		"foo/bar/baz[a-",
+		"foo/[a/b]",
+		"foo/bar\\",
+		"foo/bar\\/**",
+	} {
+		if _, err := compileExcludes([]string{bad}, false); err == nil {
+			t.Errorf("expected compileExcludes(%q) to fail", bad)
+		}
+	}
+}
+
 func TestDirSourceRejectsSymlinkTraversalEscape(t *testing.T) {
 	outsideDir := t.TempDir()
 	secretPath := filepath.Join(outsideDir, "config.json")
@@ -482,5 +578,248 @@ func TestDirSourceRejectsSymlinkTraversalEscape(t *testing.T) {
 	if f, err := src.Open("escape/config.json", nil); err == nil {
 		_ = f.Close()
 		t.Fatal("expected DirSource.Open to reject path traversing an intermediate symlink outside root")
+	}
+}
+
+func TestOpenDirSourcePersistentHandleAndClose(t *testing.T) {
+	upper := writeTree(t, map[string]string{
+		"opt/app/hello.txt": "hello\n",
+	})
+	src, err := OpenDirSource(upper)
+	if err != nil {
+		t.Fatalf("OpenDirSource: %v", err)
+	}
+	var buf bytes.Buffer
+	stats, err := WriteLayer(&buf, Options{Source: src})
+	if err != nil {
+		t.Fatalf("WriteLayer: %v", err)
+	}
+	if stats.Files != 1 {
+		t.Fatalf("stats.Files = %d, want 1", stats.Files)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Repeated Close must be safe.
+	if err := src.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+type syntheticEntry struct {
+	rel     string
+	mode    fs.FileMode
+	content string
+	uid     int
+	gid     int
+	hasOwn  bool
+	xattrs  map[string][]byte
+}
+
+type syntheticSource struct {
+	entries []syntheticEntry
+}
+
+func (s *syntheticSource) Walk(fn func(rel string, info fs.FileInfo) error) error {
+	for _, e := range s.entries {
+		info := syntheticFileInfo{e: e}
+		if err := fn(e.rel, info); err != nil {
+			if errors.Is(err, fs.SkipDir) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *syntheticSource) Readlink(string, fs.FileInfo) (string, error) { return "", nil }
+func (s *syntheticSource) Open(_ string, info fs.FileInfo) (io.ReadCloser, error) {
+	se := info.(syntheticFileInfo).e
+	return io.NopCloser(strings.NewReader(se.content)), nil
+}
+func (s *syntheticSource) Inode(fs.FileInfo) (uint64, bool) { return 0, false }
+func (s *syntheticSource) Owner(info fs.FileInfo) (int, int, bool) {
+	se := info.(syntheticFileInfo).e
+	return se.uid, se.gid, se.hasOwn
+}
+func (s *syntheticSource) IsWhiteout(string, fs.FileInfo) bool { return false }
+func (s *syntheticSource) Opaque(string, fs.FileInfo) bool     { return false }
+func (s *syntheticSource) Xattrs(_ string, info fs.FileInfo) (map[string][]byte, error) {
+	se := info.(syntheticFileInfo).e
+	var out map[string][]byte
+	for k, v := range se.xattrs {
+		if !isSafeCommitXattr(k, se.uid, se.hasOwn, se.mode.IsRegular()) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]byte)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+type syntheticFileInfo struct{ e syntheticEntry }
+
+func (f syntheticFileInfo) Name() string       { return filepath.Base(f.e.rel) }
+func (f syntheticFileInfo) Size() int64        { return int64(len(f.e.content)) }
+func (f syntheticFileInfo) Mode() fs.FileMode  { return f.e.mode }
+func (f syntheticFileInfo) ModTime() time.Time { return time.Unix(0, 0) }
+func (f syntheticFileInfo) IsDir() bool        { return f.e.mode.IsDir() }
+func (f syntheticFileInfo) Sys() any           { return nil }
+
+func TestWriteLayerPreservesOwnershipStripsNonRootSetidAndFiltersXattrs(t *testing.T) {
+	src := &syntheticSource{
+		entries: []syntheticEntry{
+			{
+				rel:     "usr/bin/sudo",
+				mode:    0o755 | fs.ModeSetuid | fs.ModeSetgid,
+				content: "root-bin",
+				uid:     0,
+				gid:     0,
+				hasOwn:  true,
+				xattrs: map[string][]byte{
+					xattrSecurityCapability:  {0x01, 0x00, 0x00, 0x02},
+					"user.app.tag":           []byte("v1"),
+					"trusted.overlay.opaque": []byte("y"),
+					"user.overlay.whiteout":  {},
+					"system.data":            []byte("inline"),
+					"security.selinux":       []byte("unconfined"),
+				},
+			},
+			{
+				rel:     "home/alice/sneaky",
+				mode:    0o755 | fs.ModeSetuid | fs.ModeSetgid,
+				content: "non-root-bin",
+				uid:     1000,
+				gid:     1001,
+				hasOwn:  true,
+				xattrs: map[string][]byte{
+					xattrSecurityCapability: {0x01, 0x00, 0x00, 0x02},
+					"user.note":             []byte("keep"),
+					"user.overlay.opaque":   []byte("y"),
+					"user.bad=key":          []byte("drop"),
+					"trusted.overlay.meta":  []byte("drop"),
+				},
+			},
+			{
+				rel:    "home/alice/shared",
+				mode:   fs.ModeDir | 0o777 | fs.ModeSticky | fs.ModeSetgid,
+				uid:    1000,
+				gid:    1001,
+				hasOwn: true,
+			},
+			{
+				rel:    "opt/root-dir",
+				mode:   fs.ModeDir | 0o755,
+				uid:    0,
+				gid:    0,
+				hasOwn: true,
+				xattrs: map[string][]byte{
+					xattrSecurityCapability: {0x01, 0x00, 0x00, 0x02},
+					"user.dir.tag":          []byte("dir-keep"),
+				},
+			},
+			{
+				rel:     "opt/unknown-owner",
+				mode:    0o755 | fs.ModeSetuid,
+				content: "unknown",
+				hasOwn:  false,
+				xattrs: map[string][]byte{
+					xattrSecurityCapability: {0x01},
+				},
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	if _, err := WriteLayer(&buf, Options{Source: src}); err != nil {
+		t.Fatalf("WriteLayer: %v", err)
+	}
+	layer := readLayer(t, buf.Bytes())
+
+	sudo := layer["usr/bin/sudo"]
+	if sudo.header.Uid != 0 || sudo.header.Gid != 0 {
+		t.Errorf("sudo uid/gid = %d/%d, want 0/0", sudo.header.Uid, sudo.header.Gid)
+	}
+	if sudo.header.Mode != 0o6755 {
+		t.Errorf("sudo mode = %#o, want 06755", sudo.header.Mode)
+	}
+	if got := sudo.header.PAXRecords["SCHILY.xattr.security.capability"]; got != "\x01\x00\x00\x02" {
+		t.Errorf("sudo security.capability = %q", got)
+	}
+	if got := sudo.header.PAXRecords["SCHILY.xattr.user.app.tag"]; got != "v1" {
+		t.Errorf("sudo user.app.tag = %q", got)
+	}
+	for _, forbidden := range []string{
+		"SCHILY.xattr.trusted.overlay.opaque",
+		"SCHILY.xattr.user.overlay.whiteout",
+		"SCHILY.xattr.system.data",
+		"SCHILY.xattr.security.selinux",
+	} {
+		if _, exists := sudo.header.PAXRecords[forbidden]; exists {
+			t.Errorf("forbidden xattr %q leaked into sudo PAXRecords", forbidden)
+		}
+	}
+
+	sneaky := layer["home/alice/sneaky"]
+	if sneaky.header.Uid != 1000 || sneaky.header.Gid != 1001 {
+		t.Errorf("sneaky uid/gid = %d/%d, want 1000/1001", sneaky.header.Uid, sneaky.header.Gid)
+	}
+	if sneaky.header.Mode != 0o755 {
+		t.Errorf("sneaky mode = %#o, want 0755 (setuid/setgid stripped)", sneaky.header.Mode)
+	}
+	if _, exists := sneaky.header.PAXRecords["SCHILY.xattr.security.capability"]; exists {
+		t.Error("non-root file must NOT retain security.capability")
+	}
+	if got := sneaky.header.PAXRecords["SCHILY.xattr.user.note"]; got != "keep" {
+		t.Errorf("sneaky user.note = %q, want keep", got)
+	}
+
+	shared := layer["home/alice/shared/"]
+	if shared.header.Uid != 1000 || shared.header.Gid != 1001 {
+		t.Errorf("shared dir uid/gid = %d/%d, want 1000/1001", shared.header.Uid, shared.header.Gid)
+	}
+	if shared.header.Mode != 0o1777 {
+		t.Errorf("shared dir mode = %#o, want 01777 (sticky kept, non-root setgid stripped)", shared.header.Mode)
+	}
+
+	rootDir := layer["opt/root-dir/"]
+	if _, exists := rootDir.header.PAXRecords["SCHILY.xattr.security.capability"]; exists {
+		t.Error("directory must NOT retain security.capability even when root-owned")
+	}
+	if got := rootDir.header.PAXRecords["SCHILY.xattr.user.dir.tag"]; got != "dir-keep" {
+		t.Errorf("root-dir user.dir.tag = %q, want dir-keep", got)
+	}
+
+	unknown := layer["opt/unknown-owner"]
+	if unknown.header.Mode != 0o755 {
+		t.Errorf("unknown-owner mode = %#o, want 0755 (setuid stripped when owner unknown)", unknown.header.Mode)
+	}
+	if _, exists := unknown.header.PAXRecords["SCHILY.xattr.security.capability"]; exists {
+		t.Error("unknown-owner file must NOT retain security.capability")
+	}
+}
+
+func TestWriteLayerEnforcesDoSCaps(t *testing.T) {
+	upper := writeTree(t, map[string]string{
+		"a/1.txt": "12345",
+		"a/2.txt": "67890",
+		"b/3.txt": "abcde",
+	})
+
+	if _, _, err := writeLayerWithLimits(io.Discard, Options{UpperDir: upper}, false, writeLimits{
+		maxEntries: 2,
+		maxBytes:   1 << 20,
+	}); err == nil || !strings.Contains(err.Error(), "entry count") {
+		t.Fatalf("expected entry count cap error, got %v", err)
+	}
+
+	if _, _, err := writeLayerWithLimits(io.Discard, Options{UpperDir: upper}, false, writeLimits{
+		maxEntries: 100,
+		maxBytes:   10,
+	}); err == nil || !strings.Contains(err.Error(), "uncompressed size") {
+		t.Fatalf("expected uncompressed size cap error, got %v", err)
 	}
 }

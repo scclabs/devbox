@@ -17,12 +17,17 @@ limitations under the License.
 package ext4
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 )
 
-const maxWalkDepth = 4096
+const (
+	maxWalkDepth      = 4096
+	walkPrefetchBatch = 512
+)
 
 // Walk walks the tree rooted at root (resolved with Lookup) in lexical
 // order, parents before children. fn is called first with rel "." for root
@@ -53,6 +58,34 @@ type walker struct {
 	seen map[uint32]bool
 }
 
+// prefetchInodes reads the inodes for ents in ascending inode-number order so
+// inode table blocks are fetched sequentially through the read-ahead slabs.
+// On any error, prefetching stops early and the caller loads remaining entries
+// on demand in lexical order, preserving exact error and SkipDir/SkipAll
+// semantics.
+func (img *Image) prefetchInodes(ents []DirEntry, dst []*Inode) {
+	var stackOrder [64]int
+	var order []int
+	if len(ents) <= len(stackOrder) {
+		order = stackOrder[:len(ents)]
+	} else {
+		order = make([]int, len(ents))
+	}
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return cmp.Compare(ents[a].Inode, ents[b].Inode)
+	})
+	for _, idx := range order {
+		ino, err := img.Inode(ents[idx].Inode)
+		if err != nil {
+			return
+		}
+		dst[idx] = ino
+	}
+}
+
 func (w *walker) visit(rel string, ino *Inode, depth int) error {
 	if err := w.fn(rel, ino); err != nil {
 		return err
@@ -71,26 +104,41 @@ func (w *walker) visit(rel string, ino *Inode, depth int) error {
 	if err != nil {
 		return fmt.Errorf("ext4: %s: %w", rel, err)
 	}
-	for _, e := range ents {
-		child, err := w.img.Inode(e.Inode)
-		if err != nil {
-			return fmt.Errorf("ext4: %s/%s: %w", rel, e.Name, err)
+	for base := 0; base < len(ents); base += walkPrefetchBatch {
+		batch := ents[base:min(base+walkPrefetchBatch, len(ents))]
+		var inodes []*Inode
+		if len(batch) > 1 {
+			inodes = make([]*Inode, len(batch))
+			w.img.prefetchInodes(batch, inodes)
 		}
-		crel := e.Name
-		if rel != "." {
-			crel = rel + "/" + e.Name
-		}
-		err = w.visit(crel, child, depth+1)
-		if err == nil {
-			continue
-		}
-		if errors.Is(err, fs.SkipDir) {
-			if child.IsDir() {
+		for i, e := range batch {
+			var child *Inode
+			if inodes != nil {
+				child = inodes[i]
+				inodes[i] = nil
+			}
+			if child == nil {
+				child, err = w.img.Inode(e.Inode)
+				if err != nil {
+					return fmt.Errorf("ext4: %s/%s: %w", rel, e.Name, err)
+				}
+			}
+			crel := e.Name
+			if rel != "." {
+				crel = rel + "/" + e.Name
+			}
+			err = w.visit(crel, child, depth+1)
+			if err == nil {
 				continue
 			}
-			return nil // skip the rest of this directory
+			if errors.Is(err, fs.SkipDir) {
+				if child.IsDir() {
+					continue
+				}
+				return nil // skip the rest of this directory
+			}
+			return err
 		}
-		return err
 	}
 	return nil
 }

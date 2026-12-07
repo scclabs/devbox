@@ -1,19 +1,18 @@
 # 推理服务与多端口调试示例：
 # - 挂载只读模型权重共享盘（不会被 DevBoxCommit 捕获）
 # - 同时暴露 HTTP（Web UI / TensorBoard）与 gRPC（Triton / vLLM gRPC）端口
-# - 结合可用区（zone）、Kueue 抢占队列（spot）、污点容忍与闲置自动关机提高资源利用率
+# - 结合可用区（zone）、污点容忍与闲置自动关机提高资源利用率
+#   （如需向 Pod 透传第三方调度队列标签，请由管理员配置 --allowed-pod-labels）
 apiVersion: devbox.scclabs.dev/v1alpha1
 kind: DevBox
 metadata:
   name: llm-inference-dev
   namespace: default
-  labels:
-    kueue.x-k8s.io/queue-name: spot
 spec:
   displayName: "大模型推理与多端口调试机"
   desiredState: Running
   image: nvcr.io/nvidia/pytorch:25.08-py3
-  zone: cn-east-1a
+  zone: zone-a
   env:
     - name: HF_HOME
       value: /models/huggingface
@@ -22,11 +21,12 @@ spec:
       cpu: "12"
       memory: 48Gi
       nvidia.com/gpu: "1"
-  nodeSelector:
-    nvidia.com/gpu.product: rtx-5090
+  # Optional: target a specific GPU model via standard Kubernetes nodeSelector.
+  # nodeSelector:
+  #   nvidia.com/gpu.product: NVIDIA-L40S
   rootDisk:
     size: 100Gi
-    storageClassName: block-nvme
+    storageClassName: standard-rwo  # 替换为集群中的 RWO 块存储 StorageClass
   volumes:
     - name: model-weights
       persistentVolumeClaim:
@@ -36,7 +36,7 @@ spec:
   access:
     ssh:
       authorizedKeys:
-        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"
     ports:
       - name: webui
         port: 7860

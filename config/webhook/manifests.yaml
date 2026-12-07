@@ -51,3 +51,23 @@ webhooks:
     resources:
     - devboxes
   sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-devbox-scclabs-dev-v1alpha1-devboxtemplate
+  failurePolicy: Fail
+  name: vdevboxtemplate-v1alpha1.kb.io
+  rules:
+  - apiGroups:
+    - devbox.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - devboxtemplates
+  sideEffects: None

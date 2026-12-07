@@ -21,8 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -40,10 +43,14 @@ var DefaultCommand = []string{"sleep", "infinity"}
 const devboxInitBinaryName = "devbox-init"
 
 var (
-	runtimeDirPath = "/run/devbox"
-	currentEUID    = os.Geteuid
-	lchownEntry    = os.Lchown
-	fileOwnerUID   = statOwnerUID
+	runtimeDirPath    = "/run/devbox"
+	currentEUID       = os.Geteuid
+	lchownEntry       = os.Lchown
+	fchownEntry       = defaultFchownEntry
+	fileOwnerUID      = statOwnerUID
+	lookupUserID      = user.LookupId
+	noNewPrivsFn      = applyNoNewPrivs
+	errSymlinkBlocked = errors.New("refusing to traverse or overwrite symlink")
 )
 
 // BootOptions is the configuration for one unprivileged container start.
@@ -113,7 +120,7 @@ func Boot(opts BootOptions) (int, error) {
 	if !filepath.IsAbs(opts.Root) {
 		return 1, fmt.Errorf("root disk path %q must be absolute", opts.Root)
 	}
-	if err := validateCredentialIDs(opts.RunAsUser, opts.RunAsGroup, opts.SupplementalGroups); err != nil {
+	if err := validateBootCredentials(opts); err != nil {
 		return 1, err
 	}
 	if opts.VerifyRootFn == nil {
@@ -157,6 +164,9 @@ func Boot(opts BootOptions) (int, error) {
 			return 1, err
 		}
 	}
+	if err := noNewPrivsFn(resolveNoNewPrivsUser(opts)); err != nil {
+		return 1, fmt.Errorf("apply PR_SET_NO_NEW_PRIVS: %w", err)
+	}
 
 	bootCtx := opts.Context
 	if bootCtx == nil {
@@ -164,6 +174,9 @@ func Boot(opts BootOptions) (int, error) {
 	}
 	if err := runLifecycleHooks(bootCtx, opts); err != nil {
 		return 1, err
+	}
+	if err := bootCtx.Err(); err != nil {
+		return 1, fmt.Errorf("boot cancelled before starting managed command: %w", err)
 	}
 
 	accessCtx, stopAccess := context.WithCancel(bootCtx)
@@ -173,32 +186,14 @@ func Boot(opts BootOptions) (int, error) {
 	monitor.Start(accessCtx)
 
 	if opts.SSH != nil {
-		sshOpts := *opts.SSH
-		if sshOpts.Env == nil {
-			sshOpts.Env = opts.Command.Env
-		}
-		if sshOpts.WorkDir == "" {
-			sshOpts.WorkDir = opts.WorkDir
-		}
-		if sshOpts.RunAsUser == nil {
-			sshOpts.RunAsUser = opts.RunAsUser
-		}
-		if sshOpts.RunAsGroup == nil {
-			sshOpts.RunAsGroup = opts.RunAsGroup
-		}
-		if len(sshOpts.SupplementalGroups) == 0 && len(opts.SupplementalGroups) > 0 {
-			sshOpts.SupplementalGroups = opts.SupplementalGroups
-		}
-		if sshOpts.OnActivity == nil {
-			sshOpts.OnActivity = monitor.RecordSSHActivity
-		}
-		if sshOpts.Banner == nil {
-			sshOpts.Banner = monitor.Banner
-		}
-		startSSH(accessCtx, sshOpts, opts.logf)
+		startSSH(accessCtx, buildBootSSHOptions(opts, monitor), opts.logf)
 	}
 
-	return Run(opts.Command, opts.Starter, ShutdownConfig{
+	if err := bootCtx.Err(); err != nil {
+		return 1, fmt.Errorf("boot cancelled before starting managed command: %w", err)
+	}
+
+	return RunContext(bootCtx, opts.Command, opts.Starter, ShutdownConfig{
 		GracePeriod: opts.GracePeriod,
 		EarlySync: func() error {
 			// Stop accepting new SSH connections as soon as shutdown starts.
@@ -210,22 +205,91 @@ func Boot(opts BootOptions) (int, error) {
 	})
 }
 
-// hardenRuntimeDir resets /run/devbox and /run/devbox/devbox-init to 0:0 0755
-// when running as UID 0 so kubelet's fsGroup (2775) cannot leave the shared
-// emptyDir or installed init binary writable by non-root user processes.
+func buildBootSSHOptions(opts BootOptions, monitor *Monitor) SSHOptions {
+	sshOpts := *opts.SSH
+	if sshOpts.Env == nil {
+		sshOpts.Env = opts.Command.Env
+	}
+	if sshOpts.WorkDir == "" {
+		sshOpts.WorkDir = opts.WorkDir
+	}
+	if sshOpts.RunAsUser == nil {
+		sshOpts.RunAsUser = opts.RunAsUser
+	}
+	if sshOpts.RunAsGroup == nil {
+		sshOpts.RunAsGroup = opts.RunAsGroup
+	}
+	if len(sshOpts.SupplementalGroups) == 0 && len(opts.SupplementalGroups) > 0 {
+		sshOpts.SupplementalGroups = opts.SupplementalGroups
+	}
+	if sshOpts.OnActivity == nil {
+		sshOpts.OnActivity = monitor.RecordSSHActivity
+	}
+	if sshOpts.Banner == nil {
+		sshOpts.Banner = monitor.Banner
+	}
+	return sshOpts
+}
+
+func validateBootCredentials(opts BootOptions) error {
+	if err := validateCredentialIDs(opts.RunAsUser, opts.RunAsGroup, opts.SupplementalGroups); err != nil {
+		return err
+	}
+	if err := validateCredentialIDs(
+		opts.Command.RunAsUser, opts.Command.RunAsGroup, opts.Command.SupplementalGroups,
+	); err != nil {
+		return err
+	}
+	if opts.SSH != nil {
+		if err := validateCredentialIDs(
+			opts.SSH.RunAsUser, opts.SSH.RunAsGroup, opts.SSH.SupplementalGroups,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveNoNewPrivsUser(opts BootOptions) *int64 {
+	if opts.RunAsUser != nil && *opts.RunAsUser > 0 {
+		return opts.RunAsUser
+	}
+	if opts.Command.RunAsUser != nil && *opts.Command.RunAsUser > 0 {
+		return opts.Command.RunAsUser
+	}
+	if opts.SSH != nil && opts.SSH.RunAsUser != nil && *opts.SSH.RunAsUser > 0 {
+		return opts.SSH.RunAsUser
+	}
+	return opts.RunAsUser
+}
+
+// hardenRuntimeDir resets /run/devbox, /run/devbox/devbox-init, and any
+// dedicated DEVBOX_STATE_DIR to 0:0 0755 when running as UID 0 so kubelet's
+// fsGroup (2775) cannot leave the shared emptyDir or installed init binary
+// writable by non-root user processes. Read-only mounts (EROFS) are silently
+// ignored because they already enforce stronger immutability.
 func hardenRuntimeDir(logf LogFunc) {
 	if currentEUID() != 0 || runtimeDirPath == "" {
 		return
 	}
-	for _, target := range []string{runtimeDirPath, filepath.Join(runtimeDirPath, devboxInitBinaryName)} {
+	targets := []string{runtimeDirPath, filepath.Join(runtimeDirPath, devboxInitBinaryName)}
+	if stateDir := ResolveStateDir(); stateDir != "" &&
+		stateDir != runtimeDirPath &&
+		stateDir != "/" &&
+		stateDir != fallbackTmpHome &&
+		stateDir != "/var/tmp" &&
+		stateDir != "/run" {
+		targets = append(targets, stateDir)
+	}
+	for _, target := range targets {
 		info, err := os.Lstat(target)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		if err := lchownEntry(target, 0, 0); err != nil && logf != nil {
+		if err := lchownEntry(target, 0, 0); err != nil && !isReadOnlyFSErr(err) && logf != nil {
 			logf("Could not chown runtime path", "path", target, "err", err.Error())
 		}
-		if err := os.Chmod(target, 0o755); err != nil && logf != nil {
+		if err := os.Chmod(target, 0o755); err != nil && !isReadOnlyFSErr(err) && logf != nil {
 			logf("Could not chmod runtime path", "path", target, "err", err.Error())
 		}
 	}
@@ -236,21 +300,21 @@ func hardenRuntimeDir(logf LogFunc) {
 // beneath them.
 var protectedWorkDirPaths = map[string]bool{
 	"/":             false,
-	"/bin":          false,
-	"/sbin":         false,
-	"/lib":          false,
-	"/lib64":        false,
-	"/usr":          false,
-	"/etc":          false,
-	"/var":          false,
+	"/bin":          true,
+	"/sbin":         true,
+	"/lib":          true,
+	"/lib64":        true,
+	"/usr":          true,
+	"/etc":          true,
+	"/var":          true,
 	"/proc":         true,
 	"/sys":          true,
 	"/dev":          true,
 	"/run":          true,
 	fallbackTmpHome: false,
-	defaultRootHome: false,
-	"/boot":         false,
-	"/opt":          false,
+	defaultRootHome: true,
+	"/boot":         true,
+	"/opt":          true,
 }
 
 func isProtectedWorkDir(clean string) bool {
@@ -267,62 +331,34 @@ func isProtectedWorkDir(clean string) bool {
 
 // ensureNonRootWorkDir ensures a non-root user's working directory exists and
 // is owned by runAsUser when containerd auto-created an empty root-owned
-// WorkingDir. System directories, symlinks, non-empty directories, and
-// non-root-owned directories are never chowned.
+// WorkingDir. System directories, symlink ancestors, leaf symlinks, non-empty
+// directories, and non-root-owned directories are never chowned.
 func ensureNonRootWorkDir(workDir string, runAsUser, runAsGroup *int64) error {
 	if currentEUID() != 0 || workDir == "" || runAsUser == nil || *runAsUser <= 0 {
 		return nil
+	}
+	if err := validateCredentialIDs(runAsUser, runAsGroup, nil); err != nil {
+		return err
 	}
 	clean := filepath.Clean(workDir)
 	if !filepath.IsAbs(clean) || isProtectedWorkDir(clean) {
 		return nil
 	}
 
-	uid := int(*runAsUser)
+	uid := int(uint32(*runAsUser))
 	gid := uid
-	if runAsGroup != nil && *runAsGroup >= 0 {
-		gid = int(*runAsGroup)
+	if runAsGroup != nil {
+		gid = int(uint32(*runAsGroup))
+	} else if acct, err := lookupUserID(strconv.FormatInt(*runAsUser, 10)); err == nil {
+		if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil && parsed < math.MaxUint32 {
+			gid = int(uint32(parsed))
+		}
 	}
 
-	info, err := os.Lstat(clean)
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.MkdirAll(clean, 0o755); mkErr != nil {
-			return fmt.Errorf("create working directory %s: %w", clean, mkErr)
-		}
-		if chownErr := lchownEntry(clean, uid, gid); chownErr != nil {
-			return fmt.Errorf("chown working directory %s: %w", clean, chownErr)
-		}
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("lstat working directory %s: %w", clean, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil
-	}
-	ownerUID, ok := fileOwnerUID(info)
-	if !ok || ownerUID != 0 {
-		return nil
-	}
-	empty, err := isDirEmpty(clean)
-	if err != nil {
-		return fmt.Errorf("read working directory %s: %w", clean, err)
-	}
-	if !empty {
-		return nil
-	}
-	if err := lchownEntry(clean, uid, gid); err != nil {
-		return fmt.Errorf("chown working directory %s: %w", clean, err)
-	}
-	return nil
+	return ensureNonRootWorkDirPath(clean, uid, gid)
 }
 
-func isDirEmpty(dir string) (bool, error) {
-	f, err := os.Open(dir)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = f.Close() }()
+func isFileDirEmpty(f *os.File) (bool, error) {
 	names, err := f.Readdirnames(1)
 	if errors.Is(err, io.EOF) {
 		return true, nil

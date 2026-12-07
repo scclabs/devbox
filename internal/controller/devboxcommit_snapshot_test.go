@@ -82,7 +82,7 @@ func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCo
 	Expect(k8sClient.Create(ctx, box)).To(Succeed())
 
 	pvcName := devboxName + RootDiskPVCSuffix
-	Expect(k8sClient.Create(ctx, &corev1.PersistentVolumeClaim{
+	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pvcName,
 			Namespace: namespace,
@@ -96,13 +96,15 @@ func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCo
 				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(testVolumeSize)},
 			},
 		},
-	})).To(Succeed())
+	}
+	Expect(controllerutil.SetControllerReference(box, pvc, k8sClient.Scheme())).To(Succeed())
+	Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 
 	box.Status.Phase = devpilotv1alpha1.PhaseRunning
 	box.Status.RootDiskPVC = pvcName
 	Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
-	Expect(k8sClient.Create(ctx, &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      devboxName + PodSuffix,
 			Namespace: namespace,
@@ -112,7 +114,9 @@ func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCo
 			RestartPolicy: corev1.RestartPolicyNever,
 			Containers:    []corev1.Container{{Name: MainContainerName, Image: testDevBoxImage}},
 		},
-	})).To(Succeed())
+	}
+	Expect(controllerutil.SetControllerReference(box, pod, k8sClient.Scheme())).To(Succeed())
+	Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 
 	commit := &devpilotv1alpha1.DevBoxCommit{
 		ObjectMeta: metav1.ObjectMeta{Name: testCommitName, Namespace: namespace},

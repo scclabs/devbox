@@ -192,7 +192,7 @@ var _ = Describe("DevBox v0.9.0 Integration", func() {
 
 	It("adds and holds DeletionProtectionFinalizer through Reconcile until deletionProtection is cleared", func() {
 		box := newTestDevBox("del-protect-e2e", namespace)
-		box.Spec.Lifecycle.DeletionProtection = true
+		box.Spec.Lifecycle.DeletionProtection = new(true)
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		key := client.ObjectKeyFromObject(box)
 
@@ -210,7 +210,7 @@ var _ = Describe("DevBox v0.9.0 Integration", func() {
 		Expect(controllerutil.ContainsFinalizer(box, DeletionProtectionFinalizer)).To(BeTrue())
 
 		By("releasing the finalizer and allowing deletion once deletionProtection becomes false")
-		box.Spec.Lifecycle.DeletionProtection = false
+		box.Spec.Lifecycle.DeletionProtection = new(false)
 		Expect(k8sClient.Update(ctx, box)).To(Succeed())
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
@@ -222,6 +222,7 @@ var _ = Describe("DevBox v0.9.0 Integration", func() {
 
 	It("creates an owned tenant NetworkPolicy when enabled and deletes it cleanly when disabled", func() {
 		r.Config.EnableTenantNetworkPolicy = true
+		r.Config.TenantNetPolGatewayNamespaces = []string{"gateway-system"}
 
 		box := newTestDevBox("netpol-e2e", namespace)
 		box.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}}
@@ -241,16 +242,22 @@ var _ = Describe("DevBox v0.9.0 Integration", func() {
 		Expect(k8sClient.Get(ctx, npKey, np)).To(Succeed())
 		Expect(metav1.IsControlledBy(np, box)).To(BeTrue())
 		Expect(np.Spec.Ingress).To(HaveLen(2))
-		Expect(np.Spec.Egress).To(HaveLen(3))
-		Expect(np.Spec.Egress[2].To[0].IPBlock.Except).To(ConsistOf(cloudMetadataLinkLocalCIDR, alibabaMetadataCIDR))
+		Expect(np.Spec.Egress).To(HaveLen(4))
+		Expect(np.Spec.Egress[2].To[0].IPBlock.Except).To(ContainElements(
+			ipv4ThisNetworkCIDR, rfc1918ClassACIDR, cgnatCIDR, alibabaMetadataCIDR,
+			ipv4LoopbackCIDR, cloudMetadataLinkLocalCIDR, rfc1918ClassBCIDR, rfc1918ClassCCIDR,
+		))
+		Expect(np.Spec.Egress[3].To[0].IPBlock.Except).To(ContainElements(
+			ipv6LoopbackCIDR, nat64WellKnownCIDR, nat64LocalUseCIDR, ipv6ULACIDR,
+			awsIPv6MetadataCIDR, ipv6LinkLocalCIDR,
+		))
 
-		By("removing the owned NetworkPolicy when EnableTenantNetworkPolicy is turned off")
+		By("returning without touching NetworkPolicy resources when EnableTenantNetworkPolicy is turned off")
 		r.Config.EnableTenantNetworkPolicy = false
 		_, err = reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 
-		err = k8sClient.Get(ctx, npKey, &networkingv1.NetworkPolicy{})
-		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		Expect(k8sClient.Get(ctx, npKey, &networkingv1.NetworkPolicy{})).To(Succeed())
 	})
 
 	It("rejects disallowed images with ImageRegistryForbidden for both direct and template-inherited specs", func() {

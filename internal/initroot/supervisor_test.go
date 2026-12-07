@@ -17,6 +17,7 @@ limitations under the License.
 package initroot
 
 import (
+	"context"
 	"os"
 	"slices"
 	"sync"
@@ -72,6 +73,8 @@ func containsSignal(signals []os.Signal, want os.Signal) bool {
 	return slices.Contains(signals, want)
 }
 
+const testSleepBin = "/usr/bin/sleep"
+
 // startSupervisor runs Run in the background with a signal channel the test
 // controls, and returns the result channel plus the fake child.
 func startSupervisor(t *testing.T, cfg ShutdownConfig) (<-chan runResult, *fakeProcess, chan os.Signal) {
@@ -88,7 +91,7 @@ func startSupervisor(t *testing.T, cfg ShutdownConfig) (<-chan runResult, *fakeP
 
 	result := make(chan runResult, 1)
 	go func() {
-		code, err := Run(Command{Path: "/usr/bin/sleep", Args: []string{"infinity"}},
+		code, err := Run(Command{Path: testSleepBin, Args: []string{"infinity"}},
 			func(Command) (Process, error) { return child, nil }, cfg)
 		result <- runResult{code: code, err: err}
 	}()
@@ -247,5 +250,75 @@ func TestRunReportsStartFailure(t *testing.T) {
 	}, ShutdownConfig{})
 	if err == nil || code != 1 {
 		t.Errorf("Run() = (%d, %v), want (1, error)", code, err)
+	}
+}
+
+func TestRunContextHonorsInjectedSignalsAndCancellationWithoutProcessKill(t *testing.T) {
+	// 1. Pre-cancelled context delivers SIGTERM via merged signal channel without racing
+	// or sending SIGTERM to the test process itself.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	preChild := newFakeProcess()
+	preSigs := make(chan os.Signal, 4)
+	preDone := make(chan runResult, 1)
+	go func() {
+		code, err := RunContext(preCtx, Command{Path: testSleepBin}, func(Command) (Process, error) {
+			return preChild, nil
+		}, ShutdownConfig{
+			GracePeriod: 2 * time.Second,
+			Signals:     preSigs,
+			Flush:       func() error { return nil },
+		})
+		preDone <- runResult{code: code, err: err}
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !containsSignal(preChild.signals(), syscall.SIGTERM) {
+		if time.Now().After(deadline) {
+			t.Fatal("pre-cancelled RunContext did not forward SIGTERM to child")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	preChild.exits <- 0
+	if got := waitResult(t, preDone); got.err != nil || got.code != 0 {
+		t.Fatalf("pre-cancelled RunContext = (%d, %v), want (0, nil)", got.code, got.err)
+	}
+
+	// 2. Active RunContext honors injected cfg.Signals (SIGHUP) and cancels cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	child := newFakeProcess()
+	sigs := make(chan os.Signal, 4)
+	resCh := make(chan runResult, 1)
+	go func() {
+		code, err := RunContext(ctx, Command{Path: testSleepBin}, func(Command) (Process, error) {
+			return child, nil
+		}, ShutdownConfig{
+			GracePeriod: 2 * time.Second,
+			Signals:     sigs,
+			Flush:       func() error { return nil },
+		})
+		resCh <- runResult{code: code, err: err}
+	}()
+
+	sigs <- syscall.SIGHUP
+	deadline = time.Now().Add(3 * time.Second)
+	for !containsSignal(child.signals(), syscall.SIGHUP) {
+		if time.Now().After(deadline) {
+			t.Fatal("RunContext did not honor injected SIGHUP")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	deadline = time.Now().Add(3 * time.Second)
+	for !containsSignal(child.signals(), syscall.SIGTERM) {
+		if time.Now().After(deadline) {
+			t.Fatal("RunContext cancellation did not forward SIGTERM")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	child.exits <- 143
+	if got := waitResult(t, resCh); got.err != nil || got.code != 143 {
+		t.Fatalf("cancelled RunContext = (%d, %v), want (143, nil)", got.code, got.err)
 	}
 }

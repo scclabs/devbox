@@ -111,68 +111,93 @@ func applyDevBoxTemplateDefaults(box *devpilotv1alpha1.DevBox, d *devpilotv1alph
 	return out
 }
 
-func mergeTemplatePullSecrets(boxItems, tplItems []corev1.LocalObjectReference) []corev1.LocalObjectReference {
+func mergeByKey[T any, K comparable](
+	boxItems, tplItems []T, keyFn func(T) K, cloneFn func(T) T,
+) []T {
 	if len(tplItems) == 0 {
 		return boxItems
 	}
-	byName := make(map[string]corev1.LocalObjectReference, len(boxItems))
-	for _, s := range boxItems {
-		byName[s.Name] = s
+	byKey := make(map[K]T, len(boxItems))
+	for _, item := range boxItems {
+		byKey[keyFn(item)] = item
 	}
-	emitted := make(map[string]struct{}, len(tplItems)+len(boxItems))
-	out := make([]corev1.LocalObjectReference, 0, len(tplItems)+len(boxItems))
-	for _, ts := range tplItems {
-		if _, dup := emitted[ts.Name]; dup {
+	emitted := make(map[K]struct{}, len(tplItems)+len(boxItems))
+	out := make([]T, 0, len(tplItems)+len(boxItems))
+	for _, item := range tplItems {
+		k := keyFn(item)
+		if _, dup := emitted[k]; dup {
 			continue
 		}
-		if bs, ok := byName[ts.Name]; ok {
-			out = append(out, bs)
+		if override, ok := byKey[k]; ok {
+			out = append(out, cloneFn(override))
 		} else {
-			out = append(out, ts)
+			out = append(out, cloneFn(item))
 		}
-		emitted[ts.Name] = struct{}{}
+		emitted[k] = struct{}{}
 	}
-	for _, bs := range boxItems {
-		if _, dup := emitted[bs.Name]; dup {
+	for _, item := range boxItems {
+		k := keyFn(item)
+		if _, dup := emitted[k]; dup {
 			continue
 		}
-		out = append(out, bs)
-		emitted[bs.Name] = struct{}{}
+		out = append(out, cloneFn(item))
+		emitted[k] = struct{}{}
 	}
 	return out
 }
 
-func mergeTemplateEnv(boxEnv, tplEnv []corev1.EnvVar) []corev1.EnvVar {
-	if len(tplEnv) == 0 {
-		return boxEnv
+func mergeByDualKey[T any, K1, K2 comparable](
+	boxItems, tplItems []T, primaryFn func(T) K1, secondaryFn func(T) K2, cloneFn func(T) T,
+) []T {
+	if len(tplItems) == 0 {
+		return boxItems
 	}
-	byName := make(map[string]corev1.EnvVar, len(boxEnv))
-	for _, e := range boxEnv {
-		byName[e.Name] = e
+	byPrimary := make(map[K1]T, len(boxItems))
+	bySecondary := make(map[K2]K1, len(boxItems))
+	for _, item := range boxItems {
+		p := primaryFn(item)
+		byPrimary[p] = item
+		bySecondary[secondaryFn(item)] = p
 	}
-	emitted := make(map[string]struct{}, len(tplEnv)+len(boxEnv))
-	out := make([]corev1.EnvVar, 0, len(tplEnv)+len(boxEnv))
-	for i := range tplEnv {
-		te := &tplEnv[i]
-		if _, dup := emitted[te.Name]; dup {
+	emitted := make(map[K1]struct{}, len(boxItems)+len(tplItems))
+	out := make([]T, 0, len(tplItems)+len(boxItems))
+	emit := func(item T) {
+		p := primaryFn(item)
+		if _, done := emitted[p]; done {
+			return
+		}
+		out = append(out, cloneFn(item))
+		emitted[p] = struct{}{}
+	}
+	for _, item := range tplItems {
+		if override, ok := byPrimary[primaryFn(item)]; ok {
+			emit(override)
 			continue
 		}
-		if be, ok := byName[te.Name]; ok {
-			out = append(out, *be.DeepCopy())
-		} else {
-			out = append(out, *te.DeepCopy())
-		}
-		emitted[te.Name] = struct{}{}
-	}
-	for i := range boxEnv {
-		be := &boxEnv[i]
-		if _, dup := emitted[be.Name]; dup {
+		if ownerPrimary, conflict := bySecondary[secondaryFn(item)]; conflict {
+			emit(byPrimary[ownerPrimary])
 			continue
 		}
-		out = append(out, *be.DeepCopy())
-		emitted[be.Name] = struct{}{}
+		emit(item)
+	}
+	for _, item := range boxItems {
+		emit(item)
 	}
 	return out
+}
+
+func mergeTemplatePullSecrets(boxItems, tplItems []corev1.LocalObjectReference) []corev1.LocalObjectReference {
+	return mergeByKey(boxItems, tplItems,
+		func(s corev1.LocalObjectReference) string { return s.Name },
+		func(s corev1.LocalObjectReference) corev1.LocalObjectReference { return s },
+	)
+}
+
+func mergeTemplateEnv(boxEnv, tplEnv []corev1.EnvVar) []corev1.EnvVar {
+	return mergeByKey(boxEnv, tplEnv,
+		func(e corev1.EnvVar) string { return e.Name },
+		func(e corev1.EnvVar) corev1.EnvVar { return *e.DeepCopy() },
+	)
 }
 
 func envFromKey(src corev1.EnvFromSource) string {
@@ -187,38 +212,9 @@ func envFromKey(src corev1.EnvFromSource) string {
 }
 
 func mergeTemplateEnvFrom(boxItems, tplItems []corev1.EnvFromSource) []corev1.EnvFromSource {
-	if len(tplItems) == 0 {
-		return boxItems
-	}
-	byKey := make(map[string]corev1.EnvFromSource, len(boxItems))
-	for _, src := range boxItems {
-		byKey[envFromKey(src)] = src
-	}
-	emitted := make(map[string]struct{}, len(tplItems)+len(boxItems))
-	out := make([]corev1.EnvFromSource, 0, len(tplItems)+len(boxItems))
-	for i := range tplItems {
-		ts := &tplItems[i]
-		k := envFromKey(*ts)
-		if _, dup := emitted[k]; dup {
-			continue
-		}
-		if bs, ok := byKey[k]; ok {
-			out = append(out, *bs.DeepCopy())
-		} else {
-			out = append(out, *ts.DeepCopy())
-		}
-		emitted[k] = struct{}{}
-	}
-	for i := range boxItems {
-		bs := &boxItems[i]
-		k := envFromKey(*bs)
-		if _, dup := emitted[k]; dup {
-			continue
-		}
-		out = append(out, *bs.DeepCopy())
-		emitted[k] = struct{}{}
-	}
-	return out
+	return mergeByKey(boxItems, tplItems, envFromKey,
+		func(s corev1.EnvFromSource) corev1.EnvFromSource { return *s.DeepCopy() },
+	)
 }
 
 func mergeTemplateResources(dst, tpl *corev1.ResourceRequirements) {
@@ -277,47 +273,11 @@ func mergeTemplateRootDisk(dst, tpl *devpilotv1alpha1.RootDiskSpec) {
 }
 
 func mergeTemplateVolumes(boxVols, tplVols []devpilotv1alpha1.DevBoxVolume) []devpilotv1alpha1.DevBoxVolume {
-	if len(tplVols) == 0 {
-		return boxVols
-	}
-	byName := make(map[string]devpilotv1alpha1.DevBoxVolume, len(boxVols))
-	byMount := make(map[string]string, len(boxVols))
-	for _, v := range boxVols {
-		byName[v.Name] = v
-		byMount[v.MountPath] = v.Name
-	}
-	emitted := make(map[string]struct{}, len(boxVols)+len(tplVols))
-	out := make([]devpilotv1alpha1.DevBoxVolume, 0, len(tplVols)+len(boxVols))
-	for i := range tplVols {
-		tv := &tplVols[i]
-		if bv, ok := byName[tv.Name]; ok {
-			if _, done := emitted[bv.Name]; !done {
-				out = append(out, *bv.DeepCopy())
-				emitted[bv.Name] = struct{}{}
-			}
-			continue
-		}
-		if ownerName, conflict := byMount[tv.MountPath]; conflict {
-			if _, done := emitted[ownerName]; !done {
-				bv := byName[ownerName]
-				out = append(out, *bv.DeepCopy())
-				emitted[ownerName] = struct{}{}
-			}
-			continue
-		}
-		if _, done := emitted[tv.Name]; !done {
-			out = append(out, *tv.DeepCopy())
-			emitted[tv.Name] = struct{}{}
-		}
-	}
-	for i := range boxVols {
-		bv := &boxVols[i]
-		if _, done := emitted[bv.Name]; !done {
-			out = append(out, *bv.DeepCopy())
-			emitted[bv.Name] = struct{}{}
-		}
-	}
-	return out
+	return mergeByDualKey(boxVols, tplVols,
+		func(v devpilotv1alpha1.DevBoxVolume) string { return v.Name },
+		func(v devpilotv1alpha1.DevBoxVolume) string { return v.MountPath },
+		func(v devpilotv1alpha1.DevBoxVolume) devpilotv1alpha1.DevBoxVolume { return *v.DeepCopy() },
+	)
 }
 
 func mergeTemplateAccess(dst, tpl *devpilotv1alpha1.DevBoxAccess) {
@@ -349,44 +309,11 @@ func mergeTemplateAccess(dst, tpl *devpilotv1alpha1.DevBoxAccess) {
 }
 
 func mergeTemplatePorts(boxPorts, tplPorts []devpilotv1alpha1.DevBoxPort) []devpilotv1alpha1.DevBoxPort {
-	if len(tplPorts) == 0 {
-		return boxPorts
-	}
-	byName := make(map[string]devpilotv1alpha1.DevBoxPort, len(boxPorts))
-	byPort := make(map[int32]string, len(boxPorts))
-	for _, p := range boxPorts {
-		byName[p.Name] = p
-		byPort[p.Port] = p.Name
-	}
-	emitted := make(map[string]struct{}, len(boxPorts)+len(tplPorts))
-	out := make([]devpilotv1alpha1.DevBoxPort, 0, len(tplPorts)+len(boxPorts))
-	for _, tp := range tplPorts {
-		if bp, ok := byName[tp.Name]; ok {
-			if _, done := emitted[bp.Name]; !done {
-				out = append(out, bp)
-				emitted[bp.Name] = struct{}{}
-			}
-			continue
-		}
-		if ownerName, conflict := byPort[tp.Port]; conflict {
-			if _, done := emitted[ownerName]; !done {
-				out = append(out, byName[ownerName])
-				emitted[ownerName] = struct{}{}
-			}
-			continue
-		}
-		if _, done := emitted[tp.Name]; !done {
-			out = append(out, tp)
-			emitted[tp.Name] = struct{}{}
-		}
-	}
-	for _, bp := range boxPorts {
-		if _, done := emitted[bp.Name]; !done {
-			out = append(out, bp)
-			emitted[bp.Name] = struct{}{}
-		}
-	}
-	return out
+	return mergeByDualKey(boxPorts, tplPorts,
+		func(p devpilotv1alpha1.DevBoxPort) string { return p.Name },
+		func(p devpilotv1alpha1.DevBoxPort) int32 { return p.Port },
+		func(p devpilotv1alpha1.DevBoxPort) devpilotv1alpha1.DevBoxPort { return p },
+	)
 }
 
 func mergeTemplateDocker(dst **devpilotv1alpha1.DockerSpec, tpl *devpilotv1alpha1.DockerSpec) {
@@ -443,8 +370,8 @@ func mergeTemplateLifecycle(dst, tpl *devpilotv1alpha1.DevBoxLifecycle) {
 	if !dst.RetentionExempt && tpl.RetentionExempt {
 		dst.RetentionExempt = true
 	}
-	if !dst.DeletionProtection && tpl.DeletionProtection {
-		dst.DeletionProtection = true
+	if dst.DeletionProtection == nil && tpl.DeletionProtection != nil {
+		dst.DeletionProtection = new(*tpl.DeletionProtection)
 	}
 	if len(dst.PostCreateCommand) == 0 && len(tpl.PostCreateCommand) > 0 {
 		dst.PostCreateCommand = slices.Clone(tpl.PostCreateCommand)
@@ -481,38 +408,9 @@ func keyOfToleration(t corev1.Toleration) tolerationKey {
 }
 
 func mergeTemplateTolerations(boxTols, tplTols []corev1.Toleration) []corev1.Toleration {
-	if len(tplTols) == 0 {
-		return boxTols
-	}
-	byKey := make(map[tolerationKey]corev1.Toleration, len(boxTols))
-	for _, t := range boxTols {
-		byKey[keyOfToleration(t)] = t
-	}
-	emitted := make(map[tolerationKey]struct{}, len(tplTols)+len(boxTols))
-	out := make([]corev1.Toleration, 0, len(tplTols)+len(boxTols))
-	for i := range tplTols {
-		tt := &tplTols[i]
-		k := keyOfToleration(*tt)
-		if _, dup := emitted[k]; dup {
-			continue
-		}
-		if bt, ok := byKey[k]; ok {
-			out = append(out, *bt.DeepCopy())
-		} else {
-			out = append(out, *tt.DeepCopy())
-		}
-		emitted[k] = struct{}{}
-	}
-	for i := range boxTols {
-		bt := &boxTols[i]
-		k := keyOfToleration(*bt)
-		if _, dup := emitted[k]; dup {
-			continue
-		}
-		out = append(out, *bt.DeepCopy())
-		emitted[k] = struct{}{}
-	}
-	return out
+	return mergeByKey(boxTols, tplTols, keyOfToleration,
+		func(t corev1.Toleration) corev1.Toleration { return *t.DeepCopy() },
+	)
 }
 
 func mergeTemplateScheduling(dst, tpl *devpilotv1alpha1.DevBoxScheduling) {

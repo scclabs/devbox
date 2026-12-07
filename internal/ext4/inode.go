@@ -92,12 +92,13 @@ func (img *Image) Inode(num uint32) (*Inode, error) {
 	isz := uint64(img.sb.inodeSize)
 	off := idx * isz
 	bs := uint64(img.blockSize)
-	b, err := img.readBlock(table + off/bs)
+	b, h, err := img.readBlockAhead(table+off/bs, table, table+img.inodeTableBlocks)
 	if err != nil {
 		return nil, fmt.Errorf("ext4: inode %d: %w", num, err)
 	}
-	raw := b[off%bs : off%bs+isz]
-	return img.parseInode(num, raw)
+	ino, err := img.parseInode(num, b[off%bs:off%bs+isz])
+	img.cache.release(h)
+	return ino, err
 }
 
 func (img *Image) parseInode(num uint32, raw []byte) (*Inode, error) {
@@ -106,7 +107,10 @@ func (img *Image) parseInode(num uint32, raw []byte) (*Inode, error) {
 	ino.RawMode = le.Uint16(raw[0x0:])
 	ino.UID = uint32(le.Uint16(raw[0x2:])) | uint32(le.Uint16(raw[0x78:]))<<16
 	ino.GID = uint32(le.Uint16(raw[0x18:])) | uint32(le.Uint16(raw[0x7A:]))<<16
-	size := uint64(le.Uint32(raw[0x4:])) | uint64(le.Uint32(raw[0x6C:]))<<32
+	size := uint64(le.Uint32(raw[0x4:]))
+	if ino.IsRegular() {
+		size |= uint64(le.Uint32(raw[0x6C:])) << 32
+	}
 	if size > 1<<62 {
 		return nil, corruptf("inode %d: size %d", num, size)
 	}
@@ -133,7 +137,7 @@ func (img *Image) parseInode(num uint32, raw []byte) (*Inode, error) {
 			return nil, corruptf("inode %d: bad i_extra_isize %d", num, ino.extraIsize)
 		}
 		start := goodOldInodeSize + int(ino.extraIsize)
-		if len(raw)-start >= 4 {
+		if len(raw)-start >= 4 && le.Uint32(raw[start:]) == xattrMagic {
 			ino.ibody = append([]byte(nil), raw[start:]...)
 		}
 	}

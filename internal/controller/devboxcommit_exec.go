@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -28,22 +29,128 @@ import (
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/client-go/transport/spdy"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
+
+// SharedPodExecutor reuses a single Kubernetes clientset and SPDY
+// RoundTripper/Upgrader pair across all pods/exec operations (commit flush,
+// idle checks, and runtime diagnostics) so thousands of concurrent execs never
+// construct per-call TLS transports or leak file descriptors.
+type SharedPodExecutor struct {
+	Config *rest.Config
+
+	once      sync.Once
+	clientset kubernetes.Interface
+	transport http.RoundTripper
+	upgrader  spdy.Upgrader
+	initErr   error
+}
+
+// NewSharedPodExecutor creates a SharedPodExecutor backed by config.
+func NewSharedPodExecutor(config *rest.Config) *SharedPodExecutor {
+	return &SharedPodExecutor{Config: config}
+}
+
+func (e *SharedPodExecutor) init() error {
+	e.once.Do(func() {
+		if e.Config == nil {
+			e.initErr = errors.New("no rest config for pod exec")
+			return
+		}
+		cs, err := kubernetes.NewForConfig(e.Config)
+		if err != nil {
+			e.initErr = fmt.Errorf("build the exec client: %w", err)
+			return
+		}
+		tr, upgrader, err := spdy.RoundTripperFor(e.Config)
+		if err != nil {
+			e.initErr = fmt.Errorf("build the SPDY exec transport: %w", err)
+			return
+		}
+		e.clientset = cs
+		e.transport = tr
+		e.upgrader = upgrader
+	})
+	return e.initErr
+}
+
+// Run executes argv inside the main container of a DevBox-managed pod using
+// the shared SPDY transport and returns bounded stdout/stderr tails.
+func (e *SharedPodExecutor) Run(
+	ctx context.Context,
+	pod *corev1.Pod,
+	argv []string,
+	timeout time.Duration,
+	opName string,
+) (stdout, stderr string, err error) {
+	if e == nil || e.Config == nil {
+		return "", "", fmt.Errorf("no rest config for %s exec", opName)
+	}
+	if pod == nil || pod.Labels[LabelManagedBy] != ValueManagedBy || pod.Labels[LabelDevBoxName] == "" {
+		return "", "", fmt.Errorf("%w: refusing to exec %s on unmanaged pod", errResourceNotOwned, opName)
+	}
+	if err := e.init(); err != nil {
+		return "", "", err
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req := e.clientset.CoreV1().RESTClient().Post().
+		Resource("pods").
+		Name(pod.Name).
+		Namespace(pod.Namespace).
+		SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: MainContainerName,
+			Command:   argv,
+			Stdin:     false,
+			Stdout:    true,
+			Stderr:    true,
+		}, clientscheme.ParameterCodec)
+	exec, err := remotecommand.NewSPDYExecutorForTransports(e.transport, e.upgrader, "POST", req.URL())
+	if err != nil {
+		return "", "", fmt.Errorf("open %s exec: %w", opName, err)
+	}
+	var outBuf, errBuf outputBuffer
+	if err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+		Stdout: &outBuf,
+		Stderr: &errBuf,
+	}); err != nil {
+		return outBuf.String(), errBuf.String(), fmt.Errorf("%s exec on pod %s: %w: %s", opName, pod.Name, err, errBuf.String())
+	}
+	return outBuf.String(), errBuf.String(), nil
+}
 
 // ExecFlusher invokes devbox-init inside the DevBox pod so dirty pages in the
 // overlay upper layer reach the root disk before a CSI snapshot is taken.
 // Overlay-NRI pods execute InitBinaryPath with --sync (unprivileged sync());
 // legacy pre-NRI pods fall back to /proc/1/exe with --flush.
 type ExecFlusher struct {
-	// Config builds the exec clients. Nil means rest.InClusterConfig is used
-	// through a client built per cluster; the manager config is preferred.
+	// Config builds the fallback SharedPodExecutor when Executor is nil.
 	Config *rest.Config
+	// Executor is the shared SPDY pod executor injected by cmd/main.go.
+	Executor *SharedPodExecutor
 	// Timeout bounds the flush. A hung exec must not stall the commit forever.
 	Timeout time.Duration
 
-	clients execClientCache
+	fallbackOnce sync.Once
+	fallbackExec *SharedPodExecutor
+}
+
+func (f *ExecFlusher) podExecutor() *SharedPodExecutor {
+	if f.Executor != nil {
+		return f.Executor
+	}
+	f.fallbackOnce.Do(func() {
+		if f.Config != nil {
+			f.fallbackExec = NewSharedPodExecutor(f.Config)
+		}
+	})
+	return f.fallbackExec
 }
 
 // legacySelfExePath reaches PID 1 (devbox-init) on legacy pre-NRI pods whose
@@ -84,63 +191,15 @@ func flushCommand(pod *corev1.Pod) []string {
 // other than a zero exit is reported so the commit fails instead of
 // snapshotting a disk with unpublished writes.
 func (f *ExecFlusher) Flush(ctx context.Context, pod *corev1.Pod) error {
-	if f == nil || f.Config == nil {
+	if f == nil {
 		return errors.New("no rest config for the flush exec")
-	}
-	if pod == nil || pod.Labels[LabelManagedBy] != ValueManagedBy || pod.Labels[LabelDevBoxName] == "" {
-		return fmt.Errorf("%w: refusing to exec flush on unmanaged pod", errResourceNotOwned)
 	}
 	timeout := f.Timeout
 	if timeout <= 0 {
 		timeout = defaultFlushTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	exec, err := f.clients.executor(f.Config, pod, flushCommand(pod), false)
-	if err != nil {
-		return fmt.Errorf("open the flush exec: %w", err)
-	}
-	var stderr outputBuffer
-	if err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdout: &stderr,
-		Stderr: &stderr,
-	}); err != nil {
-		return fmt.Errorf("flush exec on pod %s: %w: %s", pod.Name, err, stderr.String())
-	}
-	return nil
-}
-
-type execClientCache struct {
-	once   sync.Once
-	client kubernetes.Interface
-	err    error
-}
-
-func (e *execClientCache) executor(config *rest.Config, pod *corev1.Pod, argv []string, stdin bool) (remotecommand.Executor, error) {
-	e.once.Do(func() {
-		e.client, e.err = kubernetes.NewForConfig(config)
-	})
-	if e.err != nil {
-		return nil, fmt.Errorf("build the exec client: %w", e.err)
-	}
-	return podExecutorWithClient(e.client, config, pod, argv, stdin)
-}
-
-func podExecutorWithClient(clientset kubernetes.Interface, config *rest.Config, pod *corev1.Pod, argv []string, stdin bool) (remotecommand.Executor, error) {
-	req := clientset.CoreV1().RESTClient().Post().
-		Resource("pods").
-		Name(pod.Name).
-		Namespace(pod.Namespace).
-		SubResource("exec").
-		VersionedParams(&corev1.PodExecOptions{
-			Container: MainContainerName,
-			Command:   argv,
-			Stdin:     stdin,
-			Stdout:    true,
-			Stderr:    true,
-		}, clientscheme.ParameterCodec)
-	return remotecommand.NewSPDYExecutor(config, "POST", req.URL())
+	_, _, err := f.podExecutor().Run(ctx, pod, flushCommand(pod), timeout, "flush")
+	return err
 }
 
 // defaultFlushTimeout is generous against a large page cache but short enough
@@ -157,10 +216,16 @@ func (b *outputBuffer) Write(p []byte) (int, error) {
 	const limit = 2048
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.data = append(b.data, p...)
-	if len(b.data) > limit {
-		b.data = b.data[len(b.data)-limit:]
+	if len(p) >= limit {
+		b.data = append(b.data[:0], p[len(p)-limit:]...)
+		return len(p), nil
 	}
+	if len(b.data)+len(p) > limit {
+		keep := limit - len(p)
+		copy(b.data, b.data[len(b.data)-keep:])
+		b.data = b.data[:keep]
+	}
+	b.data = append(b.data, p...)
 	return len(p), nil
 }
 

@@ -22,11 +22,14 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"math"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -38,7 +41,8 @@ import (
 func TestBootFailsClosedWhenOverlayNotIntercepted(t *testing.T) {
 	started := false
 	code, err := Boot(BootOptions{
-		Root: DefaultRootDisk,
+		Root:      DefaultRootDisk,
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
 		VerifyRootFn: func(root string) error {
 			return errors.New("overlay-nri did not intercept " + root)
 		},
@@ -66,6 +70,7 @@ func TestBootSupervisesCommandAndSyncs(t *testing.T) {
 	var gotCmd Command
 	code, err := Boot(BootOptions{
 		Root:         DefaultRootDisk,
+		StatePath:    filepath.Join(t.TempDir(), "state.json"),
 		GracePeriod:  time.Second,
 		Command:      Command{Path: "/bin/sleep", Args: []string{"10"}},
 		VerifyRootFn: func(string) error { return nil },
@@ -91,8 +96,17 @@ func TestBootSupervisesCommandAndSyncs(t *testing.T) {
 	}
 }
 
-func TestBootStartsSSHWithoutWrapper(t *testing.T) {
-	dir := t.TempDir()
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval symlinks for temp dir: %v", err)
+	}
+	return dir
+}
+
+func TestBootStartsSSH(t *testing.T) {
+	dir := realTempDir(t)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +131,7 @@ func TestBootStartsSSHWithoutWrapper(t *testing.T) {
 	served := make(chan sshhost.Config, 1)
 	code, err := Boot(BootOptions{
 		Root:         DefaultRootDisk,
+		StatePath:    filepath.Join(dir, "state.json"),
 		Command:      Command{Path: testTrueCmd},
 		VerifyRootFn: func(string) error { return nil },
 		Starter: func(Command) (Process, error) {
@@ -145,8 +160,8 @@ func TestBootStartsSSHWithoutWrapper(t *testing.T) {
 	}
 	select {
 	case cfg := <-served:
-		if len(cfg.Wrapper) != 0 {
-			t.Fatalf("SSH Wrapper = %v, want empty (container has no CAP_SYS_ADMIN)", cfg.Wrapper)
+		if cfg.AuthorizedKeysPath != authKeys {
+			t.Fatalf("SSH AuthorizedKeysPath = %q, want %q", cfg.AuthorizedKeysPath, authKeys)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("SSH Serve was not called")
@@ -271,18 +286,30 @@ func stubWorkDirSyscalls(t *testing.T) (*[]testChownCall, *uint32, *int) {
 	t.Helper()
 	origEUID := currentEUID
 	origLchown := lchownEntry
+	origFchown := fchownEntry
 	origOwnerUID := fileOwnerUID
+	origLookup := lookupUserID
 	t.Cleanup(func() {
 		currentEUID = origEUID
 		lchownEntry = origLchown
+		fchownEntry = origFchown
 		fileOwnerUID = origOwnerUID
+		lookupUserID = origLookup
 	})
 
 	var calls []testChownCall
 	euid := 0
 	ownerUID := uint32(0)
 	currentEUID = func() int { return euid }
+	lookupUserID = func(string) (*user.User, error) { return nil, errors.New("not found") }
 	lchownEntry = func(path string, uid, gid int) error {
+		t.Errorf("unexpected path-based lchownEntry(%q, %d, %d); expected FD-based fchownEntry", path, uid, gid)
+		return nil
+	}
+	fchownEntry = func(fd int, path string, uid, gid int) error {
+		if runtime.GOOS != "windows" && fd < 0 {
+			t.Errorf("fchownEntry(%q, %d, %d) received invalid fd=%d", path, uid, gid, fd)
+		}
 		calls = append(calls, testChownCall{path: path, uid: uid, gid: gid})
 		return nil
 	}
@@ -292,7 +319,7 @@ func stubWorkDirSyscalls(t *testing.T) (*[]testChownCall, *uint32, *int) {
 
 func TestEnsureNonRootWorkDirCreationAndOwnership(t *testing.T) {
 	calls, ownerUID, _ := stubWorkDirSyscalls(t)
-	base := t.TempDir()
+	base := realTempDir(t)
 	uid := new(int64(1000))
 	gid := new(int64(2000))
 	gidZero := new(int64(0))
@@ -390,7 +417,7 @@ func TestEnsureNonRootWorkDirCreationAndOwnership(t *testing.T) {
 
 func TestEnsureNonRootWorkDirSafetyGuards(t *testing.T) {
 	calls, ownerUID, euid := stubWorkDirSyscalls(t)
-	base := t.TempDir()
+	base := realTempDir(t)
 	uid := new(int64(1000))
 	*ownerUID = 0
 
@@ -443,6 +470,16 @@ func TestEnsureNonRootWorkDirSafetyGuards(t *testing.T) {
 	}
 	extraBlocked := []string{
 		"/etc/",
+		"/etc/cron.d",
+		"/usr/local/work",
+		"/var/spool/work",
+		"/root/.ssh",
+		"/bin/sub",
+		"/sbin/sub",
+		"/lib/sub",
+		"/lib64/sub",
+		"/opt/app",
+		"/boot/grub",
 		"/bin/../etc",
 		"//",
 		"/proc/self",
@@ -487,15 +524,19 @@ func TestBootEnsuresNonRootWorkDirBeforeHooks(t *testing.T) {
 	origDir := runtimeDirPath
 	origEUID := currentEUID
 	origLchown := lchownEntry
+	origFchown := fchownEntry
 	origOwnerUID := fileOwnerUID
+	origLookup := lookupUserID
 	t.Cleanup(func() {
 		runtimeDirPath = origDir
 		currentEUID = origEUID
 		lchownEntry = origLchown
+		fchownEntry = origFchown
 		fileOwnerUID = origOwnerUID
+		lookupUserID = origLookup
 	})
 
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	rtDir := filepath.Join(dir, "runtime-wd")
 	workDir := filepath.Join(dir, "boot-wd")
 	if err := os.MkdirAll(rtDir, 0o755); err != nil {
@@ -509,14 +550,19 @@ func TestBootEnsuresNonRootWorkDirBeforeHooks(t *testing.T) {
 	runtimeDirPath = rtDir
 	currentEUID = func() int { return 0 }
 	fileOwnerUID = func(os.FileInfo) (uint32, bool) { return 0, true }
-	lchownEntry = func(path string, uid, gid int) error {
-		switch path {
-		case rtDir:
+	lookupUserID = func(string) (*user.User, error) { return nil, errors.New("not found") }
+	lchownEntry = func(path string, _, _ int) error {
+		if path == rtDir {
 			events = append(events, "harden")
-		case workDir:
-			if uid == 1000 && gid == 2000 {
-				events = append(events, "workdir")
-			}
+		}
+		return nil
+	}
+	fchownEntry = func(fd int, path string, uid, gid int) error {
+		if runtime.GOOS != "windows" && fd < 0 {
+			t.Errorf("fchownEntry(%q) received invalid fd=%d", path, fd)
+		}
+		if path == workDir && uid == 1000 && gid == 2000 {
+			events = append(events, "workdir")
 		}
 		return nil
 	}
@@ -551,5 +597,276 @@ func TestBootEnsuresNonRootWorkDirBeforeHooks(t *testing.T) {
 	wantEvents := []string{"harden", "workdir", "hook:create", "hook:start"}
 	if !slices.Equal(events, wantEvents) {
 		t.Fatalf("boot event order = %v, want %v", events, wantEvents)
+	}
+}
+
+func TestEnsureNonRootWorkDirRejectsSymlinkAncestor(t *testing.T) {
+	calls, ownerUID, _ := stubWorkDirSyscalls(t)
+	base := realTempDir(t)
+	uid := new(int64(1000))
+	*ownerUID = 0
+
+	victimRoot := filepath.Join(base, "victim-sys")
+	existingEmpty := filepath.Join(victimRoot, "existing-empty")
+	if err := os.MkdirAll(existingEmpty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkSub := filepath.Join(workspace, "sub")
+	if err := os.Symlink(victimRoot, linkSub); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing subdir through symlink ancestor must NEVER create or chown inside victimRoot.
+	err := ensureNonRootWorkDir(filepath.Join(linkSub, "created-via-link"), uid, nil)
+	if !errors.Is(err, errSymlinkBlocked) {
+		t.Fatalf("ensureNonRootWorkDir(symlink ancestor missing) err = %v, want errSymlinkBlocked", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(victimRoot, "created-via-link")); !os.IsNotExist(statErr) {
+		t.Fatalf("directory created inside symlink ancestor target: err=%v", statErr)
+	}
+
+	// 2. Existing empty root-owned subdir through symlink ancestor must NEVER be chowned.
+	err = ensureNonRootWorkDir(filepath.Join(linkSub, "existing-empty"), uid, nil)
+	if !errors.Is(err, errSymlinkBlocked) {
+		t.Fatalf("ensureNonRootWorkDir(symlink ancestor existing) err = %v, want errSymlinkBlocked", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("symlink ancestor caused lchown calls: %+v", *calls)
+	}
+}
+
+func TestBootAppliesNoNewPrivsAndHardensStateDirIgnoringEROFS(t *testing.T) {
+	origDir := runtimeDirPath
+	origEUID := currentEUID
+	origLchown := lchownEntry
+	origNoNewPrivs := noNewPrivsFn
+	t.Cleanup(func() {
+		runtimeDirPath = origDir
+		currentEUID = origEUID
+		lchownEntry = origLchown
+		noNewPrivsFn = origNoNewPrivs
+	})
+
+	dir := realTempDir(t)
+	rtDir := filepath.Join(dir, "run-ro")
+	stateDir := filepath.Join(dir, "run-state")
+	if err := os.MkdirAll(rtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvStateDir, stateDir)
+
+	var (
+		nnpUIDs []int64
+		logged  []string
+		chowned []string
+	)
+	runtimeDirPath = rtDir
+	currentEUID = func() int { return 0 }
+	lchownEntry = func(path string, _, _ int) error {
+		chowned = append(chowned, path)
+		if path == rtDir {
+			return syscall.EROFS
+		}
+		return nil
+	}
+	noNewPrivsFn = func(runAsUser *int64) error {
+		if runAsUser != nil {
+			nnpUIDs = append(nnpUIDs, *runAsUser)
+		}
+		return nil
+	}
+
+	uid := int64(1000)
+	code, err := Boot(BootOptions{
+		Root:         DefaultRootDisk,
+		StatePath:    filepath.Join(stateDir, "state.json"),
+		RunAsUser:    &uid,
+		Command:      Command{Path: testTrueBin},
+		VerifyRootFn: func(string) error { return nil },
+		Starter: func(Command) (Process, error) {
+			p := newFakeProcess()
+			p.exits <- 0
+			return p, nil
+		},
+		SyncFn: func() error { return nil },
+		Logf: func(msg string, kv ...any) {
+			logged = append(logged, FormatMessage(msg, kv...))
+		},
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Boot() = (%d, %v), want (0, nil)", code, err)
+	}
+	if !slices.Equal(nnpUIDs, []int64{1000}) {
+		t.Fatalf("noNewPrivsFn called with %v, want [1000]", nnpUIDs)
+	}
+	if !slices.Contains(chowned, stateDir) {
+		t.Fatalf("expected DEVBOX_STATE_DIR %s to be hardened; chowned=%v", stateDir, chowned)
+	}
+	for _, line := range logged {
+		if strings.Contains(line, "Could not chown runtime path") {
+			t.Fatalf("EROFS on read-only runtime dir should not log error: %s", line)
+		}
+	}
+
+	// Failing noNewPrivsFn must fail closed before starting the managed command.
+	noNewPrivsFn = func(*int64) error { return errors.New("prctl denied") }
+	started := false
+	code, err = Boot(BootOptions{
+		Root:         DefaultRootDisk,
+		StatePath:    filepath.Join(stateDir, "state-fail.json"),
+		RunAsUser:    &uid,
+		Command:      Command{Path: testTrueBin},
+		VerifyRootFn: func(string) error { return nil },
+		Starter: func(Command) (Process, error) {
+			started = true
+			p := newFakeProcess()
+			p.exits <- 0
+			return p, nil
+		},
+		SyncFn: func() error { return nil },
+	})
+	if err == nil || code != 1 || started {
+		t.Fatalf("Boot(noNewPrivs error) = (%d, %v, started=%v), want (1, err, false)", code, err, started)
+	}
+}
+
+func TestEnsureNonRootWorkDirPasswdGIDAndBounds(t *testing.T) {
+	calls, _, _ := stubWorkDirSyscalls(t)
+	base := realTempDir(t)
+
+	// 1. When runAsGroup is nil, passwd primary GID is used (aligned with proc_linux/cred_linux).
+	lookupUserID = func(uid string) (*user.User, error) {
+		if uid == "1000" {
+			return &user.User{Uid: "1000", Gid: "2345"}, nil
+		}
+		return nil, errors.New("not found")
+	}
+	wdPasswd := filepath.Join(base, "passwd-gid-wd")
+	if err := ensureNonRootWorkDir(wdPasswd, new(int64(1000)), nil); err != nil {
+		t.Fatalf("ensureNonRootWorkDir(passwd gid): %v", err)
+	}
+	want := []testChownCall{{path: wdPasswd, uid: 1000, gid: 2345}}
+	if !slices.Equal(*calls, want) {
+		t.Fatalf("fchown calls = %+v, want %+v", *calls, want)
+	}
+
+	// 2. Corrupt passwd GID == MaxUint32 falls back safely to uid (never 0 or MaxUint32).
+	*calls = nil
+	lookupUserID = func(string) (*user.User, error) {
+		return &user.User{Uid: "1000", Gid: "4294967295"}, nil
+	}
+	wdFallback := filepath.Join(base, "corrupt-gid-wd")
+	if err := ensureNonRootWorkDir(wdFallback, new(int64(1000)), nil); err != nil {
+		t.Fatalf("ensureNonRootWorkDir(corrupt passwd gid): %v", err)
+	}
+	want = []testChownCall{{path: wdFallback, uid: 1000, gid: 1000}}
+	if !slices.Equal(*calls, want) {
+		t.Fatalf("fchown fallback calls = %+v, want %+v", *calls, want)
+	}
+
+	// 3. MaxUint32 UID/GID fails closed without touching the filesystem.
+	*calls = nil
+	maxID := int64(math.MaxUint32)
+	if err := ensureNonRootWorkDir(filepath.Join(base, "bad-uid"), &maxID, nil); err == nil {
+		t.Fatal("ensureNonRootWorkDir(uid=MaxUint32) succeeded, want error")
+	}
+	if err := ensureNonRootWorkDir(filepath.Join(base, "bad-gid"), new(int64(1000)), &maxID); err == nil {
+		t.Fatal("ensureNonRootWorkDir(gid=MaxUint32) succeeded, want error")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("out-of-range IDs unexpectedly invoked fchown: %+v", *calls)
+	}
+}
+
+func TestBootNoNewPrivsIncludesSSHRunAsUserAndHonorsContextCancellation(t *testing.T) {
+	origNoNewPrivs := noNewPrivsFn
+	t.Cleanup(func() { noNewPrivsFn = origNoNewPrivs })
+
+	var gotNNP *int64
+	noNewPrivsFn = func(u *int64) error {
+		gotNNP = u
+		return nil
+	}
+
+	// 1. Pre-cancelled bootCtx MUST NOT launch opts.Starter (fixes lost-SIGTERM race)
+	// and SSH.RunAsUser must still propagate to noNewPrivsFn even when BootOptions.RunAsUser is nil.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	sshUID := int64(1001)
+	started := false
+	code, err := Boot(BootOptions{
+		Context:      preCtx,
+		Root:         DefaultRootDisk,
+		StatePath:    filepath.Join(t.TempDir(), "pre-cancel-state.json"),
+		Command:      Command{Path: testTrueBin},
+		VerifyRootFn: func(string) error { return nil },
+		SSH:          &SSHOptions{RunAsUser: &sshUID},
+		Starter: func(Command) (Process, error) {
+			started = true
+			p := newFakeProcess()
+			p.exits <- 0
+			return p, nil
+		},
+		SyncFn: func() error { return nil },
+	})
+	if err == nil || !errors.Is(err, context.Canceled) || code != 1 {
+		t.Fatalf("Boot(pre-cancelled ctx) = (%d, %v), want (1, context.Canceled)", code, err)
+	}
+	if started {
+		t.Fatal("Boot(pre-cancelled ctx) started managed command despite cancelled context")
+	}
+	if gotNNP == nil || *gotNNP != 1001 {
+		t.Fatalf("noNewPrivsFn received %v, want SSH.RunAsUser=1001", gotNNP)
+	}
+
+	// 2. Cancelling opts.Context while managed command is running forwards SIGTERM via RunContext.
+	ctx, cancel := context.WithCancel(context.Background())
+	child := newFakeProcess()
+	childStarted := make(chan struct{})
+	resCh := make(chan runResult, 1)
+	go func() {
+		c, bootErr := Boot(BootOptions{
+			Context:      ctx,
+			Root:         DefaultRootDisk,
+			StatePath:    filepath.Join(t.TempDir(), "cancel-running-state.json"),
+			GracePeriod:  2 * time.Second,
+			Command:      Command{Path: testSleepBin},
+			VerifyRootFn: func(string) error { return nil },
+			Starter: func(Command) (Process, error) {
+				close(childStarted)
+				return child, nil
+			},
+			SyncFn: func() error { return nil },
+		})
+		resCh <- runResult{code: c, err: bootErr}
+	}()
+
+	select {
+	case <-childStarted:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("managed command did not start")
+	}
+
+	cancel()
+	deadline := time.Now().Add(3 * time.Second)
+	for !containsSignal(child.signals(), syscall.SIGTERM) {
+		if time.Now().After(deadline) {
+			t.Fatal("Boot context cancellation did not forward SIGTERM via RunContext")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	child.exits <- 143
+	got := waitResult(t, resCh)
+	if got.err != nil || got.code != 143 {
+		t.Fatalf("Boot(cancelled running) = (%d, %v), want (143, nil)", got.code, got.err)
 	}
 }

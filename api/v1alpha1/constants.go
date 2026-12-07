@@ -46,10 +46,26 @@ const (
 
 	// LabelExpireAt marks a root disk PVC handed to the voltrash recycler.
 	LabelExpireAt = "voltrash.scclabs.dev/expire-at"
+	// LabelVoltrashExpireAt is the canonical alias for LabelExpireAt marking a
+	// root disk PVC handed to the voltrash recycler.
+	LabelVoltrashExpireAt = "voltrash.scclabs.dev/expire-at"
 
 	// AnnotationLastActive is the RFC 3339 heartbeat timestamp refreshed by a console
 	// or platform while a DevBox is actively used. Used by spec.lifecycle.idleShutdownMinutes.
 	AnnotationLastActive = "devbox.scclabs.dev/last-active"
+	// AnnotationVisibility projects a port's access visibility ("private" or
+	// "public") onto northbound routes so gateways can enforce authentication.
+	AnnotationVisibility = "devbox.scclabs.dev/visibility"
+	// AnnotationAutoWake marks the access Service and northbound routes of a
+	// DevBox that opts into auto-wake on incoming traffic.
+	AnnotationAutoWake = "devbox.scclabs.dev/auto-wake"
+	// AnnotationLastScheduleTrigger records the RFC 3339 UTC timestamp of the
+	// last cron schedule start/stop transition applied to a DevBox.
+	AnnotationLastScheduleTrigger = "devbox.scclabs.dev/last-schedule-trigger"
+	// AnnotationDeletionProtection is the deletion-protection key used on
+	// DevBoxes (also attached as a finalizer) while spec.lifecycle.deletionProtection
+	// is enabled.
+	AnnotationDeletionProtection = "devbox.scclabs.dev/deletion-protection"
 	// AnnotationSpecHash fingerprints the rendered Pod template on a DevBox Pod.
 	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.

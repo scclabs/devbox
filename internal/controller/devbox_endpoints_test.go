@@ -120,8 +120,8 @@ func TestPublishedNamesAreBoundedAndStable(t *testing.T) {
 }
 
 const (
-	testUserKey    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUserKey user@laptop"
-	testGatewayKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGatewayKey sshgw"
+	testUserKey    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@laptop"
+	testGatewayKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC sshgw"
 )
 
 // The gateway's key logs in to the backend, so it belongs in the devbox's

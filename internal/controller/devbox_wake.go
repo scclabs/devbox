@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	toolscache "k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -42,12 +45,21 @@ const (
 	defaultWakeTimeout        = 120 * time.Second
 	maxWakeTimeout            = 300 * time.Second
 	defaultWakePollInterval   = time.Second
-	defaultWakeMaxConcurrency = 64
+	defaultWakeMaxConcurrency = 512
 	wakeReadHeaderTimeout     = 10 * time.Second
+	wakeReadTimeout           = 15 * time.Second
+	wakeWriteTimeout          = maxWakeTimeout + 15*time.Second
+	wakeIdleTimeout           = 60 * time.Second
+	wakeMaxHeaderBytes        = 16 << 10
 	wakeShutdownTimeout       = 5 * time.Second
+
+	wakeLastActiveDebounce   = 2 * time.Minute
+	wakeRateLimitLRUCapacity = 4096
+	defaultWakeRatePerSecond = 60.0
+	defaultWakeRateBurst     = 128
 )
 
-// WakeResponse is the JSON payload returned by GET/POST /wake/{namespace}/{name}.
+// WakeResponse is the JSON payload returned by POST /wake/{namespace}/{name}.
 type WakeResponse struct {
 	Namespace string                            `json:"namespace,omitempty"`
 	Name      string                            `json:"name,omitempty"`
@@ -58,16 +70,90 @@ type WakeResponse struct {
 }
 
 // WakeServer serves the scale-to-zero auto-wake HTTP API (/healthz and
-// /wake/{namespace}/{name}) as a controller-runtime manager.Runnable.
+// POST /wake/{namespace}/{name}) as a controller-runtime manager.Runnable.
 type WakeServer struct {
 	Client         client.Client
 	APIReader      client.Reader
 	Addr           string
+	AuthToken      string
 	PollInterval   time.Duration
 	MaxConcurrency int
+	// RateLimitPerSecond and RateLimitBurst configure per-IP and per-DevBox
+	// token-bucket rate limiting (defaults: 60/s, burst 128).
+	RateLimitPerSecond float64
+	RateLimitBurst     int
 
-	semOnce sync.Once
-	sem     chan struct{}
+	semOnce   sync.Once
+	sem       chan struct{}
+	limOnce   sync.Once
+	ipLimit   *lruRateLimiter
+	boxLimit  *lruRateLimiter
+	wakeGroup inFlightGroup[wakeTriggerResult]
+
+	watchMu       sync.Mutex
+	watchAttached bool
+	waiters       map[client.ObjectKey]*wakeWaiter
+}
+
+type wakeWaiter struct {
+	ch   chan struct{}
+	refs int
+}
+
+type wakeTriggerResult struct {
+	box        *devpilotv1alpha1.DevBox
+	statusCode int
+	message    string
+	done       bool
+	targetGen  int64
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+type lruRateLimiter struct {
+	mu    sync.Mutex
+	rate  float64
+	burst float64
+	lru   *boundedLRU[string, *tokenBucket]
+}
+
+func newLRURateLimiter(capacity int, ratePerSec float64, burst int) *lruRateLimiter {
+	if ratePerSec <= 0 {
+		ratePerSec = defaultWakeRatePerSecond
+	}
+	if burst <= 0 {
+		burst = defaultWakeRateBurst
+	}
+	return &lruRateLimiter{
+		rate:  ratePerSec,
+		burst: float64(burst),
+		lru:   newBoundedLRU[string, *tokenBucket](capacity),
+	}
+}
+
+func (l *lruRateLimiter) Allow(key string, now time.Time) bool {
+	if l == nil || key == "" {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.lru.Get(key)
+	if !ok {
+		b = &tokenBucket{tokens: l.burst, last: now}
+		l.lru.Set(key, b)
+	}
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens = min(l.burst, b.tokens+elapsed*l.rate)
+		b.last = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 var (
@@ -90,6 +176,99 @@ func NewWakeServer(c client.Client, apiReader client.Reader, addr string) *WakeS
 	}
 }
 
+// AttachCache subscribes WakeServer to the DevBox informer on c so waiting
+// callers are woken immediately on status transitions instead of polling.
+func (s *WakeServer) AttachCache(ctx context.Context, c cache.Cache) error {
+	if s == nil || c == nil {
+		return nil
+	}
+	inf, err := c.GetInformer(ctx, &devpilotv1alpha1.DevBox{})
+	if err != nil {
+		return fmt.Errorf("get DevBox informer for WakeServer: %w", err)
+	}
+	if _, err := inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			if box, ok := obj.(*devpilotv1alpha1.DevBox); ok {
+				s.NotifyKey(client.ObjectKeyFromObject(box))
+			}
+		},
+		UpdateFunc: func(_, newObj any) {
+			if box, ok := newObj.(*devpilotv1alpha1.DevBox); ok {
+				s.NotifyKey(client.ObjectKeyFromObject(box))
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if box := unwrapDevBox(obj); box != nil {
+				s.NotifyKey(client.ObjectKeyFromObject(box))
+			}
+		},
+	}); err != nil {
+		return fmt.Errorf("add WakeServer DevBox event handler: %w", err)
+	}
+	s.EnableWatchMode()
+	return nil
+}
+
+// EnableWatchMode activates event-driven waiter notifications (used by
+// AttachCache and unit tests injecting synthetic notifications).
+func (s *WakeServer) EnableWatchMode() {
+	s.watchMu.Lock()
+	s.watchAttached = true
+	if s.waiters == nil {
+		s.waiters = make(map[client.ObjectKey]*wakeWaiter)
+	}
+	s.watchMu.Unlock()
+}
+
+func (s *WakeServer) isWatchMode() bool {
+	s.watchMu.Lock()
+	attached := s.watchAttached
+	s.watchMu.Unlock()
+	return attached
+}
+
+// NotifyKey wakes all concurrent callers currently waiting on key.
+func (s *WakeServer) NotifyKey(key client.ObjectKey) {
+	s.watchMu.Lock()
+	if w, ok := s.waiters[key]; ok {
+		close(w.ch)
+		delete(s.waiters, key)
+	}
+	s.watchMu.Unlock()
+}
+
+func (s *WakeServer) subscribe(key client.ObjectKey) (chan struct{}, bool) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	if !s.watchAttached {
+		return nil, false
+	}
+	if s.waiters == nil {
+		s.waiters = make(map[client.ObjectKey]*wakeWaiter)
+	}
+	w, ok := s.waiters[key]
+	if !ok {
+		w = &wakeWaiter{ch: make(chan struct{})}
+		s.waiters[key] = w
+	}
+	w.refs++
+	return w.ch, true
+}
+
+func (s *WakeServer) unsubscribe(key client.ObjectKey, ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	s.watchMu.Lock()
+	if cur, ok := s.waiters[key]; ok && cur.ch == ch {
+		cur.refs--
+		if cur.refs <= 0 {
+			delete(s.waiters, key)
+		}
+	}
+	s.watchMu.Unlock()
+}
+
 // NeedLeaderElection returns false so every manager replica behind the wake
 // Service can answer /healthz and idempotent wake requests in HA deployments.
 func (*WakeServer) NeedLeaderElection() bool {
@@ -110,6 +289,10 @@ func (s *WakeServer) Start(ctx context.Context) error {
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: wakeReadHeaderTimeout,
+		ReadTimeout:       wakeReadTimeout,
+		WriteTimeout:      wakeWriteTimeout,
+		IdleTimeout:       wakeIdleTimeout,
+		MaxHeaderBytes:    wakeMaxHeaderBytes,
 	}
 
 	errCh := make(chan error, 1)
@@ -169,6 +352,36 @@ func (s *WakeServer) semaphore() chan struct{} {
 	return s.sem
 }
 
+func (s *WakeServer) limiters() (*lruRateLimiter, *lruRateLimiter) {
+	s.limOnce.Do(func() {
+		s.ipLimit = newLRURateLimiter(wakeRateLimitLRUCapacity, s.RateLimitPerSecond, s.RateLimitBurst)
+		s.boxLimit = newLRURateLimiter(wakeRateLimitLRUCapacity, s.RateLimitPerSecond, s.RateLimitBurst)
+	})
+	return s.ipLimit, s.boxLimit
+}
+
+func (s *WakeServer) checkAuth(req *http.Request) bool {
+	want := strings.TrimSpace(s.AuthToken)
+	if want == "" {
+		return true
+	}
+	authz := req.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(authz) < len(prefix) || !strings.EqualFold(authz[:len(prefix)], prefix) {
+		return false
+	}
+	got := strings.TrimSpace(authz[len(prefix):])
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func callerIP(req *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(req.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(req.RemoteAddr)
+}
+
 func (s *WakeServer) handleHealthz(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -183,10 +396,29 @@ func (s *WakeServer) handleHealthz(w http.ResponseWriter, req *http.Request) {
 }
 
 func (s *WakeServer) handleWake(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodGet && req.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
+	if req.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		writeWakeJSON(w, http.StatusMethodNotAllowed, WakeResponse{
-			Message: "method not allowed; use GET or POST",
+			Message: "method not allowed; use POST",
+		})
+		return
+	}
+
+	// Rate-limit by caller IP before auth so unauthenticated request floods
+	// or brute-force probes are bounded.
+	ipLim, boxLim := s.limiters()
+	now := timeNow()
+	if !ipLim.Allow(callerIP(req), now) {
+		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
+			Message: "wake proxy rate limit reached; retry shortly",
+		})
+		return
+	}
+
+	if !s.checkAuth(req) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="devbox-wake"`)
+		writeWakeJSON(w, http.StatusUnauthorized, WakeResponse{
+			Message: "unauthorized",
 		})
 		return
 	}
@@ -206,6 +438,15 @@ func (s *WakeServer) handleWake(w http.ResponseWriter, req *http.Request) {
 			Namespace: namespace,
 			Name:      name,
 			Message:   parseErr.Error(),
+		})
+		return
+	}
+
+	if !boxLim.Allow(namespace+"/"+name, now) {
+		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
+			Namespace: namespace,
+			Name:      name,
+			Message:   "wake proxy rate limit reached; retry shortly",
 		})
 		return
 	}
@@ -233,9 +474,7 @@ func (s *WakeServer) executeWake(
 	waitForReady bool,
 	timeout time.Duration,
 ) {
-	log := logf.Log.WithName("wake-server")
-	rdr := s.reader()
-	if rdr == nil || s.Client == nil {
+	if s.reader() == nil || s.Client == nil {
 		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
 			Namespace: namespace,
 			Name:      name,
@@ -245,90 +484,121 @@ func (s *WakeServer) executeWake(
 	}
 
 	key := client.ObjectKey{Namespace: namespace, Name: name}
-	box := &devpilotv1alpha1.DevBox{}
-	if err := rdr.Get(ctx, key, box); err != nil {
-		if apierrors.IsNotFound(err) {
-			writeWakeJSON(w, http.StatusNotFound, WakeResponse{
-				Namespace: namespace,
-				Name:      name,
-				Message:   "devbox not found",
-			})
-			return
-		}
-		log.Error(err, "Failed to read DevBox for wake request", "namespace", namespace, "devbox", name)
+	res, err := s.wakeGroup.Do(ctx, key.String(), func() (wakeTriggerResult, error) {
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		return s.triggerWakeOnce(opCtx, key), nil
+	})
+	if err != nil {
 		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
 			Namespace: namespace,
 			Name:      name,
-			Message:   "failed to read devbox",
+			Message:   "wake request cancelled",
 		})
+		return
+	}
+	if res.done {
+		if res.box != nil {
+			writeWakeJSON(w, res.statusCode, wakeResponseFromBox(res.box, res.message))
+		} else {
+			writeWakeJSON(w, res.statusCode, WakeResponse{
+				Namespace: namespace,
+				Name:      name,
+				Message:   res.message,
+			})
+		}
 		return
 	}
 
-	autoWakeEnabled, tplErr := isAutoWakeAllowed(ctx, rdr, box)
-	if tplErr != nil {
-		log.Error(tplErr, "Failed to resolve DevBoxTemplate for wake request", "namespace", namespace, "devbox", name)
-		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
-			Namespace: namespace,
-			Name:      name,
-			Message:   "failed to resolve devbox template",
-		})
+	if !waitForReady {
+		writeWakeJSON(w, http.StatusAccepted, wakeResponseFromBox(res.box, "devbox is starting"))
 		return
 	}
+
+	s.waitForDevBoxReady(ctx, w, key, res.box, res.targetGen, timeout)
+}
+
+func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey) wakeTriggerResult {
+	log := logf.Log.WithName("wake-server")
+	box := &devpilotv1alpha1.DevBox{}
+	if err := s.reader().Get(ctx, key, box); err != nil {
+		if apierrors.IsNotFound(err) {
+			return wakeTriggerResult{statusCode: http.StatusNotFound, message: "devbox not found", done: true}
+		}
+		log.Error(err, "Failed to read DevBox for wake request", "namespace", key.Namespace, "devbox", key.Name)
+		return wakeTriggerResult{statusCode: http.StatusServiceUnavailable, message: "failed to read devbox", done: true}
+	}
+
+	autoWakeEnabled, tplErr := isAutoWakeAllowed(ctx, s.Client, box)
+	if tplErr != nil {
+		log.Error(tplErr, "Failed to resolve DevBoxTemplate for wake request", "namespace", key.Namespace, "devbox", key.Name)
+		return wakeTriggerResult{statusCode: http.StatusServiceUnavailable, message: "failed to resolve devbox template", done: true}
+	}
 	if !autoWakeEnabled {
-		writeWakeJSON(w, http.StatusForbidden, WakeResponse{
-			Namespace: namespace,
-			Name:      name,
-			Message:   "auto-wake is disabled for this devbox",
-		})
-		return
+		return wakeTriggerResult{statusCode: http.StatusForbidden, message: "auto-wake is disabled for this devbox", done: true}
 	}
 
 	if !box.DeletionTimestamp.IsZero() {
-		writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(box, "devbox is being deleted"))
-		return
+		return wakeTriggerResult{box: box, statusCode: http.StatusServiceUnavailable, message: "devbox is being deleted", done: true}
 	}
 
 	now := timeNow()
 	if isDevBoxReady(box) {
-		if err := patchLastActiveAnnotation(ctx, s.Client, box, now); err != nil {
-			log.V(1).Info("Failed to refresh last-active annotation on running DevBox",
-				"namespace", namespace, "devbox", name, "err", err.Error())
+		if shouldRefreshWakeLastActive(box, now) {
+			if err := patchLastActiveAnnotation(ctx, s.Client, box, now); err != nil {
+				log.V(1).Info("Failed to refresh last-active annotation on running DevBox",
+					"namespace", key.Namespace, "devbox", key.Name, "err", err.Error())
+			}
 		}
-		writeWakeJSON(w, http.StatusOK, wakeResponseFromBox(box, "devbox is running and ready"))
-		return
+		return wakeTriggerResult{box: box, statusCode: http.StatusOK, message: "devbox is running and ready", done: true}
 	}
 
 	if box.Status.Phase == devpilotv1alpha1.PhaseFailed && box.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped {
+		if box.Status.ObservedGeneration > 0 && box.Generation > box.Status.ObservedGeneration {
+			// A recent wake or spec change has not been observed by the controller yet;
+			// wait for the controller to reconcile the newer generation.
+			return wakeTriggerResult{box: box, targetGen: box.Generation}
+		}
 		msg := box.Status.Message
 		if msg == "" {
 			msg = "devbox is in Failed phase"
 		}
-		writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(box, msg))
-		return
+		return wakeTriggerResult{box: box, statusCode: http.StatusServiceUnavailable, message: msg, done: true}
 	}
 
-	if err := patchLastActiveAnnotation(ctx, s.Client, box, now); err != nil {
-		log.Error(err, "Failed to refresh last-active annotation before wake", "namespace", namespace, "devbox", name)
-		writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(box, "failed to refresh activity timestamp"))
-		return
+	if shouldRefreshWakeLastActive(box, now) {
+		if err := patchLastActiveAnnotation(ctx, s.Client, box, now); err != nil {
+			log.Error(err, "Failed to refresh last-active annotation before wake", "namespace", key.Namespace, "devbox", key.Name)
+			return wakeTriggerResult{box: box, statusCode: http.StatusServiceUnavailable, message: "failed to refresh activity timestamp", done: true}
+		}
 	}
 
+	var targetGen int64
+	wasFailed := box.Status.Phase == devpilotv1alpha1.PhaseFailed
 	if box.Status.Phase == devpilotv1alpha1.PhaseStopped || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		prevGen := box.Generation
 		if err := applyDesiredStateRunning(ctx, s.Client, box); err != nil {
-			log.Error(err, "Failed to set desiredState=Running for auto-wake", "namespace", namespace, "devbox", name)
-			writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(box, "failed to wake devbox"))
-			return
+			log.Error(err, "Failed to set desiredState=Running for auto-wake", "namespace", key.Namespace, "devbox", key.Name)
+			return wakeTriggerResult{box: box, statusCode: http.StatusServiceUnavailable, message: "failed to wake devbox", done: true}
+		}
+		if wasFailed {
+			targetGen = box.Generation
+			if targetGen <= prevGen && prevGen > 0 {
+				targetGen = prevGen + 1
+			}
 		}
 		RecordLifecycleEvent(lifecycleEventAutoWake)
-		log.Info("Triggered auto-wake for DevBox", "namespace", namespace, "devbox", name)
+		log.Info("Triggered auto-wake for DevBox", "namespace", key.Namespace, "devbox", key.Name)
 	}
+	return wakeTriggerResult{box: box, targetGen: targetGen}
+}
 
-	if !waitForReady {
-		writeWakeJSON(w, http.StatusAccepted, wakeResponseFromBox(box, "devbox is starting"))
-		return
+func shouldRefreshWakeLastActive(box *devpilotv1alpha1.DevBox, now time.Time) bool {
+	last, ok := parseBoundedAnnotationTime(box.Annotations[AnnotationLastActive], now)
+	if !ok {
+		return true
 	}
-
-	s.waitForDevBoxReady(ctx, w, key, box, timeout)
+	return now.Sub(last) >= wakeLastActiveDebounce
 }
 
 func isAutoWakeAllowed(ctx context.Context, rdr client.Reader, box *devpilotv1alpha1.DevBox) (bool, error) {
@@ -350,10 +620,16 @@ func (s *WakeServer) waitForDevBoxReady(
 	w http.ResponseWriter,
 	key client.ObjectKey,
 	latest *devpilotv1alpha1.DevBox,
+	targetGen int64,
 	timeout time.Duration,
 ) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	if s.isWatchMode() {
+		s.waitWithWatch(waitCtx, w, key, latest, targetGen)
+		return
+	}
 
 	ticker := time.NewTicker(s.pollInterval())
 	defer ticker.Stop()
@@ -364,37 +640,84 @@ func (s *WakeServer) waitForDevBoxReady(
 			writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(latest, "timed out waiting for devbox to become ready"))
 			return
 		case <-ticker.C:
-			fresh := &devpilotv1alpha1.DevBox{}
-			if err := s.Client.Get(waitCtx, key, fresh); err != nil {
-				if apierrors.IsNotFound(err) {
-					writeWakeJSON(w, http.StatusNotFound, WakeResponse{
-						Namespace: key.Namespace,
-						Name:      key.Name,
-						Message:   "devbox not found",
-					})
-					return
-				}
-				continue
-			}
-			latest = fresh
-			if isDevBoxReady(fresh) {
-				writeWakeJSON(w, http.StatusOK, wakeResponseFromBox(fresh, "devbox is running and ready"))
+			fresh, done := s.checkWaitState(waitCtx, w, key, targetGen)
+			if done {
 				return
 			}
-			if !fresh.DeletionTimestamp.IsZero() {
-				writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(fresh, "devbox is being deleted"))
-				return
-			}
-			if fresh.Status.Phase == devpilotv1alpha1.PhaseFailed {
-				msg := fresh.Status.Message
-				if msg == "" {
-					msg = "devbox entered Failed phase while waking"
-				}
-				writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(fresh, msg))
-				return
+			if fresh != nil {
+				latest = fresh
 			}
 		}
 	}
+}
+
+func (s *WakeServer) waitWithWatch(
+	waitCtx context.Context,
+	w http.ResponseWriter,
+	key client.ObjectKey,
+	latest *devpilotv1alpha1.DevBox,
+	targetGen int64,
+) {
+	for {
+		// Subscribe before reading so an event racing with Get is never missed.
+		ch, _ := s.subscribe(key)
+		fresh, done := s.checkWaitState(waitCtx, w, key, targetGen)
+		if done {
+			s.unsubscribe(key, ch)
+			return
+		}
+		if fresh != nil {
+			latest = fresh
+		}
+		select {
+		case <-waitCtx.Done():
+			s.unsubscribe(key, ch)
+			writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(latest, "timed out waiting for devbox to become ready"))
+			return
+		case <-ch:
+			s.unsubscribe(key, ch)
+		}
+	}
+}
+
+func (s *WakeServer) checkWaitState(
+	ctx context.Context,
+	w http.ResponseWriter,
+	key client.ObjectKey,
+	targetGen int64,
+) (*devpilotv1alpha1.DevBox, bool) {
+	fresh := &devpilotv1alpha1.DevBox{}
+	if err := s.Client.Get(ctx, key, fresh); err != nil {
+		if apierrors.IsNotFound(err) {
+			writeWakeJSON(w, http.StatusNotFound, WakeResponse{
+				Namespace: key.Namespace,
+				Name:      key.Name,
+				Message:   "devbox not found",
+			})
+			return nil, true
+		}
+		return nil, false
+	}
+	if isDevBoxReady(fresh) {
+		writeWakeJSON(w, http.StatusOK, wakeResponseFromBox(fresh, "devbox is running and ready"))
+		return fresh, true
+	}
+	if !fresh.DeletionTimestamp.IsZero() {
+		writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(fresh, "devbox is being deleted"))
+		return fresh, true
+	}
+	if fresh.Status.Phase == devpilotv1alpha1.PhaseFailed {
+		if targetGen > 0 && fresh.Status.ObservedGeneration < targetGen {
+			return fresh, false
+		}
+		msg := fresh.Status.Message
+		if msg == "" {
+			msg = "devbox entered Failed phase while waking"
+		}
+		writeWakeJSON(w, http.StatusServiceUnavailable, wakeResponseFromBox(fresh, msg))
+		return fresh, true
+	}
+	return fresh, false
 }
 
 func parseWakeQuery(req *http.Request) (waitForReady bool, timeout time.Duration, err error) {

@@ -9,7 +9,7 @@ metadata:
   name: commit-pytorch-rebase-v2
   namespace: default
 spec:
-  devBoxName: kcs-pytorch-dev
+  devBoxName: pytorch-dev
   destination:
     repository: registry.example.com/team/pytorch-dev
     tags:

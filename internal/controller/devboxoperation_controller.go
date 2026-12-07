@@ -37,9 +37,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 const (
@@ -51,7 +56,6 @@ const (
 	annotationSnapshotOperationUID = "devbox.scclabs.dev/snapshot-operation-uid"
 
 	reasonDevBoxNotStopped      = "DevBoxNotStopped"
-	reasonResourceConflict      = "ResourceConflict"
 	reasonSnapshotAlreadyExists = "SnapshotAlreadyExists"
 
 	maxSnapshotNameLen        = 253
@@ -73,6 +77,9 @@ type DevBoxOperationReconciler struct {
 	// online Snapshot operation. Nil skips flushing (tests); production wires
 	// the exec-based flusher.
 	Flusher RootDiskFlusher
+	// OnDevBoxPatched notifies DevBoxReconciler's rvFence after out-of-band
+	// DevBox status patches so cache-first reads never see stale pre-op status.
+	OnDevBoxPatched func(*devpilotv1alpha1.DevBox)
 	// UseFieldIndex enables O(1) indexed lookups via RegisterFieldIndexes.
 	UseFieldIndex bool
 	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
@@ -81,7 +88,6 @@ type DevBoxOperationReconciler struct {
 
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxoperations/finalizers,verbs=update
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
@@ -90,6 +96,7 @@ type DevBoxOperationReconciler struct {
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots/status,verbs=get
 
 func (r *DevBoxOperationReconciler) reader() client.Reader {
 	if r.APIReader != nil {
@@ -121,7 +128,7 @@ func (r *DevBoxOperationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	op.Status.ObservedGeneration = op.Generation
 
-	res, err := r.execute(ctx, op)
+	res, err := r.execute(ctx, original, op)
 	log.V(1).Info("Reconciled DevBoxOperation", "name", op.Name, "type", op.Spec.Type, "phase", op.Status.Phase)
 	if statusErr := r.patchOperationStatus(ctx, original, op); statusErr != nil {
 		return res, statusErr
@@ -142,22 +149,15 @@ func (r *DevBoxOperationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 func (r *DevBoxOperationReconciler) reconcileOperationTTL(
 	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation,
 ) (ctrl.Result, error) {
-	if op.Spec.TTLSecondsAfterFinished == nil || op.Status.CompletionTime == nil {
-		return ctrl.Result{}, nil
-	}
-	ttl := time.Duration(*op.Spec.TTLSecondsAfterFinished) * time.Second
-	remaining := op.Status.CompletionTime.Add(ttl).Sub(timeNow())
-	if remaining <= 0 {
-		logf.FromContext(ctx).Info("Deleting expired DevBoxOperation", "operation", op.Name, "phase", op.Status.Phase)
-		if err := r.Delete(ctx, op); err != nil && !isNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("delete expired devboxoperation %s: %w", op.Name, err)
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{RequeueAfter: remaining}, nil
+	return reconcileFinishedTTL(
+		ctx, r.Client, op, "DevBoxOperation", string(op.Status.Phase),
+		op.Spec.TTLSecondsAfterFinished, op.Status.CompletionTime,
+	)
 }
 
-func (r *DevBoxOperationReconciler) execute(ctx context.Context, op *devpilotv1alpha1.DevBoxOperation) (ctrl.Result, error) {
+func (r *DevBoxOperationReconciler) execute(
+	ctx context.Context, original, op *devpilotv1alpha1.DevBoxOperation,
+) (ctrl.Result, error) {
 	box := &devpilotv1alpha1.DevBox{}
 	key := types.NamespacedName{Namespace: op.Namespace, Name: op.Spec.DevBoxName}
 	if err := r.reader().Get(ctx, key, box); err != nil {
@@ -178,48 +178,98 @@ func (r *DevBoxOperationReconciler) execute(ctx context.Context, op *devpilotv1a
 		return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
 	}
 
-	// Running is persisted before the operation touches the devbox, so a later
-	// operation on the same devbox waits for it even if this controller dies
-	// half way; the retry then re-runs the (idempotent) steps.
-	if op.Status.Phase != devpilotv1alpha1.OperationPhaseRunning {
-		before := op.DeepCopy()
-		op.Status.Phase = devpilotv1alpha1.OperationPhaseRunning
-		op.Status.Message = fmt.Sprintf("Running %s on devbox %s", op.Spec.Type, box.Name)
-		r.setOperationCondition(op, metav1.ConditionFalse, "Running", op.Status.Message)
-		if err := r.patchOperationStatus(ctx, before, op); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
 	switch op.Spec.Type {
 	case devpilotv1alpha1.OperationTypeRestart:
-		return r.executeRestart(ctx, op, box)
+		return r.executeRestart(ctx, original, op, box)
 	case devpilotv1alpha1.OperationTypeResetRootDisk:
-		return r.executeResetRootDisk(ctx, op, box)
+		return r.executeResetRootDisk(ctx, original, op, box)
 	case devpilotv1alpha1.OperationTypeRebase:
-		return r.executeRebase(ctx, op, box)
+		return r.executeRebase(ctx, original, op, box)
 	case devpilotv1alpha1.OperationTypeRestoreRootDisk:
-		return r.executeRestoreRootDisk(ctx, op, box)
+		return r.executeRestoreRootDisk(ctx, original, op, box)
 	case devpilotv1alpha1.OperationTypeSnapshot:
-		return r.executeSnapshot(ctx, op, box)
+		return r.executeSnapshot(ctx, original, op, box)
 	default:
 		r.failOperation(op, "UnsupportedOperation", fmt.Sprintf("unsupported operation type %q", op.Spec.Type))
 		return ctrl.Result{}, nil
 	}
 }
 
-func (r *DevBoxOperationReconciler) executeRestart(
-	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
-) (ctrl.Result, error) {
-	if box.Spec.DesiredState != devpilotv1alpha1.DesiredStateRunning {
-		r.failOperation(op, "DevBoxNotRunning",
-			fmt.Sprintf("Restart requires spec.desiredState=Running, current desiredState is %q", box.Spec.DesiredState))
-		return ctrl.Result{}, nil
+// markOperationRunning persists Phase=Running (along with StartTime and
+// ObservedGeneration) once preconditions pass and before mutating the DevBox
+// so concurrent operations queue behind it and retries of a transient
+// status-patch failure recognize that the initial phase gate was already satisfied.
+func (r *DevBoxOperationReconciler) markOperationRunning(
+	ctx context.Context, original, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+) error {
+	if op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning {
+		return nil
 	}
-	if box.Status.Phase != devpilotv1alpha1.PhaseRunning && box.Status.Phase != devpilotv1alpha1.PhaseFailed {
-		r.failOperation(op, "DevBoxNotRunning",
-			fmt.Sprintf("Restart requires a running or failed devbox, current phase is %q", box.Status.Phase))
-		return ctrl.Result{}, nil
+	op.Status.Phase = devpilotv1alpha1.OperationPhaseRunning
+	op.Status.Message = fmt.Sprintf("Running %s on devbox %s", op.Spec.Type, box.Name)
+	r.setOperationCondition(op, metav1.ConditionFalse, "Running", op.Status.Message)
+	if err := r.patchOperationStatus(ctx, original, op); err != nil {
+		return err
+	}
+	original.Status = *op.Status.DeepCopy()
+	return nil
+}
+
+func (r *DevBoxOperationReconciler) notifyDevBoxPatched(box *devpilotv1alpha1.DevBox) {
+	if r.OnDevBoxPatched != nil && box != nil {
+		r.OnDevBoxPatched(box)
+	}
+}
+
+func (r *DevBoxOperationReconciler) ensureOperationDevBoxLabel(
+	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, boxName string,
+) error {
+	if boxName == "" || op.Labels[LabelDevBoxName] == boxName {
+		return nil
+	}
+	before := op.DeepCopy()
+	patched := op.DeepCopy()
+	if patched.Labels == nil {
+		patched.Labels = map[string]string{}
+	}
+	patched.Labels[LabelDevBoxName] = boxName
+	if err := r.Patch(ctx, patched, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("label devboxoperation %s with devbox %s: %w", op.Name, boxName, err)
+	}
+	op.Labels = patched.Labels
+	op.ResourceVersion = patched.ResourceVersion
+	return nil
+}
+
+func (r *DevBoxOperationReconciler) executeRestart(
+	ctx context.Context, original, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+) (ctrl.Result, error) {
+	alreadyApplying := op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning
+	if alreadyApplying {
+		if box.Status.Phase == devpilotv1alpha1.PhasePending ||
+			(box.Status.Phase == devpilotv1alpha1.PhaseStarting && box.Status.PodName == "") {
+			r.succeedOperation(op, fmt.Sprintf("Restarted pod of devbox %s", box.Name))
+			return ctrl.Result{}, nil
+		}
+		if pod, err := findDevBoxPod(ctx, r.reader(), box); err == nil &&
+			pod != nil && op.Status.StartTime != nil && pod.CreationTimestamp.After(op.Status.StartTime.Time) {
+			r.succeedOperation(op, fmt.Sprintf("Restarted pod of devbox %s", box.Name))
+			return ctrl.Result{}, nil
+		}
+	} else {
+		if box.Spec.DesiredState != devpilotv1alpha1.DesiredStateRunning {
+			r.failOperation(op, "DevBoxNotRunning",
+				fmt.Sprintf("Restart requires spec.desiredState=Running, current desiredState is %q", box.Spec.DesiredState))
+			return ctrl.Result{}, nil
+		}
+		if box.Status.Phase != devpilotv1alpha1.PhaseRunning && box.Status.Phase != devpilotv1alpha1.PhaseFailed {
+			r.failOperation(op, "DevBoxNotRunning",
+				fmt.Sprintf("Restart requires a running or failed devbox, current phase is %q", box.Status.Phase))
+			return ctrl.Result{}, nil
+		}
+		if err := r.markOperationRunning(ctx, original, op, box); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
@@ -245,6 +295,7 @@ func (r *DevBoxOperationReconciler) executeRestart(
 	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after restart: %w", box.Name, err)
 	}
+	r.notifyDevBoxPatched(box)
 
 	r.succeedOperation(op, fmt.Sprintf("Restarted pod of devbox %s", box.Name))
 	logf.FromContext(ctx).Info("Restarted DevBox pod", "operation", op.Name, "devbox", box.Name)
@@ -252,12 +303,30 @@ func (r *DevBoxOperationReconciler) executeRestart(
 }
 
 func (r *DevBoxOperationReconciler) executeResetRootDisk(
-	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+	ctx context.Context, original, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
 ) (ctrl.Result, error) {
-	if !canReset(box.Status.Phase) {
-		r.failOperation(op, reasonDevBoxNotStopped,
-			fmt.Sprintf("ResetRootDisk requires a stopped or failed devbox, current phase is %q", box.Status.Phase))
-		return ctrl.Result{}, nil
+	pvcName := box.Status.RootDiskPVC
+	if pvcName == "" {
+		pvcName = box.Name + RootDiskPVCSuffix
+	}
+	alreadyApplying := op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning
+	if alreadyApplying {
+		// If a previous reconcile already deleted the disk and transitioned the
+		// DevBox to Pending (or it progressed to Starting/Running) before
+		// persisting op.Status.Phase=Succeeded, do not fail or re-delete.
+		if !canReset(box.Status.Phase) {
+			r.succeedOperation(op, fmt.Sprintf("Deleted root disk %s of devbox %s", pvcName, box.Name))
+			return ctrl.Result{}, nil
+		}
+	} else {
+		if !canReset(box.Status.Phase) {
+			r.failOperation(op, reasonDevBoxNotStopped,
+				fmt.Sprintf("ResetRootDisk requires a stopped or failed devbox, current phase is %q", box.Status.Phase))
+			return ctrl.Result{}, nil
+		}
+		if err := r.markOperationRunning(ctx, original, op, box); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
@@ -271,10 +340,6 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 		return ctrl.Result{}, err
 	}
 
-	pvcName := box.Status.RootDiskPVC
-	if pvcName == "" {
-		pvcName = box.Name + RootDiskPVCSuffix
-	}
 	if err := r.deleteOwnedPVC(ctx, box, pvcName); err != nil {
 		if errors.Is(err, errResourceNotOwned) {
 			r.failOperation(op, reasonResourceConflict, err.Error())
@@ -315,6 +380,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after root disk reset: %w", box.Name, err)
 	}
+	r.notifyDevBoxPatched(box)
 
 	r.succeedOperation(op, fmt.Sprintf("Deleted root disk %s of devbox %s", pvcName, box.Name))
 	logf.FromContext(ctx).Info("Reset DevBox root disk", "operation", op.Name, "devbox", box.Name, "pvc", pvcName)
@@ -322,7 +388,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 }
 
 func (r *DevBoxOperationReconciler) executeRebase(
-	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+	ctx context.Context, original, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
 ) (ctrl.Result, error) {
 	targetImage := strings.TrimSpace(op.Spec.TargetImage)
 	if targetImage == "" {
@@ -345,6 +411,9 @@ func (r *DevBoxOperationReconciler) executeRebase(
 		r.failOperation(op, reasonImageRegistryForbidden, err.Error())
 		return ctrl.Result{}, nil
 	}
+	if err := r.markOperationRunning(ctx, original, op, box); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
@@ -365,6 +434,7 @@ func (r *DevBoxOperationReconciler) executeRebase(
 	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status for rebase: %w", box.Name, err)
 	}
+	r.notifyDevBoxPatched(box)
 
 	r.succeedOperation(op, fmt.Sprintf("Scheduled root disk rebase of devbox %s onto %s", box.Name, targetImage))
 	logf.FromContext(ctx).Info("Scheduled DevBox rebase", "operation", op.Name, "devbox", box.Name, "image", targetImage)
@@ -372,19 +442,58 @@ func (r *DevBoxOperationReconciler) executeRebase(
 }
 
 func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
-	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+	ctx context.Context, original, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
 ) (ctrl.Result, error) {
-	if !canReset(box.Status.Phase) {
+	pvcName := box.Status.RootDiskPVC
+	if pvcName == "" {
+		pvcName = box.Name + RootDiskPVCSuffix
+	}
+	snapName := strings.TrimSpace(op.Spec.SnapshotName)
+
+	// Retry safety: if this operation already created the restored PVC before
+	// a transient status-patch failure, finish cleanly instead of failing the
+	// initial phase gate on the already-transitioned Pending/Starting DevBox.
+	existingPVC := &corev1.PersistentVolumeClaim{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: pvcName}, existingPVC); err == nil {
+		if isOwnedByDevBox(existingPVC, box) &&
+			existingPVC.DeletionTimestamp.IsZero() &&
+			existingPVC.Annotations[annotationRestoredByOperation] == op.Name {
+			if canReset(box.Status.Phase) {
+				if err := r.patchBoxStatusAfterRestore(ctx, box, existingPVC, pvcName, snapName); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			r.succeedOperation(op, fmt.Sprintf("Restored root disk %s of devbox %s from snapshot %s", pvcName, box.Name, snapName))
+			return ctrl.Result{}, nil
+		}
+	} else if !isNotFound(err) {
+		return ctrl.Result{}, fmt.Errorf("get root disk %s for restore: %w", pvcName, err)
+	}
+
+	alreadyApplying := op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning
+	if !alreadyApplying && !canReset(box.Status.Phase) {
 		r.failOperation(op, reasonDevBoxNotStopped,
 			fmt.Sprintf("RestoreRootDisk requires a stopped or failed devbox, current phase is %q", box.Status.Phase))
 		return ctrl.Result{}, nil
 	}
-	snapName := strings.TrimSpace(op.Spec.SnapshotName)
 	if snapName == "" {
 		r.failOperation(op, "SnapshotRequired", "RestoreRootDisk requires spec.snapshotName")
 		return ctrl.Result{}, nil
 	}
-	if err := validateVolumeSnapshotForRootDisk(ctx, r.reader(), op.Namespace, snapName, effectiveRootDiskSize(box)); err != nil {
+	if r.RESTMapper() != nil && !snapshotAPIAvailable(r.RESTMapper()) {
+		r.failOperation(op, "SnapshotAPIUnavailable",
+			"VolumeSnapshot CRD (snapshot.storage.k8s.io/v1) is not installed in this cluster")
+		return ctrl.Result{}, nil
+	}
+	effective, err := ResolveEffectiveDevBox(ctx, r.reader(), box)
+	if err != nil {
+		if isNotFound(err) {
+			r.failOperation(op, reasonTemplateNotFound, err.Error())
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if err := validateVolumeSnapshotForRootDisk(ctx, r.reader(), op.Namespace, snapName, effectiveRootDiskSize(effective)); err != nil {
 		r.failOperation(op, "SnapshotInvalid", err.Error())
 		return ctrl.Result{}, nil
 	}
@@ -393,6 +502,12 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 	} else if mismatch != "" {
 		r.failOperation(op, "SnapshotBaseImageMismatch", mismatch)
 		return ctrl.Result{}, nil
+	}
+	if err := r.markOperationRunning(ctx, original, op, box); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.ensureOperationDevBoxLabel(ctx, op, box.Name); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
@@ -406,24 +521,35 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 		return ctrl.Result{}, err
 	}
 
-	pvcName := box.Status.RootDiskPVC
-	if pvcName == "" {
-		pvcName = box.Name + RootDiskPVCSuffix
-	}
 	storageClassOverride := ""
 	if box.Status.RootDisk != nil {
 		storageClassOverride = strings.TrimSpace(box.Status.RootDisk.StorageClassName)
 	}
 
-	restored, res, done, err := r.replaceRootDiskPVC(ctx, op, box, pvcName, snapName, storageClassOverride)
+	restored, res, done, err := r.replaceRootDiskPVC(ctx, op, box, effective, pvcName, snapName, storageClassOverride)
 	if err != nil || done {
 		return res, err
 	}
 
+	if err := r.patchBoxStatusAfterRestore(ctx, box, restored, pvcName, snapName); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	r.succeedOperation(op, fmt.Sprintf("Restored root disk %s of devbox %s from snapshot %s", pvcName, box.Name, snapName))
+	logf.FromContext(ctx).Info("Restored DevBox root disk from snapshot", "operation", op.Name, "devbox", box.Name, "pvc", pvcName, "snapshot", snapName)
+	return ctrl.Result{}, nil
+}
+
+func (r *DevBoxOperationReconciler) patchBoxStatusAfterRestore(
+	ctx context.Context,
+	box *devpilotv1alpha1.DevBox,
+	restored *corev1.PersistentVolumeClaim,
+	pvcName, snapName string,
+) error {
 	before := box.DeepCopy()
 	box.Status.PendingRebaseImage = ""
 	box.Status.RootDiskPVC = pvcName
-	if restored.Spec.StorageClassName != nil && *restored.Spec.StorageClassName != "" {
+	if restored != nil && restored.Spec.StorageClassName != nil && *restored.Spec.StorageClassName != "" {
 		box.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{
 			StorageClassName: *restored.Spec.StorageClassName,
 		}
@@ -433,21 +559,22 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 	box.Status.LastNodeName = ""
 	box.Status.PrepulledNode = ""
 	box.Status.PrepullPodName = ""
+	box.Status.Phase = devpilotv1alpha1.PhasePending
 	box.Status.Message = fmt.Sprintf("Restored root disk %s from snapshot %s", pvcName, snapName)
 	removeDevBoxCondition(box, ConditionPreempted)
+	removeDevBoxCondition(box, ConditionRootDiskReady)
 	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
-		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after restore: %w", box.Name, err)
+		return fmt.Errorf("patch devbox %s status after restore: %w", box.Name, err)
 	}
-
-	r.succeedOperation(op, fmt.Sprintf("Restored root disk %s of devbox %s from snapshot %s", pvcName, box.Name, snapName))
-	logf.FromContext(ctx).Info("Restored DevBox root disk from snapshot", "operation", op.Name, "devbox", box.Name, "pvc", pvcName, "snapshot", snapName)
-	return ctrl.Result{}, nil
+	r.notifyDevBoxPatched(box)
+	return nil
 }
 
 func (r *DevBoxOperationReconciler) replaceRootDiskPVC(
 	ctx context.Context,
 	op *devpilotv1alpha1.DevBoxOperation,
 	box *devpilotv1alpha1.DevBox,
+	effective *devpilotv1alpha1.DevBox,
 	pvcName, snapName, storageClassOverride string,
 ) (*corev1.PersistentVolumeClaim, ctrl.Result, bool, error) {
 	existing := &corev1.PersistentVolumeClaim{}
@@ -485,7 +612,7 @@ func (r *DevBoxOperationReconciler) replaceRootDiskPVC(
 		return nil, ctrl.Result{}, false, fmt.Errorf("get root disk %s for restore: %w", pvcName, err)
 	}
 
-	wanted, buildErr := buildRootDiskPVC(box, r.Scheme, r.Config, pvcName, storageClassOverride, snapName)
+	wanted, buildErr := buildRootDiskPVC(effective, r.Scheme, r.Config, pvcName, storageClassOverride, snapName)
 	if buildErr != nil {
 		r.failOperation(op, "RootDiskBuildFailed", buildErr.Error())
 		return nil, ctrl.Result{}, true, nil
@@ -504,8 +631,17 @@ func (r *DevBoxOperationReconciler) replaceRootDiskPVC(
 }
 
 func (r *DevBoxOperationReconciler) executeSnapshot(
-	ctx context.Context, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
+	ctx context.Context, original, op *devpilotv1alpha1.DevBoxOperation, box *devpilotv1alpha1.DevBox,
 ) (ctrl.Result, error) {
+	if r.RESTMapper() != nil && !snapshotAPIAvailable(r.RESTMapper()) {
+		r.failOperation(op, "SnapshotAPIUnavailable",
+			"VolumeSnapshot CRD (snapshot.storage.k8s.io/v1) is not installed in this cluster")
+		return ctrl.Result{}, nil
+	}
+	if err := r.markOperationRunning(ctx, original, op, box); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	snapName := snapshotOperationTargetName(op, box)
 	snapKey := types.NamespacedName{Namespace: op.Namespace, Name: snapName}
 
@@ -566,11 +702,15 @@ func (r *DevBoxOperationReconciler) executeSnapshot(
 
 	// Intentionally omit OwnerReferences so the created VolumeSnapshot outlives
 	// op.Spec.TTLSecondsAfterFinished and can be used for backup or CoW cloning.
+	// LabelManagedBy keeps it visible to the scoped VolumeSnapshot informer.
 	snap := &snapshotv1.VolumeSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        snapName,
-			Namespace:   op.Namespace,
-			Labels:      map[string]string{LabelDevBoxName: box.Name},
+			Name:      snapName,
+			Namespace: op.Namespace,
+			Labels: map[string]string{
+				LabelManagedBy:  ValueManagedBy,
+				LabelDevBoxName: box.Name,
+			},
 			Annotations: annotations,
 		},
 		Spec: snapshotv1.VolumeSnapshotSpec{
@@ -582,6 +722,11 @@ func (r *DevBoxOperationReconciler) executeSnapshot(
 	}
 	if err := r.Create(ctx, snap); err != nil {
 		if isAlreadyExists(err) {
+			if getErr := r.reader().Get(ctx, snapKey, existing); getErr == nil {
+				return r.reconcileExistingSnapshot(ctx, op, box, existing)
+			} else if !isNotFound(getErr) {
+				return ctrl.Result{}, fmt.Errorf("re-read existing volume snapshot %s/%s: %w", op.Namespace, snapName, getErr)
+			}
 			return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
 		}
 		if apierrors.IsInvalid(err) {
@@ -596,7 +741,7 @@ func (r *DevBoxOperationReconciler) executeSnapshot(
 	r.setOperationCondition(op, metav1.ConditionFalse, "Snapshotting", op.Status.Message)
 	logf.FromContext(ctx).Info("Created DevBox root disk snapshot",
 		"operation", op.Name, "devbox", box.Name, "snapshot", snapName, "class", snapClass)
-	return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
+	return ctrl.Result{}, nil
 }
 
 func (r *DevBoxOperationReconciler) reconcileExistingSnapshot(
@@ -631,7 +776,7 @@ func (r *DevBoxOperationReconciler) reconcileExistingSnapshot(
 	}
 	op.Status.Message = fmt.Sprintf("Waiting for volume snapshot %s to become ready", existing.Name)
 	r.setOperationCondition(op, metav1.ConditionFalse, "Snapshotting", op.Status.Message)
-	return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
+	return ctrl.Result{}, nil
 }
 
 func (r *DevBoxOperationReconciler) resolveEffectiveBoxImage(
@@ -655,7 +800,7 @@ func (r *DevBoxOperationReconciler) resolveEffectiveBoxImage(
 func validateRestoreSnapshotBaseDigest(
 	ctx context.Context, reader client.Reader, namespace, snapName, activeDigest string,
 ) (string, error) {
-	active := normalizeDigestValue(activeDigest)
+	active := policy.NormalizeDigest(activeDigest)
 	if active == "" || reader == nil {
 		return "", nil
 	}
@@ -663,21 +808,13 @@ func validateRestoreSnapshotBaseDigest(
 	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: snapName}, snap); err != nil {
 		return "", fmt.Errorf("get volume snapshot %s/%s: %w", namespace, snapName, err)
 	}
-	snapDigest := normalizeDigestValue(snap.Annotations[devpilotv1alpha1.AnnotationSnapshotBaseDigest])
+	snapDigest := policy.NormalizeDigest(snap.Annotations[devpilotv1alpha1.AnnotationSnapshotBaseDigest])
 	if snapDigest != "" && snapDigest != active {
 		return fmt.Sprintf("volume snapshot %s/%s was created from base image digest %s, "+
 			"which does not match devbox activeImageDigest %s; run Rebase or create a new DevBox from the snapshot",
 			namespace, snapName, snapDigest, active), nil
 	}
 	return "", nil
-}
-
-func normalizeDigestValue(raw string) string {
-	s := strings.TrimSpace(raw)
-	if _, after, ok := strings.Cut(s, "@"); ok && after != "" {
-		return strings.TrimSpace(after)
-	}
-	return s
 }
 
 // prepareSnapshotConsistency enforces OfflineOnly, Freeze, or Sync consistency
@@ -940,9 +1077,94 @@ func (r *DevBoxOperationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	r.UseFieldIndex = true
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&devpilotv1alpha1.DevBoxOperation{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		Watches(&corev1.PersistentVolumeClaim{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForDeletedPVC),
+			builder.WithPredicates(operationPVCDeletePredicate())).
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
-		Named("devboxoperation").
-		Complete(r)
+		Named("devboxoperation")
+	if snapshotAPIAvailable(mgr.GetRESTMapper()) {
+		b = b.Watches(&snapshotv1.VolumeSnapshot{},
+			handler.EnqueueRequestsFromMapFunc(requestsForOperationSnapshot),
+			builder.WithPredicates(operationSnapshotPredicate()))
+	}
+	return b.Complete(r)
+}
+
+func operationPVCDeletePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && e.Object.GetLabels()[LabelDevBoxName] != ""
+		},
+	}
+}
+
+func (r *DevBoxOperationReconciler) requestsForDeletedPVC(ctx context.Context, obj client.Object) []reconcile.Request {
+	boxName := obj.GetLabels()[LabelDevBoxName]
+	if boxName == "" {
+		return nil
+	}
+	list := &devpilotv1alpha1.DevBoxOperationList{}
+	opts := []client.ListOption{client.InNamespace(obj.GetNamespace())}
+	if r.UseFieldIndex {
+		opts = append(opts, client.MatchingFields{indexActiveOpByDevBox: boxName})
+	}
+	if err := r.List(ctx, list, opts...); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		op := &list.Items[i]
+		if op.Spec.DevBoxName != boxName || op.Spec.Type != devpilotv1alpha1.OperationTypeRestoreRootDisk {
+			continue
+		}
+		if op.Status.Phase == devpilotv1alpha1.OperationPhaseSucceeded ||
+			op.Status.Phase == devpilotv1alpha1.OperationPhaseFailed {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
+	}
+	return reqs
+}
+
+func operationSnapshotPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object != nil && e.Object.GetAnnotations()[annotationSnapshotOperation] != ""
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && e.Object.GetAnnotations()[annotationSnapshotOperation] != ""
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSnap, okOld := e.ObjectOld.(*snapshotv1.VolumeSnapshot)
+			newSnap, okNew := e.ObjectNew.(*snapshotv1.VolumeSnapshot)
+			if !okOld || !okNew {
+				return true
+			}
+			if newSnap.Annotations[annotationSnapshotOperation] == "" {
+				return false
+			}
+			oldReady := oldSnap.Status != nil && oldSnap.Status.ReadyToUse != nil && *oldSnap.Status.ReadyToUse
+			newReady := newSnap.Status != nil && newSnap.Status.ReadyToUse != nil && *newSnap.Status.ReadyToUse
+			oldErr := oldSnap.Status != nil && oldSnap.Status.Error != nil
+			newErr := newSnap.Status != nil && newSnap.Status.Error != nil
+			return oldReady != newReady || oldErr != newErr ||
+				oldSnap.DeletionTimestamp.IsZero() != newSnap.DeletionTimestamp.IsZero()
+		},
+	}
+}
+
+func requestsForOperationSnapshot(_ context.Context, obj client.Object) []reconcile.Request {
+	opName := obj.GetAnnotations()[annotationSnapshotOperation]
+	if opName == "" {
+		return nil
+	}
+	return []reconcile.Request{{
+		NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: opName},
+	}}
 }

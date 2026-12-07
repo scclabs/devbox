@@ -18,13 +18,20 @@ package v1alpha1
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -39,6 +46,18 @@ const (
 	testPortName = "api"
 )
 
+type failingTemplateReader struct {
+	err error
+}
+
+func (f failingTemplateReader) Get(_ context.Context, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	return f.err
+}
+
+func (f failingTemplateReader) List(_ context.Context, _ client.ObjectList, _ ...client.ListOption) error {
+	return f.err
+}
+
 // newDevBox returns a minimal valid DevBox for the validator tests.
 func newDevBox() *devpilotv1alpha1.DevBox {
 	return &devpilotv1alpha1.DevBox{
@@ -50,6 +69,12 @@ func newDevBox() *devpilotv1alpha1.DevBox {
 			},
 		},
 	}
+}
+
+func newFakeTemplateReader(objs ...client.Object) client.Reader {
+	s := runtime.NewScheme()
+	Expect(devpilotv1alpha1.AddToScheme(s)).To(Succeed())
+	return fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
 }
 
 var _ = Describe("DevBox Webhook", func() {
@@ -86,6 +111,44 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(obj.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
 			Expect(obj.Spec.Scheduling.Prepull).To(Equal(devpilotv1alpha1.PrepullPolicyNever))
 			Expect(obj.Spec.RootDisk.Size).To(Equal(apiresource.MustParse("50Gi")))
+		})
+
+		It("defaults docker.dataDisk.size only when docker is enabled and no templateRef is set", func() {
+			obj.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+			}
+			Expect(defaulter.Default(ctx, obj)).To(Succeed())
+			Expect(obj.Spec.Docker.DataDisk.Size).To(Equal(apiresource.MustParse(devpilotv1alpha1.DefaultDockerDiskSize)))
+
+			By("not overriding an explicit docker.dataDisk.size")
+			explicitBox := newDevBox()
+			explicitBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{Size: apiresource.MustParse("80Gi")},
+			}
+			Expect(defaulter.Default(ctx, explicitBox)).To(Succeed())
+			Expect(explicitBox.Spec.Docker.DataDisk.Size).To(Equal(apiresource.MustParse("80Gi")))
+
+			By("not defaulting docker.dataDisk.size when docker.enabled is false")
+			disabledBox := newDevBox()
+			disabledBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  false,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+			}
+			Expect(defaulter.Default(ctx, disabledBox)).To(Succeed())
+			Expect(disabledBox.Spec.Docker.DataDisk.Size.IsZero()).To(BeTrue())
+
+			By("not defaulting docker.dataDisk.size when templateRef is set so template defaults are inherited")
+			tplDockerBox := newDevBox()
+			tplDockerBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: crdTestGPUDockerTpl}
+			tplDockerBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+			}
+			Expect(defaulter.Default(ctx, tplDockerBox)).To(Succeed())
+			Expect(tplDockerBox.Spec.Docker.DataDisk.Size.IsZero()).To(BeTrue(),
+				"template-backed DevBox must inherit template docker.dataDisk.size")
 		})
 
 		It("defaults port protocol/visibility and cluster idle shutdown without overriding explicit or template-backed values", func() {
@@ -146,6 +209,94 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("rootDisk.size"))
 		})
 
+		It("validates docker.dataDisk.size with and without templateRef", func() {
+			By("rejecting zero docker.dataDisk.size when templateRef is not set")
+			obj.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+			}
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("docker.dataDisk.size"))
+
+			By("admitting zero docker.dataDisk.size when templateRef is set")
+			obj.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: crdTestGPUDockerTpl}
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("still rejecting negative docker.dataDisk.size even when templateRef is set")
+			obj.Spec.Docker.DataDisk.Size = apiresource.MustParse("-5Gi")
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("docker.dataDisk.size"))
+
+			By("admitting zero docker.dataDisk.size when docker.enabled is false so Default and ValidateCreate agree")
+			disabledBox := newDevBox()
+			disabledBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  false,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+			}
+			Expect(defaulter.Default(ctx, disabledBox)).To(Succeed())
+			_, err = validator.ValidateCreate(ctx, disabledBox)
+			Expect(err).NotTo(HaveOccurred())
+
+			disabledBox.Spec.Docker.DataDisk.Size = apiresource.MustParse("-1Gi")
+			_, err = validator.ValidateCreate(ctx, disabledBox)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("docker.dataDisk.size"))
+		})
+
+		It("validates image syntax and control chars even without AllowedImageRegistries, plus imagePullSecrets", func() {
+			for _, badImg := range []string{
+				":::invalid-ref",
+				"nvcr.io/nvidia/pytorch:25.08\n",
+				" nvcr.io/nvidia/pytorch:25.08 ",
+				"nvcr.io/nvidia/pytorch@sha256:short",
+			} {
+				box := newDevBox()
+				box.Spec.Image = badImg
+				_, err := validator.ValidateCreate(ctx, box)
+				Expect(err).To(HaveOccurred(), "expected invalid image %q to be rejected", badImg)
+				Expect(err.Error()).To(ContainSubstring("spec.image"))
+			}
+
+			tplBlankImg := newDevBox()
+			tplBlankImg.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "tpl"}
+			tplBlankImg.Spec.Image = crdTestBlankSpaces
+			_, err := validator.ValidateCreate(ctx, tplBlankImg)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec.image"))
+
+			By("rejecting empty, oversized, and managed imagePullSecrets")
+			for _, badSecrets := range [][]corev1.LocalObjectReference{
+				{{Name: ""}},
+				{{Name: crdTestBlankSpaces}},
+				{{Name: crdTestHostKeySecret}},
+				{{Name: crdTestRegistrySecret}},
+			} {
+				box := newDevBox()
+				box.Spec.ImagePullSecrets = badSecrets
+				_, err = validator.ValidateCreate(ctx, box)
+				Expect(err).To(HaveOccurred(), "expected imagePullSecrets %+v to be rejected", badSecrets)
+				Expect(err.Error()).To(ContainSubstring("imagePullSecrets"))
+			}
+
+			tooManySecrets := make([]corev1.LocalObjectReference, maxImagePullSecrets+1)
+			for i := range tooManySecrets {
+				tooManySecrets[i] = corev1.LocalObjectReference{Name: fmt.Sprintf("regcred-%d", i)}
+			}
+			boxTooMany := newDevBox()
+			boxTooMany.Spec.ImagePullSecrets = tooManySecrets
+			_, err = validator.ValidateCreate(ctx, boxTooMany)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("imagePullSecrets"))
+
+			okSecrets := newDevBox()
+			okSecrets.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: crdTestPullSecret}}
+			_, err = validator.ValidateCreate(ctx, okSecrets)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
 		It("rejects reserved and unsafe environment variables and managed secretKeyRef references", func() {
 			for _, name := range []string{
 				"DEVBOX_BASE_IMAGE_DIGEST",
@@ -174,10 +325,12 @@ var _ = Describe("DevBox Webhook", func() {
 			}
 		})
 
-		It("rejects wildcard Exists and control-plane tolerations while allowing GPU tolerations", func() {
+		It("rejects empty-key and control-plane tolerations while allowing GPU tolerations", func() {
 			for _, tol := range []corev1.Toleration{
 				{Operator: corev1.TolerationOpExists},
 				{Key: "", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
+				{Key: "", Operator: corev1.TolerationOpEqual, Value: "x"},
+				{Key: crdTestBlankSpaces, Operator: corev1.TolerationOpEqual},
 				{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists},
 				{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
 			} {
@@ -206,15 +359,61 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("persistentVolumeClaim"))
 		})
 
-		It("rejects reserved volume names, duplicate mountPaths, and invalid shmSize", func() {
-			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
-				Name:                  "rootdisk",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
-				MountPath:             crdTestDataMount,
-			}}
+		It("rejects reserved volume names, duplicate names/mountPaths, volume caps, bad emptyDir media, operator-owned paths, and invalid shmSize", func() {
+			for _, reservedName := range []string{"rootdisk", "devbox-state"} {
+				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:                  reservedName,
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+					MountPath:             crdTestDataMount,
+				}}
+				_, err := validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected reserved volume name %q to be rejected", reservedName)
+				Expect(err.Error()).To(ContainSubstring("reserved"))
+			}
+
+			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
+				{Name: "dup", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC}, MountPath: "/data1"},
+				{Name: "dup", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-b"}, MountPath: "/data2"},
+			}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("reserved"))
+			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
+
+			tooManyVols := make([]devpilotv1alpha1.DevBoxVolume, maxVolumes+1)
+			for i := range tooManyVols {
+				tooManyVols[i] = devpilotv1alpha1.DevBoxVolume{
+					Name:      fmt.Sprintf("vol-%d", i),
+					EmptyDir:  &corev1.EmptyDirVolumeSource{},
+					MountPath: fmt.Sprintf("/data/v%d", i),
+				}
+			}
+			obj.Spec.Volumes = tooManyVols
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("volumes"))
+
+			for _, badEmptyDir := range []*corev1.EmptyDirVolumeSource{
+				{Medium: corev1.StorageMediumHugePages},
+				{Medium: corev1.StorageMedium("HugePages-2Mi")},
+				{Medium: corev1.StorageMediumMemory},
+				{Medium: corev1.StorageMediumMemory, SizeLimit: new(apiresource.MustParse("0"))},
+				{Medium: corev1.StorageMedium("CustomMedium")},
+			} {
+				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:      crdTestScratchVol,
+					EmptyDir:  badEmptyDir,
+					MountPath: crdTestDataMount,
+				}}
+				_, err = validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected emptyDir %+v to be rejected", badEmptyDir)
+			}
+			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+				Name:      crdTestScratchVol,
+				EmptyDir:  &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: new(apiresource.MustParse("1Gi"))},
+				MountPath: crdTestDataMount,
+			}}
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
 
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
 				{Name: "a", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC}, MountPath: crdTestDataMount},
@@ -237,11 +436,20 @@ var _ = Describe("DevBox Webhook", func() {
 				"/run",
 				"/mnt",
 				"/dev",
-				"/proc",
+				crdTestProcMountPath,
 				"/sys",
 				crdTestSSHMountPath,
 				"/run/devbox-docker",
 				"/run/devbox-docker/bin",
+				crdTestStateMountPath,
+				"/run/devbox-state/ready",
+				"/var",
+				"/var/lib",
+				crdTestVarLibDevBoxPath,
+				"/var/lib/devbox/.post-create-done",
+				"/etc",
+				crdTestProfileDPath,
+				"/etc/profile.d/zz-devbox-docker.sh",
 			} {
 				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 					Name:                  "vol",
@@ -251,7 +459,7 @@ var _ = Describe("DevBox Webhook", func() {
 				_, err = validator.ValidateCreate(ctx, obj)
 				Expect(err).To(HaveOccurred(), "expected mountPath %q to be rejected", badPath)
 			}
-			for _, okPath := range []string{"/run2", "/dev2", "/mnt/dataset"} {
+			for _, okPath := range []string{"/run2", "/dev2", "/mnt/dataset", crdTestCfgMountPath, "/var/lib/devbox-other"} {
 				obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 					Name:                  "vol",
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
@@ -271,7 +479,7 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring(`"ssh" is reserved`))
 		})
 
-		It("rejects two ports on one number", func() {
+		It("rejects two ports on one number, duplicate or invalid port names, and >16 ports", func() {
 			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 				{Name: testPortName, Port: 3000},
 				{Name: crdTestPortWeb, Port: 3000},
@@ -279,6 +487,29 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("port 3000 is already used by \"api\""))
+
+			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
+				{Name: testPortName, Port: 3000},
+				{Name: testPortName, Port: 3001},
+			}
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("Duplicate value"))
+
+			for _, badName := range []string{"", "UPPER", "bad_name", "-leading", "this-port-name-is-too-long"} {
+				obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: badName, Port: 3000}}
+				_, err = validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected port name %q to be rejected", badName)
+			}
+
+			tooManyPorts := make([]devpilotv1alpha1.DevBoxPort, maxAccessPorts+1)
+			for i := range tooManyPorts {
+				tooManyPorts[i] = devpilotv1alpha1.DevBoxPort{Name: fmt.Sprintf("p%d", i), Port: int32(8000 + i)}
+			}
+			obj.Spec.Access.Ports = tooManyPorts
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("access.ports"))
 		})
 
 		It("rejects port 22 while the built-in SSH server runs", func() {
@@ -289,6 +520,37 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("port 22 is reserved"))
+		})
+
+		It("validates SSH authorizedKeys syntax, control characters, and rejects unsupported OpenSSH key options (H7)", func() {
+			for _, badKey := range []string{
+				"",
+				crdTestBlankSpaces,
+				"# comment only",
+				"ssh-ed25519 not-valid-base64",
+				"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey truncated@host",
+				crdTestSSHPubKey + "\n" + crdTestSSHPubKey,
+				crdTestSSHPubKey + "\r\n",
+				crdTestSSHPubKey + "\x00comment",
+				crdTestSSHPubKey + "\tcomment",
+				`command="/bin/false" ` + crdTestSSHPubKey,
+				`restrict ` + crdTestSSHPubKey,
+				`from="10.0.0.0/8",no-port-forwarding ` + crdTestSSHPubKey,
+			} {
+				box := newDevBox()
+				box.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
+					AuthorizedKeys: []string{badKey},
+				}
+				_, err := validator.ValidateCreate(ctx, box)
+				Expect(err).To(HaveOccurred(), "expected SSH key %q to be rejected", badKey)
+				Expect(err.Error()).To(ContainSubstring("authorizedKeys"))
+			}
+
+			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
+				AuthorizedKeys: []string{crdTestSSHPubKey},
+			}
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("rejects a volume that shadows an operator path", func() {
@@ -305,7 +567,7 @@ var _ = Describe("DevBox Webhook", func() {
 		It("admits a distinct set of access ports", func() {
 			obj.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
 				AuthorizedKeys:             []string{crdTestSSHPubKey},
-				Shell:                      "/bin/zsh",
+				Shell:                      crdTestZshPath,
 				AllowAgentForwarding:       true,
 				AllowReversePortForwarding: true,
 			}
@@ -332,13 +594,15 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("templateRef.name"))
 
 			restricted := DevBoxValidator{
-				AllowedImageRegistries: []string{"nvcr.io", "ghcr.io/scclabs/", "docker.io/library"},
+				AllowedImageRegistries: []string{"nvcr.io", "ghcr.io/scclabs/", "docker.io/library", "*.corp.example.com/ml"},
 			}
 			for _, allowedImg := range []string{
 				"nvcr.io/nvidia/pytorch:25.08-py3",
+				"nvcr.io/nvidia/pytorch@" + testPinnedDigest,
 				"ghcr.io/scclabs/devbox:v0.9.0",
 				"ubuntu:24.04",
 				"docker.io/library/alpine:3.20",
+				"harbor.corp.example.com/ml/trainer:v1",
 			} {
 				box := newDevBox()
 				box.Spec.Image = allowedImg
@@ -350,31 +614,32 @@ var _ = Describe("DevBox Webhook", func() {
 				"ghcr.io/scclabs-evil/devbox:v0.9.0",
 				"quay.io/org/image:v1",
 				"pytorch/pytorch:2.4.0",
+				"harbor.corp.example.com/other/trainer:v1",
 			} {
 				box := newDevBox()
 				box.Spec.Image = blockedImg
 				_, err = restricted.ValidateCreate(ctx, box)
 				Expect(err).To(HaveOccurred(), "expected %q to be rejected", blockedImg)
-				Expect(err.Error()).To(ContainSubstring("not from an allowed registry"))
+				Expect(err.Error()).To(ContainSubstring("not permitted by allowed image registries"))
 			}
 		})
 
 		It("validates volumes with configMap, emptyDir, subPath, and spec.envFrom", func() {
 			obj.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
 				{
-					Name:      "cfg",
-					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "my-cfg"}},
-					MountPath: "/etc/my-cfg",
+					Name:      crdTestCfgVolName,
+					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: crdTestCfgMapName}},
+					MountPath: crdTestCfgMountPath,
 					SubPath:   "app/config.yaml",
 				},
 				{
-					Name:      "scratch",
+					Name:      crdTestScratchVol,
 					EmptyDir:  &corev1.EmptyDirVolumeSource{SizeLimit: new(apiresource.MustParse("2Gi"))},
 					MountPath: "/tmp/scratch",
 				},
 			}
 			obj.Spec.EnvFrom = []corev1.EnvFromSource{
-				{Prefix: "APP_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-env"}}},
+				{Prefix: crdTestEnvFromPrefix, ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-env"}}},
 				{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "user-api-keys"}}},
 			}
 			_, err := validator.ValidateCreate(ctx, obj)
@@ -420,7 +685,7 @@ var _ = Describe("DevBox Webhook", func() {
 					SecretRef:    &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "b"}},
 				},
 				{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: crdTestHostKeySecret}}},
-				{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "box-registry"}}},
+				{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: crdTestRegistrySecret}}},
 				{Prefix: "DEVBOX_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cm"}}},
 				{Prefix: "NVIDIA_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cm"}}},
 				{Prefix: "LD_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cm"}}},
@@ -432,10 +697,10 @@ var _ = Describe("DevBox Webhook", func() {
 			}
 		})
 
-		It("validates workingDir, probes, security, ssh.shell, port protocol/visibility, and lifecycle schedule", func() {
+		It("validates workingDir, probes (H2 empty host), security, ssh.shell, port protocol/visibility, and lifecycle schedule", func() {
 			obj.Spec.WorkingDir = "/workspace/project"
 			obj.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
-				HTTPGet:             &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
+				HTTPGet:             &corev1.HTTPGetAction{Path: crdTestHealthzPath, Port: intstr.FromInt32(8080)},
 				InitialDelaySeconds: 5,
 				PeriodSeconds:       10,
 				TimeoutSeconds:      2,
@@ -443,7 +708,7 @@ var _ = Describe("DevBox Webhook", func() {
 				FailureThreshold:    3,
 			}
 			obj.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
-				TCPSocket:        &corev1.TCPSocketAction{Port: intstr.FromInt32(8080), Host: "127.0.0.1"},
+				TCPSocket:        &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
 				SuccessThreshold: 1,
 				FailureThreshold: 30,
 			}
@@ -457,7 +722,7 @@ var _ = Describe("DevBox Webhook", func() {
 				IdleShutdownMinutes:   60,
 				MaxRunDurationMinutes: 480,
 				RetentionExempt:       true,
-				DeletionProtection:    true,
+				DeletionProtection:    new(true),
 				PostCreateCommand:     []string{crdTestShPath, "-c", "pip install -r requirements.txt"},
 				PostStartCommand:      []string{crdTestShPath, "-c", "echo ready"},
 				Schedule: &devpilotv1alpha1.DevBoxSchedule{
@@ -483,7 +748,7 @@ var _ = Describe("DevBox Webhook", func() {
 				Expect(err).To(HaveOccurred(), "expected ssh.shell %q to be rejected", badShell)
 			}
 
-			By("rejecting invalid probes, security IDs, port protocol/visibility, max idle, and schedule")
+			By("rejecting invalid probes and any non-empty probe host including loopback (H2)")
 			badProbe := newDevBox()
 			badProbe.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
 				HTTPGet:   &corev1.HTTPGetAction{Port: intstr.FromInt32(8080)},
@@ -492,12 +757,23 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err = validator.ValidateCreate(ctx, badProbe)
 			Expect(err).To(HaveOccurred())
 
-			badProbeHost := newDevBox()
-			badProbeHost.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
-				HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(80), Host: "169.254.169.254"},
+			for _, host := range []string{crdTestLoopbackIPv4, crdTestLocalhost, "::1", "169.254.169.254", " "} {
+				badHTTP := newDevBox()
+				badHTTP.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
+					HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(80), Host: host},
+				}
+				_, err = validator.ValidateCreate(ctx, badHTTP)
+				Expect(err).To(HaveOccurred(), "expected httpGet.host %q to be rejected", host)
+				Expect(err.Error()).To(ContainSubstring("SSRF"))
+
+				badTCP := newDevBox()
+				badTCP.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
+					TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080), Host: host},
+				}
+				_, err = validator.ValidateCreate(ctx, badTCP)
+				Expect(err).To(HaveOccurred(), "expected tcpSocket.host %q to be rejected", host)
+				Expect(err.Error()).To(ContainSubstring("SSRF"))
 			}
-			_, err = validator.ValidateCreate(ctx, badProbeHost)
-			Expect(err).To(HaveOccurred())
 
 			badStartup := newDevBox()
 			badStartup.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
@@ -514,6 +790,28 @@ var _ = Describe("DevBox Webhook", func() {
 			}
 			_, err = validator.ValidateCreate(ctx, badSec)
 			Expect(err).To(HaveOccurred())
+
+			overInt32 := int64(math.MaxInt32) + 1
+			for _, sec := range []*devpilotv1alpha1.DevBoxSecurity{
+				{RunAsUser: &overInt32},
+				{RunAsGroup: &overInt32},
+				{FSGroup: &overInt32},
+				{SupplementalGroups: []int64{overInt32}},
+			} {
+				overSec := newDevBox()
+				overSec.Spec.Security = sec
+				_, err = validator.ValidateCreate(ctx, overSec)
+				Expect(err).To(HaveOccurred(), "expected security %+v > MaxInt32 to be rejected", sec)
+			}
+			maxSec := newDevBox()
+			maxSec.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{
+				RunAsUser:          new(int64(math.MaxInt32)),
+				RunAsGroup:         new(int64(math.MaxInt32)),
+				FSGroup:            new(int64(math.MaxInt32)),
+				SupplementalGroups: []int64{math.MaxInt32},
+			}
+			_, err = validator.ValidateCreate(ctx, maxSec)
+			Expect(err).NotTo(HaveOccurred())
 
 			badPort := newDevBox()
 			badPort.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: "p1", Port: 9000, Protocol: "UDP", Visibility: "Internal"}}
@@ -535,7 +833,7 @@ var _ = Describe("DevBox Webhook", func() {
 				{StopCron: "*/0 * * * *"},
 				{StopCron: "0 9 * * 5-2"},
 				{StartCron: crdTestWeekdayStartCron, TimeZone: "Mars/Olympus"},
-				{StartCron: crdTestWeekdayStartCron, TimeZone: "Local"},
+				{StartCron: crdTestWeekdayStartCron, TimeZone: crdTestLocalTZ},
 			} {
 				box := newDevBox()
 				box.Spec.Lifecycle.Schedule = badSched
@@ -580,13 +878,24 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("still protects the image during a pending rebase", func() {
+		It("still protects the image during a pending rebase and ignores spoofed newObj.status.pendingRebaseImage", func() {
 			oldObj.Status.ActiveImageDigest = testPinnedDigest
 			oldObj.Status.PendingRebaseImage = "registry.example.com/team/my-devbox@sha256:2222"
 			obj.Spec.Image = testOtherImage
 			obj.Status = oldObj.Status
 
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("DevBoxOperation"))
+
+			By("rejecting spoofed newObj.status.pendingRebaseImage when oldObj has none")
+			spoofOld := newDevBox()
+			spoofOld.Status.ActiveImageDigest = testPinnedDigest
+			spoofNew := newDevBox()
+			spoofNew.Spec.Image = testOtherImage
+			spoofNew.Status.ActiveImageDigest = testPinnedDigest
+			spoofNew.Status.PendingRebaseImage = testOtherImage
+			_, err = validator.ValidateUpdate(ctx, spoofOld, spoofNew)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("DevBoxOperation"))
 		})
@@ -672,6 +981,52 @@ var _ = Describe("DevBox Webhook", func() {
 			obj.Spec.Docker.DataDisk.Size = apiresource.MustParse("100Gi")
 			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).NotTo(HaveOccurred())
+
+			By("rejecting disabling docker while DockerDiskPVC exists")
+			obj.Spec.Docker.Enabled = false
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("docker cannot be disabled"))
+		})
+
+		It("protects template-inherited Docker disk even when oldObj.Spec.Docker is nil", func() {
+			tplOld := newDevBox()
+			tplOld.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: crdTestGPUDockerTpl}
+			tplOld.Spec.Docker = nil
+			tplOld.Status.DockerDiskPVC = "box-docker"
+			tplOld.Status.DockerDisk = &devpilotv1alpha1.RootDiskStatus{StorageClassName: crdTestStorageNVMe}
+
+			By("rejecting disabling docker when status.dockerDiskPVC exists")
+			disableNew := tplOld.DeepCopy()
+			disableNew.Spec.Docker = &devpilotv1alpha1.DockerSpec{Enabled: false}
+			_, err := validator.ValidateUpdate(ctx, tplOld, disableNew)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("docker cannot be disabled"))
+
+			By("rejecting changing storageClassName to a different class")
+			wrongSCNew := tplOld.DeepCopy()
+			wrongSCNew.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled: true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{
+					Size:             apiresource.MustParse("80Gi"),
+					StorageClassName: crdTestStorageVast,
+				},
+			}
+			_, err = validator.ValidateUpdate(ctx, tplOld, wrongSCNew)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("storageClassName is immutable"))
+
+			By("allowing empty storageClassName or matching bound storageClassName")
+			okSCNew := tplOld.DeepCopy()
+			okSCNew.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled: true,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{
+					Size:             apiresource.MustParse("80Gi"),
+					StorageClassName: crdTestStorageNVMe,
+				},
+			}
+			_, err = validator.ValidateUpdate(ctx, tplOld, okSCNew)
+			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("rejects mounting managed -rootdisk or -docker PVCs in spec.volumes", func() {
@@ -704,19 +1059,87 @@ var _ = Describe("DevBox Webhook", func() {
 	})
 
 	Context("When deleting", func() {
-		It("allows deletion when deletionProtection is false", func() {
-			obj.Spec.Lifecycle.DeletionProtection = false
+		It("allows deletion when deletionProtection is nil or explicitly false", func() {
+			obj.Spec.Lifecycle.DeletionProtection = nil
 			warnings, err := validator.ValidateDelete(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(warnings).To(BeEmpty())
+
+			obj.Spec.Lifecycle.DeletionProtection = new(false)
+			warnings, err = validator.ValidateDelete(ctx, obj)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(warnings).To(BeEmpty())
 		})
 
-		It("rejects deletion with Forbidden when deletionProtection is true", func() {
-			obj.Spec.Lifecycle.DeletionProtection = true
+		It("rejects deletion with Forbidden when deletionProtection is explicitly true", func() {
+			obj.Spec.Lifecycle.DeletionProtection = new(true)
 			_, err := validator.ValidateDelete(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsForbidden(err)).To(BeTrue())
 			Expect(err.Error()).To(ContainSubstring("deletionProtection"))
+		})
+
+		It("enforces template-inherited deletionProtection and allows explicit false opt-out", func() {
+			protectedTpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "protected-tpl"},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Lifecycle: &devpilotv1alpha1.DevBoxLifecycle{
+							DeletionProtection: new(true),
+						},
+					},
+				},
+			}
+			unprotectedTpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "unprotected-tpl"},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Lifecycle: &devpilotv1alpha1.DevBoxLifecycle{
+							DeletionProtection: new(false),
+						},
+					},
+				},
+			}
+			v := DevBoxValidator{
+				Reader: newFakeTemplateReader(protectedTpl, unprotectedTpl),
+			}
+
+			By("blocking deletion when DevBox omits deletionProtection and inherits true from template")
+			obj.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: protectedTpl.Name}
+			obj.Spec.Lifecycle.DeletionProtection = nil
+			_, err := v.ValidateDelete(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsForbidden(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring(protectedTpl.Name))
+
+			By("allowing deletion when DevBox explicitly sets deletionProtection=false to opt out of template")
+			obj.Spec.Lifecycle.DeletionProtection = new(false)
+			warnings, err := v.ValidateDelete(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(warnings).To(BeEmpty())
+
+			By("allowing deletion when template does not enable deletionProtection")
+			obj.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: unprotectedTpl.Name}
+			obj.Spec.Lifecycle.DeletionProtection = nil
+			_, err = v.ValidateDelete(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("allowing deletion when the referenced template is not found")
+			obj.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "deleted-tpl"}
+			_, err = v.ValidateDelete(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("gracefully allowing deletion when Reader is nil")
+			noReaderValidator := DevBoxValidator{}
+			obj.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: protectedTpl.Name}
+			_, err = noReaderValidator.ValidateDelete(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("failing closed when Reader returns an unexpected API error")
+			errValidator := DevBoxValidator{Reader: failingTemplateReader{err: errors.New("apiserver unavailable")}}
+			_, err = errValidator.ValidateDelete(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInternalError(err)).To(BeTrue())
 		})
 	})
 })

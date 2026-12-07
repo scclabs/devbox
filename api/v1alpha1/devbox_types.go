@@ -110,6 +110,7 @@ const (
 // DevBoxSpec defines the desired state of DevBox.
 // +kubebuilder:validation:XValidation:rule="(has(self.templateRef) && size(self.templateRef.name) > 0) || (has(self.image) && size(self.image) > 0)",message="either spec.image or spec.templateRef.name must be set"
 // +kubebuilder:validation:XValidation:rule="(has(self.templateRef) && size(self.templateRef.name) > 0) || !has(self.rootDisk) || !has(self.rootDisk.size) || quantity(self.rootDisk.size).compareTo(quantity('0')) > 0",message="rootDisk.size must be greater than zero when spec.templateRef is not set"
+// +kubebuilder:validation:XValidation:rule="(has(self.templateRef) && size(self.templateRef.name) > 0) || !has(self.docker) || !has(self.docker.enabled) || !self.docker.enabled || !has(self.docker.dataDisk) || !has(self.docker.dataDisk.size) || quantity(self.docker.dataDisk.size).compareTo(quantity('0')) > 0",message="docker.dataDisk.size must be greater than zero when docker is enabled and spec.templateRef is not set"
 // +kubebuilder:validation:XValidation:rule="!has(self.startupProbe) || !has(self.startupProbe.successThreshold) || self.startupProbe.successThreshold == 1",message="startupProbe.successThreshold must be 1"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.rootDisk) || !has(oldSelf.rootDisk.size) || !has(self.rootDisk) || !has(self.rootDisk.size) || quantity(self.rootDisk.size).compareTo(quantity(oldSelf.rootDisk.size)) >= 0",message="rootDisk.size may only grow"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.docker) || !has(oldSelf.docker.dataDisk) || !has(oldSelf.docker.dataDisk.size) || !has(self.docker) || !has(self.docker.dataDisk) || !has(self.docker.dataDisk.size) || quantity(self.docker.dataDisk.size).compareTo(quantity(oldSelf.docker.dataDisk.size)) >= 0",message="docker.dataDisk.size may only grow"
@@ -144,6 +145,8 @@ type DevBoxSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="size(self) <= 16 && self.all(s, has(s.name) && size(s.name) > 0)",message="spec.imagePullSecrets entries must have a non-empty name and at most 16 entries"
+	// +kubebuilder:validation:XValidation:rule="self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey') && !s.name.endsWith('-registry')))",message="spec.imagePullSecrets must not reference managed DevBox hostkey or registry Secrets"
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// command overrides the image ENTRYPOINT/CMD. Empty inherits them; when the
@@ -248,7 +251,7 @@ type DevBoxSpec struct {
 	// and control-plane node tolerations are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
-	// +kubebuilder:validation:XValidation:rule="self.all(t, !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') && !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master']))",message="spec.tolerations must not use wildcard Exists tolerations or tolerate control-plane nodes"
+	// +kubebuilder:validation:XValidation:rule="self.all(t, has(t.key) && size(t.key) > 0 && !(t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master']))",message="spec.tolerations must have a non-empty key and must not tolerate control-plane nodes"
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// scheduling configures sticky node cache affinity, custom pod/node affinity,
@@ -330,7 +333,7 @@ type RootDiskSpec struct {
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
-// +kubebuilder:validation:XValidation:rule="!['devbox-init', 'rootdisk', 'docker-data', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
+// +kubebuilder:validation:XValidation:rule="!['devbox-init', 'devbox-state', 'rootdisk', 'docker-data', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
 // +kubebuilder:validation:XValidation:rule="(has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret) ? 1 : 0) + (has(self.configMap) ? 1 : 0) + (has(self.emptyDir) ? 1 : 0) == 1",message="volumes[] must specify exactly one of persistentVolumeClaim, secret, configMap, or emptyDir"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0)",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (!self.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !self.persistentVolumeClaim.claimName.endsWith('-docker'))",message="volumes[].persistentVolumeClaim.claimName must not reference a managed DevBox rootdisk or docker PVC"
@@ -340,7 +343,7 @@ type RootDiskSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith('/') && !self.subPath.endsWith('/') && !self.subPath.contains('//') && !self.subPath.split('/').exists(seg, seg == '.' || seg == '..'))",message="volumes[].subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
-// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/mnt/.devbox-docker', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/dev/shm'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /dev/shm, /proc, /sys, /dev)"
+// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/mnt/.devbox-docker', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/run/devbox-state', '/dev/shm', '/var/lib/devbox', '/etc/profile.d'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /run/devbox-state, /dev/shm, /var/lib/devbox, /etc/profile.d, /proc, /sys, /dev)"
 type DevBoxVolume struct {
 	// name identifies the volume and must follow DNS-1123 label rules.
 	// +kubebuilder:validation:MinLength=1
@@ -520,9 +523,11 @@ type DevBoxLifecycle struct {
 	RetentionExempt bool `json:"retentionExempt,omitempty"`
 
 	// deletionProtection prevents accidental deletion of the DevBox via the
-	// validating admission webhook until this flag is cleared.
+	// validating admission webhook and controller finalizer until cleared.
+	// Pointer-typed so a DevBox can explicitly set false to opt out of a
+	// DevBoxTemplate's deletionProtection: true.
 	// +optional
-	DeletionProtection bool `json:"deletionProtection,omitempty"`
+	DeletionProtection *bool `json:"deletionProtection,omitempty"`
 
 	// postCreateCommand is executed once inside the DevBox rootfs after the
 	// persistent root disk is first initialized.
@@ -536,10 +541,19 @@ type DevBoxLifecycle struct {
 	PostStartCommand []string `json:"postStartCommand,omitempty"`
 }
 
+// IsDeletionProtected reports whether deletionProtection is explicitly enabled.
+func (l DevBoxLifecycle) IsDeletionProtected() bool {
+	return l.DeletionProtection != nil && *l.DeletionProtection
+}
+
 // DevBoxProbe configures an HTTP or TCP readiness/startup probe on the main
 // DevBox container. Only HTTPGet and TCPSocket handlers are supported.
+// Probe.Host (httpGet.host / tcpSocket.host) must be empty: kubelet defaults
+// an empty host to the Pod IP, whereas any non-empty host (including 127.0.0.1
+// or localhost) targets the node's own network namespace and is rejected to
+// prevent kubelet host-loopback SSRF.
 // +kubebuilder:validation:XValidation:rule="(has(self.httpGet) ? 1 : 0) + (has(self.tcpSocket) ? 1 : 0) == 1",message="probe must specify exactly one of httpGet or tcpSocket"
-// +kubebuilder:validation:XValidation:rule="(!has(self.httpGet) || !has(self.httpGet.host) || size(self.httpGet.host) == 0 || self.httpGet.host == '127.0.0.1' || self.httpGet.host == 'localhost') && (!has(self.tcpSocket) || !has(self.tcpSocket.host) || size(self.tcpSocket.host) == 0 || self.tcpSocket.host == '127.0.0.1' || self.tcpSocket.host == 'localhost')",message="probe host must be empty or loopback (127.0.0.1/localhost)"
+// +kubebuilder:validation:XValidation:rule="(!has(self.httpGet) || !has(self.httpGet.host) || size(self.httpGet.host) == 0) && (!has(self.tcpSocket) || !has(self.tcpSocket.host) || size(self.tcpSocket.host) == 0)",message="probe host must be empty; non-empty host is rejected to prevent kubelet host-loopback SSRF"
 type DevBoxProbe struct {
 	// httpGet specifies an HTTP GET request to perform.
 	// +optional
@@ -578,31 +592,35 @@ type DevBoxProbe struct {
 // DevBoxSecurity configures optional non-root user and group identities for
 // the DevBox container and SSH sessions while preserving the zero-privilege
 // RuntimeDefault Seccomp and dropped-capabilities boundary.
-// +kubebuilder:validation:XValidation:rule="!has(self.runAsUser) || self.runAsUser >= 0",message="security.runAsUser must be non-negative"
-// +kubebuilder:validation:XValidation:rule="!has(self.runAsGroup) || self.runAsGroup >= 0",message="security.runAsGroup must be non-negative"
-// +kubebuilder:validation:XValidation:rule="!has(self.fsGroup) || self.fsGroup >= 0",message="security.fsGroup must be non-negative"
-// +kubebuilder:validation:XValidation:rule="!has(self.supplementalGroups) || self.supplementalGroups.all(g, g >= 0)",message="security.supplementalGroups entries must be non-negative"
+// +kubebuilder:validation:XValidation:rule="!has(self.runAsUser) || (self.runAsUser >= 0 && self.runAsUser <= 2147483647)",message="security.runAsUser must be between 0 and 2147483647"
+// +kubebuilder:validation:XValidation:rule="!has(self.runAsGroup) || (self.runAsGroup >= 0 && self.runAsGroup <= 2147483647)",message="security.runAsGroup must be between 0 and 2147483647"
+// +kubebuilder:validation:XValidation:rule="!has(self.fsGroup) || (self.fsGroup >= 0 && self.fsGroup <= 2147483647)",message="security.fsGroup must be between 0 and 2147483647"
+// +kubebuilder:validation:XValidation:rule="!has(self.supplementalGroups) || self.supplementalGroups.all(g, g >= 0 && g <= 2147483647)",message="security.supplementalGroups entries must be between 0 and 2147483647"
 type DevBoxSecurity struct {
 	// runAsUser sets the UID for the user process and SSH login sessions.
 	// Omitted runs as UID 0 (root inside the container).
 	// +optional
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	RunAsUser *int64 `json:"runAsUser,omitempty"`
 
 	// runAsGroup sets the primary GID for the user process and SSH login sessions.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	RunAsGroup *int64 `json:"runAsGroup,omitempty"`
 
 	// fsGroup sets the Pod-level fsGroup so mounted volumes are writable by this GID.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	FSGroup *int64 `json:"fsGroup,omitempty"`
 
 	// supplementalGroups adds extra GIDs to the Pod SecurityContext.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:Minimum=0
+	// +kubebuilder:validation:items:Maximum=2147483647
 	SupplementalGroups []int64 `json:"supplementalGroups,omitempty"`
 }
 
@@ -625,12 +643,11 @@ type DockerSpec struct {
 }
 
 // DockerDiskSpec configures the optional persistent Docker data block volume.
-// +kubebuilder:validation:XValidation:rule="!has(self.size) || quantity(self.size).compareTo(quantity('0')) > 0",message="docker.dataDisk.size must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.size) || quantity(self.size).compareTo(quantity('0')) >= 0",message="docker.dataDisk.size must not be negative"
 type DockerDiskSpec struct {
 	// size is the volume size; online expansion is supported, shrinking is not.
-	// Defaults to 50Gi when omitted.
+	// Defaults to 50Gi when omitted and no DevBoxTemplate overrides it.
 	// +optional
-	// +kubebuilder:default="50Gi"
 	// +kubebuilder:validation:XIntOrString
 	Size resource.Quantity `json:"size,omitempty"`
 
@@ -791,7 +808,7 @@ type DevBoxStatus struct {
 	ScheduledReleaseTime *metav1.Time `json:"scheduledReleaseTime,omitempty"`
 
 	// archivedUsageSeconds accumulates the closed durations of usage segments
-	// trimmed from status.segments once the 256-entry window is exceeded, so
+	// trimmed from status.segments once the 32-entry window is exceeded, so
 	// totalUsageSeconds remains strictly monotonic over the DevBox lifetime.
 	// +optional
 	ArchivedUsageSeconds int64 `json:"archivedUsageSeconds,omitempty"`
@@ -800,7 +817,9 @@ type DevBoxStatus struct {
 	// +optional
 	TotalUsageSeconds int64 `json:"totalUsageSeconds,omitempty"`
 
-	// segments is the metering ledger, newest last.
+	// segments is the metering ledger, newest last. At most 32 recent usage
+	// segments are retained (older closed segments are folded into
+	// archivedUsageSeconds for scale and memory efficiency).
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	Segments []UsageSegment `json:"segments,omitempty"`
@@ -870,7 +889,7 @@ type DevBoxEndpoints struct {
 	SSH string `json:"ssh,omitempty"`
 
 	// ports maps an access port name to its public URL, for example
-	// "web": "https://web-demo.team-a.dev.example.com:7443/".
+	// "web": "https://web-demo-team-a-a1b2c3d4.dev.example.com:7443/".
 	// +optional
 	Ports map[string]string `json:"ports,omitempty"`
 }

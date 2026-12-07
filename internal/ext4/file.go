@@ -32,6 +32,9 @@ const (
 	// maxLogicalBlock bounds holes "to infinity": extents address 32-bit
 	// logical blocks.
 	maxLogicalBlock = uint64(1) << 32
+	// maxSymlinkSize caps symlink target lengths (allowing valid multi-block
+	// symlinks on 1 KiB block filesystems while bounding allocation).
+	maxSymlinkSize = 64 << 10
 )
 
 type runKind uint8
@@ -83,6 +86,7 @@ type extentMapper struct {
 	root [60]byte
 
 	// cached leaf covering logical blocks [leafLo, leafHi)
+	inlineLeaf     [4]extent // backing storage for depth-0 in-inode extent leaves
 	leaf           []extent
 	leafLo, leafHi uint64
 	haveLeaf       bool
@@ -152,6 +156,12 @@ func (m *extentMapper) loadLeaf(lblk uint64) error {
 	if err != nil {
 		return err
 	}
+	pinnedHandle := -1
+	defer func() {
+		if pinnedHandle >= 0 {
+			img.cache.release(pinnedHandle)
+		}
+	}()
 	lo, hi := uint64(0), maxLogicalBlock
 	for h.depth > 0 {
 		if h.entries == 0 {
@@ -184,10 +194,14 @@ func (m *extentMapper) loadLeaf(lblk uint64) error {
 		if child == 0 || child >= img.sb.blocksCount {
 			return corruptf("inode %d: extent index points to block %d", m.ino, child)
 		}
-		b, err := img.readBlock(child)
+		b, handle, err := img.readBlock(child)
 		if err != nil {
 			return err
 		}
+		if pinnedHandle >= 0 {
+			img.cache.release(pinnedHandle)
+		}
+		pinnedHandle = handle
 		ch, err := parseExtentHeader(b, m.ino)
 		if err != nil {
 			return err
@@ -197,7 +211,12 @@ func (m *extentMapper) loadLeaf(lblk uint64) error {
 		}
 		node, h = b, ch
 	}
-	leaf := make([]extent, 0, h.entries)
+	var leaf []extent
+	if h.entries <= len(m.inlineLeaf) {
+		leaf = m.inlineLeaf[:0]
+	} else {
+		leaf = make([]extent, 0, h.entries)
+	}
 	var prevEnd uint64
 	for i := 0; i < h.entries; i++ {
 		e := node[12+12*i:]
@@ -298,16 +317,19 @@ func (m *indirectMapper) walk(ptr uint32, level int, off, per uint64) (blockRun,
 		if err := m.checkPtr(ptr); err != nil {
 			return blockRun{}, err
 		}
-		b, err := m.img.readBlock(uint64(ptr))
+		b, handle, err := m.img.readBlock(uint64(ptr))
 		if err != nil {
 			return blockRun{}, err
 		}
 		get := func(i int) uint32 { return binary.LittleEndian.Uint32(b[4*i:]) }
 		idx := off / sub
 		if level == 1 {
-			return m.scan(get, int(idx), int(per), 1<<16)
+			run, err := m.scan(get, int(idx), int(per), 1<<16)
+			m.img.cache.release(handle)
+			return run, err
 		}
 		ptr = get(int(idx))
+		m.img.cache.release(handle)
 		off %= sub
 		level--
 	}
@@ -476,7 +498,7 @@ func (img *Image) Readlink(ino *Inode) (string, error) {
 	if ino.encrypted() {
 		return "", fmt.Errorf("inode %d: %w", ino.Number, ErrEncrypted)
 	}
-	if ino.Size > 4096 || ino.Size > img.blockSize {
+	if ino.Size < 0 || ino.Size > maxSymlinkSize {
 		return "", corruptf("inode %d: symlink size %d", ino.Number, ino.Size)
 	}
 	if img.isFastSymlink(ino) {

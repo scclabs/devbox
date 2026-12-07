@@ -17,8 +17,6 @@ rules:
   verbs:
   - create
   - get
-  - list
-  - watch
 - apiGroups:
   - ""
   resources:
@@ -95,7 +93,6 @@ rules:
   resources:
   - devboxcommits/finalizers
   - devboxes/finalizers
-  - devboxoperations/finalizers
   - imageprewarms/finalizers
   verbs:
   - update
@@ -133,6 +130,12 @@ rules:
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
+  - gateways
+  verbs:
+  - get
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
   - grpcroutes
   - httproutes
   - tcproutes
@@ -167,6 +170,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
+  - volumesnapshots/status
+  verbs:
+  - get
 - apiGroups:
   - sshgw.scclabs.dev
   resources:

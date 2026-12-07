@@ -21,7 +21,6 @@ import (
 	"io"
 	"io/fs"
 	"path"
-	"strings"
 
 	"github.com/scclabs/devbox/internal/ext4"
 )
@@ -95,6 +94,18 @@ func (s *Ext4Source) Inode(info fs.FileInfo) (uint64, bool) {
 	return uint64(ino.Number), true
 }
 
+// Owner returns the ext4 inode's numeric uid and gid.
+func (s *Ext4Source) Owner(info fs.FileInfo) (int, int, bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	ino, ok := info.Sys().(*ext4.Inode)
+	if !ok || ino == nil {
+		return 0, 0, false
+	}
+	return int(ino.UID), int(ino.GID), true
+}
+
 // IsWhiteout reports an OverlayFS deletion marker: a 0:0 character device or
 // a zero-byte regular file carrying an overlay.whiteout extended attribute.
 func (s *Ext4Source) IsWhiteout(_ string, info fs.FileInfo) bool {
@@ -109,14 +120,10 @@ func (s *Ext4Source) IsWhiteout(_ string, info fs.FileInfo) bool {
 		return true
 	}
 	if info.Mode().IsRegular() && ino.Size == 0 && s.Img != nil {
-		xattrs, err := s.Img.Xattrs(ino)
-		if err != nil {
-			return false
-		}
-		if _, ok := xattrs["trusted.overlay.whiteout"]; ok {
+		if _, found, err := s.Img.LookupXattr(ino, xattrTrustedWhiteout); err == nil && found {
 			return true
 		}
-		if _, ok := xattrs["user.overlay.whiteout"]; ok {
+		if _, found, err := s.Img.LookupXattr(ino, xattrUserWhiteout); err == nil && found {
 			return true
 		}
 	}
@@ -126,23 +133,55 @@ func (s *Ext4Source) IsWhiteout(_ string, info fs.FileInfo) bool {
 // Opaque reports whether the directory carries trusted.overlay.opaque=y or
 // user.overlay.opaque=y directly on its ext4 inode.
 func (s *Ext4Source) Opaque(rel string, info fs.FileInfo) bool {
-	if s.Img == nil {
+	if s.Img == nil || (info != nil && !info.IsDir()) {
 		return false
 	}
 	ino, err := s.inodeFor(rel, info)
 	if err != nil {
 		return false
 	}
-	xattrs, err := s.Img.Xattrs(ino)
-	if err != nil {
-		return false
-	}
-	for _, attr := range []string{"trusted.overlay.opaque", "user.overlay.opaque"} {
-		if val, ok := xattrs[attr]; ok && strings.TrimSpace(string(val)) == "y" {
+	for _, attr := range []string{xattrTrustedOpaque, xattrUserOpaque} {
+		if val, found, lerr := s.Img.LookupXattr(ino, attr); lerr == nil && found && isOpaqueXattrValue(val) {
 			return true
 		}
 	}
 	return false
+}
+
+// Xattrs returns safe extended attributes (root-only security.capability and
+// non-overlay user.*) from the ext4 inode.
+func (s *Ext4Source) Xattrs(rel string, info fs.FileInfo) (map[string][]byte, error) {
+	if s.Img == nil || info == nil {
+		return nil, nil
+	}
+	mode := info.Mode()
+	if !mode.IsRegular() && !mode.IsDir() {
+		return nil, nil
+	}
+	ino, err := s.inodeFor(rel, info)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := s.Img.Xattrs(ino)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	uid := int(ino.UID)
+	isRegular := mode.IsRegular()
+	var out map[string][]byte
+	for k, v := range raw {
+		if !isSafeCommitXattr(k, uid, true, isRegular) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]byte)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 func (s *Ext4Source) inodeFor(rel string, info fs.FileInfo) (*ext4.Inode, error) {

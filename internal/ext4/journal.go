@@ -44,7 +44,31 @@ const (
 	jbd2FlagEscape   = 0x1
 	jbd2FlagSameUUID = 0x2
 	jbd2FlagLastTag  = 0x8
+
+	// Hard caps on journal replay work and memory to prevent OOM DoS from
+	// crafted sparse images that repeat descriptor or revoke blocks via
+	// extents or indirect maps.
+	maxJournalBlocks  = 1 << 18 // 262,144 blocks (1 GiB at 4 KiB block size)
+	maxJournalTags    = 1 << 18 // 262,144 descriptor tags across all txns
+	maxJournalRevokes = 1 << 18 // 262,144 revoke entries across the scan
+	maxJournalOverlay = 1 << 18 // 262,144 unique replayed filesystem blocks
+
+	journalReadAheadBytes = 256 << 10
 )
+
+type journalLimits struct {
+	maxBlocks  uint64
+	maxTags    int
+	maxRevokes int
+	maxOverlay int
+}
+
+var defaultJournalLimits = journalLimits{
+	maxBlocks:  maxJournalBlocks,
+	maxTags:    maxJournalTags,
+	maxRevokes: maxJournalRevokes,
+	maxOverlay: maxJournalOverlay,
+}
 
 // overlayBlock locates the replayed contents of a filesystem block: the
 // physical (fs) block number of the journal block that holds it.
@@ -53,15 +77,14 @@ type overlayBlock struct {
 	escape bool
 }
 
-func (img *Image) readOverlay(ob overlayBlock) ([]byte, error) {
-	b := make([]byte, img.blockSize)
-	if err := img.readRaw(b, int64(ob.pblk)*img.blockSize); err != nil {
-		return nil, fmt.Errorf("ext4: journal block %d: %w", ob.pblk, err)
+func (img *Image) readOverlayInto(dst []byte, ob overlayBlock) error {
+	if err := img.readRaw(dst, int64(ob.pblk)*img.blockSize); err != nil {
+		return fmt.Errorf("ext4: journal block %d: %w", ob.pblk, err)
 	}
 	if ob.escape {
-		binary.BigEndian.PutUint32(b, jbd2Magic)
+		binary.BigEndian.PutUint32(dst, jbd2Magic)
 	}
-	return b, nil
+	return nil
 }
 
 type journalSuper struct {
@@ -108,18 +131,18 @@ func (js *journalSuper) csum() bool {
 	return js.incompat&(jbd2IncompatCsumV2|jbd2IncompatCsumV3) != 0
 }
 
+// tagBytes returns the on-disk size of a jbd2 descriptor block tag.
+// Per Linux include/linux/jbd2.h, CSUM_V3 uses 16-byte journal_block_tag3_t;
+// CSUM_V2 reuses the existing 2-byte t_checksum field inside the 12-byte
+// (64-bit) or 8-byte (32-bit) journal_block_tag_t.
 func (js *journalSuper) tagBytes() int {
 	if js.incompat&jbd2IncompatCsumV3 != 0 {
 		return 16
 	}
-	sz := 12
-	if js.incompat&jbd2IncompatCsumV2 != 0 {
-		sz += 2
-	}
 	if js.incompat&jbd2Incompat64Bit != 0 {
-		return sz
+		return 12
 	}
-	return sz - 4
+	return 8
 }
 
 // journalSource reads journal blocks by logical journal block number.
@@ -148,6 +171,7 @@ func tidGT(x, y uint32) bool { return int32(x-y) > 0 }
 
 type replayScanner struct {
 	src      journalSource
+	limits   journalLimits
 	bs       int
 	first    uint64
 	last     uint64
@@ -159,14 +183,17 @@ type replayScanner struct {
 	tagBytes int
 	tailSize int
 
-	committed  []journalTxn
-	revoked    map[uint64]uint32
-	seq        uint32
-	cur        journalTxn
-	curRevokes []uint64
+	descBuf      []byte
+	committed    []journalTxn
+	revoked      map[uint64]uint32
+	seq          uint32
+	cur          journalTxn
+	curRevokes   []uint64
+	totalTags    int
+	totalRevokes int
 }
 
-func newReplayScanner(js journalSuper, src journalSource) *replayScanner {
+func newReplayScanner(js journalSuper, src journalSource, limits journalLimits) *replayScanner {
 	csum := js.csum()
 	tailSize := 0
 	if csum {
@@ -174,6 +201,7 @@ func newReplayScanner(js journalSuper, src journalSource) *replayScanner {
 	}
 	return &replayScanner{
 		src:      src,
+		limits:   limits,
 		bs:       int(js.blockSize),
 		first:    uint64(js.first),
 		last:     uint64(js.maxLen),
@@ -198,17 +226,20 @@ func (s *replayScanner) wrap(i uint64) uint64 {
 }
 
 func (s *replayScanner) verifyTail(b []byte) bool {
-	tmp := append([]byte(nil), b...)
-	want := binary.BigEndian.Uint32(tmp[s.bs-4:])
-	binary.BigEndian.PutUint32(tmp[s.bs-4:], 0)
-	return crc32cRaw(s.seed, tmp) == want
+	want := binary.BigEndian.Uint32(b[s.bs-4:])
+	var zero [4]byte
+	c := crc32cRaw(s.seed, b[:s.bs-4])
+	c = crc32cRaw(c, zero[:])
+	return c == want
 }
 
 func (s *replayScanner) verifyCommit(b []byte) bool {
-	tmp := append([]byte(nil), b...)
-	want := binary.BigEndian.Uint32(tmp[16:])
-	binary.BigEndian.PutUint32(tmp[16:], 0)
-	return crc32cRaw(s.seed, tmp) == want
+	want := binary.BigEndian.Uint32(b[16:])
+	var zero [4]byte
+	c := crc32cRaw(s.seed, b[:16])
+	c = crc32cRaw(c, zero[:])
+	c = crc32cRaw(c, b[20:s.bs])
+	return c == want
 }
 
 func (s *replayScanner) verifyData(b []byte, seq, want uint32) bool {
@@ -238,8 +269,17 @@ func (s *replayScanner) decodeTag(raw []byte) (fsblk uint64, flags, tsum uint32)
 }
 
 func (s *replayScanner) scanDescriptor(b []byte, next, visited uint64) (advance uint64, ok bool, err error) {
-	if s.csum && !s.verifyTail(b) {
-		return 0, false, nil
+	if s.csum {
+		if !s.verifyTail(b) {
+			return 0, false, nil
+		}
+		// Copy the descriptor block before reading tagged data blocks because
+		// the journalSource may reuse a read-ahead slab buffer across reads.
+		if len(s.descBuf) != s.bs {
+			s.descBuf = make([]byte, s.bs)
+		}
+		copy(s.descBuf, b)
+		b = s.descBuf
 	}
 	advance = 1
 	var tags []journalTag
@@ -249,6 +289,9 @@ func (s *replayScanner) scanDescriptor(b []byte, next, visited uint64) (advance 
 		advance++
 		if visited+advance > s.logLen {
 			return 0, false, nil // descriptor claims more blocks than the log holds
+		}
+		if s.totalTags+len(tags)+1 > s.limits.maxTags {
+			return 0, false, corruptf("journal tag count exceeds limit %d", s.limits.maxTags)
 		}
 		if s.csum {
 			data, err := s.src.read(jblk)
@@ -268,6 +311,7 @@ func (s *replayScanner) scanDescriptor(b []byte, next, visited uint64) (advance 
 			break
 		}
 	}
+	s.totalTags += len(tags)
 	s.cur.tags = append(s.cur.tags, tags...)
 	return advance, true, nil
 }
@@ -282,25 +326,30 @@ func (s *replayScanner) handleCommit(b []byte) bool {
 			s.revoked[r] = s.seq
 		}
 	}
-	s.curRevokes = nil
+	s.curRevokes = s.curRevokes[:0]
 	s.seq++
 	s.cur = journalTxn{seq: s.seq}
 	return true
 }
 
-func (s *replayScanner) handleRevoke(b []byte) bool {
+func (s *replayScanner) handleRevoke(b []byte) (bool, error) {
 	if s.csum && !s.verifyTail(b) {
-		return false
+		return false, nil
 	}
 	be := binary.BigEndian
 	rcount := int(be.Uint32(b[12:]))
 	if rcount < 16 || rcount > s.bs-s.tailSize {
-		return false
+		return false, nil
 	}
 	rec := 4
 	if s.is64 {
 		rec = 8
 	}
+	entries := (rcount - 16) / rec
+	if s.totalRevokes+entries > s.limits.maxRevokes {
+		return false, corruptf("journal revoke entries exceed limit %d", s.limits.maxRevokes)
+	}
+	s.totalRevokes += entries
 	for off := 16; off+rec <= rcount; off += rec {
 		if s.is64 {
 			s.curRevokes = append(s.curRevokes, be.Uint64(b[off:]))
@@ -308,7 +357,7 @@ func (s *replayScanner) handleRevoke(b []byte) bool {
 			s.curRevokes = append(s.curRevokes, uint64(be.Uint32(b[off:])))
 		}
 	}
-	return true
+	return true, nil
 }
 
 // planReplay implements the jbd2 recovery passes (scan, revoke, replay)
@@ -323,6 +372,10 @@ func (s *replayScanner) handleRevoke(b []byte) bool {
 // skips just those blocks); stopping instead keeps a torn snapshot
 // consistent with some earlier point in time.
 func planReplay(js journalSuper, src journalSource) (replayPlan, error) {
+	return planReplayWithLimits(js, src, defaultJournalLimits)
+}
+
+func planReplayWithLimits(js journalSuper, src journalSource, limits journalLimits) (replayPlan, error) {
 	plan := replayPlan{blocks: map[uint64]journalTag{}}
 	if js.start == 0 {
 		return plan, nil // clean journal
@@ -330,11 +383,17 @@ func planReplay(js journalSuper, src journalSource) (replayPlan, error) {
 	if js.incompat&jbd2IncompatFastCommit != 0 {
 		return plan, unsupportedf("journal fast commit replay")
 	}
+	if js.blockSize < 1024 || js.blockSize > 65536 || js.blockSize&(js.blockSize-1) != 0 {
+		return plan, corruptf("journal block size %d", js.blockSize)
+	}
 	if js.first == 0 || js.first >= js.maxLen || js.start < js.first || js.start >= js.maxLen {
 		return plan, corruptf("journal geometry first=%d start=%d maxlen=%d", js.first, js.start, js.maxLen)
 	}
+	if uint64(js.maxLen) > limits.maxBlocks {
+		return plan, corruptf("journal length %d exceeds limit %d", js.maxLen, limits.maxBlocks)
+	}
 
-	s := newReplayScanner(js, src)
+	s := newReplayScanner(js, src, limits)
 	be := binary.BigEndian
 	next := uint64(js.start)
 
@@ -363,7 +422,11 @@ scan:
 				break scan
 			}
 		case jbd2Revoke:
-			if !s.handleRevoke(b) {
+			ok, err := s.handleRevoke(b)
+			if err != nil {
+				return plan, err
+			}
+			if !ok {
 				break scan
 			}
 		default:
@@ -379,6 +442,9 @@ scan:
 				plan.revoked++
 				continue
 			}
+			if _, exists := plan.blocks[tag.fsblk]; !exists && len(plan.blocks) >= limits.maxOverlay {
+				return plan, corruptf("journal replayed blocks exceed limit %d", limits.maxOverlay)
+			}
 			plan.blocks[tag.fsblk] = tag
 		}
 	}
@@ -387,18 +453,79 @@ scan:
 }
 
 // inodeJournalSource reads the internal journal through the journal inode's
-// block map (resolved on the raw, un-replayed image).
+// block map (resolved on the raw, un-replayed image), buffering 256 KiB
+// contiguous runs to avoid per-block ReadAt RPCs during replay.
 type inodeJournalSource struct {
-	f  *fileReader
-	bs int64
+	f         *fileReader
+	bs        int64
+	maxBlocks uint64
+
+	bufStart uint64
+	bufCount uint64
+	buf      []byte
+}
+
+func newInodeJournalSource(f *fileReader, bs int64, maxBlocks uint64) *inodeJournalSource {
+	return &inodeJournalSource{
+		f:         f,
+		bs:        bs,
+		maxBlocks: maxBlocks,
+	}
 }
 
 func (s *inodeJournalSource) read(i uint64) ([]byte, error) {
-	b := make([]byte, s.bs)
-	if _, err := s.f.ReadAt(b, int64(i)*s.bs); err != nil && err != io.EOF {
+	if s.bufCount > 0 && i >= s.bufStart && i < s.bufStart+s.bufCount {
+		off := int64(i-s.bufStart) * s.bs
+		return s.buf[off : off+s.bs], nil
+	}
+	maxRead := uint64(max(journalReadAheadBytes/s.bs, 1))
+	if i < s.maxBlocks {
+		run, err := s.f.mapRun(i)
+		if err != nil {
+			return nil, err
+		}
+		if run.kind == runData && run.count > 0 {
+			cnt := min(run.count, maxRead, s.maxBlocks-i)
+			maxImgBlk := uint64(s.f.img.size / s.bs)
+			if run.pblk < maxImgBlk {
+				cnt = min(cnt, maxImgBlk-run.pblk)
+			} else {
+				cnt = 1
+			}
+			if cnt > 0 {
+				need := int(cnt) * int(s.bs)
+				if cap(s.buf) < need {
+					alloc := int(min(maxRead, s.maxBlocks)) * int(s.bs)
+					alloc = max(alloc, need)
+					s.buf = make([]byte, need, alloc)
+				} else {
+					s.buf = s.buf[:need]
+				}
+				if err := s.f.img.readRaw(s.buf, int64(run.pblk)*s.bs); err != nil {
+					s.bufCount = 0
+					return nil, err
+				}
+				s.bufStart = i
+				s.bufCount = cnt
+				return s.buf[:s.bs], nil
+			}
+		}
+	}
+	// Fallback for holes, unwritten runs, or out-of-range blocks.
+	need := int(s.bs)
+	if cap(s.buf) < need {
+		s.buf = make([]byte, need)
+	} else {
+		s.buf = s.buf[:need]
+		clear(s.buf)
+	}
+	s.bufCount = 0
+	if _, err := s.f.ReadAt(s.buf, int64(i)*s.bs); err != nil && err != io.EOF {
 		return nil, err
 	}
-	return b, nil
+	s.bufStart = i
+	s.bufCount = 1
+	return s.buf, nil
 }
 
 func (s *inodeJournalSource) phys(i uint64) (uint64, error) {
@@ -426,10 +553,11 @@ func (img *Image) replayJournal() error {
 	if err != nil {
 		return err
 	}
-	src := &inodeJournalSource{f: f, bs: img.blockSize}
 	if jino.Size < img.blockSize {
 		return corruptf("journal inode too small (%d bytes)", jino.Size)
 	}
+	jinoBlocks := uint64(jino.Size / img.blockSize)
+	src := newInodeJournalSource(f, img.blockSize, jinoBlocks)
 	b, err := src.read(0)
 	if err != nil {
 		return err
@@ -443,8 +571,12 @@ func (img *Image) replayJournal() error {
 	}
 	// Bounding the log by the image size also bounds the scan's work and
 	// memory when a hostile block map repeats the same journal block.
-	if uint64(js.maxLen) > uint64(jino.Size/img.blockSize) || int64(js.maxLen) > img.size/img.blockSize {
+	if uint64(js.maxLen) > jinoBlocks || int64(js.maxLen) > img.size/img.blockSize {
 		return corruptf("journal length %d exceeds journal inode (%d bytes) or image", js.maxLen, jino.Size)
+	}
+	src.maxBlocks = uint64(js.maxLen)
+	if src.bufCount > src.maxBlocks {
+		src.bufCount = src.maxBlocks
 	}
 	plan, err := planReplay(js, src)
 	if err != nil {

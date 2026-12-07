@@ -30,7 +30,7 @@ import (
 )
 
 func writeFormattedObject(w io.Writer, format string, obj runtime.Object) error {
-	sch := newScheme()
+	sch := cliScheme()
 	ensureObjectGVK(sch, obj)
 	switch format {
 	case outputJSON:

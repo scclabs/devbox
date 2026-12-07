@@ -18,11 +18,10 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -55,21 +54,10 @@ func (r *DevBoxReconciler) eventf(obj runtime.Object, eventType, reason, message
 // aligned after an idle timeout or preemption while leaving all other spec
 // fields untouched.
 func (r *DevBoxReconciler) setDesiredStateStopped(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
-	patch := &unstructured.Unstructured{}
-	patch.SetGroupVersionKind(devpilotv1alpha1.GroupVersion.WithKind("DevBox"))
-	patch.SetNamespace(box.Namespace)
-	patch.SetName(box.Name)
-	patch.Object["spec"] = map[string]any{
-		"desiredState": string(devpilotv1alpha1.DesiredStateStopped),
+	if err := applyDesiredState(ctx, r.Client, box, devpilotv1alpha1.DesiredStateStopped, lifecycleFieldManager, nil); err != nil {
+		return err
 	}
-	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(patch),
-		client.FieldOwner(lifecycleFieldManager), client.ForceOwnership); err != nil {
-		return fmt.Errorf("set desiredState=Stopped on devbox %s: %w", box.Name, err)
-	}
-	box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
-	if gen := patch.GetGeneration(); gen > 0 {
-		box.Generation = gen
-	}
+	r.recordRVFence(box)
 	return nil
 }
 
@@ -133,10 +121,35 @@ func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.De
 	return "", false
 }
 
+// markPreempting records an in-progress graceful stop after preemption while
+// the evicted pod still exists (for example, holding a finalizer or finishing
+// termination) so Phase progresses cleanly Running -> Stopping -> Stopped
+// without oscillating back to Stopped while the pod is alive.
+func (r *DevBoxReconciler) markPreempting(box *devpilotv1alpha1.DevBox, reason, message string, now time.Time) {
+	alreadyPreempting := box.Status.Phase == devpilotv1alpha1.PhaseStopping &&
+		box.Status.StopReason == devpilotv1alpha1.StopReasonPreempted
+	box.Status.Phase = devpilotv1alpha1.PhaseStopping
+	box.Status.StopReason = devpilotv1alpha1.StopReasonPreempted
+	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
+	box.Status.PrepulledNode = ""
+	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
+	box.Status.Message = message
+	closeSegment(box, now, devpilotv1alpha1.EndReasonPreempted)
+	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
+	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
+	r.setCondition(box, ConditionPreempted, metav1ConditionTrue, reason, message)
+	if !alreadyPreempting {
+		r.eventf(box, corev1.EventTypeWarning, "Preempted", message)
+		RecordLifecycleEvent(lifecycleEventPreempted)
+	}
+}
+
 // markPreempted moves the devbox to Stopped with stopReason=Preempted. The root
 // disk is untouched so setting desiredState back to Running resumes on the same
 // overlay.
 func (r *DevBoxReconciler) markPreempted(box *devpilotv1alpha1.DevBox, reason, message string) {
+	alreadyPreempting := box.Status.Phase == devpilotv1alpha1.PhaseStopping &&
+		box.Status.StopReason == devpilotv1alpha1.StopReasonPreempted
 	now := nowUTC()
 	box.Status.Phase = devpilotv1alpha1.PhaseStopped
 	box.Status.StopReason = devpilotv1alpha1.StopReasonPreempted
@@ -154,6 +167,8 @@ func (r *DevBoxReconciler) markPreempted(box *devpilotv1alpha1.DevBox, reason, m
 	box.Status.Message = message
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 	r.setCondition(box, ConditionPreempted, metav1ConditionTrue, reason, message)
-	r.eventf(box, corev1.EventTypeWarning, "Preempted", message)
-	RecordLifecycleEvent(lifecycleEventPreempted)
+	if !alreadyPreempting {
+		r.eventf(box, corev1.EventTypeWarning, "Preempted", message)
+		RecordLifecycleEvent(lifecycleEventPreempted)
+	}
 }

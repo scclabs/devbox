@@ -21,6 +21,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -759,4 +761,554 @@ func TestConcurrentReads(t *testing.T) {
 			t.Error(err)
 		}
 	}
+}
+
+func TestReplayedSuperblockBlockSizeMismatch(t *testing.T) {
+	raw, err := os.ReadFile(fixturePath(t, "dirty-legacy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Open without replay to locate the physical blocks of the journal inode.
+	img, err := OpenWithOptions(bytes.NewReader(raw), int64(len(raw)), Options{SkipJournalReplay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := int(img.blockSize)
+	jino, err := img.Inode(img.sb.journalInum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jf, err := img.openReader(jino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pblks := make([]uint64, 4)
+	for i := range pblks {
+		r, err := jf.mapRun(uint64(i))
+		if err != nil || r.kind != runData {
+			t.Fatalf("mapRun(%d): run=%+v err=%v", i, r, err)
+		}
+		pblks[i] = r.pblk
+	}
+
+	be := binary.BigEndian
+	jblk := func(i int) []byte {
+		off := int(pblks[i]) * bs
+		blk := raw[off : off+bs]
+		clear(blk)
+		return blk
+	}
+	// Block 0: jbd2 v2 superblock (no checksum, 32-bit tags).
+	jsb := jblk(0)
+	be.PutUint32(jsb[0:], jbd2Magic)
+	be.PutUint32(jsb[4:], jbd2SuperV2)
+	be.PutUint32(jsb[0xC:], uint32(bs))
+	be.PutUint32(jsb[0x10:], 16)
+	be.PutUint32(jsb[0x14:], 1)
+	be.PutUint32(jsb[0x18:], 1)
+	be.PutUint32(jsb[0x1C:], 1)
+	be.PutUint32(jsb[0x28:], jbd2IncompatRevoke)
+
+	// Block 1: descriptor with 1 tag targeting the superblock's fs block.
+	sbBlk := uint64(superblockOffset / img.blockSize)
+	desc := jblk(1)
+	be.PutUint32(desc[0:], jbd2Magic)
+	be.PutUint32(desc[4:], jbd2Descriptor)
+	be.PutUint32(desc[8:], 1)
+	be.PutUint32(desc[12:], uint32(sbBlk))
+	be.PutUint16(desc[18:], jbd2FlagLastTag)
+
+	// Block 2: replayed copy of sbBlk with logBlockSize bumped by 1.
+	sbCopy := jblk(2)
+	copy(sbCopy, raw[int(sbBlk)*bs:int(sbBlk+1)*bs])
+	sbOff := int(superblockOffset % img.blockSize)
+	binary.LittleEndian.PutUint32(sbCopy[sbOff+0x18:], img.sb.logBlockSize+1)
+
+	// Block 3: commit for seq 1.
+	commit := jblk(3)
+	be.PutUint32(commit[0:], jbd2Magic)
+	be.PutUint32(commit[4:], jbd2Commit)
+	be.PutUint32(commit[8:], 1)
+
+	_, err = Open(bytes.NewReader(raw), int64(len(raw)))
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open with mismatched replayed logBlockSize: err = %v, want ErrCorrupt", err)
+	}
+	if !strings.Contains(err.Error(), "block size log") {
+		t.Errorf("unexpected error message: %v", err)
+	}
+}
+
+func TestMultiBlockSymlink1KiB(t *testing.T) {
+	raw, err := os.ReadFile(fixturePath(t, "tiny"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := Open(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.BlockSize() != 1024 {
+		t.Fatalf("tiny blockSize = %d, want 1024", img.BlockSize())
+	}
+	// z.txt is a 3000-byte (3-block) regular file on this 1 KiB block filesystem.
+	zino, err := img.Lookup("z.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTarget := string(readAll(t, img, "z.txt"))
+	if len(wantTarget) != 3000 {
+		t.Fatalf("z.txt len = %d, want 3000", len(wantTarget))
+	}
+
+	// Patch z.txt's on-disk inode mode from regular file to symlink.
+	ipg := uint64(img.sb.inodesPerGroup)
+	g := uint64(zino.Number-1) / ipg
+	idx := uint64(zino.Number-1) % ipg
+	table, err := img.inodeTable(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inoOff := table*uint64(img.blockSize) + idx*uint64(img.sb.inodeSize)
+	binary.LittleEndian.PutUint16(raw[inoOff:], sIFLNK|0o777)
+
+	img2, err := Open(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sym, err := img2.Lookup("z.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sym.IsSymlink() {
+		t.Fatalf("patched inode mode %#o is not a symlink", sym.RawMode)
+	}
+	got, err := img2.Readlink(sym)
+	if err != nil {
+		t.Fatalf("Readlink on 3-block 1KiB symlink failed: %v", err)
+	}
+	if got != wantTarget {
+		t.Errorf("Readlink len=%d mismatch want len=%d", len(got), len(wantTarget))
+	}
+
+	// Symlinks exceeding maxSymlinkSize (64 KiB) are still rejected.
+	tooBig := *sym
+	tooBig.Size = maxSymlinkSize + 1
+	if _, err := img2.Readlink(&tooBig); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("oversized symlink err = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestInodeSizeHighNonRegularGuard(t *testing.T) {
+	img := &Image{blockSize: 4096}
+	le := binary.LittleEndian
+
+	makeRaw := func(mode uint16, sizeLo, sizeHigh uint32, withXattr bool) []byte {
+		raw := make([]byte, 256)
+		le.PutUint16(raw[0x0:], mode)
+		le.PutUint32(raw[0x4:], sizeLo)
+		le.PutUint32(raw[0x6C:], sizeHigh)
+		le.PutUint16(raw[0x80:], 32) // i_extra_isize
+		if withXattr {
+			le.PutUint32(raw[160:], xattrMagic)
+		}
+		return raw
+	}
+
+	// Non-regular inodes must ignore i_size_high (ext2/3 stores i_dir_acl at 0x6C).
+	for _, tc := range []struct {
+		name string
+		mode uint16
+	}{
+		{"dir", sIFDIR | 0o755},
+		{"symlink", sIFLNK | 0o777},
+		{"chardev", sIFCHR | 0o666},
+		{"blkdev", sIFBLK | 0o660},
+		{"fifo", sIFIFO | 0o644},
+		{"socket", sIFSOCK | 0o755},
+	} {
+		ino, err := img.parseInode(12, makeRaw(tc.mode, 4096, 0x12345678, false))
+		if err != nil {
+			t.Fatalf("%s: parseInode: %v", tc.name, err)
+		}
+		if ino.Size != 4096 {
+			t.Errorf("%s: Size = %d, want 4096 (0x6C must be ignored)", tc.name, ino.Size)
+		}
+		if ino.ibody != nil {
+			t.Errorf("%s: expected nil ibody without xattrMagic", tc.name)
+		}
+	}
+
+	// Regular files must combine i_size_high << 32 | i_size_lo.
+	reg, err := img.parseInode(13, makeRaw(sIFREG|0o644, 100, 3, true))
+	if err != nil {
+		t.Fatalf("reg: parseInode: %v", err)
+	}
+	want := (int64(3) << 32) | 100
+	if reg.Size != want {
+		t.Errorf("reg: Size = %d, want %d", reg.Size, want)
+	}
+	if len(reg.ibody) == 0 {
+		t.Errorf("reg: expected non-empty ibody when xattrMagic is present")
+	}
+}
+
+func TestLookupXattr(t *testing.T) {
+	for _, fixture := range []string{"clean", "features"} {
+		t.Run(fixture, func(t *testing.T) {
+			img := openFixture(t, fixture)
+			for _, e := range loadManifest(t, fixture) {
+				if len(e.Xattrs) == 0 {
+					continue
+				}
+				ino, err := img.Lookup(e.Path)
+				if err != nil {
+					t.Fatalf("%s: lookup: %v", e.Path, err)
+				}
+				all, err := img.Xattrs(ino)
+				if err != nil {
+					t.Fatalf("%s: Xattrs: %v", e.Path, err)
+				}
+				for k, want := range all {
+					got, ok, err := img.LookupXattr(ino, k)
+					if err != nil {
+						t.Errorf("%s: LookupXattr(%q): %v", e.Path, k, err)
+					}
+					if !ok || !bytes.Equal(got, want) {
+						t.Errorf("%s: LookupXattr(%q) = (%q, %v), want (%q, true)", e.Path, k, got, ok, want)
+					}
+				}
+				if got, ok, err := img.LookupXattr(ino, "user.does.not.exist"); err != nil || ok || got != nil {
+					t.Errorf("%s: missing attr = (%q, %v, %v), want (nil, false, nil)", e.Path, got, ok, err)
+				}
+			}
+		})
+	}
+
+	t.Run("edge-cases", func(t *testing.T) {
+		img := openFixture(t, "clean")
+
+		// Inode without xattrs should skip ibody allocation completely.
+		hello, err := img.Lookup("hello.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hello.ibody != nil {
+			t.Errorf("hello.txt ibody len = %d, want nil", len(hello.ibody))
+		}
+		if val, ok, err := img.LookupXattr(hello, "user.overlay.opaque"); err != nil || ok || val != nil {
+			t.Errorf("hello.txt LookupXattr = (%v, %v, %v)", val, ok, err)
+		}
+
+		// Nil inode and unknown namespace prefix.
+		if val, ok, err := img.LookupXattr(nil, "user.overlay.opaque"); err != nil || ok || val != nil {
+			t.Errorf("nil inode = (%v, %v, %v)", val, ok, err)
+		}
+		uopaque, err := img.Lookup("uopaque")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if val, ok, err := img.LookupXattr(uopaque, "bogus.attr"); err != nil || ok || val != nil {
+			t.Errorf("unknown prefix = (%v, %v, %v)", val, ok, err)
+		}
+
+		// Zero-length value (e.g., user.overlay.whiteout = "") in ibody.
+		ibody := make([]byte, 64)
+		le := binary.LittleEndian
+		le.PutUint32(ibody[0:], xattrMagic)
+		suffix := "overlay.whiteout"
+		ibody[4] = byte(len(suffix))
+		ibody[5] = xattrIndexUser
+		le.PutUint16(ibody[6:], 0)
+		le.PutUint32(ibody[8:], 0)
+		le.PutUint32(ibody[12:], 0) // vsize == 0
+		copy(ibody[20:], suffix)
+		whIno := &Inode{Number: 99, RawMode: sIFREG | 0o644, ibody: ibody}
+		val, ok, err := img.LookupXattr(whIno, "user.overlay.whiteout")
+		if err != nil || !ok || len(val) != 0 {
+			t.Errorf("whiteout LookupXattr = (%q, %v, %v), want (\"\", true, nil)", val, ok, err)
+		}
+	})
+}
+
+func TestSplitXattrName(t *testing.T) {
+	// splitXattrName must require exact matches for POSIX ACL / richacl names
+	// rather than prefix matching, letting longer system.* names use xattrIndexSystem.
+	for _, tc := range []struct {
+		name    string
+		wantIdx uint8
+		wantSuf string
+	}{
+		{"system.posix_acl_access", xattrIndexACLAccess, ""},
+		{"system.posix_acl_default", xattrIndexACLDefault, ""},
+		{"system.richacl", xattrIndexRichACL, ""},
+		{"system.posix_acl_access_extra", xattrIndexSystem, "posix_acl_access_extra"},
+		{"system.posix_acl_default2", xattrIndexSystem, "posix_acl_default2"},
+		{"system.richacl_custom", xattrIndexSystem, "richacl_custom"},
+		{"system.data", xattrIndexSystem, "data"},
+	} {
+		idx, suf, ok := splitXattrName(tc.name)
+		if !ok || idx != tc.wantIdx || suf != tc.wantSuf {
+			t.Errorf("splitXattrName(%q) = (%d, %q, %v), want (%d, %q, true)",
+				tc.name, idx, suf, ok, tc.wantIdx, tc.wantSuf)
+		}
+	}
+}
+
+func TestWalkReadAheadCoalescing(t *testing.T) {
+	path := fixturePath(t, "clean")
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := &countingReaderAt{r: f}
+	img, err := Open(cr, st.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := cr.calls.Load()
+	count := 0
+	if err := img.Walk("/", func(_ string, _ *Inode) error {
+		count++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	calls := cr.calls.Load() - before
+	t.Logf("Walk of %d entries took %d ReadAt calls", count, calls)
+	if count < 3000 {
+		t.Fatalf("expected >= 3000 entries, got %d", count)
+	}
+	// 3000+ inodes across ~200 inode table blocks + htree dir blocks should
+	// coalesce into a few dozen 256 KiB ReadAt calls rather than hundreds.
+	if calls > 60 {
+		t.Errorf("Walk of %d entries took %d ReadAt calls, want <= 60", count, calls)
+	}
+}
+
+func TestBlockCacheEvictionAndPinning(t *testing.T) {
+	c := newBlockCache(4, 16)
+	makeBlock := func(v byte) []byte { return bytes.Repeat([]byte{v}, 16) }
+
+	// Pin all 4 slots simultaneously.
+	handles := make([]int, 4)
+	for i := range 4 {
+		b, h := c.putAndPin(uint64(i), makeBlock(byte('A'+i)))
+		if h < 0 || b[0] != byte('A'+i) {
+			t.Fatalf("slot %d: handle=%d data=%q", i, h, b)
+		}
+		if cap(b) != 16 {
+			t.Fatalf("slot %d: cap(b) = %d, want 16 (3-index slice cap)", i, cap(b))
+		}
+		handles[i] = h
+	}
+
+	// putRangeAndPin while all slots are pinned must fall back only for targetBlk.
+	slab := make([]byte, 4*16)
+	for i := range 4 {
+		copy(slab[i*16:(i+1)*16], makeBlock(byte('0'+i)))
+	}
+	fb, fh := c.putRangeAndPin(50, slab, 4, 52)
+	if fh != -1 || len(fb) != 16 || fb[0] != '2' {
+		t.Fatalf("putRangeAndPin full fallback: handle=%d data=%q", fh, fb)
+	}
+	c.release(fh)
+
+	// Inserting a 5th block while all 4 are pinned must fall back safely (handle -1)
+	// without evicting or overwriting any pinned slot.
+	b5, h5 := c.putAndPin(99, makeBlock('Z'))
+	if h5 != -1 || b5[0] != 'Z' {
+		t.Fatalf("pinned fallback: handle=%d data=%q", h5, b5)
+	}
+	c.release(h5)
+
+	// Release slot 2, then insert block 100: slot 2 must be evicted.
+	c.release(handles[2])
+	b100, h100 := c.putAndPin(100, makeBlock('X'))
+	if h100 < 0 || b100[0] != 'X' {
+		t.Fatalf("after release: handle=%d data=%q", h100, b100)
+	}
+	// Verify still-pinned slots 0, 1, 3 were never corrupted.
+	for _, i := range []int{0, 1, 3} {
+		got, h := c.get(uint64(i))
+		if got == nil || got[0] != byte('A'+i) {
+			t.Errorf("pinned block %d corrupted: %v", i, got)
+		}
+		c.release(h)
+		c.release(handles[i])
+	}
+	c.release(h100)
+
+	// Reset before verifying putRangeAndPin used bit semantics and concurrent stress.
+	c.reset()
+	tb, th := c.putRangeAndPin(10, slab, 4, 11)
+	if th < 0 || tb[0] != '1' || cap(tb) != 16 {
+		t.Fatalf("putRangeAndPin cold: handle=%d data=%q cap=%d", th, tb, cap(tb))
+	}
+	for blk := uint64(10); blk < 14; blk++ {
+		idx, ok := c.index[blk]
+		if !ok {
+			t.Fatalf("expected block %d cached", blk)
+		}
+		wantUsed := uint8(0)
+		if blk == 11 {
+			wantUsed = 1
+		}
+		if c.slots[idx].used != wantUsed {
+			t.Errorf("block %d used = %d, want %d", blk, c.slots[idx].used, wantUsed)
+		}
+	}
+	c.release(th)
+
+	c.reset()
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				blk := uint64((id*31 + i) % 12)
+				want := byte('a' + blk)
+				b, h := c.get(blk)
+				if b == nil {
+					b, h = c.putAndPin(blk, makeBlock(want))
+				}
+				for _, ch := range b {
+					if ch != want {
+						t.Errorf("block %d byte = %q, want %q", blk, ch, want)
+						break
+					}
+				}
+				c.release(h)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func openFixtureBytes(b *testing.B, name string) (*Image, []byte) {
+	b.Helper()
+	raw, err := os.ReadFile(fixturePath(b, name))
+	if err != nil {
+		b.Fatal(err)
+	}
+	img, err := Open(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	return img, raw
+}
+
+func BenchmarkExt4Walk(b *testing.B) {
+	img, _ := openFixtureBytes(b, "clean")
+
+	b.Run("ColdCache", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			img.cache.reset()
+			img.initGroupTables()
+			if err := img.Walk("/", func(_ string, _ *Inode) error { return nil }); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("WarmCache", func(b *testing.B) {
+		if err := img.Walk("/", func(_ string, _ *Inode) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := img.Walk("/", func(_ string, _ *Inode) error { return nil }); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkLookupXattr(b *testing.B) {
+	img, _ := openFixtureBytes(b, "clean")
+	hello, err := img.Lookup("hello.txt")
+	if err != nil {
+		b.Fatal(err)
+	}
+	uopaque, err := img.Lookup("uopaque")
+	if err != nil {
+		b.Fatal(err)
+	}
+	xfile, err := img.Lookup("xattrs.txt")
+	if err != nil {
+		b.Fatal(err)
+	}
+	aclFile, err := img.Lookup("acl.txt")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("NoXattr", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_, _, err := img.LookupXattr(hello, "user.overlay.opaque")
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("IbodyHit", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			v, ok, err := img.LookupXattr(uopaque, "user.overlay.opaque")
+			if err != nil || !ok || len(v) != 1 {
+				b.Fatal(v, ok, err)
+			}
+		}
+	})
+
+	b.Run("IbodyMiss", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_, ok, err := img.LookupXattr(uopaque, "user.overlay.whiteout")
+			if err != nil || ok {
+				b.Fatal(ok, err)
+			}
+		}
+	})
+
+	b.Run("ExtBlockMiss", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_, ok, err := img.LookupXattr(xfile, "user.overlay.opaque")
+			if err != nil || ok {
+				b.Fatal(ok, err)
+			}
+		}
+	})
+
+	b.Run("ExtBlockHit", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			v, ok, err := img.LookupXattr(xfile, "user.big")
+			if err != nil || !ok || len(v) != 3000 {
+				b.Fatal(len(v), ok, err)
+			}
+		}
+	})
+
+	b.Run("ACLHit", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			v, ok, err := img.LookupXattr(aclFile, "system.posix_acl_access")
+			if err != nil || !ok || len(v) == 0 {
+				b.Fatal(v, ok, err)
+			}
+		}
+	})
 }

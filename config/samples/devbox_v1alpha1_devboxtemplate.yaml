@@ -19,7 +19,7 @@ spec:
     shmSizePercent: 50
     rootDisk:
       size: 100Gi
-      storageClassName: block-nvme
+      storageClassName: standard-rwo  # Replace with your cluster's RWO block StorageClass
     access:
       ssh:
         shell: /bin/bash

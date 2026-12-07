@@ -34,19 +34,27 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"text/tabwriter"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"github.com/scclabs/devbox/internal/commit"
 	"github.com/scclabs/devbox/internal/ext4"
 	"github.com/scclabs/devbox/internal/initroot"
+	"github.com/scclabs/devbox/internal/netutil"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 const (
@@ -54,17 +62,107 @@ const (
 	defaultResultFile = "/dev/termination-log"
 	// diskImageFile is the loop-backed ext4 root disk filename on shared storage.
 	diskImageFile = "disk.img"
+	// maxExt4JSONBytes caps metadata JSON files read out of an ext4 disk.img.
+	maxExt4JSONBytes = 1 << 20
 )
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+type cliOptions struct {
+	rootDisk           string
+	upperDir           string
+	baseImage          string
+	baseDigest         string
+	repository         string
+	tags               string
+	arch               string
+	compression        string
+	excludes           string
+	cleanCache         bool
+	scratchDir         string
+	username           string
+	password           string
+	passwordFile       string
+	plainHTTP          bool
+	allowInsecureCreds bool
+	author             string
+	comment            string
+	envPairs           string
+	workingDir         string
+	cmdLine            string
+	resultFile         string
+	dryRun             bool
+	chunkSize          int64
+}
+
+func parseCLI(args []string, stderr io.Writer) (*cliOptions, error) {
+	flags := flag.NewFlagSet("devbox-commit", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+
+	opts := &cliOptions{}
+	flags.StringVar(&opts.rootDisk, "rootdisk", initroot.DefaultRootDisk,
+		"Mount point of the root disk PVC; upper/ and .meta/ (or disk.img) are read from here.")
+	flags.StringVar(&opts.upperDir, "upper", "",
+		"Scan this directory instead of <rootdisk>/upper; used for a snapshot clone.")
+	flags.StringVar(&opts.baseImage, "base-image", "",
+		"Base image reference; defaults to the one recorded in .meta/base-image.json.")
+	flags.StringVar(&opts.baseDigest, "base-digest", "",
+		"Base image digest; defaults to the one recorded in .meta/base-image.json.")
+	flags.StringVar(&opts.repository, "repository", "",
+		"Destination repository without a tag, for example registry.example.com/library/devbox.")
+	flags.StringVar(&opts.tags, "tags", "",
+		"Comma separated tags to push.")
+	flags.StringVar(&opts.arch, "arch", runtime.GOARCH,
+		"Target image CPU architecture when resolving a multi-platform base image (defaults to runtime.GOARCH).")
+	flags.StringVar(&opts.compression, "compression", commit.CompressionZstd,
+		"Layer compression: zstd, zstd:chunked, or gzip. A docker base image accepts gzip only.")
+	flags.StringVar(&opts.excludes, "exclude", "",
+		"Extra globs to skip, relative to the layer root: a JSON string array, or a comma separated list.")
+	flags.BoolVar(&opts.cleanCache, "clean-package-cache", true,
+		"Strip apt archives and pip, uv and npm caches from the layer.")
+	flags.StringVar(&opts.scratchDir, "scratch-dir", os.Getenv("TMPDIR"),
+		"Directory for the staged layer blob; defaults to the system temp dir.")
+	flags.StringVar(&opts.username, "username", os.Getenv("DEVBOX_REGISTRY_USERNAME"),
+		"Registry username; falls back to the image pull secret keychain.")
+	flags.StringVar(&opts.password, "password", os.Getenv("DEVBOX_REGISTRY_PASSWORD"),
+		"Registry password or bearer token; prefer --password-file or the environment.")
+	flags.StringVar(&opts.passwordFile, "password-file", "",
+		"Read the registry password or token from this file. A mounted secret avoids a password on the command line.")
+	flags.BoolVar(&opts.plainHTTP, "plain-http", false,
+		"Talk to the registry over plain HTTP; for a local test registry.")
+	flags.BoolVar(&opts.allowInsecureCreds, "allow-insecure-credentials", false,
+		"Allow sending registry credentials over plain HTTP to non-loopback hosts.")
+	flags.StringVar(&opts.author, "author", "", "Set the image config author.")
+	flags.StringVar(&opts.comment, "comment", "", "Set the commit message recorded in the image history.")
+	flags.StringVar(&opts.envPairs, "env", "",
+		"NAME=VALUE entries to set in the image config: a JSON string array, or a comma separated list.")
+	flags.StringVar(&opts.workingDir, "working-dir", "", "Replace the image config working directory.")
+	flags.StringVar(&opts.cmdLine, "cmd", "",
+		`Replace the image config CMD; a JSON string array (e.g. ["/bin/bash","-l"]), `+
+			"or a shell quoted string parsed like a Dockerfile CMD.")
+	flags.StringVar(&opts.resultFile, "result-file", defaultResultFile,
+		"Write the JSON result here; the kubelet surfaces it as the pod termination message.")
+	flags.BoolVar(&opts.dryRun, "dry-run", false,
+		"Stage the layer and report it without pushing anything.")
+	flags.Int64Var(&opts.chunkSize, "upload-chunk-size", commit.ChunkSize,
+		"Bytes per registry upload request. The layer is sent in chunks this size and "+
+			"resumed from the last acknowledged byte when one fails, so a proxy timeout "+
+			"costs one chunk instead of the whole layer. 0 sends it in one request.")
+
+	if err := flags.Parse(args); err != nil {
+		return opts, err
+	}
+	return opts, nil
+}
+
 // run parses the command line, performs the commit and reports it. It is
 // separate from main so the logic is testable and the exit code is explicit.
 func run(args []string, stdout, stderr *os.File) int {
+	var logMu sync.Mutex
 	logf := func(msg string, kv ...any) {
-		fields := make([]string, 0, len(kv))
+		fields := make([]string, 0, len(kv)/2)
 		for i := 0; i+1 < len(kv); i += 2 {
 			fields = append(fields, fmt.Sprintf("%v=%v", kv[i], kv[i+1]))
 		}
@@ -72,104 +170,47 @@ func run(args []string, stdout, stderr *os.File) int {
 		if len(fields) > 0 {
 			line += " " + strings.Join(fields, " ")
 		}
+		logMu.Lock()
 		_, _ = fmt.Fprintf(stderr, "devbox-commit: %s\n", line)
+		logMu.Unlock()
 	}
 
-	flags := flag.NewFlagSet("devbox-commit", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-
-	var (
-		rootDisk     string
-		upperDir     string
-		baseImage    string
-		baseDigest   string
-		repository   string
-		tags         string
-		compression  string
-		excludes     string
-		cleanCache   bool
-		scratchDir   string
-		username     string
-		password     string
-		passwordFile string
-		plainHTTP    bool
-		author       string
-		comment      string
-		envPairs     string
-		workingDir   string
-		cmdLine      string
-		resultFile   string
-		dryRun       bool
-		chunkSize    int64
-	)
-	flags.StringVar(&rootDisk, "rootdisk", initroot.DefaultRootDisk,
-		"Mount point of the root disk PVC; upper/ and .meta/ (or disk.img) are read from here.")
-	flags.StringVar(&upperDir, "upper", "",
-		"Scan this directory instead of <rootdisk>/upper; used for a snapshot clone.")
-	flags.StringVar(&baseImage, "base-image", "",
-		"Base image reference; defaults to the one recorded in .meta/base-image.json.")
-	flags.StringVar(&baseDigest, "base-digest", "",
-		"Base image digest; defaults to the one recorded in .meta/base-image.json.")
-	flags.StringVar(&repository, "repository", "",
-		"Destination repository without a tag, for example registry.example.com/library/devbox.")
-	flags.StringVar(&tags, "tags", "",
-		"Comma separated tags to push.")
-	flags.StringVar(&compression, "compression", commit.CompressionZstd,
-		"Layer compression: zstd, zstd:chunked, or gzip. A docker base image accepts gzip only.")
-	flags.StringVar(&excludes, "exclude", "",
-		"Extra globs to skip, relative to the layer root: a JSON string array, or a comma separated list.")
-	flags.BoolVar(&cleanCache, "clean-package-cache", true,
-		"Strip apt archives and pip, uv and npm caches from the layer.")
-	flags.StringVar(&scratchDir, "scratch-dir", os.Getenv("TMPDIR"),
-		"Directory for the staged layer blob; defaults to the system temp dir.")
-	flags.StringVar(&username, "username", os.Getenv("DEVBOX_REGISTRY_USERNAME"),
-		"Registry username; falls back to the image pull secret keychain.")
-	flags.StringVar(&password, "password", os.Getenv("DEVBOX_REGISTRY_PASSWORD"),
-		"Registry password; prefer --password-file or the environment.")
-	flags.StringVar(&passwordFile, "password-file", "",
-		"Read the registry password from this file. A mounted secret avoids a password on the command line.")
-	flags.BoolVar(&plainHTTP, "plain-http", false,
-		"Talk to the registry over plain HTTP; for a local test registry.")
-	flags.StringVar(&author, "author", "", "Set the image config author.")
-	flags.StringVar(&comment, "comment", "", "Set the commit message recorded in the image history.")
-	flags.StringVar(&envPairs, "env", "",
-		"NAME=VALUE entries to set in the image config: a JSON string array, or a comma separated list.")
-	flags.StringVar(&workingDir, "working-dir", "", "Replace the image config working directory.")
-	flags.StringVar(&cmdLine, "cmd", "",
-		"Replace the image config CMD; a shell quoted string, parsed like a Dockerfile CMD.")
-	flags.StringVar(&resultFile, "result-file", defaultResultFile,
-		"Write the JSON result here; the kubelet surfaces it as the pod termination message.")
-	flags.BoolVar(&dryRun, "dry-run", false,
-		"Stage the layer and report it without pushing anything.")
-	flags.Int64Var(&chunkSize, "upload-chunk-size", commit.ChunkSize,
-		"Bytes per registry upload request. The layer is sent in chunks this size and "+
-			"resumed from the last acknowledged byte when one fails, so a proxy timeout "+
-			"costs one chunk instead of the whole layer. 0 sends it in one request.")
-
-	if err := flags.Parse(args); err != nil {
+	opts, err := parseCLI(args, stderr)
+	if err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			writeResult(stderr, opts.resultFile, map[string]any{"error": err.Error()})
+		}
 		return 2
 	}
 
-	input, closeInput, err := openCommitInput(rootDisk, upperDir, logf)
+	fail := func(code int, logMsg, errMsg string) int {
+		logf(logMsg, "err", errMsg)
+		writeResult(stderr, opts.resultFile, map[string]any{"error": errMsg})
+		return code
+	}
+
+	input, closeInput, err := openCommitInput(opts.rootDisk, opts.upperDir, logf)
 	if err != nil {
-		logf("Could not open the root disk", "err", err.Error())
-		writeResult(stderr, resultFile, map[string]any{"error": err.Error()})
-		return 1
+		return fail(1, "Could not open the root disk", err.Error())
 	}
 	defer closeInput()
 
-	if err := resolveBaseMeta(input.meta, input.metaErr, &baseImage, &baseDigest); err != nil {
-		logf("Could not determine the base image", "err", err.Error())
-		return 1
+	if err := resolveBaseMeta(input.meta, input.metaErr, &opts.baseImage, &opts.baseDigest); err != nil {
+		return fail(1, "Could not determine the base image", err.Error())
 	}
-	if repository == "" {
-		logf("Startup failed", "err", "a destination repository is required")
-		return 2
+	if opts.repository == "" {
+		return fail(2, "Startup failed", "a destination repository is required")
 	}
-	destinationTags := splitList(tags)
+	destinationTags := splitList(opts.tags)
 	if len(destinationTags) == 0 {
-		logf("Startup failed", "err", "at least one destination tag is required")
-		return 2
+		return fail(2, "Startup failed", "at least one destination tag is required")
+	}
+	arch := strings.TrimSpace(opts.arch)
+	if arch == "" || policy.HasWhitespaceOrControl(arch) {
+		return fail(2, "Startup failed", fmt.Sprintf("invalid --arch %q", opts.arch))
+	}
+	if opts.chunkSize < 0 {
+		return fail(2, "Startup failed", fmt.Sprintf("invalid --upload-chunk-size %d: must be >= 0", opts.chunkSize))
 	}
 
 	if input.opaqueErr != nil {
@@ -181,72 +222,70 @@ func run(args []string, stdout, stderr *os.File) int {
 		logf("Read opaque directories", "count", len(input.opaque))
 	}
 
-	changes, err := buildChanges(author, comment, envPairs, workingDir, cmdLine)
+	changes, err := buildChanges(opts.author, opts.comment, opts.envPairs, opts.workingDir, opts.cmdLine)
 	if err != nil {
-		logf("Startup failed", "err", err.Error())
-		return 2
+		return fail(2, "Startup failed", err.Error())
 	}
-	excludePaths, err := parseList(excludes)
+	excludePaths, err := parseList(opts.excludes)
 	if err != nil {
-		logf("Startup failed", "err", "invalid --exclude: "+err.Error())
-		return 2
+		return fail(2, "Startup failed", "invalid --exclude: "+err.Error())
 	}
 
-	secrets, err := readPassword(password, passwordFile)
+	secrets, err := readPassword(opts.password, opts.passwordFile)
 	if err != nil {
-		logf("Could not read the registry password", "err", err.Error())
-		return 2
+		return fail(2, "Could not read the registry password", err.Error())
 	}
 
-	options, err := registryOptions(username, secrets)
+	regCfg, err := configureRegistryClients(
+		opts.baseImage, opts.repository, opts.username, secrets,
+		opts.plainHTTP, opts.allowInsecureCreds,
+	)
 	if err != nil {
-		logf("Could not configure the registry client", "err", err.Error())
-		return 2
+		return fail(2, "Could not configure the registry client", err.Error())
 	}
-	authenticator, err := registryAuthenticator(username, secrets, repository)
-	if err != nil {
-		logf("Could not configure the registry client", "err", err.Error())
-		return 2
-	}
+
 	var uploader commit.BlobUploader
-	if chunkSize > 0 {
+	if opts.chunkSize > 0 {
 		uploader = &commit.RegistryUploader{
-			ChunkSize:   chunkSize,
-			Auth:        authenticator,
-			NameOptions: nameOptions(plainHTTP),
+			ChunkSize:   opts.chunkSize,
+			Auth:        regCfg.destAuth,
+			Transport:   regCfg.destTransport,
+			NameOptions: regCfg.destNameOptions,
 			Logf:        func(msg string, kv ...any) { logf(msg, kv...) },
 		}
 	}
 
 	request := commit.PushRequest{
-		BaseReference:     baseImage,
-		BaseDigest:        baseDigest,
-		Repository:        repository,
+		BaseReference:     opts.baseImage,
+		BaseDigest:        opts.baseDigest,
+		Repository:        opts.repository,
 		Tags:              destinationTags,
+		Platform:          &v1.Platform{OS: "linux", Architecture: arch},
 		UpperDir:          input.upperDir,
 		Source:            input.source,
 		OpaqueDirs:        input.opaque,
 		ExcludePaths:      excludePaths,
-		CleanPackageCache: cleanCache,
-		Compression:       compression,
+		CleanPackageCache: opts.cleanCache,
+		Compression:       opts.compression,
 		Changes:           changes,
-		ScratchDir:        scratchDir,
-		DryRun:            dryRun,
-		Options:           options,
-		NameOptions:       nameOptions(plainHTTP),
+		ScratchDir:        opts.scratchDir,
+		DryRun:            opts.dryRun,
+		Options:           regCfg.destOptions,
+		BaseOptions:       regCfg.baseOptions,
+		BaseTransport:     regCfg.baseTransport,
+		NameOptions:       regCfg.destNameOptions,
+		BaseNameOptions:   regCfg.baseNameOptions,
 		Uploader:          uploader,
 	}
 
-	logf("Starting commit", "base", baseImage, "digest", baseDigest,
-		"repository", repository, "tags", strings.Join(destinationTags, ","))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	logf("Starting commit", "base", opts.baseImage, "digest", opts.baseDigest,
+		"repository", opts.repository, "tags", strings.Join(destinationTags, ","), "arch", arch)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
 	result, err := commit.Push(ctx, request)
 	if err != nil {
-		logf("Commit failed", "err", err.Error())
-		writeResult(stderr, resultFile, map[string]any{"error": err.Error()})
-		return 1
+		return fail(1, "Commit failed", err.Error())
 	}
 
 	logf("Commit succeeded",
@@ -267,9 +306,144 @@ func run(args []string, stdout, stderr *os.File) int {
 		"images":         result.Images,
 		"stats":          result.Stats,
 	}
-	writeResult(stderr, resultFile, summary)
+	writeResult(stderr, opts.resultFile, summary)
 	printSummary(stdout, result)
 	return 0
+}
+
+type registryClientConfig struct {
+	destOptions     []remote.Option
+	baseOptions     []remote.Option
+	destAuth        authn.Authenticator
+	destTransport   http.RoundTripper
+	baseTransport   http.RoundTripper
+	destNameOptions []name.Option
+	baseNameOptions []name.Option
+}
+
+func configureRegistryClients(
+	baseImage, repository, username, password string,
+	plainHTTP, allowInsecureCreds bool,
+) (*registryClientConfig, error) {
+	destNameOpts := nameOptions(plainHTTP)
+	destRepo, err := name.NewRepository(repository, destNameOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("parse destination repository %q: %w", repository, err)
+	}
+	baseRef, err := name.ParseReference(baseImage)
+	if err != nil {
+		return nil, fmt.Errorf("parse base image %q: %w", baseImage, err)
+	}
+
+	destHost := destRepo.RegistryStr()
+	baseHost := baseRef.Context().RegistryStr()
+	sameRegistry := policy.NormalizeRegistry(baseHost) == policy.NormalizeRegistry(destHost)
+	basePlainHTTP := plainHTTP && sameRegistry
+	baseNameOpts := []name.Option{}
+	if basePlainHTTP {
+		baseNameOpts = nameOptions(true)
+		baseRef, err = name.ParseReference(baseImage, baseNameOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("parse base image %q: %w", baseImage, err)
+		}
+	}
+
+	destAuth, err := registryAuthenticator(username, password, repository, plainHTTP)
+	if err != nil {
+		return nil, err
+	}
+	destTransport := safeRegistryTransport(destHost, plainHTTP)
+	destOpts, err := registryOptions(
+		username, password,
+		commit.NewNonHeadCappedTransport(destTransport, commit.MaxRegistryMetadataBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		baseOpts      []remote.Option
+		baseTransport http.RoundTripper
+	)
+	if sameRegistry {
+		baseTransport = destTransport
+		if !strings.EqualFold(baseHost, destHost) {
+			baseTransport = safeRegistryTransport(baseHost, basePlainHTTP)
+		}
+		baseOpts, err = registryOptions(username, password, nil)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Isolate base registry reads from destination push credentials and
+		// destination --plain-http so pulling an upstream HTTPS base image
+		// (e.g. ubuntu:24.04) while pushing to a plain-HTTP in-cluster registry
+		// still uses HTTPS and never sends destination credentials upstream.
+		baseTransport = safeRegistryTransport(baseHost, false)
+		if _, err := authn.DefaultKeychain.Resolve(baseRef.Context()); err != nil {
+			return nil, fmt.Errorf("resolve base registry credentials for %q: %w", baseHost, err)
+		}
+		baseOpts = []remote.Option{
+			remote.WithAuthFromKeychain(authn.DefaultKeychain),
+		}
+	}
+
+	if plainHTTP && !allowInsecureCreds {
+		if err := checkPlainHTTPCredentials(destHost, destAuth); err != nil {
+			return nil, err
+		}
+	}
+
+	return &registryClientConfig{
+		destOptions:     destOpts,
+		baseOptions:     baseOpts,
+		destAuth:        destAuth,
+		destTransport:   destTransport,
+		baseTransport:   baseTransport,
+		destNameOptions: destNameOpts,
+		baseNameOptions: baseNameOpts,
+	}, nil
+}
+
+func safeRegistryTransport(registryHost string, plainHTTP bool) http.RoundTripper {
+	return netutil.NewSafeRoundTripper(netutil.SafeTransportOptions{
+		AllowedHosts:  []string{registryHost},
+		AllowLoopback: false,
+		RequireHTTPS:  !plainHTTP && !netutil.IsLoopbackHost(registryHost),
+	})
+}
+
+func checkPlainHTTPCredentials(host string, auth authn.Authenticator) error {
+	if netutil.IsLoopbackHost(host) {
+		return nil
+	}
+	hasCreds, err := hasAuthCredentials(auth)
+	if err != nil {
+		return fmt.Errorf("inspect credentials for %q: %w", host, err)
+	}
+	if hasCreds {
+		return fmt.Errorf(
+			"refusing to send registry credentials over plain HTTP to non-loopback host %q; "+
+				"use HTTPS or pass --allow-insecure-credentials",
+			host,
+		)
+	}
+	return nil
+}
+
+func hasAuthCredentials(auth authn.Authenticator) (bool, error) {
+	if auth == nil || auth == authn.Anonymous {
+		return false, nil
+	}
+	cfg, err := auth.Authorization()
+	if err != nil {
+		return false, err
+	}
+	if cfg == nil {
+		return false, nil
+	}
+	return cfg.Username != "" || cfg.Password != "" || cfg.Auth != "" ||
+		cfg.IdentityToken != "" || cfg.RegistryToken != "", nil
 }
 
 type commitInput struct {
@@ -286,38 +460,35 @@ type commitInput struct {
 // ext4 parser over disk.img so unprivileged build pods need no loop device.
 func openCommitInput(rootDisk, upperDir string, logf func(string, ...any)) (*commitInput, func(), error) {
 	noop := func() {}
-	if upperDir == "" {
+	if upperDir != "" {
+		if info, err := os.Lstat(upperDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, noop, fmt.Errorf("upper dir %s must not be a symlink", upperDir)
+		}
+	} else {
 		defaultUpper := filepath.Join(rootDisk, initroot.UpperDir)
-		if _, err := os.Stat(defaultUpper); errors.Is(err, fs.ErrNotExist) {
-			diskPath := filepath.Join(rootDisk, diskImageFile)
-			if _, diskErr := os.Stat(diskPath); diskErr == nil {
-				img, err := ext4.OpenFile(diskPath)
-				if err != nil {
-					return nil, noop, fmt.Errorf("open %s: %w", diskPath, err)
-				}
-				if logf != nil {
-					logf("Opened ext4 root disk image",
-						"path", diskPath,
-						"needs-recovery", img.NeedsRecovery(),
-						"replayed", img.Replayed())
-					for _, w := range img.Warnings() {
-						logf("ext4 image warning", "path", diskPath, "warning", w)
-					}
-				}
-				meta, metaErr := readExt4BaseImageMeta(img)
-				var opaque []string
-				var opaqueErr error
-				if meta == nil || meta.XattrNamespace != "user" {
-					opaque, opaqueErr = readExt4OpaqueIndex(img)
-				}
-				return &commitInput{
-					source:    &commit.Ext4Source{Img: img, Root: initroot.UpperDir},
-					meta:      meta,
-					metaErr:   metaErr,
-					opaque:    opaque,
-					opaqueErr: opaqueErr,
-				}, func() { _ = img.Close() }, nil
+		upperInfo, err := os.Lstat(defaultUpper)
+		switch {
+		case err == nil:
+			if upperInfo.Mode()&os.ModeSymlink != 0 {
+				return nil, noop, fmt.Errorf("upper dir %s must not be a symlink", defaultUpper)
 			}
+		case errors.Is(err, fs.ErrNotExist):
+			diskPath := filepath.Join(rootDisk, diskImageFile)
+			diskInfo, diskErr := os.Lstat(diskPath)
+			switch {
+			case diskErr == nil:
+				if diskInfo.Mode()&os.ModeSymlink != 0 {
+					return nil, noop, fmt.Errorf("disk image %s must not be a symlink", diskPath)
+				}
+				if !diskInfo.Mode().IsRegular() {
+					return nil, noop, fmt.Errorf("disk image %s is not a regular file", diskPath)
+				}
+				return openExt4CommitInput(diskPath, logf)
+			case !errors.Is(diskErr, fs.ErrNotExist):
+				return nil, noop, fmt.Errorf("stat %s: %w", diskPath, diskErr)
+			}
+		default:
+			return nil, noop, fmt.Errorf("stat %s: %w", defaultUpper, err)
 		}
 		upperDir = defaultUpper
 	}
@@ -338,6 +509,36 @@ func openCommitInput(rootDisk, upperDir string, logf func(string, ...any)) (*com
 		opaque:    opaque,
 		opaqueErr: opaqueErr,
 	}, noop, nil
+}
+
+func openExt4CommitInput(diskPath string, logf func(string, ...any)) (*commitInput, func(), error) {
+	noop := func() {}
+	img, err := ext4.OpenFile(diskPath)
+	if err != nil {
+		return nil, noop, fmt.Errorf("open %s: %w", diskPath, err)
+	}
+	if logf != nil {
+		logf("Opened ext4 root disk image",
+			"path", diskPath,
+			"needs-recovery", img.NeedsRecovery(),
+			"replayed", img.Replayed())
+		for _, w := range img.Warnings() {
+			logf("ext4 image warning", "path", diskPath, "warning", w)
+		}
+	}
+	meta, metaErr := readExt4BaseImageMeta(img)
+	var opaque []string
+	var opaqueErr error
+	if meta == nil || meta.XattrNamespace != "user" {
+		opaque, opaqueErr = readExt4OpaqueIndex(img)
+	}
+	return &commitInput{
+		source:    &commit.Ext4Source{Img: img, Root: initroot.UpperDir},
+		meta:      meta,
+		metaErr:   metaErr,
+		opaque:    opaque,
+		opaqueErr: opaqueErr,
+	}, func() { _ = img.Close() }, nil
 }
 
 func readExt4BaseImageMeta(img *ext4.Image) (*initroot.BaseImageMeta, error) {
@@ -371,9 +572,12 @@ func readExt4JSON(img *ext4.Image, rel string, out any) error {
 	if err != nil {
 		return err
 	}
-	data, err := io.ReadAll(sr)
+	data, err := io.ReadAll(io.LimitReader(sr, maxExt4JSONBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(data) > maxExt4JSONBytes {
+		return fmt.Errorf("%s exceeds maximum allowed size of %d bytes", rel, maxExt4JSONBytes)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("parse %s: %w", rel, err)
@@ -381,19 +585,11 @@ func readExt4JSON(img *ext4.Image, rel string, out any) error {
 	return nil
 }
 
-// resolveBase resolves the base image reference and digest. Explicit CLI flags
-// (passed by the trusted operator from DevBox status) take precedence over
-// .meta/base-image.json on disk so tampering with the root disk cannot redirect
-// the commit onto an arbitrary private base image. The on-disk pin is only
-// consulted to fill values that were not provided by flags.
-func resolveBase(rootDisk string, image, digest *string) error {
-	if *image != "" && *digest != "" {
-		return nil
-	}
-	meta, err := initroot.ReadBaseImageMeta(rootDisk)
-	return resolveBaseMeta(meta, err, image, digest)
-}
-
+// resolveBaseMeta resolves the base image reference and digest. Explicit CLI
+// flags (passed by the trusted operator from DevBox status) take precedence
+// over .meta/base-image.json on disk so tampering with the root disk cannot
+// redirect the commit onto an arbitrary private base image. The on-disk pin is
+// only consulted to fill values that were not provided by flags.
 func resolveBaseMeta(meta *initroot.BaseImageMeta, err error, image, digest *string) error {
 	explicitImage := *image != ""
 	explicitDigest := *digest != ""
@@ -426,6 +622,9 @@ func resolveBaseMeta(meta *initroot.BaseImageMeta, err error, image, digest *str
 
 // buildChanges assembles the config overlay from the CLI.
 func buildChanges(author, comment, envPairs, workingDir, cmdLine string) (commit.Changes, error) {
+	if workingDir != "" && !policy.IsCleanAbsPath(workingDir) {
+		return commit.Changes{}, fmt.Errorf("invalid --working-dir %q: must be a clean absolute path", workingDir)
+	}
 	changes := commit.Changes{Author: author, Comment: comment, WorkingDir: workingDir}
 	pairs, err := parseList(envPairs)
 	if err != nil {
@@ -437,7 +636,10 @@ func buildChanges(author, comment, envPairs, workingDir, cmdLine string) (commit
 		if !ok || key == "" {
 			return changes, fmt.Errorf("invalid env entry %q, want NAME=VALUE", pair)
 		}
-		if isReservedCommitEnvKey(key) {
+		if policy.HasWhitespaceOrControl(key) {
+			return changes, fmt.Errorf("invalid env key %q: must not contain whitespace or control characters", key)
+		}
+		if policy.IsReservedCommitEnvKey(key) {
 			return changes, fmt.Errorf("reserved environment variable %q cannot be set via commit changes", key)
 		}
 		changes.Env = append(changes.Env, commit.EnvVar{Name: key, Value: value})
@@ -450,19 +652,6 @@ func buildChanges(author, comment, envPairs, workingDir, cmdLine string) (commit
 		changes.Cmd = argv
 	}
 	return changes, nil
-}
-
-func isReservedCommitEnvKey(key string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(key))
-	if strings.HasPrefix(upper, "DEVBOX_") || strings.HasPrefix(upper, "NVIDIA_") {
-		return true
-	}
-	switch upper {
-	case "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH":
-		return true
-	default:
-		return false
-	}
 }
 
 // splitCommand parses a CMD the way a Dockerfile does: a quoted string becomes
@@ -548,7 +737,7 @@ func readPassword(inline, file string) (string, error) {
 	return strings.TrimRight(string(data), "\r\n"), nil
 }
 
-// nameOptions configures reference parsing. loopback hosts already default to
+// nameOptions configures reference parsing. Loopback hosts already default to
 // http, so the flag only matters for a plain registry on a real hostname.
 func nameOptions(plainHTTP bool) []name.Option {
 	if plainHTTP {
@@ -559,17 +748,18 @@ func nameOptions(plainHTTP bool) []name.Option {
 
 // registryAuthenticator returns the credential the chunked uploader uses.
 //
-// It duplicates the choice registryOptions makes, because remote.Option values
-// cannot be taken apart: the uploader needs the authenticator itself, not the
-// opaque option that carries it.
-func registryAuthenticator(username, password, repository string) (authn.Authenticator, error) {
+// It mirrors registryOptions so explicit basic credentials, password/token-only
+// bearer credentials, and default keychain lookups behave consistently.
+func registryAuthenticator(username, password, repository string, plainHTTP bool) (authn.Authenticator, error) {
 	switch {
 	case username != "" && password != "":
 		return &authn.Basic{Username: username, Password: password}, nil
 	case username != "":
 		return nil, fmt.Errorf("a username was given without a password")
+	case password != "":
+		return &authn.Bearer{Token: password}, nil
 	default:
-		repo, err := name.NewRepository(repository)
+		repo, err := name.NewRepository(repository, nameOptions(plainHTTP)...)
 		if err != nil {
 			return nil, fmt.Errorf("parse destination repository %q: %w", repository, err)
 		}
@@ -577,18 +767,25 @@ func registryAuthenticator(username, password, repository string) (authn.Authent
 	}
 }
 
-// registryOptions builds the request options shared with the registry.
-func registryOptions(username, password string) ([]remote.Option, error) {
+// registryOptions builds the request options shared with the destination registry.
+func registryOptions(username, password string, rt http.RoundTripper) ([]remote.Option, error) {
+	var opts []remote.Option
 	switch {
 	case username != "" && password != "":
-		return []remote.Option{remote.WithAuth(&authn.Basic{Username: username, Password: password})}, nil
+		opts = append(opts, remote.WithAuth(&authn.Basic{Username: username, Password: password}))
 	case username != "":
 		return nil, fmt.Errorf("a username was given without a password")
+	case password != "":
+		opts = append(opts, remote.WithAuth(&authn.Bearer{Token: password}))
 	default:
 		// A build Job mounts the destination pull secret; go-containerregistry
 		// reads it from DOCKER_CONFIG through the default keychain.
-		return []remote.Option{remote.WithAuthFromKeychain(authn.DefaultKeychain)}, nil
+		opts = append(opts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	}
+	if rt != nil {
+		opts = append(opts, remote.WithTransport(rt))
+	}
+	return opts, nil
 }
 
 // writeResult stores the JSON summary for the operator to read back.

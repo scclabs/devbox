@@ -383,7 +383,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		By("flushing once and creating the VolumeSnapshot without OwnerReferences")
 		res, err := opRec.Reconcile(ctx, reconcile.Request{NamespacedName: opKey})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(Equal(requeueWhileOperationBusy))
+		Expect(res.RequeueAfter).To(BeZero())
 		Expect(flusher.calls).To(Equal(1))
 
 		got := &devpilotv1alpha1.DevBoxOperation{}
@@ -396,6 +396,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		snap := &snapshotv1.VolumeSnapshot{}
 		Expect(k8sClient.Get(ctx, snapKey, snap)).To(Succeed())
 		Expect(snap.OwnerReferences).To(BeEmpty())
+		Expect(snap.Labels).To(HaveKeyWithValue(LabelManagedBy, ValueManagedBy))
 		Expect(snap.Labels).To(HaveKeyWithValue(LabelDevBoxName, box.Name))
 		Expect(snap.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationSnapshotBaseImage, testDevBoxImage))
 		Expect(snap.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationSnapshotBaseDigest, testDigest))
@@ -407,7 +408,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		By("waiting without re-flushing while ReadyToUse is not yet true")
 		res, err = opRec.Reconcile(ctx, reconcile.Request{NamespacedName: opKey})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(Equal(requeueWhileOperationBusy))
+		Expect(res.RequeueAfter).To(BeZero())
 		Expect(flusher.calls).To(Equal(1))
 
 		By("succeeding once ReadyToUse becomes true and preserving the snapshot after TTL deletes the operation")

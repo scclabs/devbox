@@ -20,10 +20,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -34,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,6 +49,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 const (
@@ -60,15 +64,40 @@ const (
 	prewarmNoopMemory                  = "64Mi"
 )
 
+var errPrewarmResourceConflict = errors.New("prewarm resource conflict")
+
+type syncedSecretState struct {
+	generation int64
+	hasMirrors bool
+}
+
 // ImagePrewarmReconciler reconciles an ImagePrewarm object.
 type ImagePrewarmReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Config   Config
-	Images   ImageResolver
-	Recorder events.EventRecorder
+	// APIReader bypasses the informer cache for Secrets and Namespaces. Nil
+	// falls back to Client.
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Config    Config
+	Images    ImageResolver
+	Recorder  events.EventRecorder
+	// NodeIndex provides O(1) eligible-node and cached-image lookups across
+	// cluster nodes. Nil falls back to listing Nodes from the client.
+	NodeIndex *NodeImageIndex
 	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
 	MaxConcurrentReconciles int
+
+	// syncedSecretGen tracks the last observed generation and whether an
+	// ImagePrewarm has mirrored pull secrets in prewarmNS so steady-state
+	// reconciles avoid uncached Secret LIST calls.
+	syncedSecretGen sync.Map
+}
+
+func (r *ImagePrewarmReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;update;patch;delete
@@ -123,35 +152,78 @@ func (r *ImagePrewarmReconciler) reconcilePrewarm(
 
 	prewarmNS := r.Config.PrewarmNamespaceOrDefault()
 
+	if err := validateImageAllowed(r.Config, ipw.Spec.Image); err != nil {
+		r.markDegraded(ipw, reasonImageRegistryForbidden, err.Error())
+		r.eventf(ipw, corev1.EventTypeWarning, reasonImageRegistryForbidden, err.Error())
+		return ctrl.Result{}, false, nil
+	}
+	if err := validatePrewarmTolerations(ipw.Spec.Tolerations); err != nil {
+		r.markDegraded(ipw, "TolerationForbidden", err.Error())
+		r.eventf(ipw, corev1.EventTypeWarning, "TolerationForbidden", err.Error())
+		return ctrl.Result{}, false, nil
+	}
+
+	genChanged := ipw.Status.ObservedGeneration != ipw.Generation
 	if err := r.ensureResolvedDigest(ctx, ipw, prewarmNS); err != nil {
 		r.markDegraded(ipw, "ImageResolutionFailed", err.Error())
 		r.eventf(ipw, corev1.EventTypeWarning, "ImageResolutionFailed", err.Error())
 		return ctrl.Result{}, false, err
 	}
 
-	pullSecrets, err := r.syncPrewarmPullSecrets(ctx, ipw, prewarmNS)
-	if err != nil {
-		r.markDegraded(ipw, "PullSecretSyncFailed", err.Error())
-		return ctrl.Result{}, false, err
-	}
-
-	eligible, podsByNode, err := r.collectNodesAndPods(ctx, ipw, prewarmNS)
+	eligible, cachedByNode, podsByNode, err := r.collectNodesAndPods(ctx, ipw, prewarmNS)
 	if err != nil {
 		return ctrl.Result{}, false, err
 	}
 
 	targetImage := pinnedImageRef(ipw.Spec.Image, ipw.Status.ResolvedDigest)
-	counts, pendingNodes, err := r.evaluateNodes(ctx, ipw, eligible, podsByNode, targetImage)
+	counts, pendingNodes, err := r.evaluateNodes(ctx, ipw, eligible, cachedByNode, podsByNode, targetImage)
 	if err != nil {
 		return ctrl.Result{}, false, err
 	}
 
-	counts.inProgress, err = r.launchPrewarmPods(ctx, ipw, prewarmNS, pendingNodes, targetImage, pullSecrets, counts.inProgress)
-	if err != nil {
-		return ctrl.Result{}, false, err
+	needPullSecrets := len(pendingNodes) > 0 || counts.inProgress > 0 || (ipw.Spec.PinImage && genChanged)
+	if needPullSecrets {
+		pullSecrets, syncErr := r.syncPrewarmPullSecrets(ctx, ipw, prewarmNS)
+		if syncErr != nil {
+			r.markDegraded(ipw, "PullSecretSyncFailed", syncErr.Error())
+			return ctrl.Result{}, false, syncErr
+		}
+		counts.inProgress, err = r.launchPrewarmPods(ctx, ipw, prewarmNS, pendingNodes, targetImage, pullSecrets, counts.inProgress)
+		if err != nil {
+			if errors.Is(err, errPrewarmResourceConflict) {
+				return ctrl.Result{}, false, nil
+			}
+			return ctrl.Result{}, false, err
+		}
+	} else if genChanged && len(ipw.Spec.ImagePullSecrets) > 0 {
+		if valErr := r.validatePrewarmPullSecrets(ctx, ipw, prewarmNS); valErr != nil {
+			r.markDegraded(ipw, "PullSecretSyncFailed", valErr.Error())
+			return ctrl.Result{}, false, valErr
+		}
 	}
 
-	return r.updateRolloutStatus(ipw, int32(len(eligible)), counts)
+	// Only mark ObservedGeneration once digest resolution and pull-secret
+	// validation/sync succeed so retries never skip validation on Degraded specs.
+	ipw.Status.ObservedGeneration = ipw.Generation
+
+	res, expired := r.updateRolloutStatus(ipw, int32(len(eligible)), counts)
+	if !expired && counts.inProgress == 0 && len(pendingNodes) == 0 &&
+		((ipw.Status.Phase == devpilotv1alpha1.ImagePrewarmPhaseCompleted && !ipw.Spec.PinImage) ||
+			ipw.Status.Phase == devpilotv1alpha1.ImagePrewarmPhaseDegraded) {
+		if pruneErr := r.pruneTrackedMirroredPullSecrets(ctx, ipw, prewarmNS); pruneErr != nil {
+			return res, false, pruneErr
+		}
+	}
+	return res, expired, nil
+}
+
+func validatePrewarmTolerations(tolerations []corev1.Toleration) error {
+	for i, t := range tolerations {
+		if policy.IsForbiddenToleration(t.Key, string(t.Operator)) {
+			return fmt.Errorf("tolerations[%d]: tolerating %q is forbidden", i, t.Key)
+		}
+	}
+	return nil
 }
 
 type prewarmCounts struct {
@@ -161,11 +233,11 @@ type prewarmCounts struct {
 }
 
 func (r *ImagePrewarmReconciler) prewarmKeychain(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) authn.Keychain {
-	if r.Client == nil {
+	if r.reader() == nil {
 		return authn.DefaultKeychain
 	}
-	seen := make(map[secretRefKey]struct{}, len(ipw.Spec.ImagePullSecrets)+1)
-	secrets := make([]*corev1.Secret, 0, len(ipw.Spec.ImagePullSecrets)+1)
+	seen := make(map[secretRefKey]struct{}, len(ipw.Spec.ImagePullSecrets))
+	secrets := make([]*corev1.Secret, 0, len(ipw.Spec.ImagePullSecrets))
 	load := func(ns, name string) {
 		if ns == "" || name == "" {
 			return
@@ -175,8 +247,20 @@ func (r *ImagePrewarmReconciler) prewarmKeychain(ctx context.Context, ipw *devpi
 			return
 		}
 		seen[k] = struct{}{}
+		if policy.IsManagedSecretName(name) || (r.Config.RegistrySecret != "" && name == r.Config.RegistrySecret) {
+			return
+		}
+		if err := r.validatePullSecretSourceNamespace(ctx, ns, prewarmNS); err != nil {
+			return
+		}
 		sec := &corev1.Secret{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, sec); err == nil {
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, sec); err == nil {
+			if isForbiddenPrewarmSecret(sec) {
+				return
+			}
+			if sec.Type != corev1.SecretTypeDockerConfigJson && sec.Type != corev1.SecretTypeDockercfg {
+				return
+			}
 			secrets = append(secrets, sec)
 		}
 	}
@@ -186,9 +270,6 @@ func (r *ImagePrewarmReconciler) prewarmKeychain(ctx context.Context, ipw *devpi
 			ns = prewarmNS
 		}
 		load(ns, ref.Name)
-	}
-	if r.Config.RegistrySecret != "" {
-		load(prewarmNS, r.Config.RegistrySecret)
 	}
 	return dockerConfigKeychain(secrets...)
 }
@@ -201,9 +282,16 @@ func (r *ImagePrewarmReconciler) imageResolver() ImageResolver {
 }
 
 func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) (ImageInfo, error) {
-	return resolveWithKeychain(ctx, r.imageResolver(), ipw.Spec.Image, func() authn.Keychain {
-		return r.prewarmKeychain(ctx, ipw, prewarmNS)
-	})
+	return resolveWithOptions(
+		ctx,
+		r.imageResolver(),
+		ipw.Spec.Image,
+		targetArchForSelector(r.Config, ipw.Spec.NodeSelector),
+		r.Config.EffectiveAllowedInternalRegistries(),
+		func() authn.Keychain {
+			return r.prewarmKeychain(ctx, ipw, prewarmNS)
+		},
+	)
 }
 
 func (r *ImagePrewarmReconciler) ensureResolvedDigest(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) error {
@@ -214,40 +302,118 @@ func (r *ImagePrewarmReconciler) ensureResolvedDigest(ctx context.Context, ipw *
 		}
 		ipw.Status.ResolvedDigest = info.Digest
 	}
-	ipw.Status.ObservedGeneration = ipw.Generation
 	return nil
 }
 
-// syncPrewarmPullSecrets ensures every pull secret referenced by ipw is
-// available inside prewarmNS. Same-namespace secrets are referenced directly;
-// cross-namespace secrets are transiently mirrored into prewarmNS with an owner
-// reference so they are cleaned up when the ImagePrewarm finishes or is deleted.
-func (r *ImagePrewarmReconciler) syncPrewarmPullSecrets(
+func isForbiddenPrewarmSecret(sec *corev1.Secret) bool {
+	if sec == nil {
+		return false
+	}
+	return sec.Labels[LabelManagedBy] == ValueManagedBy || isManagedDevBoxSecret(sec)
+}
+
+func (r *ImagePrewarmReconciler) validatePullSecretSourceNamespace(ctx context.Context, srcNS, prewarmNS string) error {
+	if srcNS == "" || srcNS == prewarmNS {
+		return nil
+	}
+	if suffix := r.Config.BuildNamespaceSuffixMode(); suffix != "" && strings.HasSuffix(srcNS, suffix) {
+		return fmt.Errorf("pull secret namespace %q is an isolated build namespace and cannot be mirrored", srcNS)
+	}
+	ns := &corev1.Namespace{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: srcNS}, ns); err == nil {
+		if ns.Labels[LabelManagedBy] == ValueManagedBy && ns.Labels[LabelProjectNS] != "" {
+			return fmt.Errorf("pull secret namespace %q is an operator-managed build namespace and cannot be mirrored", srcNS)
+		}
+	} else if !isNotFound(err) {
+		return fmt.Errorf("inspect pull secret namespace %s: %w", srcNS, err)
+	}
+	return nil
+}
+
+func (r *ImagePrewarmReconciler) validateSourcePullSecret(
+	ctx context.Context, srcNS, name, prewarmNS string,
+) (*corev1.Secret, error) {
+	if srcNS == "" {
+		srcNS = prewarmNS
+	}
+	if policy.IsManagedSecretName(name) || (r.Config.RegistrySecret != "" && name == r.Config.RegistrySecret) {
+		return nil, fmt.Errorf("pull secret %s/%s matches an operator-managed secret name and is forbidden", srcNS, name)
+	}
+	if err := r.validatePullSecretSourceNamespace(ctx, srcNS, prewarmNS); err != nil {
+		return nil, err
+	}
+	src := &corev1.Secret{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: srcNS, Name: name}, src); err != nil {
+		return nil, fmt.Errorf("read pull secret %s/%s: %w", srcNS, name, err)
+	}
+	if isForbiddenPrewarmSecret(src) {
+		return nil, fmt.Errorf("pull secret %s/%s is operator-managed and cannot be used", srcNS, name)
+	}
+	// Only registry credentials may be referenced or mirrored: accepting an
+	// arbitrary Secret would let an ImagePrewarm author copy or mount it.
+	if src.Type != corev1.SecretTypeDockerConfigJson && src.Type != corev1.SecretTypeDockercfg {
+		return nil, fmt.Errorf("pull secret %s/%s has type %q; only %s or %s can be mirrored",
+			srcNS, name, src.Type, corev1.SecretTypeDockerConfigJson, corev1.SecretTypeDockercfg)
+	}
+	return src, nil
+}
+
+func (r *ImagePrewarmReconciler) validatePrewarmPullSecrets(
 	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string,
-) ([]corev1.LocalObjectReference, error) {
-	seen := make(map[string]struct{}, len(ipw.Spec.ImagePullSecrets))
-	out := make([]corev1.LocalObjectReference, 0, len(ipw.Spec.ImagePullSecrets))
+) error {
 	for _, ref := range ipw.Spec.ImagePullSecrets {
 		if ref.Name == "" {
 			continue
 		}
 		srcNS := ref.Namespace
-		if srcNS == "" || srcNS == prewarmNS {
+		if srcNS == "" {
+			srcNS = prewarmNS
+		}
+		if _, err := r.validateSourcePullSecret(ctx, srcNS, ref.Name, prewarmNS); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasCrossNamespacePullSecret(ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) bool {
+	for _, ref := range ipw.Spec.ImagePullSecrets {
+		if ref.Name != "" && ref.Namespace != "" && ref.Namespace != prewarmNS {
+			return true
+		}
+	}
+	return false
+}
+
+// syncPrewarmPullSecrets ensures every pull secret referenced by ipw is
+// available inside prewarmNS. Same-namespace secrets are validated and
+// referenced directly; cross-namespace secrets are transiently mirrored into
+// prewarmNS with an owner reference so they are cleaned up when the
+// ImagePrewarm finishes or is deleted.
+func (r *ImagePrewarmReconciler) syncPrewarmPullSecrets(
+	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string,
+) ([]corev1.LocalObjectReference, error) {
+	seen := make(map[string]struct{}, len(ipw.Spec.ImagePullSecrets))
+	out := make([]corev1.LocalObjectReference, 0, len(ipw.Spec.ImagePullSecrets))
+	hasMirrors := false
+	for _, ref := range ipw.Spec.ImagePullSecrets {
+		if ref.Name == "" {
+			continue
+		}
+		srcNS := ref.Namespace
+		if srcNS == "" {
+			srcNS = prewarmNS
+		}
+		src, err := r.validateSourcePullSecret(ctx, srcNS, ref.Name, prewarmNS)
+		if err != nil {
+			return nil, err
+		}
+		if srcNS == prewarmNS {
 			if _, dup := seen[ref.Name]; !dup {
 				seen[ref.Name] = struct{}{}
 				out = append(out, corev1.LocalObjectReference{Name: ref.Name})
 			}
 			continue
-		}
-		src := &corev1.Secret{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: srcNS, Name: ref.Name}, src); err != nil {
-			return nil, fmt.Errorf("read pull secret %s/%s: %w", srcNS, ref.Name, err)
-		}
-		// Only registry credentials may leave their namespace: mirroring an
-		// arbitrary Secret would let an ImagePrewarm author copy it anywhere.
-		if src.Type != corev1.SecretTypeDockerConfigJson && src.Type != corev1.SecretTypeDockercfg {
-			return nil, fmt.Errorf("pull secret %s/%s has type %q; only %s or %s can be mirrored",
-				srcNS, ref.Name, src.Type, corev1.SecretTypeDockerConfigJson, corev1.SecretTypeDockercfg)
 		}
 		mirrorName := prewarmPodName(ipw.Name+"-pull", srcNS+"-"+ref.Name)
 		mirror := credentialCopy(prewarmNS, mirrorName, src, map[string]string{
@@ -259,37 +425,105 @@ func (r *ImagePrewarmReconciler) syncPrewarmPullSecrets(
 		if err := controllerutil.SetControllerReference(ipw, mirror, r.Scheme); err != nil {
 			return nil, fmt.Errorf("set owner reference on mirrored pull secret %s: %w", mirrorName, err)
 		}
-		existing := &corev1.Secret{}
-		err := r.Get(ctx, client.ObjectKeyFromObject(mirror), existing)
-		switch {
-		case isNotFound(err):
-			if createErr := r.Create(ctx, mirror); createErr != nil && !isAlreadyExists(createErr) {
-				return nil, fmt.Errorf("create mirrored pull secret %s/%s: %w", prewarmNS, mirrorName, createErr)
-			}
-		case err != nil:
-			return nil, fmt.Errorf("get mirrored pull secret %s/%s: %w", prewarmNS, mirrorName, err)
-		default:
-			if existing.Type != mirror.Type || !sameSecretData(existing.Data, mirror.Data) {
-				existing.Immutable = nil
-				existing.Type = mirror.Type
-				existing.Data = mirror.Data
-				if updErr := r.Update(ctx, existing); updErr != nil {
-					return nil, fmt.Errorf("update mirrored pull secret %s/%s: %w", prewarmNS, mirrorName, updErr)
-				}
-			}
+		if err := r.upsertMirroredPullSecret(ctx, ipw, mirror); err != nil {
+			return nil, err
 		}
+		hasMirrors = true
 		if _, dup := seen[mirrorName]; !dup {
 			seen[mirrorName] = struct{}{}
 			out = append(out, corev1.LocalObjectReference{Name: mirrorName})
 		}
 	}
-	if err := r.pruneMirroredPullSecrets(ctx, ipw, prewarmNS, seen); err != nil {
-		return nil, err
+
+	prev, seenPrev := r.loadSyncedSecretState(ipw.Name)
+	needPrune := false
+	if hasMirrors {
+		needPrune = !seenPrev || prev.generation != ipw.Generation || !prev.hasMirrors
+	} else {
+		needPrune = (seenPrev && prev.hasMirrors) || (!seenPrev && ipw.Generation > 1)
 	}
+	if needPrune {
+		if err := r.pruneMirroredPullSecrets(ctx, ipw, prewarmNS, seen); err != nil {
+			return nil, err
+		}
+	}
+	r.syncedSecretGen.Store(ipw.Name, syncedSecretState{generation: ipw.Generation, hasMirrors: hasMirrors})
+
 	if len(out) == 0 {
 		return nil, nil
 	}
 	return out, nil
+}
+
+func (r *ImagePrewarmReconciler) loadSyncedSecretState(name string) (syncedSecretState, bool) {
+	raw, ok := r.syncedSecretGen.Load(name)
+	if !ok {
+		return syncedSecretState{}, false
+	}
+	st, ok := raw.(syncedSecretState)
+	return st, ok
+}
+
+func (r *ImagePrewarmReconciler) upsertMirroredPullSecret(
+	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, mirror *corev1.Secret,
+) error {
+	key := client.ObjectKeyFromObject(mirror)
+	existing := &corev1.Secret{}
+	err := r.reader().Get(ctx, key, existing)
+	if isNotFound(err) {
+		createErr := r.Create(ctx, mirror)
+		if createErr == nil {
+			return nil
+		}
+		if !isAlreadyExists(createErr) {
+			return fmt.Errorf("create mirrored pull secret %s/%s: %w", mirror.Namespace, mirror.Name, createErr)
+		}
+		if err = r.reader().Get(ctx, key, existing); err != nil {
+			return fmt.Errorf("re-read mirrored pull secret %s/%s: %w", mirror.Namespace, mirror.Name, err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("get mirrored pull secret %s/%s: %w", mirror.Namespace, mirror.Name, err)
+	}
+
+	if !metav1.IsControlledBy(existing, ipw) {
+		return fmt.Errorf("%w: secret %s/%s", errResourceNotOwned, existing.Namespace, existing.Name)
+	}
+	if existing.Type == mirror.Type && sameSecretData(existing.Data, mirror.Data) {
+		return nil
+	}
+	if existing.Immutable != nil && *existing.Immutable {
+		if delErr := r.Delete(ctx, existing); delErr != nil && !isNotFound(delErr) {
+			return fmt.Errorf("delete immutable mirrored pull secret %s/%s: %w", existing.Namespace, existing.Name, delErr)
+		}
+		if createErr := r.Create(ctx, mirror); createErr != nil {
+			return fmt.Errorf("recreate mirrored pull secret %s/%s: %w", mirror.Namespace, mirror.Name, createErr)
+		}
+		return nil
+	}
+	existing.Type = mirror.Type
+	existing.Data = mirror.Data
+	if updErr := r.Update(ctx, existing); updErr != nil {
+		return fmt.Errorf("update mirrored pull secret %s/%s: %w", existing.Namespace, existing.Name, updErr)
+	}
+	return nil
+}
+
+func (r *ImagePrewarmReconciler) pruneTrackedMirroredPullSecrets(
+	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string,
+) error {
+	prev, seenPrev := r.loadSyncedSecretState(ipw.Name)
+	if seenPrev && !prev.hasMirrors {
+		return nil
+	}
+	if !seenPrev && !hasCrossNamespacePullSecret(ipw, prewarmNS) && ipw.Generation <= 1 {
+		r.syncedSecretGen.Store(ipw.Name, syncedSecretState{generation: ipw.Generation, hasMirrors: false})
+		return nil
+	}
+	if err := r.pruneMirroredPullSecrets(ctx, ipw, prewarmNS, nil); err != nil {
+		return err
+	}
+	r.syncedSecretGen.Store(ipw.Name, syncedSecretState{generation: ipw.Generation, hasMirrors: false})
+	return nil
 }
 
 // pruneMirroredPullSecrets deletes mirrored pull Secrets this ImagePrewarm no
@@ -299,7 +533,7 @@ func (r *ImagePrewarmReconciler) pruneMirroredPullSecrets(
 	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string, keep map[string]struct{},
 ) error {
 	secrets := &corev1.SecretList{}
-	if err := r.List(ctx, secrets,
+	if err := r.reader().List(ctx, secrets,
 		client.InNamespace(prewarmNS),
 		client.MatchingLabels{LabelImagePrewarm: ipw.Name, LabelManagedBy: ValueManagedBy},
 	); err != nil {
@@ -319,66 +553,77 @@ func (r *ImagePrewarmReconciler) pruneMirroredPullSecrets(
 
 func (r *ImagePrewarmReconciler) collectNodesAndPods(
 	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string,
-) ([]*corev1.Node, map[string]*corev1.Pod, error) {
-	nodes := &corev1.NodeList{}
-	if err := r.List(ctx, nodes); err != nil {
-		return nil, nil, fmt.Errorf("list nodes: %w", err)
+) ([]string, map[string]bool, map[string]*corev1.Pod, error) {
+	var eligible []string
+	var cachedByNode map[string]bool
+	if r.NodeIndex != nil {
+		eligible, cachedByNode = r.NodeIndex.EligibleNodes(
+			ipw.Spec.NodeSelector, ipw.Spec.Tolerations, ipw.Spec.Image, ipw.Status.ResolvedDigest,
+		)
+	} else {
+		nodes := &corev1.NodeList{}
+		if err := r.List(ctx, nodes); err != nil {
+			return nil, nil, nil, fmt.Errorf("list nodes: %w", err)
+		}
+		eligible = make([]string, 0, len(nodes.Items))
+		cachedByNode = make(map[string]bool, len(nodes.Items))
+		for i := range nodes.Items {
+			node := &nodes.Items[i]
+			if nodeMatches(node, ipw.Spec.NodeSelector, ipw.Spec.Tolerations) {
+				eligible = append(eligible, node.Name)
+				if nodeHasImage(node, ipw.Spec.Image, ipw.Status.ResolvedDigest) {
+					cachedByNode[node.Name] = true
+				}
+			}
+		}
+		slices.Sort(eligible)
 	}
-	eligible := make([]*corev1.Node, 0, len(nodes.Items))
-	eligibleSet := make(map[string]struct{}, len(nodes.Items))
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		if nodeMatches(node, ipw.Spec.NodeSelector, ipw.Spec.Tolerations) {
-			eligible = append(eligible, node)
-			eligibleSet[node.Name] = struct{}{}
-		}
+
+	eligibleSet := make(map[string]struct{}, len(eligible))
+	for _, name := range eligible {
+		eligibleSet[name] = struct{}{}
 	}
-	slices.SortFunc(eligible, func(a, b *corev1.Node) int {
-		if a.Name < b.Name {
-			return -1
-		}
-		if a.Name > b.Name {
-			return 1
-		}
-		return 0
-	})
 
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList,
 		client.InNamespace(prewarmNS),
 		client.MatchingLabels{LabelImagePrewarm: ipw.Name},
 	); err != nil {
-		return nil, nil, fmt.Errorf("list prewarm pods: %w", err)
+		return nil, nil, nil, fmt.Errorf("list prewarm pods: %w", err)
 	}
 
 	podsByNode := make(map[string]*corev1.Pod, len(podList.Items))
 	for i := range podList.Items {
 		pod := &podList.Items[i]
+		if !metav1.IsControlledBy(pod, ipw) {
+			continue
+		}
 		nodeName := prewarmPodNode(pod)
 		if _, ok := eligibleSet[nodeName]; !ok || nodeName == "" {
 			if err := r.deletePodIfActive(ctx, pod, "delete orphan prewarm pod"); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			continue
 		}
 		podsByNode[nodeName] = pod
 	}
-	return eligible, podsByNode, nil
+	return eligible, cachedByNode, podsByNode, nil
 }
 
 func (r *ImagePrewarmReconciler) evaluateNodes(
 	ctx context.Context,
 	ipw *devpilotv1alpha1.ImagePrewarm,
-	eligible []*corev1.Node,
+	eligible []string,
+	cachedByNode map[string]bool,
 	podsByNode map[string]*corev1.Pod,
 	targetImage string,
-) (prewarmCounts, []*corev1.Node, error) {
+) (prewarmCounts, []string, error) {
 	var counts prewarmCounts
-	var pendingNodes []*corev1.Node
+	var pendingNodes []string
 
-	for _, node := range eligible {
-		pod := podsByNode[node.Name]
-		if pod != nil && !podMatchesImage(pod, targetImage) {
+	for _, nodeName := range eligible {
+		pod := podsByNode[nodeName]
+		if pod != nil && !podMatchesPrewarmSpec(pod, ipw, targetImage) {
 			if err := r.deletePodIfActive(ctx, pod, "replace outdated prewarm pod"); err != nil {
 				return counts, nil, err
 			}
@@ -387,22 +632,21 @@ func (r *ImagePrewarmReconciler) evaluateNodes(
 		}
 
 		if ipw.Spec.PinImage {
-			evaluatePinnedNode(node, pod, &counts, &pendingNodes)
+			evaluatePinnedNode(nodeName, pod, &counts, &pendingNodes)
 			continue
 		}
 
-		cached := nodeHasImage(node, ipw.Spec.Image, ipw.Status.ResolvedDigest)
-		if err := r.evaluateNoopNode(ctx, node, pod, cached, &counts, &pendingNodes); err != nil {
+		if err := r.evaluateNoopNode(ctx, nodeName, pod, cachedByNode[nodeName], &counts, &pendingNodes); err != nil {
 			return counts, nil, err
 		}
 	}
 	return counts, pendingNodes, nil
 }
 
-func evaluatePinnedNode(node *corev1.Node, pod *corev1.Pod, counts *prewarmCounts, pendingNodes *[]*corev1.Node) {
+func evaluatePinnedNode(nodeName string, pod *corev1.Pod, counts *prewarmCounts, pendingNodes *[]string) {
 	switch {
 	case pod == nil:
-		*pendingNodes = append(*pendingNodes, node)
+		*pendingNodes = append(*pendingNodes, nodeName)
 	case pod.Status.Phase == corev1.PodFailed:
 		counts.failed++
 	case pod.Status.Phase == corev1.PodRunning:
@@ -414,16 +658,16 @@ func evaluatePinnedNode(node *corev1.Node, pod *corev1.Pod, counts *prewarmCount
 
 func (r *ImagePrewarmReconciler) evaluateNoopNode(
 	ctx context.Context,
-	node *corev1.Node,
+	nodeName string,
 	pod *corev1.Pod,
 	cached bool,
 	counts *prewarmCounts,
-	pendingNodes *[]*corev1.Node,
+	pendingNodes *[]string,
 ) error {
 	switch {
 	case cached:
 		counts.warmed++
-		if pod != nil && pod.Status.Phase == corev1.PodSucceeded {
+		if pod != nil {
 			return r.deletePodIfActive(ctx, pod, "clean up completed prewarm pod")
 		}
 	case pod != nil && pod.Status.Phase == corev1.PodSucceeded:
@@ -433,7 +677,7 @@ func (r *ImagePrewarmReconciler) evaluateNoopNode(
 	case pod != nil:
 		counts.inProgress++
 	default:
-		*pendingNodes = append(*pendingNodes, node)
+		*pendingNodes = append(*pendingNodes, nodeName)
 	}
 	return nil
 }
@@ -452,7 +696,7 @@ func (r *ImagePrewarmReconciler) launchPrewarmPods(
 	ctx context.Context,
 	ipw *devpilotv1alpha1.ImagePrewarm,
 	prewarmNS string,
-	pendingNodes []*corev1.Node,
+	pendingNodes []string,
 	targetImage string,
 	pullSecrets []corev1.LocalObjectReference,
 	inProgress int32,
@@ -462,18 +706,27 @@ func (r *ImagePrewarmReconciler) launchPrewarmPods(
 	if maxConc <= 0 {
 		maxConc = defaultPrewarmMaxConcurrency
 	}
-	for _, node := range pendingNodes {
+	for _, nodeName := range pendingNodes {
 		if inProgress >= maxConc {
 			break
 		}
-		pod, err := r.buildPrewarmPod(ipw, prewarmNS, node.Name, targetImage, pullSecrets)
+		pod, err := r.buildPrewarmPod(ipw, prewarmNS, nodeName, targetImage, pullSecrets)
 		if err != nil {
 			r.markDegraded(ipw, "PodSpecInvalid", err.Error())
 			return inProgress, err
 		}
-		log.Info("Creating ImagePrewarm pod", "pod", pod.Name, "node", node.Name, "image", targetImage, "pin", ipw.Spec.PinImage)
+		log.Info("Creating ImagePrewarm pod", "pod", pod.Name, "node", nodeName, "image", targetImage, "pin", ipw.Spec.PinImage)
 		if err := r.Create(ctx, pod); err != nil {
 			if isAlreadyExists(err) {
+				existing := &corev1.Pod{}
+				if getErr := r.reader().Get(ctx, client.ObjectKeyFromObject(pod), existing); getErr != nil {
+					return inProgress, fmt.Errorf("get existing prewarm pod %s: %w", pod.Name, getErr)
+				}
+				if !metav1.IsControlledBy(existing, ipw) {
+					msg := fmt.Sprintf("%s: prewarm pod %s/%s", errResourceNotOwned, existing.Namespace, existing.Name)
+					r.markDegraded(ipw, reasonResourceConflict, msg)
+					return inProgress, errPrewarmResourceConflict
+				}
 				inProgress++
 				continue
 			}
@@ -487,7 +740,7 @@ func (r *ImagePrewarmReconciler) launchPrewarmPods(
 
 func (r *ImagePrewarmReconciler) updateRolloutStatus(
 	ipw *devpilotv1alpha1.ImagePrewarm, desired int32, counts prewarmCounts,
-) (ctrl.Result, bool, error) {
+) (ctrl.Result, bool) {
 	ipw.Status.DesiredNodes = desired
 	ipw.Status.WarmedNodes = counts.warmed
 	ipw.Status.InProgressNodes = counts.inProgress
@@ -497,13 +750,13 @@ func (r *ImagePrewarmReconciler) updateRolloutStatus(
 	case counts.failed > 0:
 		msg := fmt.Sprintf("%d/%d nodes failed to prewarm; %d/%d warmed", counts.failed, desired, counts.warmed, desired)
 		r.markDegraded(ipw, "PrewarmFailed", msg)
-		return ctrl.Result{}, false, nil
+		return ctrl.Result{}, false
 	case desired == 0:
 		ipw.Status.Phase = devpilotv1alpha1.ImagePrewarmPhasePending
 		ipw.Status.CompletedAt = nil
 		ipw.Status.Message = "Waiting for eligible nodes matching selector and tolerations"
 		r.setCondition(ipw, metav1.ConditionFalse, "NoEligibleNodes", ipw.Status.Message)
-		return ctrl.Result{}, false, nil
+		return ctrl.Result{}, false
 	case counts.warmed == desired && counts.inProgress == 0:
 		ipw.Status.Phase = devpilotv1alpha1.ImagePrewarmPhaseCompleted
 		ipw.Status.Message = fmt.Sprintf("Warmed %d/%d nodes", counts.warmed, desired)
@@ -517,17 +770,17 @@ func (r *ImagePrewarmReconciler) updateRolloutStatus(
 			expiresAt := ipw.Status.CompletedAt.Add(time.Duration(ipw.Spec.TTLHoursAfterComplete) * time.Hour)
 			remaining := expiresAt.Sub(timeNow())
 			if remaining <= 0 {
-				return ctrl.Result{}, true, nil
+				return ctrl.Result{}, true
 			}
-			return ctrl.Result{RequeueAfter: remaining}, false, nil
+			return ctrl.Result{RequeueAfter: remaining}, false
 		}
-		return ctrl.Result{}, false, nil
+		return ctrl.Result{}, false
 	default:
 		ipw.Status.Phase = devpilotv1alpha1.ImagePrewarmPhaseRunning
 		ipw.Status.CompletedAt = nil
 		ipw.Status.Message = fmt.Sprintf("Warming %d/%d nodes (%d in progress)", counts.warmed, desired, counts.inProgress)
 		r.setCondition(ipw, metav1.ConditionFalse, "Warming", ipw.Status.Message)
-		return ctrl.Result{}, false, nil
+		return ctrl.Result{}, false
 	}
 }
 
@@ -557,6 +810,7 @@ func (r *ImagePrewarmReconciler) buildPrewarmPod(
 			},
 			Annotations: map[string]string{
 				AnnotationPrewarmNode: nodeName,
+				AnnotationSpecHash:    prewarmPodSpecHash(ipw, imageRef),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -599,7 +853,7 @@ func (r *ImagePrewarmReconciler) buildPrewarmPod(
 						},
 					},
 					VolumeMounts: []corev1.VolumeMount{
-						{Name: InitVolumeName, MountPath: InitMountPath},
+						{Name: InitVolumeName, MountPath: InitMountPath, ReadOnly: true},
 					},
 				},
 			},
@@ -642,11 +896,48 @@ func prewarmPodNode(pod *corev1.Pod) string {
 	return ""
 }
 
-func podMatchesImage(pod *corev1.Pod, targetImage string) bool {
-	if len(pod.Spec.Containers) == 0 {
+func prewarmPodSpecHash(ipw *devpilotv1alpha1.ImagePrewarm, targetImage string) string {
+	payload := struct {
+		Image       string
+		PinImage    bool
+		PullSecrets []devpilotv1alpha1.PrewarmSecretReference
+		Tolerations []corev1.Toleration
+	}{
+		Image:       targetImage,
+		PinImage:    ipw.Spec.PinImage,
+		PullSecrets: ipw.Spec.ImagePullSecrets,
+		Tolerations: ipw.Spec.Tolerations,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+func podMatchesSpec(pod *corev1.Pod, targetImage string, pinImage bool) bool {
+	if len(pod.Spec.Containers) == 0 || pod.Spec.Containers[0].Image != targetImage {
 		return false
 	}
-	return pod.Spec.Containers[0].Image == targetImage
+	wantRestart := corev1.RestartPolicyNever
+	if pinImage {
+		wantRestart = corev1.RestartPolicyAlways
+	}
+	return pod.Spec.RestartPolicy == wantRestart
+}
+
+func podMatchesPrewarmSpec(pod *corev1.Pod, ipw *devpilotv1alpha1.ImagePrewarm, targetImage string) bool {
+	if !podMatchesSpec(pod, targetImage, ipw.Spec.PinImage) {
+		return false
+	}
+	if gotHash := pod.Annotations[AnnotationSpecHash]; gotHash != "" {
+		wantHash := prewarmPodSpecHash(ipw, targetImage)
+		if wantHash != "" && gotHash != wantHash {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *ImagePrewarmReconciler) markDegraded(ipw *devpilotv1alpha1.ImagePrewarm, reason, message string) {
@@ -713,6 +1004,9 @@ func (r *ImagePrewarmReconciler) finalize(ctx context.Context, ipw *devpilotv1al
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
+		if !metav1.IsControlledBy(pod, ipw) {
+			continue
+		}
 		if pod.DeletionTimestamp.IsZero() {
 			if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1DeleteBackground)); err != nil && !isNotFound(err) {
 				return fmt.Errorf("delete prewarm pod %s: %w", pod.Name, err)
@@ -720,7 +1014,7 @@ func (r *ImagePrewarmReconciler) finalize(ctx context.Context, ipw *devpilotv1al
 		}
 	}
 	secrets := &corev1.SecretList{}
-	if err := r.List(ctx, secrets,
+	if err := r.reader().List(ctx, secrets,
 		client.InNamespace(prewarmNS),
 		client.MatchingLabels{LabelImagePrewarm: ipw.Name},
 	); err != nil {
@@ -728,12 +1022,16 @@ func (r *ImagePrewarmReconciler) finalize(ctx context.Context, ipw *devpilotv1al
 	}
 	for i := range secrets.Items {
 		sec := &secrets.Items[i]
+		if !metav1.IsControlledBy(sec, ipw) {
+			continue
+		}
 		if sec.DeletionTimestamp.IsZero() {
 			if err := r.Delete(ctx, sec); err != nil && !isNotFound(err) {
 				return fmt.Errorf("delete mirrored prewarm secret %s: %w", sec.Name, err)
 			}
 		}
 	}
+	r.syncedSecretGen.Delete(ipw.Name)
 	if err := r.patchFinalizer(ctx, ipw, false); err != nil && !isNotFound(err) {
 		return fmt.Errorf("remove imageprewarm finalizer: %w", err)
 	}
@@ -752,22 +1050,128 @@ func (r *ImagePrewarmReconciler) requestsForNode(ctx context.Context, obj client
 	reqs := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		ipw := &list.Items[i]
-		if ipw.Status.DesiredNodes > 0 || nodeMatches(node, ipw.Spec.NodeSelector, ipw.Spec.Tolerations) {
+		if nodeMatches(node, ipw.Spec.NodeSelector, ipw.Spec.Tolerations) {
 			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: ipw.Name}})
 		}
 	}
 	return reqs
 }
 
+func (r *ImagePrewarmReconciler) requestsForNodeUpdate(ctx context.Context, oldNode, newNode *corev1.Node) []reconcile.Request {
+	if oldNode == nil || newNode == nil {
+		return nil
+	}
+	eligChanged := oldNode.DeletionTimestamp.IsZero() != newNode.DeletionTimestamp.IsZero() ||
+		nodeReady(oldNode) != nodeReady(newNode) ||
+		!equality.Semantic.DeepEqual(oldNode.Spec, newNode.Spec) ||
+		!equality.Semantic.DeepEqual(oldNode.Labels, newNode.Labels)
+	var changedImages map[string]struct{}
+	if !eligChanged {
+		changedImages = diffNodeImages(oldNode, newNode)
+		if len(changedImages) == 0 {
+			return nil
+		}
+	}
+	list := &devpilotv1alpha1.ImagePrewarmList{}
+	if err := r.List(ctx, list); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		ipw := &list.Items[i]
+		if eligChanged {
+			if nodeMatches(oldNode, ipw.Spec.NodeSelector, ipw.Spec.Tolerations) ||
+				nodeMatches(newNode, ipw.Spec.NodeSelector, ipw.Spec.Tolerations) {
+				reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: ipw.Name}})
+			}
+			continue
+		}
+		if ipw.Spec.PinImage {
+			continue
+		}
+		if nodeMatches(newNode, ipw.Spec.NodeSelector, ipw.Spec.Tolerations) &&
+			prewarmMatchesImageKeys(ipw, changedImages) {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: ipw.Name}})
+		}
+	}
+	return reqs
+}
+
+func diffNodeImages(oldNode, newNode *corev1.Node) map[string]struct{} {
+	if equality.Semantic.DeepEqual(oldNode.Status.Images, newNode.Status.Images) {
+		return nil
+	}
+	oldKeys := extractNodeImageKeys(oldNode)
+	newKeys := extractNodeImageKeys(newNode)
+	diff := make(map[string]struct{})
+	for k := range oldKeys {
+		if _, ok := newKeys[k]; !ok {
+			diff[k] = struct{}{}
+		}
+	}
+	for k := range newKeys {
+		if _, ok := oldKeys[k]; !ok {
+			diff[k] = struct{}{}
+		}
+	}
+	return diff
+}
+
+func prewarmMatchesImageKeys(ipw *devpilotv1alpha1.ImagePrewarm, changed map[string]struct{}) bool {
+	if ipw == nil || len(changed) == 0 {
+		return false
+	}
+	for _, tok := range imageLookupTokens(ipw.Spec.Image, ipw.Status.ResolvedDigest) {
+		if tok != "" {
+			if _, ok := changed[tok]; ok {
+				return true
+			}
+		}
+	}
+	if pinned := pinnedImageRef(ipw.Spec.Image, ipw.Status.ResolvedDigest); pinned != "" {
+		if _, ok := changed[pinned]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ImagePrewarmReconciler) nodeEventHandler() handler.EventHandler {
+	enqueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
+		for _, req := range reqs {
+			q.Add(req)
+		}
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, r.requestsForNode(ctx, e.Object))
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, r.requestsForNode(ctx, e.Object))
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			oldNode, okOld := e.ObjectOld.(*corev1.Node)
+			newNode, okNew := e.ObjectNew.(*corev1.Node)
+			if !okOld || !okNew {
+				return
+			}
+			enqueue(q, r.requestsForNodeUpdate(ctx, oldNode, newNode))
+		},
+	}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ImagePrewarmReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("imageprewarm")
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&devpilotv1alpha1.ImagePrewarm{}, builder.WithPredicates(generationOrDeletionPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(devBoxPodPredicate())).
-		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.requestsForNode), builder.WithPredicates(imagePrewarmNodePredicate())).
+		Watches(&corev1.Node{}, r.nodeEventHandler(), builder.WithPredicates(imagePrewarmNodePredicate())).
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
 		Named("imageprewarm").
 		Complete(r)

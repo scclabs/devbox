@@ -22,11 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/remotecommand"
 
 	"github.com/scclabs/devbox/internal/initroot"
 )
@@ -44,10 +44,24 @@ type IdleChecker interface {
 // inside the DevBox container over pods/exec (only once when the idle timer
 // expires).
 type ExecIdleChecker struct {
-	Config  *rest.Config
-	Timeout time.Duration
+	Config   *rest.Config
+	Executor *SharedPodExecutor
+	Timeout  time.Duration
 
-	clients execClientCache
+	fallbackOnce sync.Once
+	fallbackExec *SharedPodExecutor
+}
+
+func (c *ExecIdleChecker) podExecutor() *SharedPodExecutor {
+	if c.Executor != nil {
+		return c.Executor
+	}
+	c.fallbackOnce.Do(func() {
+		if c.Config != nil {
+			c.fallbackExec = NewSharedPodExecutor(c.Config)
+		}
+	})
+	return c.fallbackExec
 }
 
 func idleCheckCommand(pod *corev1.Pod, window time.Duration) []string {
@@ -56,34 +70,20 @@ func idleCheckCommand(pod *corev1.Pod, window time.Duration) []string {
 
 // CheckIdle probes the container's PID 1 activity state.
 func (c *ExecIdleChecker) CheckIdle(ctx context.Context, pod *corev1.Pod, window time.Duration) (initroot.IdleCheckResult, error) {
-	if c == nil || c.Config == nil {
+	if c == nil {
 		return initroot.IdleCheckResult{}, errors.New("no rest config for idle check exec")
-	}
-	if pod == nil || pod.Labels[LabelManagedBy] != ValueManagedBy || pod.Labels[LabelDevBoxName] == "" {
-		return initroot.IdleCheckResult{}, fmt.Errorf("%w: refusing to exec idle check on unmanaged pod", errResourceNotOwned)
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
 		timeout = defaultIdleCheckTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	argv := idleCheckCommand(pod, window)
-	exec, err := c.clients.executor(c.Config, pod, argv, false)
+	stdout, _, err := c.podExecutor().Run(ctx, pod, idleCheckCommand(pod, window), timeout, "idle check")
 	if err != nil {
-		return initroot.IdleCheckResult{}, fmt.Errorf("open idle check exec: %w", err)
-	}
-	var stdout, stderr outputBuffer
-	if err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdout: &stdout,
-		Stderr: &stderr,
-	}); err != nil {
-		return initroot.IdleCheckResult{}, fmt.Errorf("idle check exec on pod %s: %w: %s", pod.Name, err, stderr.String())
+		return initroot.IdleCheckResult{}, err
 	}
 	var res initroot.IdleCheckResult
-	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &res); err != nil {
-		return initroot.IdleCheckResult{}, fmt.Errorf("parse idle check output %q: %w", stdout.String(), err)
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res); err != nil {
+		return initroot.IdleCheckResult{}, fmt.Errorf("parse idle check output %q: %w", stdout, err)
 	}
 	return res, nil
 }

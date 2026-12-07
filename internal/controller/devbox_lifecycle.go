@@ -37,9 +37,10 @@ import (
 // DevBox's expected name without belonging to that DevBox.
 var errResourceNotOwned = errors.New("existing resource is not managed by this devbox")
 
-// isOwnedByDevBox reports whether obj belongs to box. An object controlled by
-// a different controller (another DevBox UID, ReplicaSet, StatefulSet, etc.) is
-// never treated as owned even if labels match.
+// isOwnedByDevBox reports whether obj belongs to box. An object with a
+// populated box.UID or any ControllerRef must match metav1.IsControlledBy
+// strictly so same-name unowned resources are never adopted via forged labels.
+// Label-only fallback applies only to UID-less synthetic test fixtures.
 func isOwnedByDevBox(obj metav1.Object, box *devpilotv1alpha1.DevBox) bool {
 	if obj == nil || box == nil {
 		return false
@@ -47,11 +48,11 @@ func isOwnedByDevBox(obj metav1.Object, box *devpilotv1alpha1.DevBox) bool {
 	if metav1.IsControlledBy(obj, box) {
 		return true
 	}
-	if ctrl := metav1.GetControllerOf(obj); ctrl != nil {
+	if box.UID != "" || metav1.GetControllerOf(obj) != nil {
 		return false
 	}
-	labels := obj.GetLabels()
-	return labels[LabelManagedBy] == ValueManagedBy && labels[LabelDevBoxName] == box.Name
+	lbls := obj.GetLabels()
+	return lbls[LabelManagedBy] == ValueManagedBy && lbls[LabelDevBoxName] == box.Name
 }
 
 // isManagedDevBoxPVC reports whether pvc is managed by the devbox operator
@@ -125,6 +126,11 @@ const (
 	InitMountPath = "/run/devbox"
 	// InitBinaryPath is the helper's final path inside the main container.
 	InitBinaryPath = InitMountPath + "/devbox-init"
+	// StateVolumeName is the small writable emptyDir holding devbox-init runtime
+	// state (such as idle/activity files) while /run/devbox stays read-only.
+	StateVolumeName = "devbox-state"
+	// StateMountPath is where the writable runtime state emptyDir is mounted.
+	StateMountPath = "/run/devbox-state"
 	// RootDiskMountPath must match initroot.DefaultRootDisk.
 	RootDiskMountPath = "/mnt/.devbox-rootdisk"
 	// DockerMountPath must match initroot.DefaultDockerMount.
@@ -192,18 +198,25 @@ func canReset(phase devpilotv1alpha1.DevBoxPhase) bool {
 	}
 }
 
-// instanceTypeHint returns the workspace.scclabs.dev/instance-type value set on
-// the DevBox labels (preferred) or annotations, if any. Both are copied onto
-// the Pod, and the order matches the Pod webhook that consumes them, so the
-// flavor hashed here is the flavor injected at admission.
+// instanceTypeHint returns the configured instance-type value (defaulting to
+// workspace.scclabs.dev/instance-type) set on the DevBox labels (preferred) or
+// annotations, if any.
 func instanceTypeHint(box *devpilotv1alpha1.DevBox) string {
+	return instanceTypeHintWithConfig(Config{}, box)
+}
+
+func instanceTypeHintWithConfig(cfg Config, box *devpilotv1alpha1.DevBox) string {
 	if box == nil {
 		return ""
 	}
-	if v := strings.TrimSpace(box.Labels[LabelInstanceType]); v != "" {
+	key := cfg.EffectiveInstanceTypeLabel()
+	if key == "" {
+		return ""
+	}
+	if v := strings.TrimSpace(box.Labels[key]); v != "" {
 		return v
 	}
-	return strings.TrimSpace(box.Annotations[LabelInstanceType])
+	return strings.TrimSpace(box.Annotations[key])
 }
 
 // hasNVIDIAMIGRequest reports whether res requests any positive NVIDIA MIG
@@ -255,6 +268,8 @@ func podReady(pod *corev1.Pod) bool {
 }
 
 // pendingStep picks the most informative StartingStep from the pod status.
+// InitContainerStatuses are checked before ContainerStatuses so image pull or
+// mount failures in devbox-init-install surface immediately.
 func pendingStep(pod *corev1.Pod) (devpilotv1alpha1.StartingStep, string) {
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
@@ -263,15 +278,17 @@ func pendingStep(pod *corev1.Pod) (devpilotv1alpha1.StartingStep, string) {
 			}
 		}
 	}
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.State.Waiting == nil {
-			continue
-		}
-		switch status.State.Waiting.Reason {
-		case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
-			return devpilotv1alpha1.StartingStepPullingImage, status.State.Waiting.Message
-		case "CreateContainerConfigError", "CreateContainerError":
-			return devpilotv1alpha1.StartingStepMountingStorage, status.State.Waiting.Message
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for _, status := range statuses {
+			if status.State.Waiting == nil {
+				continue
+			}
+			switch status.State.Waiting.Reason {
+			case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
+				return devpilotv1alpha1.StartingStepPullingImage, status.State.Waiting.Message
+			case "CreateContainerConfigError", "CreateContainerError":
+				return devpilotv1alpha1.StartingStepMountingStorage, status.State.Waiting.Message
+			}
 		}
 	}
 	if pod.Spec.NodeName != "" {
@@ -280,7 +297,9 @@ func pendingStep(pod *corev1.Pod) (devpilotv1alpha1.StartingStep, string) {
 	return devpilotv1alpha1.StartingStepAllocatingResources, "Waiting for the pod to be scheduled"
 }
 
-// podFailureMessage collects the most useful failure text from a pod.
+// podFailureMessage collects the most useful failure text from a pod, falling
+// back to termination Reason and ExitCode when Message is empty (for example
+// OOMKilled with exit code 137).
 func podFailureMessage(pod *corev1.Pod) string {
 	var parts []string
 	if pod.Status.Message != "" {
@@ -289,14 +308,15 @@ func podFailureMessage(pod *corev1.Pod) string {
 	if pod.Status.Reason != "" {
 		parts = append(parts, pod.Status.Reason)
 	}
-	for _, status := range pod.Status.InitContainerStatuses {
-		if term := status.State.Terminated; term != nil && term.Message != "" {
-			parts = append(parts, status.Name+": "+term.Message)
-		}
-	}
-	for _, status := range pod.Status.ContainerStatuses {
-		if term := status.State.Terminated; term != nil && term.Message != "" {
-			parts = append(parts, status.Name+": "+term.Message)
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for _, status := range statuses {
+			term := status.State.Terminated
+			if term == nil {
+				term = status.LastTerminationState.Terminated
+			}
+			if msg := formatContainerFailure(status.Name, term); msg != "" {
+				parts = append(parts, msg)
+			}
 		}
 	}
 	if len(parts) == 0 {
@@ -305,14 +325,37 @@ func podFailureMessage(pod *corev1.Pod) string {
 	return strings.Join(parts, ": ")
 }
 
+func formatContainerFailure(name string, term *corev1.ContainerStateTerminated) string {
+	if term == nil {
+		return ""
+	}
+	if term.Message != "" {
+		return name + ": " + term.Message
+	}
+	if term.Reason != "" {
+		if term.ExitCode != 0 {
+			return fmt.Sprintf("%s: %s (exit code %d)", name, term.Reason, term.ExitCode)
+		}
+		return name + ": " + term.Reason
+	}
+	if term.ExitCode != 0 {
+		return fmt.Sprintf("%s: exited with code %d", name, term.ExitCode)
+	}
+	return ""
+}
+
 // containerResources derives the main container's ResourceRequirements.
 //   - When spec.resources sets limits (and omits requests), limits are mirrored
 //     to requests for Guaranteed QoS.
-//   - When spec.resources is empty and the DevBox carries the
-//     workspace.scclabs.dev/instance-type annotation/label, resources are left
-//     empty so a Pod-level mutating webhook can inject the flavor shape.
+//   - When spec.resources is empty and the DevBox carries the configured
+//     instance-type annotation/label, resources are left empty so a Pod-level
+//     mutating webhook can inject the flavor shape.
 //   - Otherwise, a 4 CPU / 8Gi memory default is applied for bare clusters.
 func containerResources(box *devpilotv1alpha1.DevBox) corev1.ResourceRequirements {
+	return containerResourcesWithConfig(Config{}, box)
+}
+
+func containerResourcesWithConfig(cfg Config, box *devpilotv1alpha1.DevBox) corev1.ResourceRequirements {
 	spec := box.Spec.Resources
 	hasLimits := len(spec.Limits) > 0
 	hasRequests := len(spec.Requests) > 0
@@ -323,7 +366,7 @@ func containerResources(box *devpilotv1alpha1.DevBox) corev1.ResourceRequirement
 		}
 		return out
 	}
-	if instanceTypeHint(box) != "" {
+	if instanceTypeHintWithConfig(cfg, box) != "" {
 		return corev1.ResourceRequirements{}
 	}
 	defaults := corev1.ResourceList{
@@ -359,15 +402,16 @@ func dockerDiskClaimName(box *devpilotv1alpha1.DevBox) string {
 }
 
 // effectiveNodeSelectors merges operator-configured DockerNodeSelector with the
-// DevBox's own nodeSelectors when Docker is enabled; user entries win on conflict.
+// DevBox's own nodeSelectors when Docker is enabled; operator placement wins on
+// conflict so tenants cannot bypass Docker node isolation.
 func (r *DevBoxReconciler) effectiveNodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
 	base := nodeSelectors(box)
 	if !dockerEnabled(box) || len(r.Config.DockerNodeSelector) == 0 {
 		return base
 	}
 	out := map[string]string{}
-	maps.Copy(out, r.Config.DockerNodeSelector)
 	maps.Copy(out, base)
+	maps.Copy(out, r.Config.DockerNodeSelector)
 	return out
 }
 
@@ -386,32 +430,18 @@ func nodeSelectors(box *devpilotv1alpha1.DevBox) map[string]string {
 }
 
 const (
-	// LabelKueueQueueName is the standard Kueue queue label propagated to DevBox Pods.
+	// LabelKueueQueueName is the standard Kueue queue label that operators may
+	// opt into propagating via --allowed-pod-labels.
 	LabelKueueQueueName = "kueue.x-k8s.io/queue-name"
-	// LabelKueuePriorityClass is the standard Kueue priority class label propagated to DevBox Pods.
+	// LabelKueuePriorityClass is the standard Kueue priority class label that
+	// operators may opt into propagating via --allowed-pod-labels.
 	LabelKueuePriorityClass = "kueue.x-k8s.io/priority-class"
-)
-
-// Explicit allowlists of metadata keys propagated from a DevBox to its Pod.
-// Prefix-wide propagation is intentionally avoided so users cannot inject
-// internal scheduler/platform keys such as kueue.x-k8s.io/workload-priority-class.
-var (
-	allowedPodLabels = map[string]struct{}{
-		LabelKueueQueueName:          {},
-		LabelKueuePriorityClass:      {},
-		LabelInstanceType:            {},
-		"workspace.scclabs.dev/name": {},
-	}
-	allowedPodAnnotations = map[string]struct{}{
-		LabelInstanceType:    {},
-		AnnotationLastActive: {},
-	}
 )
 
 // filterAllowedMetadata returns a new map containing only keys in allowlist.
 func filterAllowedMetadata(src map[string]string, allowlist map[string]struct{}) map[string]string {
 	out := map[string]string{}
-	if len(src) == 0 {
+	if len(src) == 0 || len(allowlist) == 0 {
 		return out
 	}
 	for k, v := range src {
@@ -461,8 +491,14 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 	return specHashWithConfig(Config{}, box, pvcName, info)
 }
 
+type containerPortHash struct {
+	Name string
+	Port int32
+}
+
 func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (string, error) {
 	sshOn := sshEnabled(box)
+	rdmaOn := cfg.EnableRDMA && cfg.HasRDMARequest(containerResourcesWithConfig(cfg, box))
 	payload := struct {
 		Image       string
 		Digest      string
@@ -491,6 +527,8 @@ func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string
 		SSH                  bool
 		Docker               bool                             `json:",omitempty"`
 		DockerPVC            string                           `json:",omitempty"`
+		DockerStorageLimit   string                           `json:",omitempty"`
+		AccessPorts          []containerPortHash              `json:",omitempty"`
 		WorkingDir           string                           `json:",omitempty"`
 		EnvFrom              []corev1.EnvFromSource           `json:",omitempty"`
 		ReadinessProbe       *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
@@ -516,7 +554,7 @@ func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string
 		PullSecrets:          box.Spec.ImagePullSecrets,
 		Resources:            box.Spec.Resources,
 		ShmSizePercent:       box.Spec.ShmSizePercent,
-		InstanceType:         instanceTypeHint(box),
+		InstanceType:         instanceTypeHintWithConfig(cfg, box),
 		Volumes:              box.Spec.Volumes,
 		NodeSelect:           box.Spec.NodeSelector,
 		Zone:                 box.Spec.Zone,
@@ -527,6 +565,8 @@ func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string
 		SSH:                  sshOn,
 		Docker:               dockerEnabled(box),
 		DockerPVC:            specHashDockerPVC(box),
+		DockerStorageLimit:   specHashDockerStorageLimit(cfg, box),
+		AccessPorts:          specHashAccessPorts(box),
 		WorkingDir:           strings.TrimSpace(box.Spec.WorkingDir),
 		EnvFrom:              box.Spec.EnvFrom,
 		ReadinessProbe:       box.Spec.ReadinessProbe,
@@ -537,8 +577,8 @@ func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string
 		SSHShell:             specHashSSHShell(box, sshOn),
 		SSHAgentForwarding:   sshOn && box.Spec.Access.SSH.AllowAgentForwarding,
 		SSHReverseForwarding: sshOn && box.Spec.Access.SSH.AllowReversePortForwarding,
-		EnableRDMA:           cfg.EnableRDMA && cfg.HasRDMARequest(containerResources(box)),
-		MultusNetworks:       specHashMultusNetworks(cfg, box),
+		EnableRDMA:           rdmaOn,
+		MultusNetworks:       specHashMultusNetworks(rdmaOn, box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -555,8 +595,8 @@ func specHashSSHShell(box *devpilotv1alpha1.DevBox, sshOn bool) string {
 	return strings.TrimSpace(box.Spec.Access.SSH.Shell)
 }
 
-func specHashMultusNetworks(cfg Config, box *devpilotv1alpha1.DevBox) string {
-	if !cfg.EnableRDMA || box == nil {
+func specHashMultusNetworks(rdmaOn bool, box *devpilotv1alpha1.DevBox) string {
+	if !rdmaOn || box == nil {
 		return ""
 	}
 	return strings.TrimSpace(box.Annotations[AnnotationMultusNetworks])
@@ -569,10 +609,22 @@ func specHashDockerPVC(box *devpilotv1alpha1.DevBox) string {
 	return dockerDiskClaimName(box)
 }
 
-// nowUTC is the single clock the controller reads, so tests can reason about
-// status timestamps without stubbing time.Now everywhere.
-func nowUTC() metav1.Time {
-	return metav1.NewTime(time.Now().UTC())
+func specHashDockerStorageLimit(cfg Config, box *devpilotv1alpha1.DevBox) string {
+	if !dockerEnabled(box) || dockerPersistent(box) {
+		return ""
+	}
+	return cfg.EffectiveDockerStorageLimit()
+}
+
+func specHashAccessPorts(box *devpilotv1alpha1.DevBox) []containerPortHash {
+	if box == nil || len(box.Spec.Access.Ports) == 0 {
+		return nil
+	}
+	out := make([]containerPortHash, len(box.Spec.Access.Ports))
+	for i, p := range box.Spec.Access.Ports {
+		out[i] = containerPortHash{Name: p.Name, Port: p.Port}
+	}
+	return out
 }
 
 // podHash reads the spec fingerprint recorded on an existing pod. A pod

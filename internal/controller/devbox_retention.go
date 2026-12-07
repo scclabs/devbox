@@ -19,18 +19,17 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/cron"
 )
 
 const (
@@ -85,11 +84,16 @@ const (
 	// retained before automatic release when --retention-days-after-stop is not set.
 	DefaultRetentionDays int32 = 15
 
-	// automationRequeue caps how far ahead the controller plans a wake-up for
-	// idle shutdown, limits, schedules, or retention. Every wake is one read of
-	// one devbox, so an hourly cap bounds that cost while still re-deriving a
-	// two week window from the clock rather than trusting a timer set weeks ago.
-	automationRequeue = time.Hour
+	// scheduleFieldManager owns atomic spec.desiredState +
+	// AnnotationLastScheduleTrigger server-side apply patches initiated by
+	// recurring cron schedules.
+	scheduleFieldManager = "devbox-schedule"
+
+	// maxAnnotationFutureSkew bounds how far ahead of now a user-writable
+	// timestamp annotation (last-active or last-schedule-trigger) is tolerated.
+	// Timestamps further in the future are discarded so tenants cannot bypass
+	// idle shutdown or scheduled stop windows by forging future timestamps.
+	maxAnnotationFutureSkew = time.Minute
 
 	// scheduleTickGraceWindow bounds how old a missed recurring cron tick may
 	// be and still fire an automated start or stop. It is wide enough for the
@@ -105,18 +109,27 @@ const (
 // once deletionProtection is false so a protected DevBox cannot be garbage
 // collected even if webhooks are disabled.
 func (r *DevBoxReconciler) ReconcileDeletionProtectionFinalizer(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	return r.reconcileDeletionProtectionFinalizer(ctx, box, nil)
+}
+
+func (r *DevBoxReconciler) reconcileDeletionProtectionFinalizer(
+	ctx context.Context, box, effective *devpilotv1alpha1.DevBox,
+) error {
 	if box == nil {
 		return nil
 	}
-	protected := box.Spec.Lifecycle.DeletionProtection
-	if !protected && box.Spec.TemplateRef != nil && strings.TrimSpace(box.Spec.TemplateRef.Name) != "" {
-		effective, err := ResolveEffectiveDevBox(ctx, r.reader(), box)
+	protected := box.Spec.Lifecycle.IsDeletionProtected()
+	if effective != nil {
+		protected = effective.Spec.Lifecycle.IsDeletionProtected()
+	} else if box.Spec.Lifecycle.DeletionProtection == nil &&
+		box.Spec.TemplateRef != nil && strings.TrimSpace(box.Spec.TemplateRef.Name) != "" {
+		resolved, err := ResolveEffectiveDevBox(ctx, r.Client, box)
 		if err != nil {
 			if !isNotFound(err) {
 				return err
 			}
 		} else {
-			protected = effective.Spec.Lifecycle.DeletionProtection
+			protected = resolved.Spec.Lifecycle.IsDeletionProtected()
 		}
 	}
 	hasFinalizer := controllerutil.ContainsFinalizer(box, DeletionProtectionFinalizer)
@@ -134,6 +147,7 @@ func (r *DevBoxReconciler) ReconcileDeletionProtectionFinalizer(ctx context.Cont
 		if patched.ResourceVersion != "" {
 			box.ResourceVersion = patched.ResourceVersion
 		}
+		r.recordRVFence(box)
 		logf.FromContext(ctx).Info("Added deletion protection finalizer to DevBox", "devbox", box.Name)
 		return nil
 	}
@@ -150,16 +164,19 @@ func (r *DevBoxReconciler) ReconcileDeletionProtectionFinalizer(ctx context.Cont
 	if patched.ResourceVersion != "" {
 		box.ResourceVersion = patched.ResourceVersion
 	}
+	r.recordRVFence(box)
 	logf.FromContext(ctx).Info("Removed deletion protection finalizer from DevBox", "devbox", box.Name)
 	return nil
 }
 
-// shutdownIfIdle stops a running devbox nobody has used for the effective idle
-// shutdown window (respecting cluster default and max caps). It sets
+// shutdownIfIdleWithPod stops a running devbox nobody has used for the effective
+// idle shutdown window (respecting cluster default and max caps). It sets
 // spec.desiredState=Stopped via server-side apply under a dedicated
 // fieldManager so spec and status stay aligned, and records
 // status.stopReason=IdleTimeout.
-func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) (bool, error) {
+func (r *DevBoxReconciler) shutdownIfIdleWithPod(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, now time.Time,
+) (bool, error) {
 	if box.Status.Phase != devpilotv1alpha1.PhaseRunning {
 		return false, nil
 	}
@@ -167,7 +184,7 @@ func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1al
 	if minutes <= 0 {
 		return false, nil
 	}
-	last, ok := lastActivity(box)
+	last, ok := lastActivity(box, now)
 	window := time.Duration(minutes) * time.Minute
 	if !ok || now.Before(last.Add(window)) {
 		return false, nil
@@ -176,9 +193,14 @@ func (r *DevBoxReconciler) shutdownIfIdle(ctx context.Context, box *devpilotv1al
 	// Only probe the container at the exact expiry instant (zero background
 	// polling) so active background GPU/CPU/SSH workloads are never false-killed.
 	if r.IdleChecker != nil {
-		pod, podErr := findDevBoxPod(ctx, r.reader(), box)
-		if podErr == nil && pod != nil && pod.Status.Phase == corev1.PodRunning {
-			res, checkErr := r.IdleChecker.CheckIdle(ctx, pod, window)
+		targetPod := pod
+		if targetPod == nil {
+			if found, podErr := findDevBoxPod(ctx, r.reader(), box); podErr == nil {
+				targetPod = found
+			}
+		}
+		if targetPod != nil && targetPod.Status.Phase == corev1.PodRunning {
+			res, checkErr := r.IdleChecker.CheckIdle(ctx, targetPod, window)
 			if checkErr == nil {
 				r.ApplyIdleCheckDiagnostics(box, res, now)
 				if res.Active {
@@ -321,12 +343,12 @@ func (r *DevBoxReconciler) shutdownIfStopCron(ctx context.Context, box *devpilot
 	if !due {
 		return false, nil
 	}
-	if err := r.setDesiredStateStopped(ctx, box); err != nil {
+	if err := applyDesiredState(ctx, r.Client, box, devpilotv1alpha1.DesiredStateStopped, scheduleFieldManager, map[string]string{
+		AnnotationLastScheduleTrigger: tick.UTC().Format(time.RFC3339),
+	}); err != nil {
 		return false, err
 	}
-	if err := r.recordScheduleTriggerAnnotation(ctx, box, tick); err != nil {
-		return false, err
-	}
+	r.recordRVFence(box)
 	closeSegment(box, now, devpilotv1alpha1.EndReasonScheduled)
 	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
 	message := fmt.Sprintf("Scheduled stop window (%s) reached; shutting the devbox down", strings.TrimSpace(box.Spec.Lifecycle.Schedule.StopCron))
@@ -350,12 +372,12 @@ func (r *DevBoxReconciler) startIfStartCron(ctx context.Context, box *devpilotv1
 	if !due {
 		return false, nil
 	}
-	if err := r.setDesiredStateRunning(ctx, box); err != nil {
+	if err := applyDesiredState(ctx, r.Client, box, devpilotv1alpha1.DesiredStateRunning, scheduleFieldManager, map[string]string{
+		AnnotationLastScheduleTrigger: tick.UTC().Format(time.RFC3339),
+	}); err != nil {
 		return false, err
 	}
-	if err := r.recordScheduleTriggerAnnotation(ctx, box, tick); err != nil {
-		return false, err
-	}
+	r.recordRVFence(box)
 	message := fmt.Sprintf("Scheduled start window (%s) reached; starting the devbox", strings.TrimSpace(box.Spec.Lifecycle.Schedule.StartCron))
 	r.eventf(box, corev1.EventTypeNormal, "ScheduledStart", message)
 	RecordLifecycleEvent(lifecycleEventScheduledStart)
@@ -364,41 +386,20 @@ func (r *DevBoxReconciler) startIfStartCron(ctx context.Context, box *devpilotv1
 	return true, nil
 }
 
-// setDesiredStateRunning transitions spec.desiredState to Running via
-// server-side apply under lifecycleFieldManager, matching setDesiredStateStopped.
-func (r *DevBoxReconciler) setDesiredStateRunning(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
-	return applyDesiredStateRunning(ctx, r.Client, box)
-}
-
 func applyDesiredStateRunning(ctx context.Context, c client.Client, box *devpilotv1alpha1.DevBox) error {
-	patch := &unstructured.Unstructured{}
-	patch.SetGroupVersionKind(devpilotv1alpha1.GroupVersion.WithKind(kindDevBox))
-	patch.SetNamespace(box.Namespace)
-	patch.SetName(box.Name)
-	patch.Object["spec"] = map[string]any{
-		"desiredState": string(devpilotv1alpha1.DesiredStateRunning),
-	}
-	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(patch),
-		client.FieldOwner(lifecycleFieldManager), client.ForceOwnership); err != nil {
-		return fmt.Errorf("set desiredState=Running on devbox %s: %w", box.Name, err)
-	}
-	box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
-	if gen := patch.GetGeneration(); gen > 0 {
-		box.Generation = gen
-	}
-	return nil
+	return applyDesiredState(ctx, c, box, devpilotv1alpha1.DesiredStateRunning, lifecycleFieldManager, nil)
 }
 
 func (r *DevBoxReconciler) refreshLastActiveAnnotation(ctx context.Context, box *devpilotv1alpha1.DevBox, activeAt time.Time) error {
-	return patchLastActiveAnnotation(ctx, r.Client, box, activeAt)
+	if err := patchLastActiveAnnotation(ctx, r.Client, box, activeAt); err != nil {
+		return err
+	}
+	r.recordRVFence(box)
+	return nil
 }
 
 func patchLastActiveAnnotation(ctx context.Context, c client.Client, box *devpilotv1alpha1.DevBox, activeAt time.Time) error {
 	return patchAnnotation(ctx, c, box, AnnotationLastActive, activeAt.UTC().Format(time.RFC3339))
-}
-
-func (r *DevBoxReconciler) recordScheduleTriggerAnnotation(ctx context.Context, box *devpilotv1alpha1.DevBox, tick time.Time) error {
-	return patchAnnotation(ctx, r.Client, box, AnnotationLastScheduleTrigger, tick.UTC().Format(time.RFC3339))
 }
 
 func patchAnnotation(ctx context.Context, c client.Client, box *devpilotv1alpha1.DevBox, key, value string) error {
@@ -421,18 +422,42 @@ func patchAnnotation(ctx context.Context, c client.Client, box *devpilotv1alpha1
 	return nil
 }
 
+// parseBoundedAnnotationTime parses an RFC 3339 timestamp annotation while
+// protecting lifecycle automation from future-dated timestamps forged by
+// tenants: timestamps more than maxAnnotationFutureSkew ahead of now are
+// ignored, and small positive clock skew is clamped to now.
+func parseBoundedAnnotationTime(raw string, now time.Time) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	parsed, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		return time.Time{}, false
+	}
+	ts := parsed.UTC()
+	if !now.IsZero() {
+		refNow := now.UTC()
+		if ts.After(refNow.Add(maxAnnotationFutureSkew)) {
+			return time.Time{}, false
+		}
+		if ts.After(refNow) {
+			return refNow, true
+		}
+	}
+	return ts, true
+}
+
 // lastActivity is the latest instant the devbox is known to have been used: the
 // heartbeat a console refreshes, or the start of the open segment when no
 // heartbeat was ever written. The later of the two wins, so a pod that just
 // started is active as of its own segment and a stale heartbeat left over from
 // the previous run cannot shut it down straight away.
-func lastActivity(box *devpilotv1alpha1.DevBox) (time.Time, bool) {
+func lastActivity(box *devpilotv1alpha1.DevBox, now time.Time) (time.Time, bool) {
 	var last time.Time
 	found := false
-	if raw := strings.TrimSpace(box.Annotations[AnnotationLastActive]); raw != "" {
-		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
-			last, found = parsed.UTC(), true
-		}
+	if parsed, ok := parseBoundedAnnotationTime(box.Annotations[AnnotationLastActive], now); ok {
+		last, found = parsed, true
 	}
 	if segment := openUsageSegment(box); segment != nil {
 		if start := segment.StartTime.Time; !found || start.After(last) {
@@ -460,7 +485,7 @@ func (r *DevBoxReconciler) settleRetention(box *devpilotv1alpha1.DevBox, now tim
 		box.Status.NonRunningSince = new(metav1.NewTime(now.UTC()))
 	}
 	days := r.Config.RetentionDays()
-	if box.Spec.Lifecycle.RetentionExempt || box.Spec.Lifecycle.DeletionProtection || days <= 0 {
+	if box.Spec.Lifecycle.RetentionExempt || box.Spec.Lifecycle.IsDeletionProtected() || days <= 0 {
 		box.Status.ScheduledReleaseTime = nil
 		r.clearCondition(box, ConditionRetentionExpiring)
 		return false
@@ -531,7 +556,7 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 		return fmt.Errorf("resolve effective devbox %s before retention release: %w", fresh.Name, err)
 	}
 	if effectiveFresh.Spec.Lifecycle.RetentionExempt ||
-		effectiveFresh.Spec.Lifecycle.DeletionProtection {
+		effectiveFresh.Spec.Lifecycle.IsDeletionProtected() {
 		return nil
 	}
 
@@ -546,27 +571,6 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 		name = fresh.Name + RootDiskPVCSuffix
 	}
 	dockerName := dockerDiskClaimName(fresh)
-	if r.Config.RetentionReclaimMode() == ReclaimDelete {
-		if err := r.deleteOwnedPVC(ctx, fresh, name); err != nil {
-			return fmt.Errorf("delete released root disk %s: %w", name, err)
-		}
-		if err := r.deleteOwnedPVC(ctx, fresh, dockerName); err != nil {
-			return fmt.Errorf("delete released Docker disk %s: %w", dockerName, err)
-		}
-		log.Info("Deleted root disk of an expired devbox", "pvc", name)
-	} else {
-		if err := r.moveToTrash(ctx, fresh, name, now); err != nil {
-			return err
-		}
-		if err := r.moveToTrash(ctx, fresh, dockerName, now); err != nil {
-			return err
-		}
-	}
-
-	message := "The devbox was not started within its retention window and is released"
-	r.eventf(fresh, corev1.EventTypeWarning, "Released", message)
-	log.Info("Released expired devbox", "devbox", fresh.Name, "rootDiskPVC", name, "reclaim", r.Config.RetentionReclaimMode())
-	box.Status.Message = message
 	deleteOpts := []client.DeleteOption{}
 	var pre client.Preconditions
 	if fresh.UID != "" {
@@ -578,9 +582,54 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	if pre.UID != nil || pre.ResourceVersion != nil {
 		deleteOpts = append(deleteOpts, pre)
 	}
-	if err := r.Delete(ctx, fresh, deleteOpts...); err != nil && !isNotFound(err) {
-		return fmt.Errorf("delete expired devbox %s: %w", fresh.Name, err)
+
+	message := "The devbox was not started within its retention window and is released"
+	if r.Config.RetentionReclaimMode() == ReclaimDelete {
+		// Delete the DevBox BEFORE deleting owned PVCs so a concurrent update
+		// (ResourceVersion conflict) never destroys disks of a DevBox that was
+		// just restarted or marked retentionExempt.
+		if err := r.Delete(ctx, fresh, deleteOpts...); err != nil && !isNotFound(err) {
+			return fmt.Errorf("delete expired devbox %s: %w", fresh.Name, err)
+		}
+		if err := r.deleteOwnedPVC(ctx, fresh, name); err != nil {
+			return fmt.Errorf("delete released root disk %s: %w", name, err)
+		}
+		if err := r.deleteOwnedPVC(ctx, fresh, dockerName); err != nil {
+			return fmt.Errorf("delete released Docker disk %s: %w", dockerName, err)
+		}
+		log.Info("Deleted root disk of an expired DevBox", "pvc", name)
+	} else {
+		var trashed []*corev1.PersistentVolumeClaim
+		rollbackAll := func(reason string) {
+			for _, pvc := range trashed {
+				if rbErr := r.rollbackTrash(ctx, fresh, pvc); rbErr != nil {
+					log.Error(rbErr, "Could not roll back trashed PVC",
+						"reason", reason, "pvc", pvc.Name, "devbox", fresh.Name)
+				}
+			}
+		}
+		for _, pvcName := range []string{name, dockerName} {
+			pvc, trashErr := r.moveToTrash(ctx, fresh, pvcName, now)
+			if trashErr != nil {
+				rollbackAll("trash-error")
+				return trashErr
+			}
+			if pvc != nil {
+				trashed = append(trashed, pvc)
+			}
+		}
+		if err := r.Delete(ctx, fresh, deleteOpts...); err != nil && !isNotFound(err) {
+			// DevBox delete failed (conflict, deletionProtection Forbidden, or
+			// transient API error); restore PVC ownership and clear the trash
+			// label so the recycler cannot delete disks belonging to a live DevBox.
+			rollbackAll("delete-error")
+			return fmt.Errorf("delete expired devbox %s: %w", fresh.Name, err)
+		}
 	}
+
+	r.eventf(fresh, corev1.EventTypeWarning, "Released", message)
+	log.Info("Released expired DevBox", "devbox", fresh.Name, "rootDiskPVC", name, "reclaim", r.Config.RetentionReclaimMode())
+	box.Status.Message = message
 	RecordLifecycleEvent(lifecycleEventRetentionReleased)
 	return nil
 }
@@ -591,7 +640,7 @@ func (r *DevBoxReconciler) deleteOwnedPVC(ctx context.Context, box *devpilotv1al
 		return nil
 	}
 	pvc := &corev1.PersistentVolumeClaim{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); err != nil {
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); err != nil {
 		if isNotFound(err) {
 			return nil
 		}
@@ -611,20 +660,29 @@ func (r *DevBoxReconciler) deleteOwnedPVC(ctx context.Context, box *devpilotv1al
 // reference in the same update: garbage collection would otherwise delete the
 // volume the recycler is now responsible for, which is the difference between a
 // recoverable disk and a lost one.
-func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha1.DevBox, name string, now time.Time) error {
+func (r *DevBoxReconciler) moveToTrash(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, name string, now time.Time,
+) (*corev1.PersistentVolumeClaim, error) {
+	if name == "" {
+		return nil, nil
+	}
 	pvc := &corev1.PersistentVolumeClaim{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); err != nil {
-		return client.IgnoreNotFound(fmt.Errorf("get root disk %s: %w", name, err))
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc); err != nil {
+		if isNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get root disk %s: %w", name, err)
 	}
 	if !isOwnedByDevBox(pvc, box) {
-		logf.FromContext(ctx).Info("Skipped handing unowned PVC to voltrash", "pvc", name, "devbox", box.Name)
-		return nil
+		logf.FromContext(ctx).Info("Skipped handing unowned PVC to trash recycler", "pvc", name, "devbox", box.Name)
+		return nil, nil
 	}
+	trashLabel := r.Config.EffectiveRetentionTrashLabel()
 	before := pvc.DeepCopy()
 	if pvc.Labels == nil {
 		pvc.Labels = map[string]string{}
 	}
-	pvc.Labels[LabelExpireAt] = now.UTC().Format(expireAtLayout)
+	pvc.Labels[trashLabel] = now.UTC().Format(expireAtLayout)
 	kept := make([]metav1.OwnerReference, 0, len(pvc.OwnerReferences))
 	for _, ref := range pvc.OwnerReferences {
 		if ref.UID != box.UID {
@@ -633,9 +691,31 @@ func (r *DevBoxReconciler) moveToTrash(ctx context.Context, box *devpilotv1alpha
 	}
 	pvc.OwnerReferences = kept
 	if err := r.Patch(ctx, pvc, client.MergeFrom(before)); err != nil {
-		return fmt.Errorf("hand root disk %s to voltrash: %w", name, err)
+		return nil, fmt.Errorf("hand root disk %s to trash recycler: %w", name, err)
 	}
-	logf.FromContext(ctx).Info("Handed root disk to voltrash", "pvc", name, "expireAt", pvc.Labels[LabelExpireAt])
+	logf.FromContext(ctx).Info("Handed root disk PVC to trash recycler", "pvc", name, "label", trashLabel, "expireAt", pvc.Labels[trashLabel])
+	return pvc, nil
+}
+
+// rollbackTrash reverses moveToTrash when the subsequent DevBox deletion fails
+// with a ResourceVersion precondition conflict.
+func (r *DevBoxReconciler) rollbackTrash(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim,
+) error {
+	latest := &corev1.PersistentVolumeClaim{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(pvc), latest); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	trashLabel := r.Config.EffectiveRetentionTrashLabel()
+	before := latest.DeepCopy()
+	delete(latest.Labels, trashLabel)
+	if err := ctrlSetOwner(latest, box, r.Scheme); err != nil {
+		return err
+	}
+	if err := r.Patch(ctx, latest, client.MergeFrom(before)); err != nil {
+		return err
+	}
+	logf.FromContext(ctx).Info("Rolled back trashed PVC after DevBox conflict", "pvc", latest.Name, "devbox", box.Name)
 	return nil
 }
 
@@ -668,12 +748,12 @@ func AutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, cfg Config) tim
 	if !hasWake {
 		return 0
 	}
-	return min(earliest, automationRequeue)
+	return earliest
 }
 
 func considerRunningAutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, cfg Config, consider func(time.Duration)) {
 	if idleMins := cfg.EffectiveIdleShutdownMinutes(box.Spec.Lifecycle.IdleShutdownMinutes); idleMins > 0 {
-		if last, ok := lastActivity(box); ok {
+		if last, ok := lastActivity(box, now); ok {
 			consider(last.Add(time.Duration(idleMins) * time.Minute).Sub(now))
 		}
 	}
@@ -697,7 +777,7 @@ func considerRunningAutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, 
 }
 
 func considerStoppedAutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, cfg Config, consider func(time.Duration)) {
-	if !box.Spec.Lifecycle.RetentionExempt && !box.Spec.Lifecycle.DeletionProtection {
+	if !box.Spec.Lifecycle.RetentionExempt && !box.Spec.Lifecycle.IsDeletionProtected() {
 		if releaseAt, ok := releaseDeadline(box, cfg.RetentionDays()); ok {
 			remaining := releaseAt.Sub(now)
 			switch {
@@ -728,255 +808,38 @@ func automationWake(box *devpilotv1alpha1.DevBox, now time.Time, retentionDays i
 // releaseDeadline is when a stopped devbox is released, or false when retention
 // is disabled or exempted.
 func releaseDeadline(box *devpilotv1alpha1.DevBox, days int32) (time.Time, bool) {
-	if box.Spec.Lifecycle.RetentionExempt || box.Spec.Lifecycle.DeletionProtection || days <= 0 || box.Status.NonRunningSince == nil {
+	if box.Spec.Lifecycle.RetentionExempt || box.Spec.Lifecycle.IsDeletionProtected() || days <= 0 || box.Status.NonRunningSince == nil {
 		return time.Time{}, false
 	}
 	return box.Status.NonRunningSince.Add(time.Duration(days) * 24 * time.Hour), true
 }
 
-// --- Pure stdlib 5-field cron schedule evaluator ---
-
-type cronRangeSpec struct {
-	min   int
-	max   int
-	isDOW bool
-	names map[string]int
-}
-
-var cronSpecs = [5]cronRangeSpec{
-	{min: 0, max: 59},
-	{min: 0, max: 23},
-	{min: 1, max: 31},
-	{min: 1, max: 12, names: map[string]int{
-		"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
-		"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
-	}},
-	{min: 0, max: 7, isDOW: true, names: map[string]int{
-		"SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6,
-	}},
-}
-
 type cronSchedule struct {
-	minute  uint64
-	hour    uint32
-	dom     uint32
-	month   uint16
-	dow     uint8
-	domWild bool
-	dowWild bool
-	loc     *time.Location
+	sched *cron.Schedule
+	loc   *time.Location
+}
+
+func (c *cronSchedule) Next(after time.Time) (time.Time, bool) {
+	return c.sched.Next(after.In(c.loc))
+}
+
+func (c *cronSchedule) Prev(atOrBefore time.Time) (time.Time, bool) {
+	return c.sched.Prev(atOrBefore.In(c.loc))
 }
 
 func loadScheduleLocation(tz string) (*time.Location, error) {
-	tz = strings.TrimSpace(tz)
-	if tz == "" {
-		return time.UTC, nil
-	}
-	if tz == "Local" {
-		return nil, fmt.Errorf("timeZone must be an explicit IANA time zone name, not %q", tz)
-	}
-	return time.LoadLocation(tz)
+	return cron.LoadLocation(tz)
 }
 
 func parseCronSchedule(expr string, loc *time.Location) (*cronSchedule, error) {
+	parsed, err := cron.Parse(expr)
+	if err != nil {
+		return nil, err
+	}
 	if loc == nil {
 		loc = time.UTC
 	}
-	parts := strings.Fields(expr)
-	if len(parts) != 5 {
-		return nil, fmt.Errorf("expected 5-field cron expression, got %d field(s)", len(parts))
-	}
-	var bits [5]uint64
-	for i, part := range parts {
-		mask, err := parseCronFieldMask(part, cronSpecs[i])
-		if err != nil {
-			return nil, fmt.Errorf("invalid cron field %d (%q): %w", i, part, err)
-		}
-		bits[i] = mask
-	}
-	return &cronSchedule{
-		minute:  bits[0],
-		hour:    uint32(bits[1]),
-		dom:     uint32(bits[2]),
-		month:   uint16(bits[3]),
-		dow:     uint8(bits[4]),
-		domWild: parts[2] == "*",
-		dowWild: parts[4] == "*",
-		loc:     loc,
-	}, nil
-}
-
-func parseCronFieldMask(raw string, spec cronRangeSpec) (uint64, error) {
-	var mask uint64
-	for item := range strings.SplitSeq(raw, ",") {
-		if item == "" {
-			return 0, fmt.Errorf("empty list element")
-		}
-		itemMask, err := parseCronItemMask(item, spec)
-		if err != nil {
-			return 0, err
-		}
-		mask |= itemMask
-	}
-	if mask == 0 {
-		return 0, fmt.Errorf("empty schedule field %q", raw)
-	}
-	return mask, nil
-}
-
-func parseCronItemMask(item string, spec cronRangeSpec) (uint64, error) {
-	rangeExpr, stepExpr, hasStep := strings.Cut(item, "/")
-	step := 1
-	if hasStep {
-		if strings.Contains(stepExpr, "/") || stepExpr == "" {
-			return 0, fmt.Errorf("invalid step in %q", item)
-		}
-		parsedStep, err := strconv.Atoi(stepExpr)
-		if err != nil || parsedStep < 1 {
-			return 0, fmt.Errorf("step %q must be a positive integer", stepExpr)
-		}
-		step = parsedStep
-	}
-
-	wildMax := spec.max
-	if spec.isDOW {
-		wildMax = 6
-	}
-	if rangeExpr == "*" {
-		return buildCronMask(spec.min, wildMax, step, spec.isDOW), nil
-	}
-	if startRaw, endRaw, hasDash := strings.Cut(rangeExpr, "-"); hasDash {
-		if strings.Contains(endRaw, "-") {
-			return 0, fmt.Errorf("invalid range %q", rangeExpr)
-		}
-		start, err := parseCronValue(startRaw, spec)
-		if err != nil {
-			return 0, err
-		}
-		end, err := parseCronValue(endRaw, spec)
-		if err != nil {
-			return 0, err
-		}
-		if start > end {
-			return 0, fmt.Errorf("range start %d exceeds end %d", start, end)
-		}
-		return buildCronMask(start, end, step, spec.isDOW), nil
-	}
-	val, err := parseCronValue(rangeExpr, spec)
-	if err != nil {
-		return 0, err
-	}
-	if !hasStep {
-		return buildCronMask(val, val, 1, spec.isDOW), nil
-	}
-	if spec.isDOW && val == 7 {
-		val = 0
-	}
-	return buildCronMask(val, wildMax, step, spec.isDOW), nil
-}
-
-func parseCronValue(tok string, spec cronRangeSpec) (int, error) {
-	if tok == "" {
-		return 0, fmt.Errorf("empty value")
-	}
-	if spec.names != nil {
-		if v, ok := spec.names[strings.ToUpper(tok)]; ok {
-			return v, nil
-		}
-	}
-	v, err := strconv.Atoi(tok)
-	if err != nil {
-		return 0, fmt.Errorf("%q is not a valid value", tok)
-	}
-	if v < spec.min || v > spec.max {
-		return 0, fmt.Errorf("value %d out of range [%d, %d]", v, spec.min, spec.max)
-	}
-	return v, nil
-}
-
-func buildCronMask(start, end, step int, isDOW bool) uint64 {
-	var mask uint64
-	for v := start; v <= end; v += step {
-		bit := v
-		if isDOW && bit == 7 {
-			bit = 0
-		}
-		mask |= 1 << uint(bit)
-	}
-	return mask
-}
-
-func (s *cronSchedule) matchMonth(m int) bool {
-	return s.month&(1<<uint(m)) != 0
-}
-
-func (s *cronSchedule) matchDay(dom, dow int) bool {
-	domMatch := s.dom&(1<<uint(dom)) != 0
-	dowMatch := s.dow&(1<<uint(dow)) != 0
-	if s.domWild || s.dowWild {
-		return domMatch && dowMatch
-	}
-	return domMatch || dowMatch
-}
-
-func (s *cronSchedule) matchHour(h int) bool {
-	return s.hour&(1<<uint(h)) != 0
-}
-
-func (s *cronSchedule) matchMinute(m int) bool {
-	return s.minute&(1<<uint(m)) != 0
-}
-
-// Next returns the earliest scheduled instant strictly after after.
-func (s *cronSchedule) Next(after time.Time) (time.Time, bool) {
-	t := after.UTC().Truncate(time.Minute).Add(time.Minute).In(s.loc)
-	maxYear := t.Year() + 5
-	for t.Year() <= maxYear {
-		if !s.matchMonth(int(t.Month())) {
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, s.loc)
-			continue
-		}
-		if !s.matchDay(t.Day(), int(t.Weekday())) {
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, s.loc)
-			continue
-		}
-		if !s.matchHour(t.Hour()) {
-			t = t.Add(time.Duration(60-t.Minute()) * time.Minute)
-			continue
-		}
-		if !s.matchMinute(t.Minute()) {
-			t = t.Add(time.Minute)
-			continue
-		}
-		return t, true
-	}
-	return time.Time{}, false
-}
-
-// Prev returns the most recent scheduled instant at or before atOrBefore.
-func (s *cronSchedule) Prev(atOrBefore time.Time) (time.Time, bool) {
-	t := atOrBefore.UTC().Truncate(time.Minute).In(s.loc)
-	minYear := t.Year() - 5
-	for t.Year() >= minYear {
-		if !s.matchMonth(int(t.Month())) {
-			t = time.Date(t.Year(), t.Month(), 0, 23, 59, 0, 0, s.loc)
-			continue
-		}
-		if !s.matchDay(t.Day(), int(t.Weekday())) {
-			t = time.Date(t.Year(), t.Month(), t.Day()-1, 23, 59, 0, 0, s.loc)
-			continue
-		}
-		if !s.matchHour(t.Hour()) {
-			t = t.Add(-time.Duration(t.Minute()+1) * time.Minute)
-			continue
-		}
-		if !s.matchMinute(t.Minute()) {
-			t = t.Add(-time.Minute)
-			continue
-		}
-		return t, true
-	}
-	return time.Time{}, false
+	return &cronSchedule{sched: parsed, loc: loc}, nil
 }
 
 func parseDevBoxSchedule(sched *devpilotv1alpha1.DevBoxSchedule) (startSched, stopSched *cronSchedule, ok bool) {
@@ -1007,16 +870,8 @@ func parseDevBoxSchedule(sched *devpilotv1alpha1.DevBoxSchedule) (startSched, st
 	return startSched, stopSched, true
 }
 
-func lastScheduleTriggerTime(box *devpilotv1alpha1.DevBox) (time.Time, bool) {
-	raw := strings.TrimSpace(box.Annotations[AnnotationLastScheduleTrigger])
-	if raw == "" {
-		return time.Time{}, false
-	}
-	parsed, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return parsed.UTC(), true
+func lastScheduleTriggerTime(box *devpilotv1alpha1.DevBox, now time.Time) (time.Time, bool) {
+	return parseBoundedAnnotationTime(box.Annotations[AnnotationLastScheduleTrigger], now)
 }
 
 func dueStopCronTick(box *devpilotv1alpha1.DevBox, startSched, stopSched *cronSchedule, now time.Time) (time.Time, bool) {
@@ -1036,7 +891,7 @@ func dueStopCronTick(box *devpilotv1alpha1.DevBox, startSched, stopSched *cronSc
 	if seg == nil || !seg.StartTime.Time.Before(lastStop) {
 		return time.Time{}, false
 	}
-	if triggered, hasTrigger := lastScheduleTriggerTime(box); hasTrigger && !triggered.Before(lastStop) {
+	if triggered, hasTrigger := lastScheduleTriggerTime(box, now); hasTrigger && !triggered.Before(lastStop) {
 		return time.Time{}, false
 	}
 	return lastStop, true
@@ -1059,7 +914,7 @@ func dueStartCronTick(box *devpilotv1alpha1.DevBox, startSched, stopSched *cronS
 	if !hasRef || !stoppedRef.Before(lastStart) {
 		return time.Time{}, false
 	}
-	if triggered, hasTrigger := lastScheduleTriggerTime(box); hasTrigger && !triggered.Before(lastStart) {
+	if triggered, hasTrigger := lastScheduleTriggerTime(box, now); hasTrigger && !triggered.Before(lastStart) {
 		return time.Time{}, false
 	}
 	return lastStart, true

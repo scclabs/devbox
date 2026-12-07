@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -45,7 +47,18 @@ import (
 const (
 	reasonImageRegistryForbidden = "ImageRegistryForbidden"
 	reasonTemplateNotFound       = "TemplateNotFound"
+
+	maxPinnedImageEntries = 16_384
+	maxRVFenceEntries     = 16_384
+	rvFenceTTL            = 30 * time.Second
 )
+
+type rvFenceEntry struct {
+	rv        string
+	rvNum     uint64
+	hasNum    bool
+	expiresAt time.Time
+}
 
 // DevBoxReconciler reconciles a DevBox object.
 type DevBoxReconciler struct {
@@ -69,6 +82,12 @@ type DevBoxReconciler struct {
 	// DiagnosticsChecker optionally samples in-container root disk utilization,
 	// cgroup OOM kills, and live accelerator activity into status.diagnostics.
 	DiagnosticsChecker DiagnosticsChecker
+	// DiagnosticsPool executes runtime diagnostics probes asynchronously off the
+	// reconcile goroutines. Nil falls back to synchronous DiagnosticsChecker.
+	DiagnosticsPool *DiagnosticsPool
+	// NodeIndex provides O(1) image locality lookups across cluster nodes. Nil
+	// falls back to listing nodes from the cache.
+	NodeIndex *NodeImageIndex
 
 	// UseFieldIndex enables O(1) indexed lookups via RegisterFieldIndexes.
 	UseFieldIndex bool
@@ -76,9 +95,103 @@ type DevBoxReconciler struct {
 	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
 	MaxConcurrentReconciles int
 
-	// pinnedImages caches ImageInfo by repo@digest. A digest is immutable, so
-	// entries never go stale.
-	pinnedImages sync.Map
+	// pinnedImages caches ImageInfo by arch|repo@digest with a fixed LRU cap.
+	pinnedImagesOnce   sync.Once
+	pinnedImages       *boundedLRU[string, ImageInfo]
+	imageResolveFlight inFlightGroup[ImageInfo]
+
+	// rvFence tracks recent writes per DevBox so cache-first Reconcile reads
+	// fall back to APIReader only when the informer cache lags our own write.
+	rvFenceOnce sync.Once
+	rvFence     *boundedLRU[types.NamespacedName, rvFenceEntry]
+
+	// sshSecretHashes caches the verified authorized_keys digest per DevBox so
+	// steady-state Running reconciles perform zero uncached Secret GETs.
+	sshSecretHashesOnce sync.Once
+	sshSecretHashes     *boundedLRU[sshSecretCacheKey, [32]byte]
+
+	// routeCache holds short-TTL singleflight caches for SSH gateway trusted
+	// keys, SSHGateway addresses, and TCP Gateway endpoint info.
+	routeCacheOnce sync.Once
+	routeCache     *routeMetadataCache
+}
+
+func (r *DevBoxReconciler) pinnedImageCache() *boundedLRU[string, ImageInfo] {
+	r.pinnedImagesOnce.Do(func() {
+		r.pinnedImages = newBoundedLRU[string, ImageInfo](maxPinnedImageEntries)
+	})
+	return r.pinnedImages
+}
+
+func (r *DevBoxReconciler) rvFenceCache() *boundedLRU[types.NamespacedName, rvFenceEntry] {
+	r.rvFenceOnce.Do(func() {
+		r.rvFence = newBoundedLRU[types.NamespacedName, rvFenceEntry](maxRVFenceEntries)
+	})
+	return r.rvFence
+}
+
+// RecordRVFence records the ResourceVersion of a DevBox after an out-of-band
+// status patch (e.g. from DiagnosticsPool) so cache-first reads fence properly.
+func (r *DevBoxReconciler) RecordRVFence(box *devpilotv1alpha1.DevBox) {
+	r.recordRVFence(box)
+}
+
+func (r *DevBoxReconciler) recordRVFence(box *devpilotv1alpha1.DevBox) {
+	if r == nil || box == nil || box.ResourceVersion == "" {
+		return
+	}
+	entry := rvFenceEntry{
+		rv:        box.ResourceVersion,
+		expiresAt: timeNow().Add(rvFenceTTL),
+	}
+	if n, err := strconv.ParseUint(box.ResourceVersion, 10, 64); err == nil {
+		entry.rvNum = n
+		entry.hasNum = true
+	}
+	r.rvFenceCache().Set(client.ObjectKeyFromObject(box), entry)
+}
+
+func (r *DevBoxReconciler) rvFenceStale(key types.NamespacedName, gotRV string) bool {
+	if r == nil {
+		return false
+	}
+	cache := r.rvFenceCache()
+	entry, ok := cache.Get(key)
+	if !ok {
+		return false
+	}
+	if timeNow().After(entry.expiresAt) {
+		cache.Delete(key)
+		return false
+	}
+	if entry.hasNum {
+		if gotNum, err := strconv.ParseUint(gotRV, 10, 64); err == nil {
+			if gotNum >= entry.rvNum {
+				cache.Delete(key)
+				return false
+			}
+			return true
+		}
+	}
+	if gotRV == entry.rv {
+		cache.Delete(key)
+		return false
+	}
+	return true
+}
+
+func (r *DevBoxReconciler) getDevBoxFresh(ctx context.Context, key types.NamespacedName, box *devpilotv1alpha1.DevBox) error {
+	if err := r.Get(ctx, key, box); err != nil {
+		return err
+	}
+	if r.APIReader != nil && r.rvFenceStale(key, box.ResourceVersion) {
+		live := &devpilotv1alpha1.DevBox{}
+		if err := r.APIReader.Get(ctx, key, live); err != nil {
+			return err
+		}
+		*box = *live
+	}
+	return nil
 }
 
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;update;patch;delete
@@ -102,27 +215,29 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	log := logf.FromContext(ctx)
 
 	box := &devpilotv1alpha1.DevBox{}
-	// The DevBox is read from the API server, not the informer cache: the pod
-	// deletion that follows an interruption wakes the controller before the
-	// cache has seen the status patch, and acting on that stale Running phase
-	// would relaunch the pod the interruption just removed.
-	if err := r.reader().Get(ctx, req.NamespacedName, box); err != nil {
+	// Read cache-first for zero API server reads in steady state, falling back
+	// to APIReader only when rvFence detects the cache lags our own recent write.
+	if err := r.getDevBoxFresh(ctx, req.NamespacedName, box); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if err := r.ReconcileDeletionProtectionFinalizer(ctx, box); err != nil {
-		return ctrl.Result{}, err
-	}
 	if !box.DeletionTimestamp.IsZero() {
+		r.DiagnosticsPool.Forget(req.NamespacedName)
+		r.clearSSHSecretCache(box)
+		if err := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); err != nil {
+			return ctrl.Result{}, err
+		}
 		// The pod and the claim carry owner references, so garbage collection
 		// releases the disk without help from the controller.
 		return ctrl.Result{}, nil
 	}
 
-	original := box.DeepCopy()
-
-	effective, err := ResolveEffectiveDevBox(ctx, r.reader(), box)
+	effective, err := ResolveEffectiveDevBox(ctx, r.Client, box)
 	if err != nil {
 		if isNotFound(err) {
+			if finErr := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); finErr != nil {
+				return ctrl.Result{}, finErr
+			}
+			original := box.DeepCopy()
 			r.setFailed(ctx, box, reasonTemplateNotFound, err)
 			r.settleMetering(ctx, box, timeNow())
 			if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
@@ -131,6 +246,15 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 		return ctrl.Result{}, err
 	}
+	if err := r.reconcileDeletionProtectionFinalizer(ctx, box, effective); err != nil {
+		return ctrl.Result{}, err
+	}
+	if effective != box {
+		effective.Finalizers = box.Finalizers
+		effective.ResourceVersion = box.ResourceVersion
+	}
+
+	original := box.DeepCopy()
 
 	result, pod, err := r.reconcileLifecycle(ctx, effective)
 	log.V(1).Info("Reconciled DevBox", "phase", effective.Status.Phase, "desiredState", effective.Spec.DesiredState)
@@ -141,35 +265,47 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// status patch that moves the devbox to Stopped or Failed.
 	now := timeNow()
 	released := false
-	r.settleMetering(ctx, effective, now)
+	r.settleMeteringWithPod(ctx, effective, pod, now)
 
 	// Idle shutdown runs after the pod is observed, so it only stops a devbox
 	// that is actually running. The segment it just opened is closed here as
 	// IdleTimeout, which is why the settle above must not be skipped when the
 	// devbox is shut down on this pass.
-	idleStopped, idleErr := r.shutdownIfIdle(ctx, effective, now)
+	idleStopped, idleErr := r.shutdownIfIdleWithPod(ctx, effective, pod, now)
 	if idleErr != nil {
 		err = errors.Join(err, idleErr)
-	} else if idleStopped {
-		result = ctrl.Result{RequeueAfter: requeueWhileStarting}
-	} else {
+	} else if !idleStopped {
 		schedChanged, schedErr := r.ReconcileLifecycleLimitsAndSchedule(ctx, effective, now)
 		if schedErr != nil {
 			err = errors.Join(err, schedErr)
-		} else if schedChanged {
-			result = ctrl.Result{RequeueAfter: requeueWhileStarting}
-		} else {
+		} else if !schedChanged {
 			released = r.settleRetention(effective, now)
 		}
 	}
-	if r.Config.DiagnosticsInterval > 0 && r.DiagnosticsChecker != nil && effective.Status.Phase == devpilotv1alpha1.PhaseRunning {
-		diagWake, diagErr := r.ReconcileDiagnostics(ctx, effective, pod, r.DiagnosticsChecker, r.Config.DiagnosticsInterval, now)
-		if diagErr != nil {
-			err = errors.Join(err, diagErr)
+	if effective.Status.Phase == devpilotv1alpha1.PhaseRunning && r.Config.DiagnosticsInterval > 0 {
+		switch {
+		case r.DiagnosticsPool != nil:
+			diagWake := r.DiagnosticsPool.ScheduleIfDue(effective, pod, r.Config.DiagnosticsInterval, now)
+			setEarlierRequeue(&result, diagWake)
+		case r.DiagnosticsChecker != nil:
+			diagWake, diagErr := r.ReconcileDiagnostics(ctx, effective, pod, r.DiagnosticsChecker, r.Config.DiagnosticsInterval, now)
+			if diagErr != nil {
+				err = errors.Join(err, diagErr)
+			}
+			setEarlierRequeue(&result, diagWake)
 		}
-		setEarlierRequeue(&result, diagWake)
+	} else {
+		r.DiagnosticsPool.Forget(req.NamespacedName)
 	}
 	setEarlierRequeue(&result, AutomationWake(effective, now, r.Config))
+
+	if released {
+		// Record the closed segment and release message before persisting
+		// status so an incomplete release still leaves an accurate audit trail.
+		closeSegment(effective, now, devpilotv1alpha1.EndReasonReleased)
+		effective.Status.TotalUsageSeconds = totalUsageSeconds(effective)
+		effective.Status.Message = "The devbox was not started within its retention window and is released"
+	}
 
 	syncEffectiveToBox(box, effective)
 	if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
@@ -242,6 +378,10 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	// to the stable name, so stopping and starting the devbox must not take the
 	// Service away. status.serviceName tells that layer where to bind.
 	if err := r.ensureAccessService(ctx, box); err != nil {
+		if errors.Is(err, errResourceNotOwned) {
+			r.setFailed(ctx, box, reasonResourceConflict, err)
+			return ctrl.Result{}, nil, nil
+		}
 		r.setFailed(ctx, box, "AccessServiceFailed", err)
 		return ctrl.Result{}, nil, err
 	}
@@ -316,6 +456,7 @@ func (r *DevBoxReconciler) reconcileDockerDisk(
 // reconcileStopped deletes the pod and lands in Stopped once it is gone.
 func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+	r.clearSSHSecretCache(box)
 
 	if err := r.deletePrepullPod(ctx, box); err != nil {
 		return ctrl.Result{}, err
@@ -377,21 +518,22 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 		box.Status.Message = "Waiting for the pod to terminate"
 	}
 	if !pod.DeletionTimestamp.IsZero() {
-		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+		return ctrl.Result{}, nil
 	}
 	if !isOwnedByDevBox(pod, box) {
-		r.setFailed(ctx, box, "ResourceConflict", fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, pod.Namespace, pod.Name))
+		r.setFailed(ctx, box, reasonResourceConflict, fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, pod.Namespace, pod.Name))
 		return ctrl.Result{}, nil
 	}
 	log.Info("Deleting DevBox pod", "pod", pod.Name)
 	if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1DeleteBackground)); err != nil && !isNotFound(err) {
 		return ctrl.Result{}, fmt.Errorf("delete pod %s: %w", pod.Name, err)
 	}
-	return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+	return ctrl.Result{}, nil
 }
 
 // handlePreemption transitions a reclaimed DevBox to Stopped via SSA and cleans
-// up its pods. It returns handled=true when preemption took place.
+// up its pods. If the pod still exists (e.g., terminating with a finalizer),
+// Phase stays Stopping until the pod disappears so it never oscillates.
 func (r *DevBoxReconciler) handlePreemption(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (bool, error) {
 	message, reclaimed := r.reclaim(ctx, box, pod)
 	if !reclaimed {
@@ -405,20 +547,79 @@ func (r *DevBoxReconciler) handlePreemption(ctx context.Context, box *devpilotv1
 		podName = pod.Name
 	}
 	nodeName := box.Status.NodeName
-	r.markPreempted(box, "Preempted", message)
 	if err := r.deleteOwnedPod(ctx, box, podName); err != nil && !errors.Is(err, errResourceNotOwned) {
 		return true, err
 	}
 	if err := r.deletePrepullPod(ctx, box); err != nil {
 		return true, err
 	}
-	logf.FromContext(ctx).Info("DevBox preempted", "pod", podName, "node", nodeName, "reason", message)
+	podStillAlive := false
+	if podName != "" {
+		livePod := &corev1.Pod{}
+		if getErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: podName}, livePod); getErr == nil {
+			podStillAlive = true
+		} else if !isNotFound(getErr) {
+			return true, fmt.Errorf("check preempted pod %s: %w", podName, getErr)
+		}
+	}
+	if podStillAlive {
+		r.markPreempting(box, "Preempted", message, timeNow())
+	} else {
+		r.markPreempted(box, "Preempted", message)
+	}
+	logf.FromContext(ctx).Info("DevBox preempted", "pod", podName, "node", nodeName, "reason", message, "podStillAlive", podStillAlive)
 	return true, nil
+}
+
+// refreshLiveIfPodMissing performs a belt-and-suspenders live APIReader check
+// when a Running/Starting DevBox has no pod in cache, refreshing box.Status /
+// ResourceVersion on cache lag and reporting whether the DevBox is gone or has
+// transitioned to DesiredStateStopped.
+func (r *DevBoxReconciler) refreshLiveIfPodMissing(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, pod *corev1.Pod,
+) (gone, stopped bool, err error) {
+	if pod != nil || r.APIReader == nil {
+		return false, false, nil
+	}
+	if box.Status.Phase != devpilotv1alpha1.PhaseRunning && box.Status.Phase != devpilotv1alpha1.PhaseStarting {
+		return false, false, nil
+	}
+	live := &devpilotv1alpha1.DevBox{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(box), live); err != nil {
+		if isNotFound(err) {
+			return true, false, nil
+		}
+		return false, false, err
+	}
+	if !live.DeletionTimestamp.IsZero() {
+		return true, false, nil
+	}
+	if live.ResourceVersion != box.ResourceVersion || live.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		box.Generation = live.Generation
+		box.ResourceVersion = live.ResourceVersion
+		box.Status = live.Status
+		if pvc != nil && box.Status.RootDiskPVC == "" {
+			box.Status.RootDiskPVC = pvc.Name
+		}
+	}
+	if live.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		box.Spec.DesiredState = live.Spec.DesiredState
+		return false, true, nil
+	}
+	return false, false, nil
 }
 
 // reconcileRunning starts the pod or reflects its progress into status.
 func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, pod *corev1.Pod) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+
+	if gone, stopped, err := r.refreshLiveIfPodMissing(ctx, box, pvc, pod); err != nil {
+		return ctrl.Result{}, err
+	} else if gone {
+		return ctrl.Result{}, nil
+	} else if stopped {
+		return r.reconcileStopped(ctx, box, nil)
+	}
 
 	// Preemption is a resting state, not a blind retry: relaunching in place
 	// would fight the scheduler for the capacity that just went away. Transition
@@ -443,7 +644,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 		box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 		box.Status.Message = "Waiting for the root disk claim to be bound"
 		r.setCondition(box, ConditionRootDiskReady, metav1ConditionFalse, "Provisioning", box.Status.Message)
-		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+		return ctrl.Result{}, nil
 	}
 	r.setCondition(box, ConditionRootDiskReady, metav1ConditionTrue, "Bound", "The root disk claim is bound")
 
@@ -475,7 +676,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	// The host key must exist before the pod starts, because the pod mounts it
 	// and a missing volume keeps the container in ContainerCreating.
 	if sshEnabled(box) {
-		if _, err := r.ensureSSHSecret(ctx, box); err != nil {
+		if _, err := r.ensureSSHSecretWithPod(ctx, box, pod); err != nil {
 			r.setFailed(ctx, box, "SSHKeyFailed", err)
 			return ctrl.Result{}, err
 		}
@@ -504,7 +705,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 				return ctrl.Result{}, fmt.Errorf("delete outdated pod %s: %w", pod.Name, err)
 			}
 		}
-		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+		return ctrl.Result{}, nil
 	}
 
 	return r.observePod(ctx, box, pod, info)
@@ -535,6 +736,13 @@ func (r *DevBoxReconciler) checkRunningPreconditions(ctx context.Context, box *d
 func (r *DevBoxReconciler) createPod(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, info ImageInfo, rebase bool,
 ) (ctrl.Result, error) {
+	if err := r.validateExtraVolumes(ctx, box); err != nil {
+		if delErr := r.deletePrepullPod(ctx, box); delErr != nil {
+			return ctrl.Result{}, delErr
+		}
+		r.setFailed(ctx, box, "PodSpecInvalid", err)
+		return ctrl.Result{}, err
+	}
 	summary, cacheErr := r.inspectImageCache(ctx, box, info, "")
 	if cacheErr != nil {
 		return ctrl.Result{}, cacheErr
@@ -550,10 +758,24 @@ func (r *DevBoxReconciler) createPod(
 		return ctrl.Result{}, err
 	}
 	logf.FromContext(ctx).Info("Creating DevBox pod", "pod", desired.Name)
-	if err := r.Create(ctx, desired); err != nil && !isAlreadyExists(err) {
+	if err := r.Create(ctx, desired); err != nil {
+		if isAlreadyExists(err) {
+			// Re-read live via APIReader to distinguish a concurrent reconcile
+			// from an unlabelled foreign Pod hidden by the managed-by cache selector.
+			existing := &corev1.Pod{}
+			if getErr := r.reader().Get(ctx, client.ObjectKeyFromObject(desired), existing); getErr != nil {
+				return ctrl.Result{}, fmt.Errorf("get existing pod %s: %w", desired.Name, getErr)
+			}
+			if !isOwnedByDevBox(existing, box) {
+				r.setFailed(ctx, box, reasonResourceConflict,
+					fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, existing.Namespace, existing.Name))
+				return ctrl.Result{}, nil
+			}
+			return r.observePod(ctx, box, existing, info)
+		}
 		if isQuotaExceeded(err) {
 			r.setQuotaExceeded(ctx, box, desired.Name, err)
-			return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+			return ctrl.Result{RequeueAfter: requeueAfterQuotaExceeded}, nil
 		}
 		r.setFailed(ctx, box, "PodCreateFailed", err)
 		return ctrl.Result{}, fmt.Errorf("create pod %s: %w", desired.Name, err)
@@ -564,7 +786,7 @@ func (r *DevBoxReconciler) createPod(
 	box.Status.ImageCacheState = classifyImageCacheState(box, nil, summary)
 	box.Status.Message = "Pulling the base image"
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, string(box.Status.StartingStep), box.Status.Message)
-	return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+	return ctrl.Result{}, nil
 }
 
 // observePod maps the pod's state into the DevBox phase.
@@ -586,7 +808,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		box.Status.StartingStep = devpilotv1alpha1.StartingStepAllocatingResources
 		box.Status.Message = "Waiting for the previous pod to terminate"
 		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Restarting", box.Status.Message)
-		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+		return ctrl.Result{}, nil
 	}
 
 	switch pod.Status.Phase {
@@ -605,7 +827,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 			box.Status.StartingStep = devpilotv1alpha1.StartingStepStartingContainers
 			box.Status.Message = "Starting the devbox-init supervisor"
 			r.setCondition(box, ConditionReady, metav1ConditionFalse, string(box.Status.StartingStep), box.Status.Message)
-			return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+			return ctrl.Result{}, nil
 		}
 		wasRunning := box.Status.Phase == devpilotv1alpha1.PhaseRunning
 		box.Status.Phase = devpilotv1alpha1.PhaseRunning
@@ -638,7 +860,9 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		// warnings it produced no longer apply.
 		r.clearCondition(box, ConditionRetentionExpiring)
 		r.setCondition(box, ConditionReady, metav1ConditionTrue, "PodReady", "The devbox is running on "+pod.Spec.NodeName)
-		log.Info("DevBox running", "pod", pod.Name, "node", pod.Spec.NodeName)
+		if !wasRunning {
+			log.Info("DevBox running", "pod", pod.Name, "node", pod.Spec.NodeName)
+		}
 		return ctrl.Result{}, nil
 	case corev1.PodFailed:
 		r.setFailed(ctx, box, "PodFailed", fmt.Errorf("%s", podFailureMessage(pod)))
@@ -658,7 +882,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 	}
 	box.Status.Message = message
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, string(step), message)
-	return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+	return ctrl.Result{}, nil
 }
 
 // resolveImage resolves the base image once and refuses to continue when a tag
@@ -675,9 +899,17 @@ func (r *DevBoxReconciler) imageResolver() ImageResolver {
 }
 
 func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox, image string) (ImageInfo, error) {
-	return resolveWithKeychain(ctx, r.imageResolver(), image, func() authn.Keychain {
-		return r.imageKeychain(ctx, box)
-	})
+	arch := targetArchForSelector(r.Config, r.effectiveNodeSelectors(box))
+	return resolveWithOptions(
+		ctx,
+		r.imageResolver(),
+		image,
+		arch,
+		r.Config.EffectiveAllowedInternalRegistries(),
+		func() authn.Keychain {
+			return r.imageKeychain(ctx, box)
+		},
+	)
 }
 
 func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alpha1.DevBox) (ImageInfo, error) {
@@ -698,7 +930,7 @@ func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alph
 		if pinnedTarget == "" {
 			pinnedTarget = box.Status.ActiveImage
 		}
-		if err := validateImageAllowed(r.Config, pinnedTarget); err != nil {
+		if err := validatePinnedImageAllowed(r.Config, pinnedTarget, pinned); err != nil {
 			return ImageInfo{}, err
 		}
 		return r.resolvePinnedImage(ctx, box, pinned)
@@ -752,19 +984,28 @@ func (r *DevBoxReconciler) resolvePinnedImage(ctx context.Context, box *devpilot
 		imageRef = strings.TrimSpace(box.Status.ActiveImage)
 	}
 	ref := pinnedImageRef(imageRef, digest)
-	if cached, ok := r.pinnedImages.Load(ref); ok {
-		info := cached.(ImageInfo)
-		info.ImageRef = imageRef
-		info.Digest = digest
-		return info, nil
+	arch := targetArchForSelector(r.Config, r.effectiveNodeSelectors(box))
+	cacheKey := arch + "|" + ref
+	if cached, ok := r.pinnedImageCache().Get(cacheKey); ok {
+		cached.ImageRef = imageRef
+		cached.Digest = digest
+		return cached, nil
 	}
-	info, err := r.resolveImageWithKeychain(ctx, box, ref)
+	info, err := r.imageResolveFlight.Do(ctx, cacheKey, func() (ImageInfo, error) {
+		resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultImageResolveTimeout)
+		defer cancel()
+		resolved, resErr := r.resolveImageWithKeychain(resolveCtx, box, ref)
+		if resErr != nil {
+			return ImageInfo{}, resErr
+		}
+		r.pinnedImageCache().Set(cacheKey, resolved)
+		return resolved, nil
+	})
 	if err != nil {
 		return ImageInfo{}, err
 	}
 	info.ImageRef = imageRef
 	info.Digest = digest
-	r.pinnedImages.Store(ref, info)
 	return info, nil
 }
 
@@ -789,6 +1030,7 @@ func (r *DevBoxReconciler) consumeRebase(ctx context.Context, box *devpilotv1alp
 	box.Spec.Image = live.Spec.Image
 	box.Generation = live.Generation
 	box.ResourceVersion = live.ResourceVersion
+	r.recordRVFence(box)
 	box.Status.ActiveImage = info.ImageRef
 	box.Status.ActiveImageDigest = info.Digest
 	box.Status.RebaseCount++
@@ -823,21 +1065,27 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("register field indexes: %w", err)
 	}
+	routeKinds := r.ownedRouteKinds(mgr.GetRESTMapper())
+	if err := RegisterRouteFieldIndexes(context.Background(), mgr.GetFieldIndexer(), routeKinds); err != nil {
+		return fmt.Errorf("register route field indexes: %w", err)
+	}
 	r.UseFieldIndex = true
 
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&devpilotv1alpha1.DevBox{}, builder.WithPredicates(devBoxForPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(devBoxPodPredicate())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
-		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate())).
-		Owns(&networkingv1.NetworkPolicy{})
+		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate()))
+	if r.Config.EnableTenantNetworkPolicy {
+		ctrlBuilder = ctrlBuilder.Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(devBoxNetPolPredicate()))
+	}
 	// Routes are watched only for the gateways the operator is configured to
 	// use and only when their API is served, for the same reason: a route's
 	// status turning Accepted is what moves AccessReady.
-	for _, gvk := range r.ownedRouteKinds(mgr.GetRESTMapper()) {
+	for _, gvk := range routeKinds {
 		route := &unstructured.Unstructured{}
 		route.SetGroupVersionKind(gvk)
-		ctrlBuilder = ctrlBuilder.Owns(route)
+		ctrlBuilder = ctrlBuilder.Owns(route, builder.WithPredicates(devBoxRoutePredicate()))
 	}
 	return ctrlBuilder.
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
@@ -863,7 +1111,7 @@ func devBoxForPredicate() predicate.Predicate {
 			if !equality.Semantic.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
 				return true
 			}
-			if !equality.Semantic.DeepEqual(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
+			if !annotationsEqualIgnoring(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations(), AnnotationLastActive) {
 				return true
 			}
 			oldBox, okOld := e.ObjectOld.(*devpilotv1alpha1.DevBox)
@@ -875,6 +1123,44 @@ func devBoxForPredicate() predicate.Predicate {
 				return true
 			}
 			return oldBox.Status.PendingRebaseImage != newBox.Status.PendingRebaseImage
+		},
+	}
+}
+
+func annotationsEqualIgnoring(a, b map[string]string, ignoreKey string) bool {
+	for k, v := range a {
+		if k == ignoreKey {
+			continue
+		}
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	for k := range b {
+		if k == ignoreKey {
+			continue
+		}
+		if _, ok := a[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func devBoxNetPolPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNP, okOld := e.ObjectOld.(*networkingv1.NetworkPolicy)
+			newNP, okNew := e.ObjectNew.(*networkingv1.NetworkPolicy)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldNP.DeletionTimestamp.IsZero() != newNP.DeletionTimestamp.IsZero() ||
+				oldNP.Generation != newNP.Generation ||
+				!equality.Semantic.DeepEqual(oldNP.Spec, newNP.Spec)
 		},
 	}
 }

@@ -58,51 +58,76 @@ spec:
             - --metrics-bind-address=0
             {{- end }}
             - --devbox-init-image={{ .Values.init.image.repository }}:{{ default .Chart.AppVersion .Values.init.image.tag }}
-            - --devbox-commit-image={{ .Values.commit.image.repository }}:{{ default .Chart.AppVersion .Values.commit.image.tag }}
-            {{- with .Values.defaults.rootDiskStorageClass }}
-            - --default-root-disk-storage-class={{ . }}
-            {{- end }}
-            {{- with .Values.defaults.rootDiskAccessMode }}
-            - --root-disk-access-mode={{ . }}
-            {{- end }}
-            - {{ printf "--registry-default-snapshot-class=%s" (include "devbox.defaultSnapshotClasses" .) | quote }}
-            {{- if .Values.commit.allowedRepositories }}
-            - {{ printf "--commit-allowed-repositories=%s" (join "," .Values.commit.allowedRepositories) | quote }}
-            {{- end }}
-            {{- with ((.Values.commit.resources).requests).cpu }}
-            - --commit-cpu-request={{ . }}
-            {{- end }}
-            {{- with ((.Values.commit.resources).limits).cpu }}
-            - --commit-cpu-limit={{ . }}
-            {{- end }}
-            {{- with ((.Values.commit.resources).requests).memory }}
-            - --commit-memory-request={{ . }}
-            {{- end }}
-            {{- with ((.Values.commit.resources).limits).memory }}
-            - --commit-memory-limit={{ . }}
-            {{- end }}
-            {{- with .Values.commit.scratchSizeLimit }}
-            - --commit-scratch-size-limit={{ . }}
-            {{- end }}
-            {{- if hasKey .Values.defaults "freezeCSIDrivers" }}
-            - {{ printf "--freeze-csi-drivers=%s" (join "," .Values.defaults.freezeCSIDrivers) | quote }}
+            {{- $commit := .Values.commit | default dict }}
+            {{- $commitImg := $commit.image | default dict }}
+            {{- if $commitImg.repository }}
+            - --devbox-commit-image={{ $commitImg.repository }}:{{ default .Chart.AppVersion $commitImg.tag }}
             {{- end }}
             {{- $defaults := .Values.defaults | default dict }}
+            {{- with $defaults.rootDiskStorageClass }}
+            - --default-root-disk-storage-class={{ . }}
+            {{- end }}
+            {{- with $defaults.rootDiskAccessMode }}
+            - --root-disk-access-mode={{ . }}
+            {{- end }}
+            {{- $snapshotClasses := include "devbox.defaultSnapshotClasses" . }}
+            {{- if $snapshotClasses }}
+            - {{ printf "--registry-default-snapshot-class=%s" $snapshotClasses | quote }}
+            {{- end }}
+            {{- $commitAllowedRepos := include "devbox.csvList" $commit.allowedRepositories }}
+            {{- if $commitAllowedRepos }}
+            - {{ printf "--commit-allowed-repositories=%s" $commitAllowedRepos | quote }}
+            {{- end }}
+            {{- if eq (toString $commit.allowLegacyProjectSecret) "true" }}
+            - --commit-allow-legacy-project-secret=true
+            {{- end }}
+            {{- with (($commit.resources).requests).cpu }}
+            - --commit-cpu-request={{ . }}
+            {{- end }}
+            {{- with (($commit.resources).limits).cpu }}
+            - --commit-cpu-limit={{ . }}
+            {{- end }}
+            {{- with (($commit.resources).requests).memory }}
+            - --commit-memory-request={{ . }}
+            {{- end }}
+            {{- with (($commit.resources).limits).memory }}
+            - --commit-memory-limit={{ . }}
+            {{- end }}
+            {{- with $commit.scratchSizeLimit }}
+            - --commit-scratch-size-limit={{ . }}
+            {{- end }}
+            {{- if and (hasKey $defaults "freezeCSIDrivers") (kindIs "slice" $defaults.freezeCSIDrivers) }}
+            - {{ printf "--freeze-csi-drivers=%s" (include "devbox.csvList" $defaults.freezeCSIDrivers) | quote }}
+            {{- end }}
+            {{- with $defaults.targetArch }}
+            - --target-arch={{ . }}
+            {{- end }}
             {{- $pingRange := $defaults.pingGroupRange }}
             - {{ printf "--devbox-ping-group-range=%s" (ternary "" (toString $pingRange) (kindIs "invalid" $pingRange)) | quote }}
             - --default-idle-shutdown-minutes={{ $defaults.idleShutdownMinutes | default 0 }}
             - --max-idle-shutdown-minutes={{ $defaults.maxIdleShutdownMinutes | default 0 }}
-            {{- with $defaults.allowedImageRegistries }}
-            {{- if kindIs "slice" . }}
-            - {{ printf "--allowed-image-registries=%s" (join "," .) | quote }}
-            {{- else }}
-            - {{ printf "--allowed-image-registries=%s" (toString .) | quote }}
+            {{- $allowedImageRegistries := include "devbox.csvList" $defaults.allowedImageRegistries }}
+            {{- if $allowedImageRegistries }}
+            - {{ printf "--allowed-image-registries=%s" $allowedImageRegistries | quote }}
             {{- end }}
+            {{- $allowedInternalRegistries := include "devbox.csvList" $defaults.allowedInternalRegistries }}
+            {{- if $allowedInternalRegistries }}
+            - {{ printf "--allowed-internal-registries=%s" $allowedInternalRegistries | quote }}
+            {{- end }}
+            {{- $allowedPodLabels := include "devbox.csvList" $defaults.allowedPodLabels }}
+            {{- if $allowedPodLabels }}
+            - {{ printf "--allowed-pod-labels=%s" $allowedPodLabels | quote }}
+            {{- end }}
+            {{- with $defaults.instanceTypeLabel }}
+            - --instance-type-label={{ . }}
             {{- end }}
             {{- if hasKey $defaults "gpuResources" }}
             - {{ printf "--gpu-resources=%s" (include "devbox.gpuResources" .) | quote }}
             {{- end }}
             - --retention-reclaim={{ .Values.retention.reclaim }}
+            {{- with (.Values.retention).trashLabel }}
+            - --retention-trash-label={{ . }}
+            {{- end }}
             - --retention-days-after-stop={{ .Values.retention.daysAfterStop }}
             - {{ printf "--build-namespace-suffix=%s" .Values.build.namespaceSuffix | quote }}
             {{- with .Values.prewarm.namespace }}
@@ -123,10 +148,14 @@ spec:
             - --enable-rdma={{ ternary true false (eq (toString $rdma.enabled) "true") }}
             {{- if hasKey $rdma "resources" }}
             {{- if kindIs "slice" $rdma.resources }}
-            - {{ printf "--rdma-resources=%s" (join "," $rdma.resources) | quote }}
+            - {{ printf "--rdma-resources=%s" (include "devbox.csvList" $rdma.resources) | quote }}
             {{- else if not (kindIs "invalid" $rdma.resources) }}
             - {{ printf "--rdma-resources=%s" (toString $rdma.resources) | quote }}
             {{- end }}
+            {{- end }}
+            {{- $rdmaAllowedNetworks := include "devbox.csvList" $rdma.allowedNetworks }}
+            {{- if $rdmaAllowedNetworks }}
+            - {{ printf "--rdma-allowed-networks=%s" $rdmaAllowedNetworks | quote }}
             {{- end }}
             {{- with (.Values.diagnostics).interval }}
             - --diagnostics-interval={{ . }}
@@ -134,6 +163,22 @@ spec:
             {{- $netPol := .Values.networkPolicy | default dict }}
             {{- $tenantNetPol := $netPol.tenant | default dict }}
             - --enable-tenant-network-policy={{ ternary true false (eq (toString $tenantNetPol.enabled) "true") }}
+            {{- $netPolGWNS := include "devbox.csvList" $tenantNetPol.gatewayNamespaces }}
+            {{- if $netPolGWNS }}
+            - {{ printf "--tenant-netpol-gateway-namespaces=%s" $netPolGWNS | quote }}
+            {{- end }}
+            {{- $netPolGWPodSel := include "devbox.tenantNetPolGatewayPodSelector" . }}
+            {{- if $netPolGWPodSel }}
+            - {{ printf "--tenant-netpol-gateway-pod-selector=%s" $netPolGWPodSel | quote }}
+            {{- end }}
+            {{- $netPolBlocked := include "devbox.csvList" $tenantNetPol.blockedCIDRs }}
+            {{- if $netPolBlocked }}
+            - {{ printf "--tenant-netpol-blocked-cidrs=%s" $netPolBlocked | quote }}
+            {{- end }}
+            {{- $netPolAllowedInternal := include "devbox.csvList" $tenantNetPol.allowedInternalCIDRs }}
+            {{- if $netPolAllowedInternal }}
+            - {{ printf "--tenant-netpol-allowed-internal-cidrs=%s" $netPolAllowedInternal | quote }}
+            {{- end }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
             {{- with $httpGateway }}
             - --access-http-gateway={{ . }}
@@ -147,6 +192,12 @@ spec:
             {{- end }}
             {{- with .Values.access.tcpSection }}
             - --access-tcp-section={{ . }}
+            {{- end }}
+            {{- with .Values.access.tcpHost }}
+            - --access-tcp-host={{ . }}
+            {{- end }}
+            {{- if .Values.access.tcpPublicPort }}
+            - --access-tcp-public-port={{ .Values.access.tcpPublicPort }}
             {{- end }}
             {{- with .Values.access.sshGateway }}
             - --access-ssh-gateway={{ . }}
@@ -186,8 +237,18 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: ENABLE_WEBHOOKS
-              value: {{ .Values.webhook.enabled | quote }}
+            {{- $goMemLimit := include "devbox.goMemLimit" . }}
+            {{- if $goMemLimit }}
+            - name: GOMEMLIMIT
+              value: {{ $goMemLimit | quote }}
+            {{- end }}
+            {{- if and (eq (toString $wake.enabled) "true") $wake.authTokenSecretName }}
+            - name: DEVBOX_WAKE_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wake.authTokenSecretName }}
+                  key: {{ default "token" $wake.authTokenSecretKey }}
+            {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

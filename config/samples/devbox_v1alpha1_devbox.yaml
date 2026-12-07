@@ -16,8 +16,8 @@ spec:
       nvidia.com/gpu: "1"
   rootDisk:
     size: 100Gi
-    storageClassName: block-nvme
+    storageClassName: standard-rwo  # Replace with your cluster's RWO block StorageClass
   access:
     ssh:
       authorizedKeys:
-        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...ExampleKey== developer@workstation"
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"

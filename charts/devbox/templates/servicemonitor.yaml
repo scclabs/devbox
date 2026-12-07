@@ -2,11 +2,12 @@
 {{- $sm := $metrics.serviceMonitor | default dict }}
 {{- if and (eq (toString $metrics.enabled) "true") (eq (toString $sm.enabled) "true") }}
 {{- $ns := include "devbox.namespace" . }}
-{{- $insecure := true }}
-{{- if hasKey $sm "insecureSkipVerify" }}
+{{- $extraTLS := $sm.tlsConfig | default dict }}
+{{- $hasCA := or (not (empty $extraTLS.ca)) (not (empty $extraTLS.caFile)) }}
+{{- $insecure := not $hasCA }}
+{{- if and (hasKey $sm "insecureSkipVerify") (not (kindIs "invalid" $sm.insecureSkipVerify)) }}
 {{- $insecure = $sm.insecureSkipVerify }}
 {{- end }}
-{{- $extraTLS := $sm.tlsConfig | default dict }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:

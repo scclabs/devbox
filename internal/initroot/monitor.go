@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,19 +31,55 @@ import (
 )
 
 const (
-	// DefaultRuntimeStatePath lives inside the memory-backed /run/devbox
-	// emptyDir so activity tracking and diagnostics remain writable even if the
-	// persistent root disk reaches 100% capacity.
+	// EnvStateDir is the optional environment variable naming a dedicated
+	// writable tmpfs directory (e.g. "/run/devbox-state") for devbox-init
+	// runtime state and per-session sockets so the controller can mount
+	// /run/devbox read-only to protect the devbox-init binary.
+	EnvStateDir = "DEVBOX_STATE_DIR"
+
+	// DefaultRuntimeStateFile is the filename stored inside the runtime state directory.
+	DefaultRuntimeStateFile = "state.json"
+
+	// DefaultRuntimeStatePath is the legacy fallback state file path used when
+	// DEVBOX_STATE_DIR is unset.
 	DefaultRuntimeStatePath = "/run/devbox/state.json"
 
-	defaultCgroupDir       = "/sys/fs/cgroup"
-	defaultMonitorInterval = 15 * time.Second
-	activeCPUCoreThreshold = 0.20       // 20% of one core (above IDE heartbeat noise)
-	activeIOBytesPerSample = 256 * 1024 // 256 KiB per 15s (~1 MiB/min)
-	rootDiskWarnThreshold  = 90         // percentage
-	activeReasonGPU        = "gpu"
-	amdKFDDevicePath       = "/dev/kfd"
+	defaultCgroupDir        = "/sys/fs/cgroup"
+	defaultDevDir           = "/dev"
+	defaultMonitorInterval  = 15 * time.Second
+	activeCPUCoreThreshold  = 0.20                     // 20% of one core (above IDE heartbeat noise)
+	activeIOBytesPerSec     = float64(256*1024) / 15.0 // ~17.1 KiB/s (~1 MiB/min)
+	sshActivityThrottleNS   = int64(time.Second)       // coalesce atomic SSH activity updates to >= 1s
+	diskUsedDirtyDeltaBytes = uint64(1 << 20)          // 1 MiB threshold when disk % is unchanged
+	rootDiskWarnThreshold   = 90                       // percentage
+	activeReasonGPU         = "gpu"
+	stateUnavailableReason  = "state-unavailable"
+	amdKFDDevicePath        = "/dev/kfd"
 )
+
+// ResolveStateDir returns the cleaned absolute path from DEVBOX_STATE_DIR when
+// set to an absolute directory, or "" otherwise.
+func ResolveStateDir() string {
+	raw := strings.TrimSpace(os.Getenv(EnvStateDir))
+	if raw == "" {
+		return ""
+	}
+	clean := filepath.Clean(raw)
+	if !filepath.IsAbs(clean) {
+		return ""
+	}
+	return clean
+}
+
+// DefaultStatePath returns "$DEVBOX_STATE_DIR/state.json" when DEVBOX_STATE_DIR
+// is configured with an absolute path, falling back to DefaultRuntimeStatePath
+// ("/run/devbox/state.json") when unset.
+func DefaultStatePath() string {
+	if dir := ResolveStateDir(); dir != "" {
+		return filepath.Join(dir, DefaultRuntimeStateFile)
+	}
+	return DefaultRuntimeStatePath
+}
 
 var defaultCPUThreadEnvKeys = []string{
 	"OMP_NUM_THREADS",
@@ -167,15 +204,21 @@ type Monitor struct {
 	StatePath string
 	CgroupDir string
 	ProcDir   string
+	DevDir    string
 	RootPath  string
 	Interval  time.Duration
 	Now       func() time.Time
 
 	lastSSHNS atomic.Int64
 
+	accelOnce sync.Once
+	hasAccel  bool
+
 	mu           sync.RWMutex
 	writeMu      sync.Mutex
 	state        RuntimeState
+	lastWritten  RuntimeState
+	hasWritten   bool
 	prevCPUUsec  int64
 	prevIOBytes  uint64
 	prevSampleAt time.Time
@@ -185,16 +228,16 @@ type Monitor struct {
 // NewMonitor builds a Monitor initialized to now.
 func NewMonitor(statePath string) *Monitor {
 	if statePath == "" {
-		statePath = DefaultRuntimeStatePath
+		statePath = DefaultStatePath()
 	}
 	now := time.Now().UTC()
 	return &Monitor{
 		StatePath: statePath,
 		CgroupDir: defaultCgroupDir,
 		ProcDir:   "/proc",
+		DevDir:    defaultDevDir,
 		RootPath:  "/",
 		Interval:  defaultMonitorInterval,
-		Now:       func() time.Time { return time.Now().UTC() },
 		state: RuntimeState{
 			StartedAt:    now,
 			LastActiveAt: now,
@@ -203,19 +246,30 @@ func NewMonitor(statePath string) *Monitor {
 	}
 }
 
-// RecordSSHActivity records interactive SSH/SFTP/port-forward traffic.
+// RecordSSHActivity records interactive SSH/SFTP/port-forward traffic
+// lock-free using an atomic timestamp throttled to at most one update per
+// second.
 func (m *Monitor) RecordSSHActivity() {
 	if m == nil {
 		return
 	}
-	now := m.now()
-	m.lastSSHNS.Store(now.UnixNano())
-	m.mu.Lock()
-	if now.After(m.state.LastActiveAt) {
-		m.state.LastActiveAt = now
-		m.state.LastActiveBy = "ssh"
+	nowNS := m.nowUnixNano()
+	prev := m.lastSSHNS.Load()
+	if prev > 0 && nowNS-prev < sshActivityThrottleNS {
+		return
 	}
-	m.mu.Unlock()
+	m.lastSSHNS.CompareAndSwap(prev, nowNS)
+}
+
+func (m *Monitor) hasAcceleratorNodes() bool {
+	m.accelOnce.Do(func() {
+		devDir := m.DevDir
+		if devDir == "" {
+			devDir = defaultDevDir
+		}
+		m.hasAccel = hasAcceleratorDeviceNodes(devDir)
+	})
+	return m.hasAccel
 }
 
 // Start performs an initial sample and runs periodic background sampling until
@@ -244,7 +298,7 @@ func (m *Monitor) Start(ctx context.Context) {
 }
 
 // SampleOnce refreshes all cgroup, GPU, OOM, and disk metrics and persists
-// them atomically to StatePath.
+// them atomically to StatePath when state has meaningfully changed.
 func (m *Monitor) SampleOnce() {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
@@ -254,7 +308,10 @@ func (m *Monitor) SampleOnce() {
 	ioBytes := readCgroupIOBytes(m.CgroupDir)
 	oomKills := readCgroupField(m.CgroupDir, "memory.events", "oom_kill")
 	memMax := readCgroupLimit(m.CgroupDir, "memory.max")
-	gpuActive := hasActiveGPUProcess(m.ProcDir)
+	gpuActive := false
+	if m.hasAcceleratorNodes() {
+		gpuActive = hasActiveGPUProcess(m.ProcDir)
+	}
 	diskUsed, diskTotal, diskPct := readDiskUsage(m.RootPath)
 
 	m.mu.Lock()
@@ -274,9 +331,12 @@ func (m *Monitor) SampleOnce() {
 				m.state.LastActiveBy = "cpu"
 			}
 		}
-		if ioBytes >= m.prevIOBytes && (ioBytes-m.prevIOBytes) >= activeIOBytesPerSample {
-			m.state.LastActiveAt = now
-			m.state.LastActiveBy = "io"
+		if elapsedSec > 0 && ioBytes >= m.prevIOBytes {
+			ioRate := float64(ioBytes-m.prevIOBytes) / elapsedSec
+			if ioRate >= activeIOBytesPerSec {
+				m.state.LastActiveAt = now
+				m.state.LastActiveBy = "io"
+			}
 		}
 	}
 	m.prevCPUUsec = cpuUsec
@@ -300,18 +360,42 @@ func (m *Monitor) SampleOnce() {
 	snap := m.state
 	m.mu.Unlock()
 
-	_ = writeRuntimeState(m.StatePath, snap)
+	if !m.hasWritten || runtimeStateChanged(m.lastWritten, snap) {
+		if err := writeRuntimeState(m.StatePath, snap); err == nil {
+			m.lastWritten = snap
+			m.hasWritten = true
+		}
+	}
+}
+
+func runtimeStateChanged(prev, cur RuntimeState) bool {
+	if !prev.StartedAt.Equal(cur.StartedAt) ||
+		!prev.LastActiveAt.Equal(cur.LastActiveAt) ||
+		prev.LastActiveBy != cur.LastActiveBy ||
+		prev.GPUActive != cur.GPUActive ||
+		prev.OOMKills != cur.OOMKills ||
+		prev.MemoryLimitBytes != cur.MemoryLimitBytes ||
+		!prev.LastOOMAt.Equal(cur.LastOOMAt) ||
+		prev.RootDiskPercent != cur.RootDiskPercent ||
+		prev.RootDiskTotal != cur.RootDiskTotal {
+		return true
+	}
+	var usedDiff uint64
+	if cur.RootDiskUsed >= prev.RootDiskUsed {
+		usedDiff = cur.RootDiskUsed - prev.RootDiskUsed
+	} else {
+		usedDiff = prev.RootDiskUsed - cur.RootDiskUsed
+	}
+	return usedDiff >= diskUsedDirtyDeltaBytes
 }
 
 // Banner returns a human-readable warning banner for interactive SSH login
-// shells when recent OOM kills or high root disk usage are detected.
+// shells from cached runtime state when recent OOM kills or high root disk
+// usage were detected.
 func (m *Monitor) Banner() string {
 	if m == nil {
 		return ""
 	}
-	// Refresh OOM and disk usage synchronously on login so a user reconnecting
-	// seconds after an OOM kill sees the warning immediately.
-	m.SampleOnce()
 	m.mu.RLock()
 	snap := m.state
 	m.mu.RUnlock()
@@ -343,22 +427,34 @@ func FormatDiagnosticBanner(st RuntimeState) string {
 
 // CheckIdle evaluates whether the DevBox had real activity within window using
 // the persisted RuntimeState plus a live check of open GPU device handles.
+// Missing, unreadable, or corrupt state files fail safe (Active=true) so the
+// auto-sleep controller never false-kills a running DevBox.
 func CheckIdle(statePath string, window time.Duration) IdleCheckResult {
-	return checkIdleWith(statePath, "/proc", window, time.Now().UTC())
+	return checkIdleWithDev(statePath, "/proc", defaultDevDir, window, time.Now().UTC())
 }
 
 func checkIdleWith(statePath, procDir string, window time.Duration, now time.Time) IdleCheckResult {
+	return checkIdleWithDev(statePath, procDir, "", window, now)
+}
+
+func checkIdleWithDev(statePath, procDir, devDir string, window time.Duration, now time.Time) IdleCheckResult {
 	if statePath == "" {
-		statePath = DefaultRuntimeStatePath
+		statePath = DefaultStatePath()
 	}
 	if window <= 0 {
 		window = time.Minute
 	}
 	var st RuntimeState
+	stateOK := false
 	if raw, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(raw, &st)
+		if unmarshalErr := json.Unmarshal(raw, &st); unmarshalErr == nil && !st.LastActiveAt.IsZero() {
+			stateOK = true
+		}
 	}
-	liveGPU := hasActiveGPUProcess(procDir)
+	liveGPU := false
+	if devDir == "" || hasAcceleratorDeviceNodes(devDir) {
+		liveGPU = hasActiveGPUProcess(procDir)
+	}
 	res := IdleCheckResult{
 		LastActiveAt:    st.LastActiveAt,
 		GPUActive:       liveGPU || st.GPUActive,
@@ -371,7 +467,13 @@ func checkIdleWith(statePath, procDir string, window time.Duration, now time.Tim
 		res.LastActiveAt = now
 		return res
 	}
-	if !st.LastActiveAt.IsZero() && now.Sub(st.LastActiveAt) < window {
+	if !stateOK {
+		// Fail safe: never classify a missing, unreadable, or corrupt state file as idle.
+		res.Active = true
+		res.Reason = stateUnavailableReason
+		return res
+	}
+	if now.Sub(st.LastActiveAt) < window {
 		res.Active = true
 		res.Reason = st.LastActiveBy
 		if res.Reason == "" {
@@ -385,20 +487,25 @@ func checkIdleWith(statePath, procDir string, window time.Duration, now time.Tim
 }
 
 // ReadDiagnostics loads the persisted RuntimeState snapshot from statePath and
-// augments it with a live accelerator device FD check.
+// augments it with a live accelerator device FD check when accelerator nodes
+// are present.
 func ReadDiagnostics(statePath string) RuntimeState {
-	return readDiagnosticsWith(statePath, "/proc", time.Now().UTC())
+	return readDiagnosticsWithDev(statePath, "/proc", defaultDevDir, time.Now().UTC())
 }
 
 func readDiagnosticsWith(statePath, procDir string, now time.Time) RuntimeState {
+	return readDiagnosticsWithDev(statePath, procDir, "", now)
+}
+
+func readDiagnosticsWithDev(statePath, procDir, devDir string, now time.Time) RuntimeState {
 	if statePath == "" {
-		statePath = DefaultRuntimeStatePath
+		statePath = DefaultStatePath()
 	}
 	var st RuntimeState
 	if raw, err := os.ReadFile(statePath); err == nil {
 		_ = json.Unmarshal(raw, &st)
 	}
-	if hasActiveGPUProcess(procDir) {
+	if (devDir == "" || hasAcceleratorDeviceNodes(devDir)) && hasActiveGPUProcess(procDir) {
 		st.GPUActive = true
 		if now.After(st.LastActiveAt) {
 			st.LastActiveAt = now
@@ -413,6 +520,13 @@ func (m *Monitor) now() time.Time {
 		return m.Now()
 	}
 	return time.Now().UTC()
+}
+
+func (m *Monitor) nowUnixNano() int64 {
+	if m.Now != nil {
+		return m.Now().UnixNano()
+	}
+	return time.Now().UnixNano()
 }
 
 func writeRuntimeState(dst string, st RuntimeState) error {
@@ -462,11 +576,16 @@ func readCgroupField(cgroupDir, file, key string) int64 {
 		return 0
 	}
 	for line := range strings.SplitSeq(string(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == key {
-			v, _ := strconv.ParseInt(fields[1], 10, 64)
-			return v
+		rest, ok := strings.CutPrefix(line, key)
+		if !ok || len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
 		}
+		rest = strings.TrimSpace(rest)
+		if sp := strings.IndexAny(rest, " \t"); sp >= 0 {
+			rest = rest[:sp]
+		}
+		v, _ := strconv.ParseInt(rest, 10, 64)
+		return v
 	}
 	return 0
 }
@@ -504,28 +623,85 @@ func readCgroupIOBytes(cgroupDir string) uint64 {
 	return total
 }
 
+// hasAcceleratorDeviceNodes probes devDir (normally /dev) once at startup for
+// compute accelerator device nodes across supported vendors:
+//   - NVIDIA:     /dev/nvidia[0-9]+
+//   - AMD ROCm:   /dev/kfd or /dev/dri/renderD[0-9]+
+//   - Ascend NPU: /dev/davinci[0-9]+
+//
+// CPU-only pods have none of these device nodes and skip /proc/*/fd scanning
+// completely.
+func hasAcceleratorDeviceNodes(devDir string) bool {
+	if devDir == "" {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(devDir, "kfd")); err == nil {
+		return true
+	}
+	if dirHasMatchingName(devDir, func(name string) bool {
+		return hasNumericSuffix(name, "nvidia") || hasNumericSuffix(name, "davinci")
+	}) {
+		return true
+	}
+	return dirHasMatchingName(filepath.Join(devDir, "dri"), func(name string) bool {
+		return hasNumericSuffix(name, "renderD")
+	})
+}
+
+func dirHasMatchingName(dir string, match func(string) bool) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(names, match)
+}
+
+func isAllDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func hasActiveGPUProcess(procDir string) bool {
 	if procDir == "" {
 		return false
 	}
-	entries, err := os.ReadDir(procDir)
+	procF, err := os.Open(procDir)
 	if err != nil {
 		return false
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
+	pids, err := procF.Readdirnames(-1)
+	_ = procF.Close()
+	if err != nil {
+		return false
+	}
+	for _, pid := range pids {
+		if !isAllDigits(pid) {
 			continue
 		}
-		if _, err := strconv.Atoi(e.Name()); err != nil {
+		fdDir := filepath.Join(procDir, pid, "fd")
+		fdF, err := os.Open(fdDir)
+		if err != nil {
 			continue
 		}
-		fdDir := filepath.Join(procDir, e.Name(), "fd")
-		fds, err := os.ReadDir(fdDir)
+		fds, err := fdF.Readdirnames(-1)
+		_ = fdF.Close()
 		if err != nil {
 			continue
 		}
 		for _, fd := range fds {
-			target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			target, err := os.Readlink(filepath.Join(fdDir, fd))
 			if err != nil {
 				continue
 			}

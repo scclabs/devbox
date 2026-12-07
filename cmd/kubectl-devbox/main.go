@@ -55,10 +55,11 @@ const (
 	subcmdPortForward = "port-forward"
 	subcmdLogs        = "logs"
 
-	defaultNamespace = "default"
-	defaultSSHUser   = "root"
-	loopbackAddr     = "127.0.0.1"
-	defaultPoll      = 2 * time.Second
+	defaultNamespace      = "default"
+	defaultSSHUser        = "root"
+	loopbackAddr          = "127.0.0.1"
+	defaultPoll           = 2 * time.Second
+	defaultPFReadyTimeout = 15 * time.Second
 
 	kubectlBin = "kubectl"
 	sshBin     = "ssh"
@@ -85,35 +86,35 @@ type commandRunner interface {
 		ctx context.Context, name string, args []string, stdin io.Reader, stdout, stderr io.Writer,
 	) error
 	StartBackground(
-		ctx context.Context, name string, args []string, stderr io.Writer,
+		ctx context.Context, name string, args []string, stdout, stderr io.Writer,
 	) (backgroundProcess, error)
 }
 
 type app struct {
-	stdin         io.Reader
-	stdout        io.Writer
-	stderr        io.Writer
-	clientFactory func(opts globalOptions) (ctrlclient.Client, string, error)
-	execRunner    commandRunner
-	waitTCP       func(ctx context.Context, addr string, exited <-chan struct{}, getErr func() error) error
-	pickPort      func() (int, error)
-	userHomeDir   func() (string, error)
-	now           func() time.Time
-	pollInterval  time.Duration
+	stdin          io.Reader
+	stdout         io.Writer
+	stderr         io.Writer
+	clientFactory  func(opts globalOptions) (ctrlclient.Client, string, error)
+	execRunner     commandRunner
+	waitTCP        func(ctx context.Context, addr string, exited <-chan struct{}, getErr func() error) error
+	userHomeDir    func() (string, error)
+	now            func() time.Time
+	pollInterval   time.Duration
+	pfReadyTimeout time.Duration
 }
 
 func newDefaultApp() *app {
 	return &app{
-		stdin:         os.Stdin,
-		stdout:        os.Stdout,
-		stderr:        os.Stderr,
-		clientFactory: loadKubeClient,
-		execRunner:    osCommandRunner{},
-		waitTCP:       waitForTCPReady,
-		pickPort:      pickFreeLocalPort,
-		userHomeDir:   os.UserHomeDir,
-		now:           time.Now,
-		pollInterval:  defaultPoll,
+		stdin:          os.Stdin,
+		stdout:         os.Stdout,
+		stderr:         os.Stderr,
+		clientFactory:  loadKubeClient,
+		execRunner:     osCommandRunner{},
+		waitTCP:        waitForTCPReady,
+		userHomeDir:    os.UserHomeDir,
+		now:            time.Now,
+		pollInterval:   defaultPoll,
+		pfReadyTimeout: defaultPFReadyTimeout,
 	}
 }
 
@@ -374,6 +375,13 @@ func validateOutputFormat(format string) error {
 	}
 }
 
+func validateWaitTimeout(wait bool, timeout time.Duration) error {
+	if wait && timeout <= 0 {
+		return errUsage("--timeout must be > 0")
+	}
+	return nil
+}
+
 // stringSliceFlag implements flag.Value for repeatable comma-separated string flags.
 type stringSliceFlag struct {
 	values []string
@@ -393,9 +401,23 @@ func (s *stringSliceFlag) Set(raw string) error {
 	return nil
 }
 
+func (a *app) getNow() time.Time {
+	if a != nil && a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
 func (a *app) getPollInterval() time.Duration {
 	if a.pollInterval > 0 {
 		return a.pollInterval
 	}
 	return defaultPoll
+}
+
+func (a *app) getPFReadyTimeout() time.Duration {
+	if a.pfReadyTimeout > 0 {
+		return a.pfReadyTimeout
+	}
+	return defaultPFReadyTimeout
 }

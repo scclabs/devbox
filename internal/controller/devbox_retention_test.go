@@ -478,7 +478,7 @@ var _ = Describe("DevBox automation", func() {
 
 		It("guards deletion with DeletionProtectionFinalizer until deletionProtection is cleared", func() {
 			box := newTestDevBox("protected", namespace)
-			box.Spec.Lifecycle.DeletionProtection = true
+			box.Spec.Lifecycle.DeletionProtection = new(true)
 			Expect(k8sClient.Create(ctx, box)).To(Succeed())
 			key := client.ObjectKeyFromObject(box)
 
@@ -495,7 +495,7 @@ var _ = Describe("DevBox automation", func() {
 			Expect(controllerutil.ContainsFinalizer(box, DeletionProtectionFinalizer)).To(BeTrue())
 
 			By("removing the finalizer and allowing deletion once deletionProtection is false")
-			box.Spec.Lifecycle.DeletionProtection = false
+			box.Spec.Lifecycle.DeletionProtection = new(false)
 			Expect(k8sClient.Update(ctx, box)).To(Succeed())
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			Expect(r.ReconcileDeletionProtectionFinalizer(ctx, box)).To(Succeed())
@@ -649,6 +649,7 @@ var _ = Describe("DevBox automation", func() {
 		})
 
 		It("hands an expired root disk to voltrash and deletes the devbox", func() {
+			r.Config.RetentionReclaim = ReclaimTrash
 			box := newTestDevBox("expired", namespace)
 			key := runBox(box)
 			stopBox(key)
@@ -717,11 +718,11 @@ var _ = Describe("Retention arithmetic", func() {
 		box := &devpilotv1alpha1.DevBox{ObjectMeta: metav1.ObjectMeta{Name: "wake"}}
 		now := timeNow()
 		// Ten days in, the next thing to do is warn at 72 hours before release,
-		// which is three days away: the hourly cap wins.
+		// which is two days (48h) away: no artificial hourly polling cap.
 		since := metav1.NewTime(now.Add(-10 * 24 * time.Hour))
 		box.Status.Phase = devpilotv1alpha1.PhaseStopped
 		box.Status.NonRunningSince = &since
-		Expect(automationWake(box, now, DefaultRetentionDays)).To(Equal(automationRequeue))
+		Expect(automationWake(box, now, DefaultRetentionDays)).To(Equal(48 * time.Hour))
 
 		// Forty minutes before release the next wake is the release itself, which
 		// is under the hourly cap.
@@ -955,7 +956,7 @@ func TestAutomationWakeFinOpsAndSchedule(t *testing.T) {
 	// DeletionProtection also exempts stopped DevBox from retention countdown wakeups.
 	protectedStopped := exemptBox.DeepCopy()
 	protectedStopped.Spec.Lifecycle.RetentionExempt = false
-	protectedStopped.Spec.Lifecycle.DeletionProtection = true
+	protectedStopped.Spec.Lifecycle.DeletionProtection = new(true)
 	protectedStopped.Spec.Lifecycle.Schedule = nil
 	if got := AutomationWake(protectedStopped, now, Config{}); got != 0 {
 		t.Fatalf("AutomationWake(deletionProtection, no schedule) = %v, want 0", got)

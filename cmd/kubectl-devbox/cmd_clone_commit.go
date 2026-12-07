@@ -31,6 +31,11 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
+const (
+	labelKueueQueueName      = "kueue.x-k8s.io/queue-name"
+	annotationMultusNetworks = "k8s.v1.cni.cncf.io/networks"
+)
+
 func (a *app) cmdClone(ctx context.Context, opts globalOptions, args []string) error {
 	fs := a.newFlagSet(
 		"clone",
@@ -59,6 +64,9 @@ func (a *app) cmdClone(ctx context.Context, opts globalOptions, args []string) e
 		return errUsage("clone requires <source-name> and <new-name>")
 	}
 	if err := validateOutputFormat(opts.output); err != nil {
+		return err
+	}
+	if err := validateWaitTimeout(wait, timeout); err != nil {
 		return err
 	}
 	snapshot = strings.TrimSpace(snapshot)
@@ -151,14 +159,10 @@ func buildClonedDevBox(
 	}
 
 	meta := metav1.ObjectMeta{
-		Name:      newName,
-		Namespace: source.Namespace,
-	}
-	if v, ok := source.Labels[devpilotv1alpha1.LabelInstanceType]; ok && v != "" {
-		meta.Labels = map[string]string{devpilotv1alpha1.LabelInstanceType: v}
-	}
-	if v, ok := source.Annotations[devpilotv1alpha1.LabelInstanceType]; ok && v != "" {
-		meta.Annotations = map[string]string{devpilotv1alpha1.LabelInstanceType: v}
+		Name:        newName,
+		Namespace:   source.Namespace,
+		Labels:      copyAllowedKeys(source.Labels, devpilotv1alpha1.LabelInstanceType, labelKueueQueueName),
+		Annotations: copyAllowedKeys(source.Annotations, devpilotv1alpha1.LabelInstanceType, annotationMultusNetworks),
 	}
 
 	return &devpilotv1alpha1.DevBox{
@@ -169,6 +173,19 @@ func buildClonedDevBox(
 		ObjectMeta: meta,
 		Spec:       *specCopy,
 	}, nil
+}
+
+func copyAllowedKeys(src map[string]string, keys ...string) map[string]string {
+	var dst map[string]string
+	for _, k := range keys {
+		if v, ok := src[k]; ok && v != "" {
+			if dst == nil {
+				dst = make(map[string]string, len(keys))
+			}
+			dst[k] = v
+		}
+	}
+	return dst
 }
 
 func resolveCloneImage(source *devpilotv1alpha1.DevBox, imageOverride string) string {
@@ -184,17 +201,26 @@ func resolveCloneImage(source *devpilotv1alpha1.DevBox, imageOverride string) st
 
 // pinImageDigest pins baseImage to activeDigest without losing registry ports
 // (for example localhost:5000/team/app:v1 + sha256:... -> localhost:5000/team/app@sha256:...).
+// When baseImage is non-empty, only the validated digest suffix of activeDigest
+// is used so an @-containing activeDigest can never swap the registry/repository.
 func pinImageDigest(baseImage, activeDigest string) string {
-	digest := strings.TrimSpace(activeDigest)
+	rawDigest := strings.TrimSpace(activeDigest)
 	base := strings.TrimSpace(baseImage)
-	if digest == "" {
+	if rawDigest == "" {
 		return base
 	}
-	if strings.Contains(digest, "@") {
-		return digest
+	digestPart := rawDigest
+	if idx := strings.LastIndex(rawDigest, "@"); idx >= 0 {
+		digestPart = strings.TrimSpace(rawDigest[idx+1:])
+	}
+	if !isValidOCIDigest(digestPart) {
+		if base != "" {
+			return base
+		}
+		return ""
 	}
 	if base == "" {
-		return digest
+		return rawDigest
 	}
 	withoutDigest, _, _ := strings.Cut(base, "@")
 	lastSlash := strings.LastIndex(withoutDigest, "/")
@@ -203,7 +229,35 @@ func pinImageDigest(baseImage, activeDigest string) string {
 	if lastColon > lastSlash {
 		repo = withoutDigest[:lastColon]
 	}
-	return repo + "@" + digest
+	return repo + "@" + digestPart
+}
+
+func isValidOCIDigest(d string) bool {
+	alg, hexPart, ok := strings.Cut(d, ":")
+	if !ok {
+		return false
+	}
+	var wantLen int
+	switch alg {
+	case "sha256":
+		wantLen = 64
+	case "sha384":
+		wantLen = 96
+	case "sha512":
+		wantLen = 128
+	default:
+		return false
+	}
+	if len(hexPart) != wantLen {
+		return false
+	}
+	for i := range len(hexPart) {
+		c := hexPart[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *app) cmdCommit(ctx context.Context, opts globalOptions, args []string) error {
@@ -227,7 +281,7 @@ func (a *app) cmdCommit(ctx context.Context, opts globalOptions, args []string) 
 	fs.Var(&tagsFlag, "tag", "Destination image tag (repeatable or comma-separated, required)")
 	fs.StringVar(&consistency, flagConsistency, "", "Snapshot consistency mode: Sync, Freeze, or OfflineOnly")
 	fs.StringVar(&compression, "compression", "", "Layer compression: zstd, gzip, or zstd:chunked")
-	fs.BoolVar(&rebase, subcmdRebase, false, "Rebase DevBox onto the committed image after push (offline only)")
+	fs.BoolVar(&rebase, subcmdRebase, false, "Rebase DevBox onto the committed image after push")
 	fs.BoolVar(&noCleanCache, "no-clean-package-cache", false, "Keep apt/pip/uv/npm caches in the committed layer")
 	fs.IntVar(&ttl, "ttl", -1, "Optional ttlSecondsAfterFinished for the DevBoxCommit (>= 0)")
 	fs.BoolVar(&wait, flagWait, false, "Wait for the DevBoxCommit to complete")
@@ -242,6 +296,9 @@ func (a *app) cmdCommit(ctx context.Context, opts globalOptions, args []string) 
 		return errUsage("commit requires exactly one DevBox name")
 	}
 	if err := validateOutputFormat(opts.output); err != nil {
+		return err
+	}
+	if err := validateWaitTimeout(wait, timeout); err != nil {
 		return err
 	}
 
@@ -427,40 +484,20 @@ func (a *app) waitForDevBoxCommit(
 	key types.NamespacedName,
 	timeout time.Duration,
 ) (*devpilotv1alpha1.DevBoxCommit, error) {
-	var (
-		lastPhase string
-		result    *devpilotv1alpha1.DevBoxCommit
-	)
-	err := a.pollUntil(ctx, timeout, func(pollCtx context.Context) (bool, error) {
-		cur := &devpilotv1alpha1.DevBoxCommit{}
-		if err := cl.Get(pollCtx, key, cur); err != nil {
-			return false, fmt.Errorf("poll devboxcommit %s/%s: %w", key.Namespace, key.Name, err)
-		}
-		phase := string(cur.Status.Phase)
-		if phase != "" && phase != lastPhase {
-			_, _ = fmt.Fprintf(a.stderr, "DevBoxCommit %s/%s: %s\n", key.Namespace, key.Name, phase)
-			lastPhase = phase
-		}
-		switch cur.Status.Phase {
-		case devpilotv1alpha1.CommitPhaseSucceeded:
-			result = cur
-			return true, nil
-		case devpilotv1alpha1.CommitPhaseFailed:
-			msg := cur.Status.Message
-			if msg == "" {
-				msg = "commit failed"
-			}
-			return false, fmt.Errorf("devboxcommit %s/%s failed: %s", key.Namespace, key.Name, msg)
-		default:
-			return false, nil
-		}
-	}, func(waitErr error) error {
-		return fmt.Errorf(
-			"timed out waiting for devboxcommit %s/%s (last phase: %s): %w",
-			key.Namespace, key.Name, dashIfEmpty(lastPhase), waitErr,
-		)
+	return waitForTerminalPhase(ctx, a, cl, key, timeout, phaseWaitSpec[
+		*devpilotv1alpha1.DevBoxCommit, *devpilotv1alpha1.DevBoxCommitList,
+	]{
+		displayKind:    "DevBoxCommit",
+		lowerKind:      "devboxcommit",
+		succeededPhase: string(devpilotv1alpha1.CommitPhaseSucceeded),
+		failedPhase:    string(devpilotv1alpha1.CommitPhaseFailed),
+		defaultErrMsg:  "commit failed",
+		newObj:         func() *devpilotv1alpha1.DevBoxCommit { return &devpilotv1alpha1.DevBoxCommit{} },
+		newList:        func() *devpilotv1alpha1.DevBoxCommitList { return &devpilotv1alpha1.DevBoxCommitList{} },
+		phaseAndMsg: func(cur *devpilotv1alpha1.DevBoxCommit) (string, string) {
+			return string(cur.Status.Phase), cur.Status.Message
+		},
 	})
-	return result, err
 }
 
 func (a *app) renderCommitResult(c *devpilotv1alpha1.DevBoxCommit) error {
