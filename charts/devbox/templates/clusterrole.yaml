@@ -229,4 +229,22 @@ rules:
       - get
       - list
       - watch
+  {{- $metrics := .Values.metrics | default dict }}
+  {{- if eq (toString $metrics.enabled) "true" }}
+  # Controller-runtime secures the HTTPS /metrics endpoint via
+  # WithAuthenticationAndAuthorization, which creates TokenReview and
+  # SubjectAccessReview requests on each scrape.
+  - apiGroups:
+      - authentication.k8s.io
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups:
+      - authorization.k8s.io
+    resources:
+      - subjectaccessreviews
+    verbs:
+      - create
+  {{- end }}
 {{- end }}
