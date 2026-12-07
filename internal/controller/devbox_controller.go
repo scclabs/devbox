@@ -103,9 +103,6 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		// releases the disk without help from the controller.
 		return ctrl.Result{}, nil
 	}
-	if r.Images == nil {
-		r.Images = RegistryResolver{}
-	}
 
 	original := box.DeepCopy()
 
@@ -563,8 +560,15 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 // A pending rebase is the sanctioned way past that: the next start runs on the
 // committed image, clears upper/ and adopts its digest. The pin is not moved
 // here, only once the pod that runs with --rebase is up.
+func (r *DevBoxReconciler) imageResolver() ImageResolver {
+	if r.Images != nil {
+		return r.Images
+	}
+	return RegistryResolver{}
+}
+
 func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox, image string) (ImageInfo, error) {
-	return resolveWithKeychain(ctx, r.Images, image, func() authn.Keychain {
+	return resolveWithKeychain(ctx, r.imageResolver(), image, func() authn.Keychain {
 		return r.imageKeychain(ctx, box)
 	})
 }
@@ -606,7 +610,10 @@ var errImageDigestMismatch = errors.New("base image changed")
 func (r *DevBoxReconciler) resolvePinnedImage(ctx context.Context, box *devpilotv1alpha1.DevBox, digest string) (ImageInfo, error) {
 	ref := pinnedImageRef(box.Spec.Image, digest)
 	if cached, ok := r.pinnedImages.Load(ref); ok {
-		return cached.(ImageInfo), nil
+		info := cached.(ImageInfo)
+		info.ImageRef = box.Spec.Image
+		info.Digest = digest
+		return info, nil
 	}
 	info, err := r.resolveImageWithKeychain(ctx, box, ref)
 	if err != nil {

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -94,9 +95,6 @@ func (r *ImagePrewarmReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err := r.patchFinalizer(ctx, ipw, true); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add imageprewarm finalizer: %w", err)
 		}
-	}
-	if r.Images == nil {
-		r.Images = RegistryResolver{}
 	}
 
 	original := ipw.DeepCopy()
@@ -195,8 +193,15 @@ func (r *ImagePrewarmReconciler) prewarmKeychain(ctx context.Context, ipw *devpi
 	return dockerConfigKeychain(secrets...)
 }
 
+func (r *ImagePrewarmReconciler) imageResolver() ImageResolver {
+	if r.Images != nil {
+		return r.Images
+	}
+	return RegistryResolver{}
+}
+
 func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) (ImageInfo, error) {
-	return resolveWithKeychain(ctx, r.Images, ipw.Spec.Image, func() authn.Keychain {
+	return resolveWithKeychain(ctx, r.imageResolver(), ipw.Spec.Image, func() authn.Keychain {
 		return r.prewarmKeychain(ctx, ipw, prewarmNS)
 	})
 }
@@ -620,7 +625,11 @@ func prewarmPodName(prewarmName, nodeName string) string {
 	sum := sha256.Sum256([]byte(raw))
 	suffix := "-" + hex.EncodeToString(sum[:4])
 	prefixLen := 63 - len(suffix)
-	return raw[:prefixLen] + suffix
+	prefix := strings.TrimRight(raw[:prefixLen], "-.")
+	if prefix == "" {
+		prefix = "pw"
+	}
+	return prefix + suffix
 }
 
 func prewarmPodNode(pod *corev1.Pod) string {

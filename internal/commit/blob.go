@@ -182,9 +182,9 @@ func (u *RegistryUploader) Upload(ctx context.Context, repository string, blob v
 			return fmt.Errorf("the registry reports %d bytes of a %d-byte layer, past the %d sent",
 				resumed, size, sent)
 		case resumed >= start:
-			// It kept part of this chunk. The rest is still in buf, so resend
+			// It kept part of this chunk. The rest is still in buf[:n], so resend
 			// from there rather than re-reading the layer.
-			resend, err := u.patchChunk(ctx, clientFor(location), repo, location, buf[resumed-start:], resumed, sent)
+			resend, err := u.patchChunk(ctx, clientFor(location), repo, location, buf[resumed-start:n], resumed, sent)
 			if err != nil {
 				return err
 			}

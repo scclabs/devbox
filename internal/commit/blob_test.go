@@ -205,6 +205,27 @@ func TestUploadResumesFromTheCheckpointAfterAFailedChunk(t *testing.T) {
 	}
 }
 
+func TestUploadResumesFinalShortChunkWithoutStaleTailBytes(t *testing.T) {
+	fake := newFakeRegistry()
+	fake.failPATCH = 2
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	// 1500 bytes with 1024-byte chunks: final chunk has n=476 (< 1024).
+	data := []byte(strings.Repeat("a", 1024) + strings.Repeat("b", 476))
+	layer := layerOf(t, data)
+	uploader := uploaderFor(1024)
+
+	if err := uploader.Upload(context.Background(), server.Listener.Addr().String()+"/repo", layer); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	digest, _ := layer.Digest()
+	stored := fake.blobs[digest.String()]
+	if string(stored) != string(data) {
+		t.Fatalf("resumed short final chunk stored %d bytes, want %d", len(stored), len(data))
+	}
+}
+
 func TestUploadSkipsABlobTheRegistryAlreadyHas(t *testing.T) {
 	fake := newFakeRegistry()
 	server := httptest.NewServer(fake)

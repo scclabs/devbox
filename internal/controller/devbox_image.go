@@ -467,10 +467,15 @@ func resolveWithKeychain(ctx context.Context, resolver ImageResolver, image stri
 		}
 		return res.Resolve(ctx, image)
 	case *RegistryResolver:
-		if res != nil && res.Keychain != nil {
+		if res == nil {
+			return (RegistryResolver{Keychain: keychainFn()}).Resolve(ctx, image)
+		}
+		if res.Keychain != nil {
 			return res.Resolve(ctx, image)
 		}
-		return (RegistryResolver{Keychain: keychainFn()}).Resolve(ctx, image)
+		copied := *res
+		copied.Keychain = keychainFn()
+		return copied.Resolve(ctx, image)
 	default:
 		return resolver.Resolve(ctx, image)
 	}
