@@ -20,12 +20,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
-	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +39,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/netutil"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 const (
@@ -53,10 +54,10 @@ const (
 	defaultImageResolveTimeout = 30 * time.Second
 )
 
-// DevBoxPlatform is the platform the operator resolves image configs for. The
-// cluster nodes are amd64, and a config resolved for another architecture
-// would hand the wrong ENTRYPOINT to devbox-init.
-var DevBoxPlatform = v1.Platform{OS: "linux", Architecture: "amd64"}
+// DevBoxPlatform is the default platform the operator resolves image configs for.
+// Operators can override the target architecture globally via --target-arch or
+// per-DevBox via spec.nodeSelector["kubernetes.io/arch"].
+var DevBoxPlatform = v1.Platform{OS: "linux", Architecture: runtime.GOARCH}
 
 // ImageInfo is everything the pod template needs from the base image.
 type ImageInfo struct {
@@ -87,6 +88,12 @@ type RegistryResolver struct {
 	// Transport overrides the HTTP round-tripper used for registry calls.
 	// Nil uses the SSRF-hardened, response-bounded default transport.
 	Transport http.RoundTripper
+	// Platform selects the OCI manifest platform to resolve. Zero defaults to
+	// DevBoxPlatform (linux/runtime.GOARCH).
+	Platform v1.Platform
+	// AllowedInternalHosts lists operator-configured registry hosts allowed to
+	// resolve to RFC1918/private/cluster-internal endpoints when Transport is nil.
+	AllowedInternalHosts []string
 }
 
 // Resolve implements ImageResolver.
@@ -106,13 +113,20 @@ func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo,
 	}
 	tr := r.Transport
 	if tr == nil {
-		tr = safeRegistryTransport()
+		tr = safeRegistryTransportFor(r.AllowedInternalHosts)
+	}
+	platform := r.Platform
+	if platform.OS == "" {
+		platform.OS = DevBoxPlatform.OS
+	}
+	if platform.Architecture == "" {
+		platform.Architecture = DevBoxPlatform.Architecture
 	}
 	img, err := remote.Image(ref,
 		remote.WithContext(ctx),
 		remote.WithAuthFromKeychain(keychain),
-		remote.WithPlatform(DevBoxPlatform),
-		remote.WithTransport(&cappedResponseTransport{base: tr, limit: maxRegistryResponseBytes}),
+		remote.WithPlatform(platform),
+		remote.WithTransport(netutil.NewCappedTransport(tr, maxRegistryResponseBytes)),
 	)
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("fetch image %q: %w", image, err)
@@ -159,155 +173,41 @@ func validateImageConfigEnv(image string, env []string) error {
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
 		key = strings.TrimSpace(key)
-		switch {
-		case strings.HasPrefix(key, "DEVBOX_"):
-			return fmt.Errorf("image %q defines forbidden reserved environment variable %q", image, key)
-		case key == "LD_PRELOAD", key == "LD_AUDIT":
-			return fmt.Errorf("image %q defines forbidden dynamic loader environment variable %q", image, key)
+		if policy.IsForbiddenImageConfigEnvName(key) {
+			return fmt.Errorf("image %q defines forbidden environment variable %q", image, key)
 		}
 	}
 	return nil
 }
 
 var (
-	sharedSafeRegistryTransportOnce sync.Once
-	sharedSafeRegistryTransport     http.RoundTripper
+	sharedRegistryTransportMu sync.Mutex
+	sharedRegistryTransports  = map[string]http.RoundTripper{}
 )
 
-// safeRegistryTransport returns the shared HTTP transport that blocks SSRF
-// against loopback, link-local / cloud metadata endpoints, cluster-internal
-// Kubernetes service DNS, and the Kubernetes API server IP while allowing
-// corporate LAN registries (such as private Harbor instances).
-func safeRegistryTransport() http.RoundTripper {
-	sharedSafeRegistryTransportOnce.Do(func() {
-		sharedSafeRegistryTransport = newSafeRegistryTransport()
+// safeRegistryTransportFor returns a cached SSRF-hardened HTTP transport whose
+// internal-host allowlist is scoped strictly to operator-configured registries.
+func safeRegistryTransportFor(allowedInternalHosts []string) http.RoundTripper {
+	normalized := make([]string, 0, len(allowedInternalHosts))
+	for _, h := range allowedInternalHosts {
+		if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" && !slices.Contains(normalized, trimmed) {
+			normalized = append(normalized, trimmed)
+		}
+	}
+	slices.Sort(normalized)
+	cacheKey := strings.Join(normalized, ",")
+
+	sharedRegistryTransportMu.Lock()
+	defer sharedRegistryTransportMu.Unlock()
+	if tr, ok := sharedRegistryTransports[cacheKey]; ok {
+		return tr
+	}
+	tr := netutil.NewSafeRoundTripper(netutil.SafeTransportOptions{
+		AllowedInternalHosts:  normalized,
+		ResponseHeaderTimeout: 20 * time.Second,
 	})
-	return sharedSafeRegistryTransport
-}
-
-func newSafeRegistryTransport() http.RoundTripper {
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.TLSHandshakeTimeout = 10 * time.Second
-	base.ResponseHeaderTimeout = 20 * time.Second
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	k8sHostIP := net.ParseIP(strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")))
-	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid registry address %q: %w", addr, err)
-		}
-		if err := validateRegistryHost(host); err != nil {
-			return nil, err
-		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("no IP addresses resolved for registry host %q", host)
-		}
-		for _, ipAddr := range ips {
-			if err := validateRegistryIP(ipAddr.IP, k8sHostIP); err != nil {
-				return nil, fmt.Errorf("registry host %q resolved to forbidden address: %w", host, err)
-			}
-		}
-		// Dial the already-validated IP directly to prevent DNS rebinding TOCTOU.
-		var lastErr error
-		for _, ipAddr := range ips {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
-	return base
-}
-
-var (
-	awsIPv6IMDS     = net.ParseIP("fd00:ec2::254")
-	alibabaIPv4IMDS = net.ParseIP("100.100.100.200")
-)
-
-func validateRegistryHost(host string) error {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
-		return fmt.Errorf("empty registry host")
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "localhost.localdomain" {
-		return fmt.Errorf("registry host %q targets loopback", host)
-	}
-	if h == "metadata" || h == "metadata.google.internal" ||
-		h == "kubernetes" || h == "kubernetes.default" ||
-		strings.HasSuffix(h, ".svc") ||
-		strings.HasSuffix(h, ".svc.cluster.local") ||
-		strings.HasSuffix(h, ".cluster.local") {
-		return fmt.Errorf("registry host %q targets cluster-internal or metadata service", host)
-	}
-	return nil
-}
-
-func validateRegistryIP(ip, k8sAPI net.IP) error {
-	if ip == nil {
-		return fmt.Errorf("nil IP")
-	}
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsMulticast() {
-		return fmt.Errorf("IP %s is loopback, link-local, multicast, or unspecified", ip.String())
-	}
-	if ip.Equal(awsIPv6IMDS) || ip.Equal(alibabaIPv4IMDS) {
-		return fmt.Errorf("IP %s targets a cloud metadata endpoint", ip.String())
-	}
-	if k8sAPI != nil && ip.Equal(k8sAPI) {
-		return fmt.Errorf("IP %s targets the Kubernetes API server", ip.String())
-	}
-	return nil
-}
-
-type cappedResponseTransport struct {
-	base  http.RoundTripper
-	limit int64
-}
-
-func (t *cappedResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.base.RoundTrip(req)
-	if err != nil || resp == nil || resp.Body == nil {
-		return resp, err
-	}
-	if resp.ContentLength > t.limit {
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("registry response size %d exceeds maximum allowed %d bytes", resp.ContentLength, t.limit)
-	}
-	resp.Body = &limitedReadCloser{
-		ReadCloser: resp.Body,
-		remaining:  t.limit,
-		limit:      t.limit,
-	}
-	return resp, nil
-}
-
-type limitedReadCloser struct {
-	io.ReadCloser
-	remaining int64
-	limit     int64
-}
-
-func (l *limitedReadCloser) Read(p []byte) (int, error) {
-	if l.remaining <= 0 {
-		var extra [1]byte
-		n, err := l.ReadCloser.Read(extra[:])
-		if n > 0 {
-			return 0, fmt.Errorf("registry response body exceeds maximum allowed %d bytes", l.limit)
-		}
-		return 0, err
-	}
-	if int64(len(p)) > l.remaining {
-		p = p[:l.remaining]
-	}
-	n, err := l.ReadCloser.Read(p)
-	l.remaining -= int64(n)
-	return n, err
+	sharedRegistryTransports[cacheKey] = tr
+	return tr
 }
 
 type dockerAuthEntry struct {
@@ -389,6 +289,11 @@ func normalizeRegistryHost(raw string) string {
 		host = before
 	}
 	host = strings.ToLower(strings.TrimSpace(host))
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		host = net.JoinHostPort(strings.TrimRight(h, "."), p)
+	} else {
+		host = strings.TrimRight(host, ".")
+	}
 	switch host {
 	case "docker.io", "registry-1.docker.io":
 		return name.DefaultRegistry
@@ -423,14 +328,24 @@ type secretRefKey struct {
 	secret    string
 }
 
+type keychainCandidate struct {
+	key     secretRefKey
+	userRef bool
+}
+
 func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox) authn.Keychain {
 	if box == nil || r.reader() == nil {
 		return authn.DefaultKeychain
 	}
-	candidates := make([]secretRefKey, 0, len(box.Spec.ImagePullSecrets)+2)
+	candidates := make([]keychainCandidate, 0, len(box.Spec.ImagePullSecrets)+2)
 	seen := make(map[secretRefKey]struct{}, len(box.Spec.ImagePullSecrets)+2)
-	addCandidate := func(ns, secretName string) {
+	addCandidate := func(ns, secretName string, userRef bool) {
+		secretName = strings.TrimSpace(secretName)
 		if ns == "" || secretName == "" {
+			return
+		}
+		if userRef && (policy.IsManagedSecretName(secretName) ||
+			(r.Config.RegistrySecret != "" && secretName == r.Config.RegistrySecret)) {
 			return
 		}
 		k := secretRefKey{namespace: ns, secret: secretName}
@@ -438,15 +353,22 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 			return
 		}
 		seen[k] = struct{}{}
-		candidates = append(candidates, k)
+		candidates = append(candidates, keychainCandidate{key: k, userRef: userRef})
 	}
 	for _, ref := range box.Spec.ImagePullSecrets {
-		addCandidate(box.Namespace, ref.Name)
+		addCandidate(box.Namespace, ref.Name, true)
 	}
 	if r.Config.RegistrySecret != "" {
-		addCandidate(box.Namespace, r.Config.RegistrySecret)
+		addCandidate(box.Namespace, r.Config.RegistrySecret, false)
 		if suffix := r.Config.BuildNamespaceSuffixMode(); suffix != "" {
-			addCandidate(box.Namespace+suffix, r.Config.RegistrySecret)
+			buildNS := box.Namespace + suffix
+			ns := &corev1.Namespace{}
+			if err := r.reader().Get(ctx, types.NamespacedName{Name: buildNS}, ns); err == nil &&
+				ns.DeletionTimestamp.IsZero() &&
+				ns.Labels[LabelManagedBy] == ValueManagedBy &&
+				ns.Labels[LabelProjectNS] == box.Namespace {
+				addCandidate(buildNS, r.Config.RegistrySecret, false)
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -455,7 +377,10 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 	secrets := make([]*corev1.Secret, 0, len(candidates))
 	for _, c := range candidates {
 		sec := &corev1.Secret{}
-		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.namespace, Name: c.secret}, sec); err == nil {
+		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.key.namespace, Name: c.key.secret}, sec); err == nil {
+			if c.userRef && isManagedDevBoxSecret(sec) {
+				continue
+			}
 			secrets = append(secrets, sec)
 		}
 	}
@@ -463,30 +388,53 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 }
 
 func resolveWithKeychain(ctx context.Context, resolver ImageResolver, image string, keychainFn func() authn.Keychain) (ImageInfo, error) {
+	return resolveWithOptions(ctx, resolver, image, "", nil, keychainFn)
+}
+
+func resolveWithOptions(
+	ctx context.Context,
+	resolver ImageResolver,
+	image, targetArch string,
+	allowedInternalHosts []string,
+	keychainFn func() authn.Keychain,
+) (ImageInfo, error) {
+	configure := func(rr RegistryResolver) RegistryResolver {
+		if rr.Keychain == nil && keychainFn != nil {
+			rr.Keychain = keychainFn()
+		}
+		if rr.Platform.Architecture == "" && strings.TrimSpace(targetArch) != "" {
+			rr.Platform = v1.Platform{OS: DevBoxPlatform.OS, Architecture: strings.TrimSpace(targetArch)}
+		}
+		if len(rr.AllowedInternalHosts) == 0 && len(allowedInternalHosts) > 0 {
+			rr.AllowedInternalHosts = allowedInternalHosts
+		}
+		return rr
+	}
 	switch res := resolver.(type) {
 	case RegistryResolver:
-		if res.Keychain == nil {
-			res.Keychain = keychainFn()
-		}
-		return res.Resolve(ctx, image)
+		return configure(res).Resolve(ctx, image)
 	case *RegistryResolver:
 		if res == nil {
-			return (RegistryResolver{Keychain: keychainFn()}).Resolve(ctx, image)
+			return configure(RegistryResolver{}).Resolve(ctx, image)
 		}
-		if res.Keychain != nil {
-			return res.Resolve(ctx, image)
-		}
-		copied := *res
-		copied.Keychain = keychainFn()
-		return copied.Resolve(ctx, image)
+		return configure(*res).Resolve(ctx, image)
 	default:
 		return resolver.Resolve(ctx, image)
 	}
 }
 
+// targetArchForSelector returns the architecture constrained by nodeSelector
+// ("kubernetes.io/arch") or falls back to cfg.EffectiveArch().
+func targetArchForSelector(cfg Config, nodeSelector map[string]string) string {
+	if arch := strings.TrimSpace(nodeSelector[corev1.LabelArchStable]); arch != "" {
+		return arch
+	}
+	return cfg.EffectiveArch()
+}
+
 // errImageRegistryForbidden is returned when a DevBox or Rebase target image
 // is outside Config.AllowedImageRegistries.
-var errImageRegistryForbidden = errors.New("image registry is not allowed")
+var errImageRegistryForbidden = policy.ErrImageRegistryForbidden
 
 // validateImageAllowed verifies image against Config.AllowedImageRegistries and
 // returns a clear error wrapping errImageRegistryForbidden when disallowed.
@@ -495,11 +443,18 @@ func validateImageAllowed(cfg Config, image string) error {
 	if trimmed == "" || len(cfg.AllowedImageRegistries) == 0 {
 		return nil
 	}
-	if !cfg.ImageRegistryAllowed(trimmed) {
-		return fmt.Errorf("%w: image %q is not permitted by allowed image registries (%s)",
-			errImageRegistryForbidden, trimmed, strings.Join(cfg.AllowedImageRegistries, ", "))
+	return policy.ValidateImageAllowed(trimmed, cfg.AllowedImageRegistries)
+}
+
+// validatePinnedImageAllowed verifies that imageRef—and the pinned repo@digest
+// reference when digest is non-empty—is syntactically valid and permitted by
+// Config.AllowedImageRegistries.
+func validatePinnedImageAllowed(cfg Config, imageRef, digest string) error {
+	trimmed := strings.TrimSpace(imageRef)
+	if trimmed == "" {
+		return nil
 	}
-	return nil
+	return policy.ValidatePinnedImageAllowed(trimmed, strings.TrimSpace(digest), cfg.AllowedImageRegistries)
 }
 
 // resolveSnapshotPinnedImage pins the base image reference on the first boot of
@@ -532,9 +487,12 @@ func resolveSnapshotPinnedImage(
 	if snapDigest == "" {
 		return specImage, nil
 	}
-	wantDigest := snapDigest
-	if _, after, ok := strings.Cut(snapDigest, "@"); ok && after != "" {
-		wantDigest = after
+	wantDigest := policy.NormalizeDigest(snapDigest)
+	if wantDigest == "" {
+		wantDigest = snapDigest
+		if _, after, ok := strings.Cut(snapDigest, "@"); ok && after != "" {
+			wantDigest = after
+		}
 	}
 	snapBaseImage := strings.TrimSpace(snap.Annotations[devpilotv1alpha1.AnnotationSnapshotBaseImage])
 

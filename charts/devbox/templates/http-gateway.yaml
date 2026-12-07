@@ -3,6 +3,10 @@
 {{- $tls := $gw.tls -}}
 {{- $secretName := include "devbox.httpGatewayTLSSecretName" . -}}
 {{- $hostname := include "devbox.httpGatewayHostname" . -}}
+{{- if $gw.create }}
+{{- if not $gw.gatewayClassName }}
+{{- fail "access.gateway.gatewayClassName is required when access.gateway.create is true" }}
+{{- end }}
 {{- if and $tls.enabled $tls.certManager.enabled }}
 {{- if not $tls.certManager.issuerRef.name }}
 {{- fail "access.gateway.tls.certManager.issuerRef.name is required when certManager.enabled is true" }}
@@ -35,9 +39,11 @@ spec:
   issuerRef:
     kind: {{ default "ClusterIssuer" $tls.certManager.issuerRef.kind }}
     name: {{ $tls.certManager.issuerRef.name }}
-{{- end }}
-{{- if $gw.create }}
+    {{- with $tls.certManager.issuerRef.group }}
+    group: {{ . }}
+    {{- end }}
 ---
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:

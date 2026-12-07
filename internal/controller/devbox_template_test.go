@@ -120,7 +120,7 @@ func fullTestTemplate() *devpilotv1alpha1.DevBoxTemplate {
 				},
 				Access: &devpilotv1alpha1.DevBoxAccess{
 					SSH: &devpilotv1alpha1.SSHAccess{
-						AuthorizedKeys:             []string{"ssh-ed25519 AAAATPL tpl@example"},
+						AuthorizedKeys:             []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD tpl@example"},
 						Shell:                      testTplShellBash,
 						AllowAgentForwarding:       true,
 						AllowReversePortForwarding: true,
@@ -148,7 +148,7 @@ func fullTestTemplate() *devpilotv1alpha1.DevBoxTemplate {
 						TimeZone:  testTplTZShanghai,
 					},
 					RetentionExempt:    true,
-					DeletionProtection: true,
+					DeletionProtection: new(true),
 					PostCreateCommand:  []string{testShPath, "-c", "echo init"},
 					PostStartCommand:   []string{testShPath, "-c", "echo start"},
 				},
@@ -307,7 +307,7 @@ func assertInheritedAccessDockerLifecycle(t *testing.T, eff *devpilotv1alpha1.De
 		eff.Spec.Lifecycle.Schedule.StartCron != testTplStartCron ||
 		eff.Spec.Lifecycle.Schedule.StopCron != testTplStopCron ||
 		eff.Spec.Lifecycle.Schedule.TimeZone != testTplTZShanghai ||
-		!eff.Spec.Lifecycle.RetentionExempt || !eff.Spec.Lifecycle.DeletionProtection ||
+		!eff.Spec.Lifecycle.RetentionExempt || !eff.Spec.Lifecycle.IsDeletionProtected() ||
 		len(eff.Spec.Lifecycle.PostCreateCommand) != 3 || len(eff.Spec.Lifecycle.PostStartCommand) != 3 {
 		t.Errorf("Lifecycle = %+v", eff.Spec.Lifecycle)
 	}

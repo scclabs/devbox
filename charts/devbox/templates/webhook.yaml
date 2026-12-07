@@ -122,4 +122,28 @@ webhooks:
         resources:
           - devboxes
     sideEffects: None
+  - name: vdevboxtemplate-v1alpha1.kb.io
+    admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: {{ $svcName }}
+        namespace: {{ $ns }}
+        path: /validate-devbox-scclabs-dev-v1alpha1-devboxtemplate
+        port: 443
+      {{- with .Values.webhook.caBundle }}
+      caBundle: {{ . | quote }}
+      {{- end }}
+    failurePolicy: {{ $failurePolicy }}
+    rules:
+      - apiGroups:
+          - devbox.scclabs.dev
+        apiVersions:
+          - v1alpha1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - devboxtemplates
+    sideEffects: None
 {{- end }}

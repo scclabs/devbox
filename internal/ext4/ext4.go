@@ -50,6 +50,8 @@ import (
 	"io"
 	"math/bits"
 	"os"
+	"sync"
+	"sync/atomic"
 )
 
 // ErrCorrupt is wrapped by all errors caused by inconsistent on-disk data.
@@ -67,12 +69,15 @@ func unsupportedf(format string, args ...any) error {
 }
 
 const (
-	superblockOffset = 1024
-	superblockSize   = 1024
-	superMagic       = 0xEF53
-	rootIno          = 2
-	goodOldInodeSize = 128
-	maxBlockLog      = 6 // 64 KiB blocks
+	superblockOffset  = 1024
+	superblockSize    = 1024
+	superMagic        = 0xEF53
+	rootIno           = 2
+	goodOldInodeSize  = 128
+	maxBlockLog       = 6 // 64 KiB blocks
+	defaultCacheBytes = 32 << 20
+	readAheadBytes    = 256 << 10
+	maxCachedGroups   = 4096
 )
 
 // Superblock feature flags.
@@ -183,10 +188,11 @@ type Image struct {
 	size   int64
 	closer io.Closer
 
-	sb           superblock
-	blockSize    int64
-	groups       uint64
-	descPerBlock uint64
+	sb               superblock
+	blockSize        int64
+	groups           uint64
+	descPerBlock     uint64
+	inodeTableBlocks uint64
 
 	// journal replay overlay: fs block -> journal block holding its
 	// latest committed contents. Immutable after Open.
@@ -195,7 +201,11 @@ type Image struct {
 	needsRecovery bool
 	warnings      []string
 
-	cache *blockCache
+	cache       *blockCache
+	raBlocks    int
+	blockPool   sync.Pool // *[]byte of length blockSize
+	raPool      sync.Pool // *[]byte of length raBlocks*blockSize
+	groupTables []atomic.Uint64
 }
 
 // Options tune Open. The zero value is the default.
@@ -203,7 +213,7 @@ type Options struct {
 	// SkipJournalReplay opens the image as-is even when the journal needs
 	// recovery. Only useful for debugging and tests.
 	SkipJournalReplay bool
-	// CacheBytes is the size of the metadata block cache (default 8 MiB).
+	// CacheBytes is the size of the metadata block cache (default 32 MiB).
 	CacheBytes int
 }
 
@@ -260,10 +270,14 @@ func OpenWithOptions(r io.ReaderAt, size int64, opts Options) (*Image, error) {
 	}
 	cacheBytes := opts.CacheBytes
 	if cacheBytes <= 0 {
-		cacheBytes = 8 << 20
+		cacheBytes = defaultCacheBytes
 	}
 	nblocks := max(cacheBytes/int(img.blockSize), 16)
-	img.cache = newBlockCache(nblocks)
+	if imgBlocks := img.size / img.blockSize; imgBlocks < int64(nblocks) {
+		nblocks = max(int(imgBlocks), 16)
+	}
+	img.cache = newBlockCache(nblocks, int(img.blockSize))
+	img.initBuffers()
 
 	if sb.incompat&incompatRecover != 0 && !opts.SkipJournalReplay {
 		if err := img.replayJournal(); err != nil {
@@ -271,26 +285,65 @@ func OpenWithOptions(r io.ReaderAt, size int64, opts Options) (*Image, error) {
 		}
 		if len(img.overlay) > 0 {
 			img.cache.reset()
+			img.initGroupTables()
 			// The superblock itself is journaled; use the replayed copy.
 			sbBlk := uint64(superblockOffset / img.blockSize)
-			blk, err := img.readBlock(sbBlk)
+			blk, h, err := img.readBlock(sbBlk)
 			if err != nil {
 				return nil, err
 			}
 			off := superblockOffset % img.blockSize
 			nsb, err := parseSuperblock(blk[off : off+superblockSize])
+			img.cache.release(h)
 			if err != nil {
 				return nil, fmt.Errorf("ext4: replayed superblock: %w", err)
+			}
+			if nsb.logBlockSize != sb.logBlockSize {
+				return nil, fmt.Errorf("ext4: replayed superblock: %w",
+					corruptf("block size log changed from %d to %d", sb.logBlockSize, nsb.logBlockSize))
 			}
 			if err := img.setSuperblock(nsb); err != nil {
 				return nil, fmt.Errorf("ext4: replayed superblock: %w", err)
 			}
+			img.initGroupTables()
 		}
 	}
 	if _, err := img.Inode(rootIno); err != nil {
 		return nil, fmt.Errorf("ext4: root inode: %w", err)
 	}
 	return img, nil
+}
+
+func (img *Image) initBuffers() {
+	bs := int(img.blockSize)
+	ra := max(readAheadBytes/bs, 1)
+	ra = min(ra, max(img.cache.max/2, 1))
+	if imgBlocks := img.size / img.blockSize; imgBlocks > 0 && int64(ra) > imgBlocks {
+		ra = int(imgBlocks)
+	}
+	img.raBlocks = max(ra, 1)
+	img.blockPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, bs)
+			return &b
+		},
+	}
+	raBytes := img.raBlocks * bs
+	img.raPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, raBytes)
+			return &b
+		},
+	}
+	img.initGroupTables()
+}
+
+func (img *Image) initGroupTables() {
+	if img.groups <= maxCachedGroups {
+		img.groupTables = make([]atomic.Uint64, img.groups)
+	} else {
+		img.groupTables = nil
+	}
 }
 
 func (img *Image) setSuperblock(sb superblock) error {
@@ -350,6 +403,7 @@ func (img *Image) setSuperblock(sb superblock) error {
 	img.blockSize = bs
 	img.groups = groups
 	img.descPerBlock = uint64(bs) / uint64(sb.descSize)
+	img.inodeTableBlocks = (uint64(sb.inodesPerGroup)*uint64(sb.inodeSize) + uint64(bs) - 1) / uint64(bs)
 	return nil
 }
 
@@ -427,11 +481,21 @@ func (img *Image) readPhys(p []byte, blk uint64, inBlk int64) error {
 			if err := flush(done); err != nil {
 				return err
 			}
-			data, err := img.readOverlay(ob)
-			if err != nil {
-				return err
+			if within == 0 && int64(n) == bs {
+				if err := img.readOverlayInto(p[done:done+n], ob); err != nil {
+					return err
+				}
+			} else {
+				bp := img.blockPool.Get().(*[]byte)
+				err := img.readOverlayInto(*bp, ob)
+				if err == nil {
+					copy(p[done:done+n], (*bp)[within:])
+				}
+				img.blockPool.Put(bp)
+				if err != nil {
+					return err
+				}
 			}
-			copy(p[done:done+n], data[within:])
 		} else if pendStart < 0 {
 			pendStart = done
 			pendOff = int64(cur)*bs + within
@@ -441,18 +505,53 @@ func (img *Image) readPhys(p []byte, blk uint64, inBlk int64) error {
 	return flush(len(p))
 }
 
-// readBlock returns the (possibly cached) contents of fs block blk. The
-// returned slice must not be modified.
-func (img *Image) readBlock(blk uint64) ([]byte, error) {
-	if b := img.cache.get(blk); b != nil {
-		return b, nil
+// readBlock returns the (possibly cached) contents of fs block blk along with
+// a cache pin handle. The caller must not modify the returned slice and must
+// call img.cache.release(handle) once finished reading it.
+func (img *Image) readBlock(blk uint64) ([]byte, int, error) {
+	if b, h := img.cache.get(blk); b != nil {
+		return b, h, nil
 	}
-	b := make([]byte, img.blockSize)
-	if err := img.readPhys(b, blk, 0); err != nil {
-		return nil, err
+	bp := img.blockPool.Get().(*[]byte)
+	buf := *bp
+	if err := img.readPhys(buf, blk, 0); err != nil {
+		img.blockPool.Put(bp)
+		return nil, -1, err
 	}
-	img.cache.put(blk, b)
-	return b, nil
+	b, h := img.cache.putAndPin(blk, buf)
+	img.blockPool.Put(bp)
+	return b, h, nil
+}
+
+// readBlockAhead returns blk from the cache, or on a cache miss reads an
+// aligned read-ahead slab within [rangeStart, rangeEnd) (clamped to the
+// filesystem and image size) in a single readPhys call and populates the cache.
+// The caller must call img.cache.release(handle) when done reading the slice.
+func (img *Image) readBlockAhead(blk, rangeStart, rangeEnd uint64) ([]byte, int, error) {
+	if b, h := img.cache.get(blk); b != nil {
+		return b, h, nil
+	}
+	ra := uint64(img.raBlocks)
+	maxFileBlk := uint64(img.size / img.blockSize)
+	limit := min(rangeEnd, img.sb.blocksCount, maxFileBlk)
+	if ra <= 1 || blk < rangeStart || blk >= limit {
+		return img.readBlock(blk)
+	}
+	start := max(rangeStart, (blk/ra)*ra)
+	end := min(limit, (blk/ra+1)*ra)
+	n := int(end - start)
+	if n <= 1 {
+		return img.readBlock(blk)
+	}
+	bp := img.raPool.Get().(*[]byte)
+	slab := (*bp)[:n*int(img.blockSize)]
+	if err := img.readPhys(slab, start, 0); err != nil {
+		img.raPool.Put(bp)
+		return nil, -1, err
+	}
+	b, h := img.cache.putRangeAndPin(start, slab, n, blk)
+	img.raPool.Put(bp)
+	return b, h, nil
 }
 
 func (img *Image) groupFirstBlock(g uint64) uint64 {
@@ -506,8 +605,13 @@ func (img *Image) inodeTable(g uint64) (uint64, error) {
 	if g >= img.groups {
 		return 0, corruptf("group %d out of range", g)
 	}
+	if g < uint64(len(img.groupTables)) {
+		if t := img.groupTables[g].Load(); t != 0 {
+			return t, nil
+		}
+	}
 	blk := img.descriptorBlock(g / img.descPerBlock)
-	b, err := img.readBlock(blk)
+	b, h, err := img.readBlock(blk)
 	if err != nil {
 		return 0, fmt.Errorf("ext4: group descriptor %d: %w", g, err)
 	}
@@ -517,9 +621,12 @@ func (img *Image) inodeTable(g uint64) (uint64, error) {
 	if img.has64Bit() && len(d) >= 0x2C {
 		table |= uint64(binary.LittleEndian.Uint32(d[0x28:])) << 32
 	}
-	tableBlocks := (uint64(img.sb.inodesPerGroup)*uint64(img.sb.inodeSize) + uint64(img.blockSize) - 1) / uint64(img.blockSize)
-	if table == 0 || table >= img.sb.blocksCount || tableBlocks > img.sb.blocksCount-table {
+	img.cache.release(h)
+	if table == 0 || table >= img.sb.blocksCount || img.inodeTableBlocks > img.sb.blocksCount-table {
 		return 0, corruptf("group %d inode table at block %d out of range", g, table)
+	}
+	if g < uint64(len(img.groupTables)) {
+		img.groupTables[g].Store(table)
 	}
 	return table, nil
 }

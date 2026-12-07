@@ -133,19 +133,27 @@ func (r *DevBoxReconciler) ensureAccessService(ctx context.Context, box *devpilo
 		if ownerErr := ctrlSetOwner(wanted, box, r.Scheme); ownerErr != nil {
 			return fmt.Errorf("set owner reference on service %s: %w", wanted.Name, ownerErr)
 		}
-		if createErr := r.Create(ctx, wanted); createErr != nil && !isAlreadyExists(createErr) {
-			return fmt.Errorf("create service %s: %w", wanted.Name, createErr)
+		if createErr := r.Create(ctx, wanted); createErr != nil {
+			if isAlreadyExists(createErr) {
+				// Re-read live via APIReader so an unlabelled foreign Service
+				// hidden from the managed-by cache selector is caught cleanly.
+				if getErr := r.reader().Get(ctx, client.ObjectKeyFromObject(wanted), existing); getErr != nil {
+					return fmt.Errorf("get service %s: %w", wanted.Name, getErr)
+				}
+			} else {
+				return fmt.Errorf("create service %s: %w", wanted.Name, createErr)
+			}
+		} else {
+			log.Info("Created access service", "service", wanted.Name, "ports", len(wanted.Spec.Ports))
+			return nil
 		}
-		log.Info("Created access service", "service", wanted.Name, "ports", len(wanted.Spec.Ports))
-		return nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return fmt.Errorf("get service %s: %w", wanted.Name, err)
 	}
 	if !isOwnedByDevBox(existing, box) {
-		// A Service not owned by this DevBox (user-created or another owner)
-		// must never be overwritten.
-		return nil
+		// Fail closed on foreign Service collision so northbound routes never
+		// expose an unrelated Service under this DevBox's hostname/endpoints.
+		return fmt.Errorf("%w: service %s/%s", errResourceNotOwned, existing.Namespace, existing.Name)
 	}
 	wantAutoWake := ""
 	if box.Spec.Access.AutoWake {

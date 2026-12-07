@@ -20,6 +20,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 )
 
 const (
@@ -33,7 +35,12 @@ const (
 	xattrIndexUser       = 1
 	xattrIndexACLAccess  = 2
 	xattrIndexACLDefault = 3
+	xattrIndexTrusted    = 4
+	xattrIndexLustre     = 5
+	xattrIndexSecurity   = 6
 	xattrIndexSystem     = 7
+	xattrIndexRichACL    = 8
+	xattrIndexGNU        = 10
 )
 
 // xattrPrefixes is the ext4 name-index table. Index 9 (encryption context)
@@ -42,12 +49,42 @@ var xattrPrefixes = map[uint8]string{
 	xattrIndexUser:       "user.",
 	xattrIndexACLAccess:  "system.posix_acl_access",
 	xattrIndexACLDefault: "system.posix_acl_default",
-	4:                    "trusted.",
-	5:                    "lustre.",
-	6:                    "security.",
+	xattrIndexTrusted:    "trusted.",
+	xattrIndexLustre:     "lustre.",
+	xattrIndexSecurity:   "security.",
 	xattrIndexSystem:     "system.",
-	8:                    "system.richacl",
-	10:                   "gnu.",
+	xattrIndexRichACL:    "system.richacl",
+	xattrIndexGNU:        "gnu.",
+}
+
+var emptyXattrValue = []byte{}
+
+func splitXattrName(name string) (index uint8, suffix string, ok bool) {
+	switch {
+	case strings.HasPrefix(name, "user."):
+		return xattrIndexUser, name[len("user."):], true
+	case strings.HasPrefix(name, "trusted."):
+		return xattrIndexTrusted, name[len("trusted."):], true
+	case strings.HasPrefix(name, "security."):
+		return xattrIndexSecurity, name[len("security."):], true
+	case strings.HasPrefix(name, "system."):
+		switch name {
+		case "system.posix_acl_access":
+			return xattrIndexACLAccess, "", true
+		case "system.posix_acl_default":
+			return xattrIndexACLDefault, "", true
+		case "system.richacl":
+			return xattrIndexRichACL, "", true
+		default:
+			return xattrIndexSystem, name[len("system."):], true
+		}
+	case strings.HasPrefix(name, "lustre."):
+		return xattrIndexLustre, name[len("lustre."):], true
+	case strings.HasPrefix(name, "gnu."):
+		return xattrIndexGNU, name[len("gnu."):], true
+	default:
+		return 0, "", false
+	}
 }
 
 type rawXattr struct {
@@ -104,6 +141,66 @@ func (img *Image) parseXattrEntries(ino uint32, buf []byte, start int, valueBase
 	}
 }
 
+// lookupXattrInTable scans an xattr entry table for a single (wantIndex,
+// wantSuffix) entry without allocating for non-matching entries. When
+// copyValue is false, a non-EA value is returned as a read-only subslice of
+// valueBase; when copyValue is true, non-empty values are copied so the caller
+// can safely release the backing cache block.
+func (img *Image) lookupXattrInTable(
+	ino uint32, buf []byte, start int, valueBase []byte,
+	wantIndex uint8, wantSuffix string, copyValue bool,
+) ([]byte, bool, error) {
+	le := binary.LittleEndian
+	off := start
+	for {
+		if off+4 > len(buf) {
+			return nil, false, corruptf("inode %d: unterminated xattr table", ino)
+		}
+		if le.Uint32(buf[off:]) == 0 {
+			return nil, false, nil
+		}
+		if off+xattrEntryHeader > len(buf) {
+			return nil, false, corruptf("inode %d: truncated xattr entry", ino)
+		}
+		nameLen := int(buf[off])
+		index := buf[off+1]
+		entLen := (xattrEntryHeader + nameLen + 3) &^ 3
+		if off+entLen > len(buf) || off+xattrEntryHeader+nameLen > len(buf) {
+			return nil, false, corruptf("inode %d: xattr entry overflows table", ino)
+		}
+		if index == wantIndex && nameLen == len(wantSuffix) &&
+			string(buf[off+xattrEntryHeader:off+xattrEntryHeader+nameLen]) == wantSuffix {
+			voff := int(le.Uint16(buf[off+2:]))
+			vinum := le.Uint32(buf[off+4:])
+			vsize := int64(le.Uint32(buf[off+8:]))
+			if vsize > xattrMaxValueSize {
+				return nil, false, corruptf("inode %d: xattr value size %d", ino, vsize)
+			}
+			if vinum != 0 {
+				v, err := img.readEAInode(ino, vinum, vsize)
+				if err != nil {
+					return nil, false, err
+				}
+				return v, true, nil
+			}
+			if int64(voff)+vsize > int64(len(valueBase)) {
+				return nil, false, corruptf("inode %d: xattr value [%d,+%d) out of bounds", ino, voff, vsize)
+			}
+			if vsize == 0 {
+				return emptyXattrValue, true, nil
+			}
+			raw := valueBase[voff : int64(voff)+vsize]
+			if copyValue {
+				cp := make([]byte, len(raw))
+				copy(cp, raw)
+				return cp, true, nil
+			}
+			return slices.Clip(raw), true, nil
+		}
+		off += entLen
+	}
+}
+
 func (img *Image) readEAInode(owner, num uint32, size int64) ([]byte, error) {
 	if img.sb.incompat&incompatEAInode == 0 {
 		return nil, corruptf("inode %d: xattr value in inode %d without ea_inode feature", owner, num)
@@ -143,10 +240,11 @@ func (img *Image) forEachXattr(ino *Inode, fn func(rawXattr) error) error {
 	if ino.fileACL >= img.sb.blocksCount {
 		return corruptf("inode %d: xattr block %d beyond end of filesystem", ino.Number, ino.fileACL)
 	}
-	b, err := img.readBlock(ino.fileACL)
+	b, h, err := img.readBlock(ino.fileACL)
 	if err != nil {
 		return err
 	}
+	defer img.cache.release(h)
 	le := binary.LittleEndian
 	if le.Uint32(b[0:]) != xattrMagic {
 		return corruptf("inode %d: bad xattr block magic %#x", ino.Number, le.Uint32(b[0:]))
@@ -165,6 +263,75 @@ func (img *Image) forEachIbodyXattr(ino *Inode, fn func(rawXattr) error) error {
 	return img.parseXattrEntries(ino.Number, region, 0, region, fn)
 }
 
+func finalizeXattrLookup(ino uint32, fullName string, index uint8, val []byte) ([]byte, bool, error) {
+	if index == xattrIndexACLAccess || index == xattrIndexACLDefault {
+		v, err := aclToXattr(val)
+		if err != nil {
+			return nil, false, fmt.Errorf("inode %d: %s: %w", ino, fullName, err)
+		}
+		if v == nil {
+			return nil, false, nil
+		}
+		return v, true, nil
+	}
+	return val, true, nil
+}
+
+// LookupXattr returns the value of a single extended attribute by its full name
+// (e.g. "user.overlay.opaque", "trusted.overlay.whiteout",
+// "system.posix_acl_access") without allocating a map or decoding unrelated
+// attributes. POSIX ACLs are converted to the posix_acl_xattr (version 2)
+// format, and empty ACLs are reported as not found, matching Xattrs.
+//
+// Callers must treat the returned byte slice as read-only.
+func (img *Image) LookupXattr(ino *Inode, name string) ([]byte, bool, error) {
+	if ino == nil || (len(ino.ibody) == 0 && ino.fileACL == 0) {
+		return nil, false, nil
+	}
+	wantIdx, wantSuffix, ok := splitXattrName(name)
+	if !ok {
+		return nil, false, nil
+	}
+	if len(ino.ibody) >= 4 && binary.LittleEndian.Uint32(ino.ibody) == xattrMagic {
+		region := ino.ibody[4:]
+		val, found, err := img.lookupXattrInTable(ino.Number, region, 0, region, wantIdx, wantSuffix, false)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			v, present, err := finalizeXattrLookup(ino.Number, name, wantIdx, val)
+			if err != nil || present {
+				return v, present, err
+			}
+		}
+	}
+	if ino.fileACL == 0 {
+		return nil, false, nil
+	}
+	if ino.fileACL >= img.sb.blocksCount {
+		return nil, false, corruptf("inode %d: xattr block %d beyond end of filesystem", ino.Number, ino.fileACL)
+	}
+	b, h, err := img.readBlock(ino.fileACL)
+	if err != nil {
+		return nil, false, err
+	}
+	le := binary.LittleEndian
+	if magic := le.Uint32(b[0:]); magic != xattrMagic {
+		img.cache.release(h)
+		return nil, false, corruptf("inode %d: bad xattr block magic %#x", ino.Number, magic)
+	}
+	if hb := le.Uint32(b[8:]); hb != 1 {
+		img.cache.release(h)
+		return nil, false, corruptf("inode %d: xattr block h_blocks=%d", ino.Number, hb)
+	}
+	val, found, err := img.lookupXattrInTable(ino.Number, b, xattrBlockHeader, b, wantIdx, wantSuffix, true)
+	img.cache.release(h)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	return finalizeXattrLookup(ino.Number, name, wantIdx, val)
+}
+
 // Xattrs returns all extended attributes of the inode keyed by their full
 // name ("user.foo", "trusted.overlay.opaque", "security.capability",
 // "system.posix_acl_access", "system.data", ...), from the in-inode area and
@@ -174,6 +341,9 @@ func (img *Image) forEachIbodyXattr(ino *Inode, fn func(rawXattr) error) error {
 // posix_acl_xattr format returned by getxattr(2) (version 2), so they can
 // be used directly (e.g. in tar PAX headers or setxattr).
 func (img *Image) Xattrs(ino *Inode) (map[string][]byte, error) {
+	if ino == nil || (len(ino.ibody) == 0 && ino.fileACL == 0) {
+		return map[string][]byte{}, nil
+	}
 	out := map[string][]byte{}
 	total := 0
 	err := img.forEachXattr(ino, func(x rawXattr) error {
@@ -271,19 +441,15 @@ func (img *Image) inlineData(ino *Inode) ([]byte, error) {
 }
 
 func (img *Image) systemData(ino *Inode) ([]byte, error) {
-	var sys []byte
-	found := false
-	err := img.forEachIbodyXattr(ino, func(x rawXattr) error {
-		if !found && x.index == xattrIndexSystem && x.name == "data" {
-			sys, found = x.value, true
+	if len(ino.ibody) >= 4 && binary.LittleEndian.Uint32(ino.ibody) == xattrMagic {
+		region := ino.ibody[4:]
+		val, found, err := img.lookupXattrInTable(ino.Number, region, 0, region, xattrIndexSystem, "data", false)
+		if err != nil {
+			return nil, err
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		if found {
+			return val, nil
+		}
 	}
-	if !found {
-		return nil, corruptf("inode %d: inline data without system.data attribute", ino.Number)
-	}
-	return sys, nil
+	return nil, corruptf("inode %d: inline data without system.data attribute", ino.Number)
 }

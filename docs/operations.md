@@ -22,29 +22,29 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 
 | 命令 | 作用 |
 | --- | --- |
-| `kubectl devbox list [-A] [-l selector]` | 列出 DevBox（别名 `ls`）：`NAME / PHASE / READY / STOP_REASON / NODE / SSH / AGE` |
+| `kubectl devbox list [-A] [-l selector] [--chunk-size N]` | 列出 DevBox（别名 `ls`）：`NAME / PHASE / READY / STOP_REASON / NODE / SSH / AGE`；默认分页 `--chunk-size=500`（`0` 关闭分页） |
 | `kubectl devbox status <name>` | 查看阶段、镜像摘要、根盘/Docker 盘、端点、诊断、保留期、计量汇总与 Conditions |
-| `kubectl devbox start\|stop <name> [--wait]` | 声明式开关机并可选等待目标状态 |
-| `kubectl devbox restart\|rebase\|reset-rootdisk <name> [--wait]` | 创建对应 `DevBoxOperation`（`rebase` 支持 `--image`；`reset-rootdisk` 交互确认或 `--yes`） |
+| `kubectl devbox start\|stop <name> [--wait]` | 声明式开关机并可选通过 Kubernetes Watch 等待目标状态 |
+| `kubectl devbox restart\|rebase\|reset-rootdisk <name> [--wait]` | 创建对应 `DevBoxOperation`（`rebase` 支持 `--image`；`reset-rootdisk` 交互确认或 `--yes`；`--wait` 基于 Watch 零轮询等待） |
 | `kubectl devbox snapshot <name> [--name <snap>] [--consistency Sync\|Freeze\|OfflineOnly] [--wait]` | 创建根盘快照并输出 `status.snapshotName` |
 | `kubectl devbox restore <name> --snapshot <snap> [--wait]` | 从快照回滚已停机/失败 DevBox 的根盘 |
 | `kubectl devbox clone <src> <dst> --snapshot <snap> [--image <img>] [--stopped] [--wait]` | 基于源实例与快照 CoW 克隆新 DevBox，自动锁定 `source.status.activeImageDigest` |
 | `kubectl devbox commit <name> --repo <reg/proj/repo> --tag <tag> [--consistency ...] [--rebase] [--wait]` | 发起镜像固化并打印推送摘要与完整镜像地址 |
-| `kubectl devbox ssh <name> [--port-forward] [--write-ssh-config] [-- <ssh-args>]` | 通过网关或自动 `port-forward` 登录；`--write-ssh-config` 幂等写入 `~/.ssh/config`（`Host devbox-<name>`）供 VS Code / Cursor / JetBrains Remote-SSH 直连 |
+| `kubectl devbox ssh <name> [--port-forward] [--write-ssh-config] [-- <ssh-args>]` | 通过网关或自动 `port-forward` 登录；`--write-ssh-config` 幂等写入 `~/.ssh/config`（`Host devbox.<namespace>.<name>`）供 VS Code / Cursor / JetBrains Remote-SSH 直连 |
 | `kubectl devbox port-forward <name> [ports...] [--pod]` | 转发 SSH 与 `access.ports`（别名 `pf`） |
 | `kubectl devbox logs <name> [-f] [--tail N] [--since 10m] [-p]` | 查看 DevBox Pod 日志 |
 
 ## Prometheus 业务指标与运行时诊断
 
-在 Helm 中启用 `metrics.enabled: true` 与 `metrics.serviceMonitor.enabled: true` 即可自动对接 Prometheus Operator。除 controller-runtime 默认指标外，Operator 暴露以下业务指标：
+在 Helm 中启用 `metrics.enabled: true` 与 `metrics.serviceMonitor.enabled: true` 即可自动对接 Prometheus Operator。除 controller-runtime 默认指标外，Operator 暴露以下业务指标（`DevBoxStateCollector` 由 Informer 增量事件驱动维护，单次抓取为 O(series) 零 `List()` / `DeepCopy()`）：
 
 | 指标名 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
-| `devbox_instances` | Gauge | `namespace`, `phase`, `stop_reason` | 实时按命名空间、阶段与停机原因统计 DevBox 数量（基于 Informer 缓存实时抓取，无残留） |
-| `devbox_allocated_resources` | Gauge | `namespace`, `resource` | `Starting`/`Running` 状态 DevBox 已分配资源总量（CPU 核数、内存字节、GPU 卡数） |
+| `devbox_instances` | Gauge | `namespace`, `phase`, `stop_reason` | 实时按命名空间、阶段与停机原因统计 DevBox 数量（事件驱动维护，无残留） |
+| `devbox_allocated_resources` | Gauge | `namespace`, `resource` | `Starting`/`Running` 状态 DevBox 已分配资源总量（CPU 核数、内存字节、GPU 卡数，自动计入 `DevBoxTemplate` 默认资源） |
 | `devbox_image_prewarm_nodes` | Gauge | `name`, `state` | `ImagePrewarm` 节点分布（`desired` / `warmed` / `in_progress` / `failed`） |
 | `devbox_startup_duration_seconds` | Histogram | `image_cache_state` | DevBox 从启动到 `Running` 耗时分布 |
-| `devbox_lifecycle_events_total` | Counter | `event` | 生命周期事件计数（`idle_shutdown` / `max_run_duration` / `scheduled_stop` / `scheduled_start` / `retention_released` 等） |
+| `devbox_lifecycle_events_total` | Counter | `event` | 生命周期事件计数（`idle_shutdown` / `max_run_duration` / `scheduled_stop` / `scheduled_start` / `retention_released` / `auto_wake` / `preempted`） |
 | `devbox_commit_duration_seconds` | Histogram | `mode`, `status` | `DevBoxCommit` 耗时分布 |
 | `devbox_commit_layer_bytes` | Histogram | `mode` | `DevBoxCommit` 生成的增量层体积分布 |
 
@@ -57,7 +57,7 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 
 - **根盘扩容**：在线扩容依赖 StorageClass `allowVolumeExpansion: true`；缩容不被允许。
 - **快照与克隆**：通过 `DevBoxOperation` `type: Snapshot` 创建的 `VolumeSnapshot` 不挂载操作对象的 `OwnerReference`，在 `ttlSecondsAfterFinished` 清理操作记录后仍保留，请按团队策略定期清理过期快照。
-- **停机回收**：到期前确认 `voltrash` 回收站是否已部署；`retention.reclaim: delete` 会直接删除卷；关键实例可设 `spec.lifecycle.retentionExempt: true`。
+- **停机回收**：默认 `retention.reclaim: delete` 会随 DevBox 一并删除过期卷；如需先进入回收站缓冲，须部署 `voltrash` 并显式切换 `retention.reclaim: trash`（标签键可由 `retention.trashLabel` 自定义）。关键实例可设 `spec.lifecycle.retentionExempt: true` 或 `spec.lifecycle.deletionProtection: true` 豁免回收。
 - **清空根盘**：`ResetRootDisk` 会清空整个根盘，包括 `/workspace` 与 `/var/lib/devbox/.post-create-done` 标记（下次开机重新执行 `postCreateCommand`），通过 `spec.volumes` 挂载的共享 PVC 不受影响。
 - **推送凭证**：只应存在于 `<project>-build` 或项目命名空间；构建结束临时副本自动清理。
 - **HostKey 轮换**：删除 `<name>-hostkey` Secret 会轮换 SSH HostKey，客户端需要清理 `known_hosts`。
@@ -66,7 +66,7 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 ## 常见问题排查
 
 **删除 DevBox 被拒绝或一直停在 `Terminating`**
-实例开启了 `spec.lifecycle.deletionProtection: true`（Webhook 拦截删除，控制器同时持有 `devbox.scclabs.dev/deletion-protection` Finalizer）。确认可删除后先将其置为 `false` 再执行删除：
+实例自身或其引用的 `DevBoxTemplate` 开启了 `spec.lifecycle.deletionProtection: true`（Webhook 拦截删除，控制器同时持有 `devbox.scclabs.dev/deletion-protection` Finalizer）。确认可删除后先在实例上显式置为 `false`（可覆盖模板默认值）再执行删除：
 ```bash
 kubectl patch devbox <name> --type=merge -p '{"spec":{"lifecycle":{"deletionProtection":false}}}'
 kubectl delete devbox <name>

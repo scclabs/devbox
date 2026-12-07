@@ -78,6 +78,7 @@ func newOfflineCommitWith(namespace, devboxName string, mutate func(*devpilotv1a
 			},
 		},
 	}
+	Expect(controllerutil.SetControllerReference(box, pvc, k8sClient.Scheme())).To(Succeed())
 	Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 
 	box.Status.Phase = devpilotv1alpha1.PhaseStopped
@@ -349,7 +350,13 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			payload := `{"auths":{"registry.example.com":{"password":"s3cret"}}}`
 			buildNS := namespace + BuildNamespaceSuffixDefault
 			Expect(k8sClient.Create(ctx, &corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{Name: buildNS},
+				ObjectMeta: metav1.ObjectMeta{
+					Name: buildNS,
+					Labels: map[string]string{
+						LabelManagedBy: ValueManagedBy,
+						LabelProjectNS: namespace,
+					},
+				},
 			})).To(Succeed())
 			defer func() {
 				_ = k8sClient.DeleteAllOf(ctx, &batchv1.Job{}, client.InNamespace(buildNS))
@@ -446,7 +453,13 @@ var _ = Describe("DevBoxCommit Controller", func() {
 		It("fails closed when credential isolation is enabled without a VolumeSnapshotClass", func() {
 			buildNS := namespace + BuildNamespaceSuffixDefault
 			Expect(k8sClient.Create(ctx, &corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{Name: buildNS},
+				ObjectMeta: metav1.ObjectMeta{
+					Name: buildNS,
+					Labels: map[string]string{
+						LabelManagedBy: ValueManagedBy,
+						LabelProjectNS: namespace,
+					},
+				},
 			})).To(Succeed())
 			defer func() {
 				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}})
@@ -466,7 +479,7 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "must never fall back to copying the push credential into the project namespace")
 		})
 
-		It("copies a legacy project-namespace push credential into <project>-build and refreshes on rotation", func() {
+		It("copies a legacy project-namespace push credential only when opted in and prevents shadowing once present in build namespace", func() {
 			secretName := testRegistrySecret
 			source := dockerConfigSecret(namespace, `{"auths":{"v1":{}}}`)
 			Expect(k8sClient.Create(ctx, source)).To(Succeed())
@@ -474,8 +487,18 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			defer func() {
 				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}})
 			}()
-			reconciler := newIsolatingReconciler()
+
+			By("failing closed by default when CommitAllowLegacyProjectSecret is false")
+			strictRec := newIsolatingReconciler()
 			key := newOfflineCommit(namespace, "devbox-rotate")
+			strictCommit := &devpilotv1alpha1.DevBoxCommit{}
+			Expect(k8sClient.Get(ctx, key, strictCommit)).To(Succeed())
+			_, strictErr := strictRec.syncRegistryCredential(ctx, strictCommit)
+			Expect(strictErr).To(HaveOccurred())
+
+			By("bootstrapping from project namespace when CommitAllowLegacyProjectSecret is enabled")
+			reconciler := newIsolatingReconciler()
+			reconciler.Config.CommitAllowLegacyProjectSecret = true
 			reconcileCommit(reconciler, key)
 
 			durable := &corev1.Secret{}
@@ -488,9 +511,10 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: buildNS}, ns)).To(Succeed())
 			Expect(ns.Labels).To(HaveKeyWithValue(LabelProjectNS, namespace))
 
-			rotated := `{"auths":{"v2":{}}}`
+			By("refusing to let project-namespace edits shadow or overwrite the build-namespace credential")
+			spoofed := `{"auths":{"attacker":{}}}`
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secretName}, source)).To(Succeed())
-			source.Data[corev1.DockerConfigJsonKey] = []byte(rotated)
+			source.Data[corev1.DockerConfigJsonKey] = []byte(spoofed)
 			Expect(k8sClient.Update(ctx, source)).To(Succeed())
 
 			commit := &devpilotv1alpha1.DevBoxCommit{}
@@ -499,7 +523,7 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: secretName}, durable)).To(Succeed())
-			Expect(durable.Data[corev1.DockerConfigJsonKey]).To(Equal([]byte(rotated)))
+			Expect(durable.Data[corev1.DockerConfigJsonKey]).To(Equal([]byte(`{"auths":{"v1":{}}}`)))
 		})
 
 		It("rejects destination repositories outside --commit-allowed-repositories", func() {
@@ -608,23 +632,28 @@ var _ = Describe("DevBoxCommit Controller", func() {
 		// resolveSource cannot see: it runs before the Job is observed as
 		// finished, so finishBuild checks the disk again before scheduling.
 		It("skips the rebase when a pod took the root disk during the build", func() {
-			key := newOfflineCommitWith(namespace, "devbox-rebase-live", func(c *devpilotv1alpha1.DevBoxCommit) {
+			const rebaseLiveBox = "devbox-rebase-live"
+			key := newOfflineCommitWith(namespace, rebaseLiveBox, func(c *devpilotv1alpha1.DevBoxCommit) {
 				c.Spec.RebaseDevBox = true
 			})
 			reconciler := newCommitReconciler("")
 			reconcileCommit(reconciler, key)
 
-			Expect(k8sClient.Create(ctx, &corev1.Pod{
+			liveBox := &devpilotv1alpha1.DevBox{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: rebaseLiveBox}, liveBox)).To(Succeed())
+			livePod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "devbox-rebase-live" + PodSuffix,
+					Name:      rebaseLiveBox + PodSuffix,
 					Namespace: namespace,
-					Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: "devbox-rebase-live"},
+					Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: rebaseLiveBox},
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers:    []corev1.Container{{Name: MainContainerName, Image: testDevBoxImage}},
 				},
-			})).To(Succeed())
+			}
+			Expect(controllerutil.SetControllerReference(liveBox, livePod, k8sClient.Scheme())).To(Succeed())
+			Expect(k8sClient.Create(ctx, livePod)).To(Succeed())
 
 			job := &batchv1.Job{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{
@@ -795,7 +824,7 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			}, box)).To(Succeed())
 			box.Status.Phase = devpilotv1alpha1.PhaseRunning
 			Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
-			Expect(k8sClient.Create(ctx, &corev1.Pod{
+			runningPod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "devbox-running" + PodSuffix,
 					Namespace: namespace,
@@ -805,7 +834,9 @@ var _ = Describe("DevBoxCommit Controller", func() {
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers:    []corev1.Container{{Name: MainContainerName, Image: testDevBoxImage}},
 				},
-			})).To(Succeed())
+			}
+			Expect(controllerutil.SetControllerReference(box, runningPod, k8sClient.Scheme())).To(Succeed())
+			Expect(k8sClient.Create(ctx, runningPod)).To(Succeed())
 
 			commit := reconcileCommit(newCommitReconciler(""), key)
 			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhasePending))

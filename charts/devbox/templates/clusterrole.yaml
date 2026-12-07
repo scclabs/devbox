@@ -44,7 +44,6 @@ rules:
     resources:
       - devboxes/finalizers
       - devboxcommits/finalizers
-      - devboxoperations/finalizers
       - imageprewarms/finalizers
     verbs:
       - update
@@ -122,7 +121,7 @@ rules:
       - update
       - watch
   # The commit controller creates <project>-build on first use to hold the
-  # copied push credential, and refreshes an existing one on later builds.
+  # copied push credential, and reads existing namespaces before creation.
   - apiGroups:
       - ""
     resources:
@@ -130,8 +129,6 @@ rules:
     verbs:
       - create
       - get
-      - list
-      - watch
   # The preemptible reclaim detector reads node taints, and the commit
   # controller reads the CSI driver of a root disk's PV to promote Sync to
   # Freeze on loop-csi (ext4 disk.img) disks.
@@ -179,7 +176,12 @@ rules:
       - get
       - list
       - watch
-  # Optional tenant isolation NetworkPolicy per DevBox workload Pod.
+  {{- $tenantNetPolEnabled := eq (toString (((.Values.networkPolicy | default dict).tenant | default dict).enabled)) "true" }}
+  {{- if $tenantNetPolEnabled }}
+  # Optional tenant isolation NetworkPolicy per DevBox workload Pod and isolated
+  # commit build namespace. Note: when disabling networkPolicy.tenant.enabled on
+  # an existing release, clean up managed NetworkPolicies first (or briefly retain
+  # RBAC) so stale policies are not left behind.
   - apiGroups:
       - networking.k8s.io
     resources:
@@ -192,14 +194,30 @@ rules:
       - patch
       - update
       - watch
-  # Northbound access: the operator owns the routes that attach DevBox access
-  # Services to the configured Gateway API Gateway and sshgw SSHGateway, and
-  # reads the SSHGateway's address to publish it.
+  {{- end }}
+  {{- if include "devbox.httpGatewayRef" . }}
+  # Northbound HTTP/gRPC access: the operator owns HTTPRoutes and GRPCRoutes
+  # attaching DevBox access Services to the configured Gateway API Gateway.
   - apiGroups:
       - gateway.networking.k8s.io
     resources:
       - httproutes
       - grpcroutes
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - patch
+      - update
+      - watch
+  {{- end }}
+  {{- if .Values.access.tcpGateway }}
+  # Northbound TCP access: the operator owns TCPRoutes and reads the referenced
+  # Gateway's address and listener port to publish tcp:// endpoints.
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
       - tcproutes
     verbs:
       - create
@@ -209,6 +227,16 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gateways
+    verbs:
+      - get
+  {{- end }}
+  {{- if .Values.access.sshGateway }}
+  # Northbound SSH access: the operator owns SSHRoutes and reads the referenced
+  # sshgw SSHGateway's reported address.
   - apiGroups:
       - sshgw.scclabs.dev
     resources:
@@ -229,6 +257,7 @@ rules:
       - get
       - list
       - watch
+  {{- end }}
   {{- $metrics := .Values.metrics | default dict }}
   {{- if eq (toString $metrics.enabled) "true" }}
   # Controller-runtime secures the HTTPS /metrics endpoint via

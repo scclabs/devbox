@@ -112,6 +112,9 @@ var _ = BeforeSuite(func() {
 	err = SetupDevBoxWebhookWithManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 
+	err = SetupDevBoxTemplateWebhookWithManager(mgr, WebhookOptions{})
+	Expect(err).NotTo(HaveOccurred())
+
 	// +kubebuilder:scaffold:webhook
 
 	go func() {

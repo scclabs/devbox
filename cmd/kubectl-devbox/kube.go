@@ -27,6 +27,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,22 +35,32 @@ import (
 	// Enable exec, OIDC, and cloud auth plugins from kubeconfig.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-func newScheme() *runtime.Scheme {
+const (
+	maxWatchReconnectErrors   = 3
+	minHealthyWatchDuration   = time.Second
+	watchReconnectBaseBackoff = 250 * time.Millisecond
+	maxLockedBufferBytes      = 64 * 1024
+)
+
+var cliScheme = sync.OnceValue(func() *runtime.Scheme {
 	sch := runtime.NewScheme()
-	utilruntime.Must(clientgoscheme.AddToScheme(sch))
+	utilruntime.Must(corev1.AddToScheme(sch))
 	utilruntime.Must(devpilotv1alpha1.AddToScheme(sch))
 	return sch
-}
+})
 
 func loadKubeClient(opts globalOptions) (ctrlclient.Client, string, error) {
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -79,7 +90,7 @@ func loadKubeClient(opts globalOptions) (ctrlclient.Client, string, error) {
 		}
 	}
 
-	cl, err := ctrlclient.New(restCfg, ctrlclient.Options{Scheme: newScheme()})
+	cl, err := ctrlclient.NewWithWatch(restCfg, ctrlclient.Options{Scheme: cliScheme()})
 	if err != nil {
 		return nil, "", fmt.Errorf("create kubernetes client: %w", err)
 	}
@@ -143,7 +154,7 @@ func (osCommandRunner) RunInteractive(
 }
 
 func (osCommandRunner) StartBackground(
-	ctx context.Context, name string, args []string, stderr io.Writer,
+	ctx context.Context, name string, args []string, stdout, stderr io.Writer,
 ) (backgroundProcess, error) {
 	binPath, err := exec.LookPath(name)
 	if err != nil {
@@ -151,6 +162,7 @@ func (osCommandRunner) StartBackground(
 	}
 	childCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(childCtx, binPath, args...)
+	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -187,32 +199,313 @@ func getDevBox(
 	return box, nil
 }
 
-func (a *app) pollUntil(
+type watchOutcome[T ctrlclient.Object] struct {
+	obj      T
+	done     bool
+	resetRV  bool
+	hadEvent bool
+	fallback bool
+}
+
+// watchOrPoll waits for a single namespaced object to satisfy eval, preferring
+// a Kubernetes Watch stream and falling back gracefully to polling when the
+// client does not support Watch or Watch returns an error.
+func watchOrPoll[T ctrlclient.Object, L ctrlclient.ObjectList](
 	ctx context.Context,
+	a *app,
+	cl ctrlclient.Client,
+	key types.NamespacedName,
 	timeout time.Duration,
-	check func(pollCtx context.Context) (bool, error),
+	kind string,
+	newObj func() T,
+	newList func() L,
+	eval func(cur T) (bool, error),
 	onTimeout func(err error) error,
-) error {
+) (T, error) {
+	var zero T
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ticker := time.NewTicker(a.getPollInterval())
+	fetchAndEval := func(c context.Context) (T, bool, error) {
+		cur := newObj()
+		if err := cl.Get(c, key, cur); err != nil {
+			if waitCtx.Err() != nil {
+				return zero, false, onTimeout(waitCtx.Err())
+			}
+			return zero, false, fmt.Errorf("get %s %s/%s: %w", kind, key.Namespace, key.Name, err)
+		}
+		done, err := eval(cur)
+		return cur, done, err
+	}
+
+	cur, done, err := fetchAndEval(waitCtx)
+	if err != nil {
+		return zero, err
+	}
+	if done {
+		return cur, nil
+	}
+
+	wc, ok := cl.(ctrlclient.WithWatch)
+	if !ok {
+		return pollUntilDone(waitCtx, a.getPollInterval(), fetchAndEval, onTimeout)
+	}
+
+	rv := cur.GetResourceVersion()
+	needRefresh := false
+	consecutiveErrors := 0
+
+	for {
+		if waitCtx.Err() != nil {
+			return zero, onTimeout(waitCtx.Err())
+		}
+		justRefreshed := false
+		if needRefresh {
+			cur, done, err = fetchAndEval(waitCtx)
+			if err != nil {
+				return zero, err
+			}
+			if done {
+				return cur, nil
+			}
+			rv = cur.GetResourceVersion()
+			needRefresh = false
+			justRefreshed = true
+		}
+
+		watchOpts := []ctrlclient.ListOption{
+			ctrlclient.InNamespace(key.Namespace),
+			ctrlclient.MatchingFields{"metadata.name": key.Name},
+			&ctrlclient.ListOptions{
+				Raw: &metav1.ListOptions{
+					ResourceVersion:     rv,
+					AllowWatchBookmarks: true,
+				},
+			},
+		}
+		w, watchErr := wc.Watch(waitCtx, newList(), watchOpts...)
+		if watchErr != nil {
+			if waitCtx.Err() != nil {
+				return zero, onTimeout(waitCtx.Err())
+			}
+			return pollUntilDone(waitCtx, a.getPollInterval(), fetchAndEval, onTimeout)
+		}
+
+		watchStart := a.getNow()
+		skipPostWatchGet := justRefreshed && rv != ""
+		outcome, err := consumeWatch(waitCtx, w, key, kind, &rv, skipPostWatchGet, fetchAndEval, eval, onTimeout)
+		if err != nil {
+			return zero, err
+		}
+		if outcome.done {
+			return outcome.obj, nil
+		}
+		if outcome.fallback {
+			return pollUntilDone(waitCtx, a.getPollInterval(), fetchAndEval, onTimeout)
+		}
+		if outcome.resetRV {
+			rv = ""
+			needRefresh = true
+		}
+		if outcome.hadEvent || a.getNow().Sub(watchStart) >= minHealthyWatchDuration {
+			consecutiveErrors = 0
+			continue
+		}
+		consecutiveErrors++
+		if consecutiveErrors >= maxWatchReconnectErrors {
+			return pollUntilDone(waitCtx, a.getPollInterval(), fetchAndEval, onTimeout)
+		}
+		backoff := min(a.getPollInterval(), watchReconnectBaseBackoff<<uint(consecutiveErrors-1))
+		if err := sleepContext(waitCtx, backoff); err != nil {
+			return zero, onTimeout(err)
+		}
+	}
+}
+
+func consumeWatch[T ctrlclient.Object](
+	waitCtx context.Context,
+	w watch.Interface,
+	key types.NamespacedName,
+	kind string,
+	rv *string,
+	skipPostWatchGet bool,
+	fetchAndEval func(context.Context) (T, bool, error),
+	eval func(T) (bool, error),
+	onTimeout func(error) error,
+) (watchOutcome[T], error) {
+	defer w.Stop()
+
+	if !skipPostWatchGet {
+		// Post-watch Get closes any race window between the initial Get (or
+		// reconnect) and the watch subscription becoming active.
+		cur, done, err := fetchAndEval(waitCtx)
+		if err != nil {
+			return watchOutcome[T]{}, err
+		}
+		if done {
+			return watchOutcome[T]{obj: cur, done: true}, nil
+		}
+		if newRV := cur.GetResourceVersion(); isNewerResourceVersion(newRV, *rv) {
+			*rv = newRV
+		}
+	}
+
+	var hadEvent bool
+	for {
+		select {
+		case <-waitCtx.Done():
+			return watchOutcome[T]{}, onTimeout(waitCtx.Err())
+		case ev, open := <-w.ResultChan():
+			if !open {
+				return watchOutcome[T]{hadEvent: hadEvent}, nil
+			}
+			switch ev.Type {
+			case watch.Added, watch.Modified:
+				obj, ok := ev.Object.(T)
+				if !ok || obj.GetName() != key.Name || obj.GetNamespace() != key.Namespace {
+					continue
+				}
+				if newRV := obj.GetResourceVersion(); isNewerResourceVersion(newRV, *rv) {
+					*rv = newRV
+					hadEvent = true
+				}
+				done, err := eval(obj)
+				if err != nil {
+					return watchOutcome[T]{}, err
+				}
+				if done {
+					return watchOutcome[T]{obj: obj, done: true}, nil
+				}
+			case watch.Deleted:
+				if obj, ok := ev.Object.(T); ok &&
+					(obj.GetName() != key.Name || obj.GetNamespace() != key.Namespace) {
+					continue
+				}
+				return watchOutcome[T]{}, fmt.Errorf("%s %s/%s was deleted while waiting", kind, key.Namespace, key.Name)
+			case watch.Bookmark:
+				if obj, ok := ev.Object.(ctrlclient.Object); ok {
+					if newRV := obj.GetResourceVersion(); isNewerResourceVersion(newRV, *rv) {
+						*rv = newRV
+					}
+				}
+			case watch.Error:
+				if isWatchForbiddenOrUnsupported(ev.Object) {
+					return watchOutcome[T]{fallback: true}, nil
+				}
+				return watchOutcome[T]{resetRV: true, hadEvent: hadEvent}, nil
+			}
+		}
+	}
+}
+
+func isNewerResourceVersion(candidate, current string) bool {
+	if candidate == "" || candidate == current {
+		return false
+	}
+	if current == "" {
+		return true
+	}
+	candNum, err1 := strconv.ParseUint(candidate, 10, 64)
+	curNum, err2 := strconv.ParseUint(current, 10, 64)
+	if err1 == nil && err2 == nil {
+		return candNum > curNum
+	}
+	return true
+}
+
+func isWatchForbiddenOrUnsupported(obj runtime.Object) bool {
+	if obj == nil {
+		return false
+	}
+	err := apierrors.FromObject(obj)
+	return apierrors.IsForbidden(err) || apierrors.IsMethodNotSupported(err)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func pollUntilDone[T ctrlclient.Object](
+	ctx context.Context,
+	interval time.Duration,
+	fetchAndEval func(pollCtx context.Context) (T, bool, error),
+	onTimeout func(err error) error,
+) (T, error) {
+	var zero T
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
-		done, err := check(waitCtx)
+		cur, done, err := fetchAndEval(ctx)
 		if err != nil {
-			return err
+			return zero, err
 		}
 		if done {
-			return nil
+			return cur, nil
 		}
 		select {
-		case <-waitCtx.Done():
-			return onTimeout(waitCtx.Err())
+		case <-ctx.Done():
+			return zero, onTimeout(ctx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+type phaseWaitSpec[T ctrlclient.Object, L ctrlclient.ObjectList] struct {
+	displayKind    string
+	lowerKind      string
+	succeededPhase string
+	failedPhase    string
+	defaultErrMsg  string
+	newObj         func() T
+	newList        func() L
+	phaseAndMsg    func(T) (string, string)
+}
+
+func waitForTerminalPhase[T ctrlclient.Object, L ctrlclient.ObjectList](
+	ctx context.Context,
+	a *app,
+	cl ctrlclient.Client,
+	key types.NamespacedName,
+	timeout time.Duration,
+	spec phaseWaitSpec[T, L],
+) (T, error) {
+	var lastPhase string
+	return watchOrPoll(
+		ctx, a, cl, key, timeout, spec.lowerKind,
+		spec.newObj, spec.newList,
+		func(cur T) (bool, error) {
+			phase, msg := spec.phaseAndMsg(cur)
+			if phase != "" && phase != lastPhase {
+				_, _ = fmt.Fprintf(a.stderr, "%s %s/%s: %s\n", spec.displayKind, key.Namespace, key.Name, phase)
+				lastPhase = phase
+			}
+			switch phase {
+			case spec.succeededPhase:
+				return true, nil
+			case spec.failedPhase:
+				if msg == "" {
+					msg = spec.defaultErrMsg
+				}
+				return false, fmt.Errorf("%s %s/%s failed: %s", spec.lowerKind, key.Namespace, key.Name, msg)
+			default:
+				return false, nil
+			}
+		},
+		func(waitErr error) error {
+			return fmt.Errorf(
+				"timed out waiting for %s %s/%s (last phase: %s): %w",
+				spec.lowerKind, key.Namespace, key.Name, dashIfEmpty(lastPhase), waitErr,
+			)
+		},
+	)
 }
 
 type lockedBuffer struct {
@@ -223,26 +516,21 @@ type lockedBuffer struct {
 func (b *lockedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	rem := maxLockedBufferBytes - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }
 
 func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
-}
-
-func pickFreeLocalPort() (int, error) {
-	ln, err := net.Listen("tcp", loopbackAddr+":0")
-	if err != nil {
-		return 0, fmt.Errorf("allocate local port: %w", err)
-	}
-	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
-	_ = ln.Close()
-	if !ok {
-		return 0, errors.New("unexpected listener address type")
-	}
-	return tcpAddr.Port, nil
 }
 
 func waitForTCPReady(

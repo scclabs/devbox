@@ -71,8 +71,10 @@ func ParseHostKey(private []byte) (ssh.Signer, error) {
 }
 
 // AuthorizedKeys parses one public key per line, ignoring blanks and comments.
-// A malformed key is an error: silently dropping it would leave the user locked
-// out of a devbox that reports Running.
+// A malformed key or unsupported OpenSSH key option is an error: silently
+// dropping a key would leave the user locked out, and silently ignoring
+// options such as command=, restrict, no-port-forwarding, or permitopen=
+// would grant broader access than configured.
 func AuthorizedKeys(lines []string) ([]ssh.PublicKey, error) {
 	keys := make([]ssh.PublicKey, 0, len(lines))
 	for i, line := range lines {
@@ -80,9 +82,12 @@ func AuthorizedKeys(lines []string) ([]ssh.PublicKey, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		key, _, options, _, err := ssh.ParseAuthorizedKey([]byte(line))
 		if err != nil {
 			return nil, fmt.Errorf("parse authorized key %d: %w", i+1, err)
+		}
+		if len(options) > 0 {
+			return nil, fmt.Errorf("authorized key %d has unsupported OpenSSH options (%s)", i+1, strings.Join(options, ","))
 		}
 		keys = append(keys, key)
 	}

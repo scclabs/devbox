@@ -17,12 +17,20 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -45,7 +53,7 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 	fs.BoolVar(&portForward, subcmdPortForward, false,
 		"Connect through kubectl port-forward instead of gateway endpoint")
 	fs.BoolVar(&writeSSHConfig, "write-ssh-config", false,
-		"Idempotently write Host devbox-<name> into SSH config")
+		"Idempotently write Host devbox.<namespace>.<name> into SSH config")
 	fs.StringVar(&sshConfigPath, "ssh-config-path", "",
 		"SSH config path for --write-ssh-config (default ~/.ssh/config)")
 	fs.IntVar(&localPort, "local-port", 0,
@@ -88,7 +96,7 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 	}
 
 	if useGateway {
-		return a.connectSSHGateway(ctx, gatewayURI, sshUser, extraSSHArgs)
+		return a.connectSSHGateway(ctx, ns, box.Name, gatewayURI, sshUser, extraSSHArgs)
 	}
 	return a.connectSSHPortForward(ctx, opts, ns, box, localPort, sshUser, extraSSHArgs)
 }
@@ -135,16 +143,17 @@ func (a *app) handleWriteSSHConfig(
 		return err
 	}
 
+	alias := sshHostAlias(ns, box.Name)
 	_, _ = fmt.Fprintf(
 		a.stdout,
-		"Updated %s with Host devbox-%s (%s@%s:%s)\n",
-		resolvedPath, box.Name, target.User, target.Host, target.Port,
+		"Updated %s with Host %s (%s@%s:%s)\n",
+		resolvedPath, alias, target.User, target.Host, target.Port,
 	)
 	if !useGateway {
 		_, _ = fmt.Fprintf(
 			a.stderr,
-			"Hint: run 'kubectl devbox port-forward -n %s %s %s:22' before connecting to devbox-%s\n",
-			ns, box.Name, target.Port, box.Name,
+			"Hint: run 'kubectl devbox port-forward -n %s %s %s:22' before connecting to %s\n",
+			ns, box.Name, target.Port, alias,
 		)
 	}
 	return nil
@@ -169,8 +178,14 @@ func (a *app) resolveSSHConfigPath(cfgPath string) (string, error) {
 }
 
 func (a *app) connectSSHGateway(
-	ctx context.Context, gatewayURI, userOverride string, extraSSHArgs []string,
+	ctx context.Context, ns, boxName, gatewayURI, userOverride string, extraSSHArgs []string,
 ) error {
+	if err := validateDNS1123Label(flagNamespace, ns); err != nil {
+		return err
+	}
+	if err := validateDNS1123Subdomain(sshFieldDevBoxName, boxName); err != nil {
+		return err
+	}
 	target, err := parseSSHEndpoint(gatewayURI)
 	if err != nil {
 		return err
@@ -182,8 +197,11 @@ func (a *app) connectSSHGateway(
 		target.User = userOverride
 	}
 	sshOpts, remoteCmd := splitSSHExtraArgs(extraSSHArgs)
-	sshArgs := make([]string, 0, 4+len(sshOpts)+len(remoteCmd))
-	sshArgs = append(sshArgs, "-p", target.Port)
+	sshArgs := make([]string, 0, 6+len(sshOpts)+len(remoteCmd))
+	sshArgs = append(sshArgs,
+		"-p", target.Port,
+		"-o", "HostKeyAlias="+sshHostAlias(ns, boxName),
+	)
 	sshArgs = append(sshArgs, sshOpts...)
 	sshArgs = append(sshArgs, "--", target.User+"@"+target.Host)
 	sshArgs = append(sshArgs, remoteCmd...)
@@ -220,24 +238,32 @@ func (a *app) connectSSHPortForward(
 		return err
 	}
 
-	lp := localPort
-	if lp == 0 {
-		var err error
-		lp, err = a.pickPort()
-		if err != nil {
-			return err
-		}
+	portSpec := ":22"
+	var pfStdout io.Writer
+	var portWatcher *portForwardPortWatcher
+	if localPort > 0 {
+		portSpec = fmt.Sprintf("%d:22", localPort)
+		pfStdout = io.Discard
+	} else {
+		portWatcher = newPortForwardPortWatcher()
+		pfStdout = portWatcher
 	}
 
 	pfArgs := buildKubectlBaseArgs(opts, ns)
 	pfArgs = append(
 		pfArgs,
 		subcmdPortForward, "--address="+loopbackAddr,
-		"--", "svc/"+svcName, fmt.Sprintf("%d:22", lp),
+		"--", "svc/"+svcName, portSpec,
 	)
 	var pfStderr lockedBuffer
-	_, _ = fmt.Fprintf(a.stderr, "Forwarding %s:%d -> svc/%s:22 in namespace %s...\n", loopbackAddr, lp, svcName, ns)
-	bg, err := a.execRunner.StartBackground(ctx, kubectlBin, pfArgs, &pfStderr)
+	if localPort > 0 {
+		_, _ = fmt.Fprintf(
+			a.stderr,
+			"Forwarding %s:%d -> svc/%s:22 in namespace %s...\n",
+			loopbackAddr, localPort, svcName, ns,
+		)
+	}
+	bg, err := a.execRunner.StartBackground(ctx, kubectlBin, pfArgs, pfStdout, &pfStderr)
 	if err != nil {
 		return fmt.Errorf(
 			"start kubectl port-forward (%v); run manually: kubectl -n %s port-forward svc/%s 2222:22",
@@ -268,24 +294,133 @@ func (a *app) connectSSHPortForward(
 		return bgErr
 	}
 
-	addr := fmt.Sprintf("%s:%d", loopbackAddr, lp)
-	if err := a.waitTCP(ctx, addr, bgExited, getBGErr); err != nil {
-		if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
-			return fmt.Errorf("%w: %s", err, detail)
+	lp := localPort
+	if localPort == 0 {
+		lp, err = waitForPortForwardPort(ctx, a.getPFReadyTimeout(), portWatcher.readyCh, bgExited, getBGErr)
+		if err != nil {
+			if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+				return fmt.Errorf("%w: %s", err, detail)
+			}
+			return err
 		}
-		return err
+		_, _ = fmt.Fprintf(
+			a.stderr,
+			"Forwarding %s:%d -> svc/%s:22 in namespace %s...\n",
+			loopbackAddr, lp, svcName, ns,
+		)
+	} else {
+		addr := fmt.Sprintf("%s:%d", loopbackAddr, lp)
+		if err := a.waitTCP(ctx, addr, bgExited, getBGErr); err != nil {
+			if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+				return fmt.Errorf("%w: %s", err, detail)
+			}
+			return err
+		}
 	}
 
 	sshOpts, remoteCmd := splitSSHExtraArgs(extraSSHArgs)
 	sshArgs := make([]string, 0, 6+len(sshOpts)+len(remoteCmd))
 	sshArgs = append(sshArgs,
 		"-p", strconv.Itoa(lp),
-		"-o", "HostKeyAlias=devbox-"+ns+"-"+box.Name,
+		"-o", "HostKeyAlias="+sshHostAlias(ns, box.Name),
 	)
 	sshArgs = append(sshArgs, sshOpts...)
 	sshArgs = append(sshArgs, "--", user+"@"+loopbackAddr)
 	sshArgs = append(sshArgs, remoteCmd...)
 	return a.execRunner.RunInteractive(ctx, sshBin, sshArgs, a.stdin, a.stdout, a.stderr)
+}
+
+type portForwardPortWatcher struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	found   bool
+	readyCh chan int
+}
+
+func newPortForwardPortWatcher() *portForwardPortWatcher {
+	return &portForwardPortWatcher{
+		readyCh: make(chan int, 1),
+	}
+}
+
+func (w *portForwardPortWatcher) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.found {
+		return len(p), nil
+	}
+	_, _ = w.buf.Write(p)
+	for {
+		data := w.buf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
+		}
+		line := string(data[:idx])
+		w.buf.Next(idx + 1)
+		if port, ok := parsePortForwardLine(line); ok {
+			w.found = true
+			w.buf.Reset()
+			w.readyCh <- port
+			break
+		}
+	}
+	if !w.found && w.buf.Len() > maxLockedBufferBytes {
+		w.buf.Reset()
+	}
+	return len(p), nil
+}
+
+func parsePortForwardLine(line string) (int, bool) {
+	trimmed := strings.TrimSpace(line)
+	rest, ok := strings.CutPrefix(trimmed, "Forwarding from ")
+	if !ok {
+		return 0, false
+	}
+	addrPart, remotePart, ok := strings.Cut(rest, " -> ")
+	if !ok {
+		return 0, false
+	}
+	if _, ok := parseValidPort(strings.TrimSpace(remotePart)); !ok {
+		return 0, false
+	}
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addrPart))
+	if err != nil || host != loopbackAddr {
+		return 0, false
+	}
+	return parseValidPort(portStr)
+}
+
+func waitForPortForwardPort(
+	ctx context.Context,
+	timeout time.Duration,
+	readyCh <-chan int,
+	exited <-chan struct{},
+	getErr func() error,
+) (int, error) {
+	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	select {
+	case port := <-readyCh:
+		select {
+		case <-exited:
+			return 0, formatPFExitedError(getErr())
+		default:
+			return port, nil
+		}
+	case <-exited:
+		return 0, formatPFExitedError(getErr())
+	case <-deadlineCtx.Done():
+		return 0, fmt.Errorf("timed out waiting for port-forward local port: %w", deadlineCtx.Err())
+	}
+}
+
+func formatPFExitedError(exitErr error) error {
+	if exitErr != nil {
+		return fmt.Errorf("port-forward exited before becoming ready: %w", exitErr)
+	}
+	return errors.New("port-forward exited unexpectedly before becoming ready")
 }
 
 func (a *app) cmdPortForward(ctx context.Context, opts globalOptions, args []string) error {
@@ -325,7 +460,10 @@ func (a *app) cmdPortForward(ctx context.Context, opts globalOptions, args []str
 	}
 	ports := posArgs[1:]
 	if len(ports) == 0 {
-		ports = defaultForwardPorts(box)
+		ports, err = defaultForwardPorts(ctx, cl, box)
+		if err != nil {
+			return err
+		}
 	}
 	for _, p := range ports {
 		if err := validatePortForwardSpec(p); err != nil {
@@ -385,21 +523,115 @@ func resolvePortForwardTarget(ns string, box *devpilotv1alpha1.DevBox, usePod bo
 	return "svc/" + svcName, nil
 }
 
-func defaultForwardPorts(box *devpilotv1alpha1.DevBox) []string {
-	var ports []string
-	if box.Spec.Access.SSH != nil && len(box.Spec.Access.SSH.AuthorizedKeys) > 0 {
-		ports = append(ports, fmt.Sprintf("%d:22", defaultLocalSSHPort))
-	}
-	for i := range box.Spec.Access.Ports {
-		p := box.Spec.Access.Ports[i].Port
-		if p > 0 {
-			ports = append(ports, fmt.Sprintf("%d:%d", p, p))
+func defaultForwardPorts(
+	ctx context.Context,
+	cl ctrlclient.Client,
+	box *devpilotv1alpha1.DevBox,
+) ([]string, error) {
+	sshEnabled := box.Spec.Access.SSH != nil && len(box.Spec.Access.SSH.AuthorizedKeys) > 0
+	accessPorts := box.Spec.Access.Ports
+
+	if hasTemplateRef(box) && cl != nil {
+		tplName := strings.TrimSpace(box.Spec.TemplateRef.Name)
+		if tplName != "" {
+			tpl := &devpilotv1alpha1.DevBoxTemplate{}
+			if err := cl.Get(ctx, types.NamespacedName{Name: tplName}, tpl); err == nil &&
+				tpl.Spec.Defaults.Access != nil {
+				tplAccess := tpl.Spec.Defaults.Access
+				if !sshEnabled && tplAccess.SSH != nil && len(tplAccess.SSH.AuthorizedKeys) > 0 {
+					sshEnabled = true
+				}
+				accessPorts = mergeAccessPorts(accessPorts, tplAccess.Ports)
+			}
 		}
 	}
-	if len(ports) == 0 {
-		ports = []string{fmt.Sprintf("%d:22", defaultLocalSSHPort)}
+	if !sshEnabled && strings.TrimSpace(sshEndpointOf(box)) != "" {
+		sshEnabled = true
 	}
-	return ports
+
+	portSpecs := make([]string, 0, len(accessPorts))
+	usedLocalPorts := make(map[int]struct{}, len(accessPorts))
+	for i := range accessPorts {
+		p := int(accessPorts[i].Port)
+		if p < 1 || p > 65535 {
+			continue
+		}
+		if _, dup := usedLocalPorts[p]; dup {
+			continue
+		}
+		usedLocalPorts[p] = struct{}{}
+		portSpecs = append(portSpecs, fmt.Sprintf("%d:%d", p, p))
+	}
+
+	if !sshEnabled && len(portSpecs) == 0 {
+		return nil, fmt.Errorf(
+			"devbox %s/%s has no SSH or access ports configured; "+
+				"specify explicit ports (e.g. 'kubectl devbox port-forward -n %s %s 8080:8080')",
+			box.Namespace, box.Name, box.Namespace, box.Name,
+		)
+	}
+
+	if !sshEnabled {
+		return portSpecs, nil
+	}
+
+	localSSH := defaultLocalSSHPort
+	for {
+		if _, collision := usedLocalPorts[localSSH]; !collision {
+			break
+		}
+		localSSH++
+		if localSSH > 65535 {
+			return nil, fmt.Errorf("no available local SSH port for devbox %s/%s", box.Namespace, box.Name)
+		}
+	}
+	out := make([]string, 0, 1+len(portSpecs))
+	out = append(out, fmt.Sprintf("%d:22", localSSH))
+	out = append(out, portSpecs...)
+	return out, nil
+}
+
+func mergeAccessPorts(
+	boxPorts, tplPorts []devpilotv1alpha1.DevBoxPort,
+) []devpilotv1alpha1.DevBoxPort {
+	if len(tplPorts) == 0 {
+		return boxPorts
+	}
+	byName := make(map[string]devpilotv1alpha1.DevBoxPort, len(boxPorts))
+	byPort := make(map[int32]string, len(boxPorts))
+	for _, p := range boxPorts {
+		byName[p.Name] = p
+		byPort[p.Port] = p.Name
+	}
+	emitted := make(map[string]struct{}, len(boxPorts)+len(tplPorts))
+	out := make([]devpilotv1alpha1.DevBoxPort, 0, len(tplPorts)+len(boxPorts))
+	for _, tp := range tplPorts {
+		if bp, ok := byName[tp.Name]; ok {
+			if _, done := emitted[bp.Name]; !done {
+				out = append(out, bp)
+				emitted[bp.Name] = struct{}{}
+			}
+			continue
+		}
+		if ownerName, conflict := byPort[tp.Port]; conflict {
+			if _, done := emitted[ownerName]; !done {
+				out = append(out, byName[ownerName])
+				emitted[ownerName] = struct{}{}
+			}
+			continue
+		}
+		if _, done := emitted[tp.Name]; !done {
+			out = append(out, tp)
+			emitted[tp.Name] = struct{}{}
+		}
+	}
+	for _, bp := range boxPorts {
+		if _, done := emitted[bp.Name]; !done {
+			out = append(out, bp)
+			emitted[bp.Name] = struct{}{}
+		}
+	}
+	return out
 }
 
 func (a *app) cmdLogs(ctx context.Context, opts globalOptions, args []string) error {

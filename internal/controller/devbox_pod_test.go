@@ -136,12 +136,18 @@ func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add core scheme: %v", err)
 	}
-	r := &DevBoxReconciler{Scheme: scheme}
+	r := &DevBoxReconciler{
+		Scheme: scheme,
+		Config: Config{
+			AllowedPodLabels: []string{LabelKueueQueueName, LabelKueuePriorityClass},
+		},
+	}
 
 	const (
-		podTestNS         = "team-a"
-		podTestIgnoredKey = "unrelated.example.com/ignored"
-		podTestWorkspace  = "/workspace"
+		podTestNS           = "team-a"
+		podTestIgnoredKey   = "unrelated.example.com/ignored"
+		podTestWorkspace    = "/workspace"
+		podTestWorkspaceKey = "workspace.scclabs.dev/name"
 	)
 
 	baseBox := func() *devpilotv1alpha1.DevBox {
@@ -153,7 +159,7 @@ func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 					LabelKueueQueueName:                      "ondemand",
 					LabelKueuePriorityClass:                  "standard",
 					"kueue.x-k8s.io/workload-priority-class": "forged-high",
-					"workspace.scclabs.dev/name":             podTestNS,
+					podTestWorkspaceKey:                      podTestNS,
 					"devbox.scclabs.dev/custom":              "drop-unlisted",
 					podTestIgnoredKey:                        "drop",
 					LabelManagedBy:                           "spoofed",
@@ -196,13 +202,30 @@ func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 		t.Fatalf("unexpected /workspace mount by default, got %+v", mounts1)
 	}
 	// Label/annotation propagation enforces an explicit allowlist and drops unlisted keys.
+	// workspace.scclabs.dev/name is NOT propagated by default (decoupled from workspace CRD).
 	if pod1.Labels[LabelKueueQueueName] != "ondemand" || pod1.Labels[LabelKueuePriorityClass] != "standard" ||
-		pod1.Labels["workspace.scclabs.dev/name"] != podTestNS || pod1.Labels[LabelManagedBy] != ValueManagedBy {
+		pod1.Labels[LabelManagedBy] != ValueManagedBy {
 		t.Fatalf("unexpected pod labels: %+v", pod1.Labels)
 	}
-	for _, blocked := range []string{"kueue.x-k8s.io/workload-priority-class", "devbox.scclabs.dev/custom", podTestIgnoredKey} {
+	for _, blocked := range []string{
+		podTestWorkspaceKey,
+		"kueue.x-k8s.io/workload-priority-class",
+		"devbox.scclabs.dev/custom",
+		podTestIgnoredKey,
+	} {
 		if _, leaked := pod1.Labels[blocked]; leaked {
 			t.Fatalf("unlisted label %q leaked to pod: %+v", blocked, pod1.Labels)
+		}
+	}
+	// With empty AllowedPodLabels (default), even Kueue labels must not propagate.
+	defaultRec := &DevBoxReconciler{Scheme: scheme}
+	podDefault, err := defaultRec.buildPod(t.Context(), b1, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod with default AllowedPodLabels: %v", err)
+	}
+	for _, blocked := range []string{LabelKueueQueueName, LabelKueuePriorityClass, podTestWorkspaceKey} {
+		if _, leaked := podDefault.Labels[blocked]; leaked {
+			t.Fatalf("default config leaked label %q to pod: %+v", blocked, podDefault.Labels)
 		}
 	}
 	if pod1.Annotations[AnnotationLastActive] != "2026-01-01T00:00:00Z" {
@@ -260,7 +283,12 @@ func TestContainerResourcesAndInstanceTypePropagation(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add core scheme: %v", err)
 	}
-	r := &DevBoxReconciler{Scheme: scheme}
+	r := &DevBoxReconciler{
+		Scheme: scheme,
+		Config: Config{
+			AllowedPodLabels: []string{LabelKueueQueueName, LabelKueuePriorityClass},
+		},
+	}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-res-rootdisk"}}
 	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
 
@@ -709,7 +737,12 @@ func TestShmSizingAndInitContainerResources(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add core scheme: %v", err)
 	}
-	r := &DevBoxReconciler{Scheme: scheme}
+	r := &DevBoxReconciler{
+		Scheme: scheme,
+		Config: Config{
+			AllowedPodLabels: []string{LabelKueueQueueName, LabelKueuePriorityClass},
+		},
+	}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "box-shm-rootdisk"}}
 	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
 	newBox := func() *devpilotv1alpha1.DevBox {
@@ -1332,7 +1365,7 @@ func TestBuildPodEffectiveSecurityValidation(t *testing.T) {
 		{
 			name: "forbidden LD_PRELOAD env",
 			mutate: func(b *devpilotv1alpha1.DevBox) {
-				b.Spec.Env = []corev1.EnvVar{{Name: envLDPreload, Value: "/evil.so"}}
+				b.Spec.Env = []corev1.EnvVar{{Name: "LD_PRELOAD", Value: "/evil.so"}}
 			},
 		},
 		{

@@ -20,7 +20,9 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -56,506 +58,662 @@ func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
 	utilruntime.Must(devpilotv1alpha1.AddToScheme(scheme))
-	// VolumeSnapshot is the only external type the commit controller writes.
+	// VolumeSnapshot is the only external type the commit/operation controllers write.
 	utilruntime.Must(snapshotv1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
-// nolint:gocyclo
-func main() {
-	var metricsAddr string
-	var metricsCertPath, metricsCertName, metricsCertKey string
-	var webhookCertPath, webhookCertName, webhookCertKey string
-	var webhookPort int
-	var enableLeaderElection bool
-	var probeAddr string
-	var secureMetrics bool
-	var enableHTTP2 bool
-	var initImage string
-	var commitImage string
-	var registrySecret string
-	var defaultRootDiskStorageClass string
-	var snapshotClassMapping string
-	var retentionReclaim string
-	var retentionDaysAfterStop int
-	var buildNamespaceSuffix string
-	var prewarmNamespace string
-	var prepullThreshold string
-	var commitFreezeTimeout time.Duration
-	var freezeCSIDrivers string
-	var accessDomain string
-	var accessScheme string
-	var accessPublicPort int
-	var accessSSHHost string
-	var accessHTTPGateway string
-	var accessHTTPSection string
-	var accessSSHGateway string
-	var sshGatewayTrustedKeys string
-	var accessTCPGateway string
-	var accessTCPSection string
-	var wakeBindAddress string
-	var defaultIdleShutdownMinutes int
-	var maxIdleShutdownMinutes int
-	var allowedImageRegistries string
-	var enableTenantNetworkPolicy bool
-	var gpuResources string
-	var enableRDMA bool
-	var rdmaResources string
-	var diagnosticsInterval time.Duration
-	var pingGroupRange string
-	var enableDocker bool
-	var dockerStorageLimit string
-	var dockerNodeSelector string
-	var enableResourceView bool
-	var rootDiskAccessMode string
-	var commitAllowedRepositories string
-	var commitCPURequest string
-	var commitCPULimit string
-	var commitMemoryRequest string
-	var commitMemoryLimit string
-	var commitScratchSizeLimit string
-	var kubeAPIQPS float64
-	var kubeAPIBurst int
-	var maxConcurrentReconciles int
-	var tlsOpts []func(*tls.Config)
-	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
+type managerFlags struct {
+	metricsAddr          string
+	metricsCertPath      string
+	metricsCertName      string
+	metricsCertKey       string
+	webhookCertPath      string
+	webhookCertName      string
+	webhookCertKey       string
+	webhookPort          int
+	enableLeaderElection bool
+	probeAddr            string
+	secureMetrics        bool
+	enableHTTP2          bool
+
+	initImage                      string
+	commitImage                    string
+	registrySecret                 string
+	defaultRootDiskStorageClass    string
+	snapshotClassMapping           string
+	retentionReclaim               string
+	retentionTrashLabel            string
+	retentionDaysAfterStop         int
+	buildNamespaceSuffix           string
+	commitAllowLegacyProjectSecret bool
+	prewarmNamespace               string
+	prepullThreshold               string
+	freezeCSIDrivers               string
+	targetArch                     string
+
+	accessDomain          string
+	accessScheme          string
+	accessPublicPort      int
+	accessSSHHost         string
+	accessHTTPGateway     string
+	accessHTTPSection     string
+	accessSSHGateway      string
+	sshGatewayTrustedKeys string
+	accessTCPGateway      string
+	accessTCPSection      string
+	accessTCPHost         string
+	accessTCPPublicPort   int
+	wakeBindAddress       string
+	wakeAuthToken         string
+
+	defaultIdleShutdownMinutes     int
+	maxIdleShutdownMinutes         int
+	allowedImageRegistries         string
+	allowedInternalRegistries      string
+	enableTenantNetworkPolicy      bool
+	tenantNetPolGatewayNamespaces  string
+	tenantNetPolGatewayPodSelector string
+	tenantNetPolBlockedCIDRs       string
+	tenantNetPolAllowedInternal    string
+	allowedPodLabels               string
+	instanceTypeLabel              string
+	gpuResources                   string
+	enableRDMA                     bool
+	rdmaResources                  string
+	rdmaAllowedNetworks            string
+	diagnosticsInterval            time.Duration
+	pingGroupRange                 string
+	enableDocker                   bool
+	dockerStorageLimit             string
+	dockerNodeSelector             string
+	enableResourceView             bool
+	rootDiskAccessMode             string
+	commitAllowedRepositories      string
+	commitCPURequest               string
+	commitCPULimit                 string
+	commitMemoryRequest            string
+	commitMemoryLimit              string
+	commitScratchSizeLimit         string
+	kubeAPIQPS                     float64
+	kubeAPIBurst                   int
+	maxConcurrentReconciles        int
+}
+
+func (f *managerFlags) bind(fs *flag.FlagSet) {
+	f.bindServerFlags(fs)
+	f.bindStorageAndCommitFlags(fs)
+	f.bindAccessFlags(fs)
+	f.bindRuntimeAndHardeningFlags(fs)
+}
+
+func (f *managerFlags) bindServerFlags(fs *flag.FlagSet) {
+	fs.StringVar(&f.metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
-	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
+	fs.StringVar(&f.probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	fs.BoolVar(&f.enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
-	flag.BoolVar(&secureMetrics, "metrics-secure", true,
+	fs.BoolVar(&f.secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
-	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
-	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
-	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
-		"Defaults to 9443. Set -1 to disable the webhook server.")
-	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
+	fs.StringVar(&f.webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
+	fs.StringVar(&f.webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
+	fs.StringVar(&f.webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
+	fs.IntVar(&f.webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
+		"Defaults to 9443. Set 0 or negative to disable the webhook server.")
+	fs.StringVar(&f.metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
-	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
-	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false,
+	fs.StringVar(&f.metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
+	fs.StringVar(&f.metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
+	fs.BoolVar(&f.enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.StringVar(&initImage, "devbox-init-image", "",
+	fs.Float64Var(&f.kubeAPIQPS, "kube-api-qps", 50,
+		"Maximum sustained QPS for the Kubernetes API client.")
+	fs.IntVar(&f.kubeAPIBurst, "kube-api-burst", 100,
+		"Maximum burst for the Kubernetes API client.")
+	fs.IntVar(&f.maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
+		"Maximum number of concurrent reconciles per controller worker pool.")
+}
+
+func (f *managerFlags) bindStorageAndCommitFlags(fs *flag.FlagSet) {
+	fs.StringVar(&f.initImage, "devbox-init-image", "",
 		"Fully qualified reference of the devbox-init helper image injected into DevBox pods.")
-	flag.StringVar(&defaultRootDiskStorageClass, "default-root-disk-storage-class", "",
+	fs.StringVar(&f.defaultRootDiskStorageClass, "default-root-disk-storage-class", "",
 		"Default RWO block StorageClass applied to newly created DevBox root disk claims "+
 			"when spec.rootDisk.storageClassName is omitted.")
-	flag.StringVar(&snapshotClassMapping, "registry-default-snapshot-class", "",
+	fs.StringVar(&f.snapshotClassMapping, "registry-default-snapshot-class", "",
 		"Default VolumeSnapshotClass per root disk StorageClass, formatted as "+
 			"storageClass=snapshotClass[,storageClass=snapshotClass...].")
-	flag.StringVar(&commitImage, "devbox-commit-image", "",
+	fs.StringVar(&f.commitImage, "devbox-commit-image", "",
 		"Fully qualified reference of the devbox-commit image that DevBoxCommit build Jobs run.")
-	flag.StringVar(&registrySecret, "devbox-registry-secret", "",
-		"Name of a docker config secret in the build namespace used to push committed images.")
-	flag.StringVar(&retentionReclaim, "retention-reclaim", controller.ReclaimTrash,
+	fs.StringVar(&f.registrySecret, "devbox-registry-secret", "",
+		"Name of a docker config secret used to push committed images in the build namespace, "+
+			"resolve private base images, and auto-inject into Pod imagePullSecrets when present.")
+	fs.StringVar(&f.retentionReclaim, "retention-reclaim", controller.ReclaimDelete,
 		"What happens to a root disk whose DevBox sat out its retention window: "+
-			"trash hands it to the voltrash recycler, delete removes it at once.")
-	flag.IntVar(&retentionDaysAfterStop, "retention-days-after-stop", int(controller.DefaultRetentionDays),
+			"delete removes it with the DevBox (default), trash labels it for an external recycler.")
+	fs.StringVar(&f.retentionTrashLabel, "retention-trash-label", controller.LabelExpireAt,
+		"Label key applied to expired PVCs when --retention-reclaim=trash.")
+	fs.IntVar(&f.retentionDaysAfterStop, "retention-days-after-stop", int(controller.DefaultRetentionDays),
 		"Number of days a stopped DevBox is retained before automatic release. 0 disables automatic release.")
-	flag.StringVar(&buildNamespaceSuffix, "build-namespace-suffix", controller.BuildNamespaceSuffixDefault,
-		"Suffix of the per-project namespace that holds the copied push credential, "+
+	fs.StringVar(&f.buildNamespaceSuffix, "build-namespace-suffix", controller.BuildNamespaceSuffixDefault,
+		"Suffix of the per-project namespace that holds the push credential, "+
 			"e.g. -build. Empty keeps the credential in the project namespace.")
-	flag.StringVar(&prewarmNamespace, "prewarm-namespace", "",
+	fs.BoolVar(&f.commitAllowLegacyProjectSecret, "commit-allow-legacy-project-secret", false,
+		"Allow DevBoxCommit to fall back to a push secret in the project namespace when absent from the build namespace.")
+	fs.StringVar(&f.prewarmNamespace, "prewarm-namespace", "",
 		"Namespace where ImagePrewarm zero-GPU Pods run. Defaults to DEVBOX_NAMESPACE or devbox-system.")
-	flag.StringVar(&prepullThreshold, "prepull-threshold", controller.DefaultPrepullThreshold,
+	fs.StringVar(&f.prepullThreshold, "prepull-threshold", controller.DefaultPrepullThreshold,
 		"Minimum base image manifest size that triggers automatic two-phase GPU-free pre-pulling "+
 			"(e.g. 20Gi). Set to 0 to disable automatic pre-pulling.")
-	flag.DurationVar(&commitFreezeTimeout, "commit-freeze-timeout", controller.DefaultCommitFreezeTimeout,
-		"Deprecated no-op flag kept for compatibility; host-side snapshot freeze is now owned by the CSI driver.")
-	flag.StringVar(&freezeCSIDrivers, "freeze-csi-drivers", controller.DefaultFreezeCSIDriversFlag,
+	fs.StringVar(&f.freezeCSIDrivers, "freeze-csi-drivers", controller.DefaultFreezeCSIDriversFlag,
 		"Comma-separated CSI driver names whose ext4 root disks support host-side filesystem freeze around online snapshots.")
-	flag.StringVar(&accessHTTPGateway, "access-http-gateway", "",
+	fs.StringVar(&f.targetArch, "target-arch", "",
+		"Default CPU architecture for OCI image resolution and devbox-commit Jobs (e.g. amd64, arm64). "+
+			"Empty defaults to the manager host architecture.")
+	fs.StringVar(&f.rootDiskAccessMode, "root-disk-access-mode", string(corev1.ReadWriteOnce),
+		"PVC access mode for newly created DevBox root disk and persistent Docker claims: ReadWriteOnce or ReadWriteOncePod.")
+	fs.StringVar(&f.commitAllowedRepositories, "commit-allowed-repositories", "",
+		"Optional comma-separated allowed destination repository prefixes for DevBoxCommit "+
+			"(supports {namespace}, e.g. cr.example.com/{namespace}/). Empty permits any valid repository.")
+	fs.StringVar(&f.commitCPURequest, "commit-cpu-request", controller.DefaultCommitCPURequest,
+		"CPU request for DevBoxCommit build Job containers.")
+	fs.StringVar(&f.commitCPULimit, "commit-cpu-limit", controller.DefaultCommitCPULimit,
+		"CPU limit for DevBoxCommit build Job containers.")
+	fs.StringVar(&f.commitMemoryRequest, "commit-memory-request", controller.DefaultCommitMemoryRequest,
+		"Memory request for DevBoxCommit build Job containers.")
+	fs.StringVar(&f.commitMemoryLimit, "commit-memory-limit", controller.DefaultCommitMemoryLimit,
+		"Memory limit for DevBoxCommit build Job containers.")
+	fs.StringVar(&f.commitScratchSizeLimit, "commit-scratch-size-limit", controller.DefaultCommitScratchSizeLimit,
+		"Size limit for the DevBoxCommit build Job /scratch emptyDir and ephemeral-storage limit.")
+}
+
+func (f *managerFlags) bindAccessFlags(fs *flag.FlagSet) {
+	fs.StringVar(&f.accessHTTPGateway, "access-http-gateway", "",
 		"Gateway API Gateway, as <namespace>/<name>, that DevBox HTTP and gRPC access ports attach to. "+
 			"When set the operator owns one HTTPRoute or GRPCRoute per port and publishes its URL in "+
 			"status.endpoints. Empty leaves HTTP routing to another component.")
-	flag.StringVar(&accessHTTPSection, "access-http-section", "",
+	fs.StringVar(&f.accessHTTPSection, "access-http-section", "",
 		"Listener (sectionName) on --access-http-gateway the routes bind to. Empty binds to every listener.")
-	flag.StringVar(&accessSSHGateway, "access-ssh-gateway", "",
+	fs.StringVar(&f.accessSSHGateway, "access-ssh-gateway", "",
 		"sshgw SSHGateway, as <namespace>/<name>, that DevBox SSH attaches to. When set the operator "+
 			"owns one SSHRoute per DevBox with SSH enabled. Empty leaves SSH routing to another component.")
-	flag.StringVar(&sshGatewayTrustedKeys, "ssh-gateway-trusted-keys", "",
+	fs.StringVar(&f.sshGatewayTrustedKeys, "ssh-gateway-trusted-keys", "",
 		"ConfigMap, as <namespace>/<name>, whose authorized_keys entry holds the public keys the SSH "+
 			"gateway logs in to DevBoxes with. They are added to every DevBox's authorized_keys file.")
-	flag.StringVar(&accessDomain, "access-domain", "",
-		"Public DNS suffix of route hostnames, <port>-<devbox>-<namespace>.<domain> "+
+	fs.StringVar(&f.accessDomain, "access-domain", "",
+		"Public DNS suffix of HTTP/gRPC route hostnames, <port>-<devbox>-<namespace>-<hash>.<domain> "+
 			"(for example dev.example.com). Required with --access-http-gateway.")
-	flag.StringVar(&accessScheme, "access-scheme", controller.DefaultAccessScheme,
+	fs.StringVar(&f.accessScheme, "access-scheme", controller.DefaultAccessScheme,
 		"URL scheme for published HTTP endpoints: https or http (which also switches gRPC to grpc).")
-	flag.IntVar(&accessPublicPort, "access-public-port", 0,
-		"External port used in published endpoint URLs. 0 omits the port for the scheme default.")
-	flag.StringVar(&accessSSHHost, "access-ssh-host", "",
+	fs.IntVar(&f.accessPublicPort, "access-public-port", 0,
+		"External port used in published HTTP/gRPC endpoint URLs. 0 omits the port for the scheme default.")
+	fs.StringVar(&f.accessSSHHost, "access-ssh-host", "",
 		"Public SSH gateway address, optionally with port (for example gw.example.com:2222), "+
 			"published in status.endpoints.ssh. Empty uses the first address the SSHGateway reports.")
-	flag.StringVar(&accessTCPGateway, "access-tcp-gateway", "",
+	fs.StringVar(&f.accessTCPGateway, "access-tcp-gateway", "",
 		"Gateway API Gateway, as <namespace>/<name>, that DevBox protocol=TCP ports attach to "+
 			"via TCPRoute. Empty disables operator-managed TCP routing.")
-	flag.StringVar(&accessTCPSection, "access-tcp-section", "",
+	fs.StringVar(&f.accessTCPSection, "access-tcp-section", "",
 		"Listener (sectionName) on --access-tcp-gateway that TCPRoutes bind to. "+
 			"Empty binds to every compatible listener.")
-	flag.StringVar(&wakeBindAddress, "wake-bind-address", "",
-		"HTTP listen address for the DevBox auto-wake proxy (e.g. :8090). "+
+	fs.StringVar(&f.accessTCPHost, "access-tcp-host", "",
+		"Public host (optionally host:port) published for protocol=TCP endpoints. "+
+			"Empty discovers the TCP Gateway's reported address.")
+	fs.IntVar(&f.accessTCPPublicPort, "access-tcp-public-port", 0,
+		"External port published for protocol=TCP endpoints when --access-tcp-host omits a port. "+
+			"0 uses the TCP Gateway listener port if available.")
+	fs.StringVar(&f.wakeBindAddress, "wake-bind-address", "",
+		"HTTP listen address for the DevBox auto-wake proxy (e.g. :8082). "+
 			"Empty or 0 disables the wake proxy.")
-	flag.IntVar(&defaultIdleShutdownMinutes, "default-idle-shutdown-minutes", 0,
+	fs.StringVar(&f.wakeAuthToken, "wake-auth-token", "",
+		"Optional bearer token required on POST /wake requests. Falls back to DEVBOX_WAKE_AUTH_TOKEN "+
+			"(or WAKE_AUTH_TOKEN) when empty. Empty disables token authentication.")
+}
+
+func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
+	fs.IntVar(&f.defaultIdleShutdownMinutes, "default-idle-shutdown-minutes", 0,
 		"Cluster-wide default idle shutdown threshold in minutes when "+
 			"spec.lifecycle.idleShutdownMinutes is omitted. 0 disables.")
-	flag.IntVar(&maxIdleShutdownMinutes, "max-idle-shutdown-minutes", 0,
+	fs.IntVar(&f.maxIdleShutdownMinutes, "max-idle-shutdown-minutes", 0,
 		"Cluster-wide maximum allowed spec.lifecycle.idleShutdownMinutes. 0 disables the cap.")
-	flag.StringVar(&allowedImageRegistries, "allowed-image-registries", "",
+	fs.StringVar(&f.allowedImageRegistries, "allowed-image-registries", "",
 		"Optional comma-separated allowed registry hosts or repository prefixes for DevBox "+
 			"base images (e.g. nvcr.io,ghcr.io/scclabs/). Empty permits any registry.")
-	flag.BoolVar(&enableTenantNetworkPolicy, "enable-tenant-network-policy", false,
-		"Manage a tenant isolation NetworkPolicy for each DevBox workload Pod.")
-	flag.StringVar(&gpuResources, "gpu-resources", controller.DefaultGPUResourcesFlag,
+	fs.StringVar(&f.allowedInternalRegistries, "allowed-internal-registries", "",
+		"Optional comma-separated internal registry host patterns (e.g. registry.devbox.svc:5000,*.corp.internal) "+
+			"permitted to resolve to private IPs or cluster-internal DNS during manifest inspection.")
+	fs.BoolVar(&f.enableTenantNetworkPolicy, "enable-tenant-network-policy", false,
+		"Manage a tenant isolation NetworkPolicy for each DevBox workload Pod and isolated build namespace.")
+	fs.StringVar(&f.tenantNetPolGatewayNamespaces, "tenant-netpol-gateway-namespaces", "",
+		"Optional comma-separated namespaces permitted to reach DevBox access ports under tenant NetworkPolicy. "+
+			"Empty auto-derives namespaces from configured gateways.")
+	fs.StringVar(&f.tenantNetPolGatewayPodSelector, "tenant-netpol-gateway-pod-selector", "",
+		"Optional pod label selector (key=value[,key=value...]) narrowing gateway Ingress peers "+
+			"in tenant NetworkPolicies.")
+	fs.StringVar(&f.tenantNetPolBlockedCIDRs, "tenant-netpol-blocked-cidrs", "",
+		"Optional comma-separated IPv4/IPv6 CIDR blocks additionally excluded from tenant NetworkPolicy egress.")
+	fs.StringVar(&f.tenantNetPolAllowedInternal, "tenant-netpol-allowed-internal-cidrs", "",
+		"Optional comma-separated internal IPv4/IPv6 CIDR blocks explicitly permitted in tenant NetworkPolicy egress.")
+	fs.StringVar(&f.allowedPodLabels, "allowed-pod-labels", "",
+		"Optional comma-separated DevBox label keys permitted to propagate onto workload Pods "+
+			"(e.g. kueue.x-k8s.io/queue-name). Empty propagates only the instance-type label.")
+	fs.StringVar(&f.instanceTypeLabel, "instance-type-label", devpilotv1alpha1.LabelInstanceType,
+		"Label/annotation key propagated onto workload Pods for external flavor-injection webhooks.")
+	fs.StringVar(&f.gpuResources, "gpu-resources", controller.DefaultGPUResourcesFlag,
 		"Comma-separated GPU/accelerator resource to RuntimeClass mappings "+
 			"(resourceName[=runtimeClass], e.g. nvidia.com/gpu=nvidia,amd.com/gpu).")
-	flag.BoolVar(&enableRDMA, "enable-rdma", false,
+	fs.BoolVar(&f.enableRDMA, "enable-rdma", false,
 		"Enable RDMA support for DevBoxes requesting configured --rdma-resources.")
-	flag.StringVar(&rdmaResources, "rdma-resources", controller.DefaultRDMAResourcesFlag,
+	fs.StringVar(&f.rdmaResources, "rdma-resources", controller.DefaultRDMAResourcesFlag,
 		"Comma-separated extended Kubernetes resource names treated as RDMA devices.")
-	flag.DurationVar(&diagnosticsInterval, "diagnostics-interval", 0,
+	fs.StringVar(&f.rdmaAllowedNetworks, "rdma-allowed-networks", "",
+		"Optional comma-separated Multus NetworkAttachmentDefinition names (<name> or <namespace>/<name>) "+
+			"permitted on RDMA-enabled DevBoxes.")
+	fs.DurationVar(&f.diagnosticsInterval, "diagnostics-interval", 0,
 		"Interval for periodic in-container runtime diagnostics sampling (e.g. 5m). "+
 			"0 disables periodic diagnostics.")
-	flag.StringVar(&pingGroupRange, "devbox-ping-group-range", controller.DefaultPingGroupRange,
+	fs.StringVar(&f.pingGroupRange, "devbox-ping-group-range", controller.DefaultPingGroupRange,
 		"Inclusive GID range (\"<min> <max>\") set on DevBox pods via the net.ipv4.ping_group_range safe sysctl "+
 			"so ping works without CAP_NET_RAW. Narrow to \"0 0\" for root-only ping, \"1 0\" to explicitly "+
 			"disable ICMP echo sockets, or empty to omit injecting the sysctl.")
-	flag.BoolVar(&enableDocker, "enable-docker", false,
+	fs.BoolVar(&f.enableDocker, "enable-docker", false,
 		"Allow DevBoxes with spec.docker.enabled=true to opt into the host-side docker-nri NRI daemon.")
-	flag.StringVar(&dockerStorageLimit, "docker-storage-limit", controller.DefaultDockerStorageLimit,
+	fs.StringVar(&f.dockerStorageLimit, "docker-storage-limit", controller.DefaultDockerStorageLimit,
 		"Per-DevBox writable Docker container and image storage limit advertised to docker-nri (e.g. 50Gi).")
-	flag.StringVar(&dockerNodeSelector, "docker-node-selector", "",
+	fs.StringVar(&f.dockerNodeSelector, "docker-node-selector", "",
 		"Optional node selector (key=value[,key=value...]) merged onto Docker-enabled DevBox pods "+
 			"during staged docker-nri rollout.")
-	flag.BoolVar(&enableResourceView, "enable-resource-view", false,
+	fs.BoolVar(&f.enableResourceView, "enable-resource-view", false,
 		"Opt DevBox pods into host-side resview-nri for container-scoped free/lscpu/iostat resource views.")
-	flag.StringVar(&rootDiskAccessMode, "root-disk-access-mode", string(corev1.ReadWriteOnce),
-		"PVC access mode for newly created DevBox root disk and persistent Docker claims: ReadWriteOnce or ReadWriteOncePod.")
-	flag.StringVar(&commitAllowedRepositories, "commit-allowed-repositories", "",
-		"Optional comma-separated allowed destination repository prefixes for DevBoxCommit "+
-			"(supports {namespace}, e.g. cr.example.com/{namespace}/). Empty permits any valid repository.")
-	flag.StringVar(&commitCPURequest, "commit-cpu-request", controller.DefaultCommitCPURequest,
-		"CPU request for DevBoxCommit build Job containers.")
-	flag.StringVar(&commitCPULimit, "commit-cpu-limit", controller.DefaultCommitCPULimit,
-		"CPU limit for DevBoxCommit build Job containers.")
-	flag.StringVar(&commitMemoryRequest, "commit-memory-request", controller.DefaultCommitMemoryRequest,
-		"Memory request for DevBoxCommit build Job containers.")
-	flag.StringVar(&commitMemoryLimit, "commit-memory-limit", controller.DefaultCommitMemoryLimit,
-		"Memory limit for DevBoxCommit build Job containers.")
-	flag.StringVar(&commitScratchSizeLimit, "commit-scratch-size-limit", controller.DefaultCommitScratchSizeLimit,
-		"Size limit for the DevBoxCommit build Job /scratch emptyDir and ephemeral-storage limit.")
-	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
-		"Maximum sustained QPS for the Kubernetes API client.")
-	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
-		"Maximum burst for the Kubernetes API client.")
-	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
-		"Maximum number of concurrent reconciles per controller worker pool.")
-	opts := zap.Options{
-		Development: false,
-	}
-	opts.BindFlags(flag.CommandLine)
-	flag.Parse()
+}
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
+	snapshotClasses, err := controller.ParseSnapshotClassMapping(f.snapshotClassMapping)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --registry-default-snapshot-class: %w", err)
+	}
+	prepullThresholdBytes, err := controller.ParsePrepullThreshold(f.prepullThreshold)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --prepull-threshold: %w", err)
+	}
+	gatewayRefs, err := parseGatewayRefs(
+		f.accessHTTPGateway, f.accessSSHGateway, f.sshGatewayTrustedKeys, f.accessTCPGateway,
+	)
+	if err != nil {
+		return controller.Config{}, err
+	}
+	parsedPingGroupRange, err := controller.ParsePingGroupRange(f.pingGroupRange)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --devbox-ping-group-range: %w", err)
+	}
+	parsedDockerNodeSelector, err := controller.ParseNodeSelector(f.dockerNodeSelector)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --docker-node-selector: %w", err)
+	}
+	parsedGatewayPodSelector, err := controller.ParseNodeSelector(f.tenantNetPolGatewayPodSelector)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --tenant-netpol-gateway-pod-selector: %w", err)
+	}
+	parsedGPUResources, err := controller.ParseGPUResources(f.gpuResources)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --gpu-resources: %w", err)
+	}
 
-	snapshotClasses, err := controller.ParseSnapshotClassMapping(snapshotClassMapping)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse --registry-default-snapshot-class")
-		os.Exit(1)
+	retentionDays := int32(f.retentionDaysAfterStop)
+	cfg := controller.Config{
+		InitImage:                        f.initImage,
+		CommitImage:                      f.commitImage,
+		RegistrySecret:                   f.registrySecret,
+		DefaultRootDiskStorageClass:      f.defaultRootDiskStorageClass,
+		DefaultSnapshotClasses:           snapshotClasses,
+		RetentionReclaim:                 f.retentionReclaim,
+		RetentionTrashLabel:              f.retentionTrashLabel,
+		RetentionDaysAfterStop:           &retentionDays,
+		BuildNamespaceSuffix:             f.buildNamespaceSuffix,
+		CommitAllowLegacyProjectSecret:   f.commitAllowLegacyProjectSecret,
+		PrewarmNamespace:                 f.prewarmNamespace,
+		PrepullThresholdBytes:            prepullThresholdBytes,
+		FreezeCSIDrivers:                 controller.ParseCSIDriverList(f.freezeCSIDrivers),
+		TargetArch:                       f.targetArch,
+		AccessDomain:                     f.accessDomain,
+		AccessScheme:                     f.accessScheme,
+		AccessPublicPort:                 f.accessPublicPort,
+		AccessSSHHost:                    f.accessSSHHost,
+		AccessHTTPGateway:                gatewayRefs[0],
+		AccessHTTPSection:                f.accessHTTPSection,
+		AccessSSHGateway:                 gatewayRefs[1],
+		SSHGatewayTrustedKeys:            gatewayRefs[2],
+		AccessTCPGateway:                 gatewayRefs[3],
+		AccessTCPSection:                 f.accessTCPSection,
+		AccessTCPHost:                    f.accessTCPHost,
+		AccessTCPPublicPort:              f.accessTCPPublicPort,
+		WakeBindAddress:                  f.wakeBindAddress,
+		WakeAuthToken:                    resolveWakeAuthToken(f.wakeAuthToken),
+		DefaultIdleShutdownMinutes:       int32(f.defaultIdleShutdownMinutes),
+		MaxIdleShutdownMinutes:           int32(f.maxIdleShutdownMinutes),
+		AllowedImageRegistries:           controller.ParseStringList(f.allowedImageRegistries),
+		AllowedInternalRegistries:        controller.ParseStringList(f.allowedInternalRegistries),
+		EnableTenantNetworkPolicy:        f.enableTenantNetworkPolicy,
+		TenantNetPolGatewayNamespaces:    controller.ParseStringList(f.tenantNetPolGatewayNamespaces),
+		TenantNetPolGatewayPodSelector:   parsedGatewayPodSelector,
+		TenantNetPolBlockedCIDRs:         controller.ParseStringList(f.tenantNetPolBlockedCIDRs),
+		TenantNetPolAllowedInternalCIDRs: controller.ParseStringList(f.tenantNetPolAllowedInternal),
+		AllowedPodLabels:                 controller.ParseStringList(f.allowedPodLabels),
+		InstanceTypeLabel:                f.instanceTypeLabel,
+		GPUResources:                     parsedGPUResources,
+		EnableRDMA:                       f.enableRDMA,
+		RDMAResources:                    controller.ParseResourceNameList(f.rdmaResources),
+		RDMAAllowedNetworks:              controller.ParseStringList(f.rdmaAllowedNetworks),
+		DiagnosticsInterval:              f.diagnosticsInterval,
+		PingGroupRange:                   &parsedPingGroupRange,
+		EnableDocker:                     f.enableDocker,
+		DockerStorageLimit:               f.dockerStorageLimit,
+		DockerNodeSelector:               parsedDockerNodeSelector,
+		EnableResourceView:               f.enableResourceView,
+		RootDiskAccessMode:               corev1.PersistentVolumeAccessMode(f.rootDiskAccessMode),
+		CommitAllowedRepositories:        controller.ParseStringList(f.commitAllowedRepositories),
+		CommitCPURequest:                 f.commitCPURequest,
+		CommitCPULimit:                   f.commitCPULimit,
+		CommitMemoryRequest:              f.commitMemoryRequest,
+		CommitMemoryLimit:                f.commitMemoryLimit,
+		CommitScratchSizeLimit:           f.commitScratchSizeLimit,
 	}
-	prepullThresholdBytes, err := controller.ParsePrepullThreshold(prepullThreshold)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse --prepull-threshold")
-		os.Exit(1)
+	if err := cfg.Validate(); err != nil {
+		return controller.Config{}, fmt.Errorf("validate operator configuration: %w", err)
 	}
-	var gatewayRefs [4]types.NamespacedName
-	for i, ref := range []struct{ flag, value string }{
-		{"--access-http-gateway", accessHTTPGateway},
-		{"--access-ssh-gateway", accessSSHGateway},
-		{"--ssh-gateway-trusted-keys", sshGatewayTrustedKeys},
-		{"--access-tcp-gateway", accessTCPGateway},
+	return cfg, nil
+}
+
+func parseGatewayRefs(httpGW, sshGW, sshKeys, tcpGW string) ([4]types.NamespacedName, error) {
+	var refs [4]types.NamespacedName
+	for i, item := range []struct{ flagName, value string }{
+		{"--access-http-gateway", httpGW},
+		{"--access-ssh-gateway", sshGW},
+		{"--ssh-gateway-trusted-keys", sshKeys},
+		{"--access-tcp-gateway", tcpGW},
 	} {
-		parsed, parseErr := controller.ParseObjectRef(ref.value)
-		if parseErr != nil {
-			setupLog.Error(parseErr, "Failed to parse "+ref.flag)
-			os.Exit(1)
+		parsed, err := controller.ParseObjectRef(item.value)
+		if err != nil {
+			return refs, fmt.Errorf("parse %s: %w", item.flagName, err)
 		}
-		gatewayRefs[i] = parsed
+		refs[i] = parsed
 	}
-	parsedPingGroupRange, err := controller.ParsePingGroupRange(pingGroupRange)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse --devbox-ping-group-range")
-		os.Exit(1)
+	return refs, nil
+}
+
+func resolveWakeAuthToken(flagVal string) string {
+	if tok := strings.TrimSpace(flagVal); tok != "" {
+		return tok
 	}
-	parsedDockerNodeSelector, err := controller.ParseNodeSelector(dockerNodeSelector)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse --docker-node-selector")
-		os.Exit(1)
+	if tok := strings.TrimSpace(os.Getenv("DEVBOX_WAKE_AUTH_TOKEN")); tok != "" {
+		return tok
 	}
-	parsedGPUResources, err := controller.ParseGPUResources(gpuResources)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse --gpu-resources")
-		os.Exit(1)
-	}
-	retentionDays := int32(retentionDaysAfterStop)
-	operatorConfig := controller.Config{
-		InitImage:                   initImage,
-		CommitImage:                 commitImage,
-		RegistrySecret:              registrySecret,
-		DefaultRootDiskStorageClass: defaultRootDiskStorageClass,
-		DefaultSnapshotClasses:      snapshotClasses,
-		RetentionReclaim:            retentionReclaim,
-		RetentionDaysAfterStop:      &retentionDays,
-		BuildNamespaceSuffix:        buildNamespaceSuffix,
-		PrewarmNamespace:            prewarmNamespace,
-		PrepullThresholdBytes:       prepullThresholdBytes,
-		CommitFreezeTimeout:         commitFreezeTimeout,
-		FreezeCSIDrivers:            controller.ParseCSIDriverList(freezeCSIDrivers),
-		AccessDomain:                accessDomain,
-		AccessScheme:                accessScheme,
-		AccessPublicPort:            accessPublicPort,
-		AccessSSHHost:               accessSSHHost,
-		AccessHTTPGateway:           gatewayRefs[0],
-		AccessHTTPSection:           accessHTTPSection,
-		AccessSSHGateway:            gatewayRefs[1],
-		SSHGatewayTrustedKeys:       gatewayRefs[2],
-		AccessTCPGateway:            gatewayRefs[3],
-		AccessTCPSection:            accessTCPSection,
-		WakeBindAddress:             wakeBindAddress,
-		DefaultIdleShutdownMinutes:  int32(defaultIdleShutdownMinutes),
-		MaxIdleShutdownMinutes:      int32(maxIdleShutdownMinutes),
-		AllowedImageRegistries:      controller.ParseStringList(allowedImageRegistries),
-		EnableTenantNetworkPolicy:   enableTenantNetworkPolicy,
-		GPUResources:                parsedGPUResources,
-		EnableRDMA:                  enableRDMA,
-		RDMAResources:               controller.ParseResourceNameList(rdmaResources),
-		DiagnosticsInterval:         diagnosticsInterval,
-		PingGroupRange:              &parsedPingGroupRange,
-		EnableDocker:                enableDocker,
-		DockerStorageLimit:          dockerStorageLimit,
-		DockerNodeSelector:          parsedDockerNodeSelector,
-		EnableResourceView:          enableResourceView,
-		RootDiskAccessMode:          corev1.PersistentVolumeAccessMode(rootDiskAccessMode),
-		CommitAllowedRepositories:   controller.ParseStringList(commitAllowedRepositories),
-		CommitCPURequest:            commitCPURequest,
-		CommitCPULimit:              commitCPULimit,
-		CommitMemoryRequest:         commitMemoryRequest,
-		CommitMemoryLimit:           commitMemoryLimit,
-		CommitScratchSizeLimit:      commitScratchSizeLimit,
-	}
-	if err := operatorConfig.Validate(); err != nil {
-		setupLog.Error(err, "Invalid operator configuration")
-		os.Exit(1)
-	}
+	return strings.TrimSpace(os.Getenv("WAKE_AUTH_TOKEN"))
+}
+
+func logOperatorConfig(cfg controller.Config) {
 	setupLog.Info("Loaded operator configuration",
-		"initImage", operatorConfig.InitImage,
-		"commitImage", operatorConfig.CommitImage,
-		"defaultRootDiskStorageClass", operatorConfig.DefaultRootDiskStorageClass,
-		"retentionDaysAfterStop", operatorConfig.RetentionDays(),
-		"prewarmNamespace", operatorConfig.PrewarmNamespaceOrDefault(),
-		"prepullThresholdBytes", operatorConfig.PrepullThresholdBytes,
-		"defaultSnapshotClasses", operatorConfig.SnapshotClassMapping(),
-		"commitFreezeTimeout", operatorConfig.CommitFreezeWindow().String(),
-		"accessDomain", operatorConfig.AccessDomain,
-		"accessScheme", operatorConfig.AccessScheme,
-		"accessPublicPort", operatorConfig.AccessPublicPort,
-		"accessHTTPGateway", operatorConfig.AccessHTTPGateway.String(),
-		"accessSSHGateway", operatorConfig.AccessSSHGateway.String(),
-		"accessTCPGateway", operatorConfig.AccessTCPGateway.String(),
-		"sshGatewayTrustedKeys", operatorConfig.SSHGatewayTrustedKeys.String(),
-		"wakeBindAddress", operatorConfig.WakeBindAddress,
-		"defaultIdleShutdownMinutes", operatorConfig.DefaultIdleShutdownMinutes,
-		"maxIdleShutdownMinutes", operatorConfig.MaxIdleShutdownMinutes,
-		"enableTenantNetworkPolicy", operatorConfig.EnableTenantNetworkPolicy,
-		"gpuResources", operatorConfig.GPUResourcesMapping(),
-		"enableRDMA", operatorConfig.EnableRDMA,
-		"diagnosticsInterval", operatorConfig.DiagnosticsInterval.String(),
-		"pingGroupRange", operatorConfig.EffectivePingGroupRange(),
-		"enableDocker", operatorConfig.EnableDocker,
-		"dockerStorageLimit", operatorConfig.EffectiveDockerStorageLimit(),
-		"enableResourceView", operatorConfig.EnableResourceView)
+		"initImage", cfg.InitImage,
+		"commitImage", cfg.CommitImage,
+		"defaultRootDiskStorageClass", cfg.DefaultRootDiskStorageClass,
+		"retentionReclaim", cfg.RetentionReclaimMode(),
+		"retentionTrashLabel", cfg.EffectiveRetentionTrashLabel(),
+		"retentionDaysAfterStop", cfg.RetentionDays(),
+		"prewarmNamespace", cfg.PrewarmNamespaceOrDefault(),
+		"prepullThresholdBytes", cfg.PrepullThresholdBytes,
+		"defaultSnapshotClasses", cfg.SnapshotClassMapping(),
+		"targetArch", cfg.EffectiveArch(),
+		"commitAllowLegacyProjectSecret", cfg.CommitAllowLegacyProjectSecret,
+		"accessDomain", cfg.AccessDomain,
+		"accessScheme", cfg.AccessScheme,
+		"accessPublicPort", cfg.AccessPublicPort,
+		"accessHTTPGateway", cfg.AccessHTTPGateway.String(),
+		"accessSSHGateway", cfg.AccessSSHGateway.String(),
+		"accessTCPGateway", cfg.AccessTCPGateway.String(),
+		"accessTCPHost", cfg.AccessTCPHost,
+		"accessTCPPublicPort", cfg.AccessTCPPublicPort,
+		"sshGatewayTrustedKeys", cfg.SSHGatewayTrustedKeys.String(),
+		"wakeBindAddress", cfg.WakeBindAddress,
+		"wakeAuthEnabled", cfg.WakeAuthToken != "",
+		"defaultIdleShutdownMinutes", cfg.DefaultIdleShutdownMinutes,
+		"maxIdleShutdownMinutes", cfg.MaxIdleShutdownMinutes,
+		"enableTenantNetworkPolicy", cfg.EnableTenantNetworkPolicy,
+		"instanceTypeLabel", cfg.EffectiveInstanceTypeLabel(),
+		"gpuResources", cfg.GPUResourcesMapping(),
+		"enableRDMA", cfg.EnableRDMA,
+		"diagnosticsInterval", cfg.DiagnosticsInterval.String(),
+		"pingGroupRange", cfg.EffectivePingGroupRange(),
+		"enableDocker", cfg.EnableDocker,
+		"dockerStorageLimit", cfg.EffectiveDockerStorageLimit(),
+		"enableResourceView", cfg.EnableResourceView)
+}
 
-	// if the enable-http2 flag is false (the default), http/2 should be disabled
-	// due to its vulnerabilities. More specifically, disabling http/2 will
-	// prevent from being vulnerable to the HTTP/2 Stream Cancellation and
-	// Rapid Reset CVEs. For more information see:
-	// - https://github.com/advisories/GHSA-qppj-fm5r-hxr3
-	// - https://github.com/advisories/GHSA-4374-p667-p6c8
-	disableHTTP2 := func(c *tls.Config) {
-		setupLog.Info("Disabling HTTP/2")
-		c.NextProtos = []string{"http/1.1"}
+func buildTLSOpts(enableHTTP2 bool) []func(*tls.Config) {
+	if enableHTTP2 {
+		return nil
 	}
-
-	if !enableHTTP2 {
-		tlsOpts = append(tlsOpts, disableHTTP2)
+	// Disable HTTP/2 by default to mitigate Stream Cancellation and Rapid Reset CVEs
+	// (GHSA-qppj-fm5r-hxr3 and GHSA-4374-p667-p6c8).
+	return []func(*tls.Config){
+		func(c *tls.Config) {
+			setupLog.Info("Disabled HTTP/2")
+			c.NextProtos = []string{"http/1.1"}
+		},
 	}
+}
 
-	enableWebhooks := os.Getenv("ENABLE_WEBHOOKS") != "false" && webhookPort > 0
-	var webhookServer webhook.Server
-	if enableWebhooks {
-		// Initial webhook TLS options
-		webhookTLSOpts := tlsOpts
-		webhookServerOptions := webhook.Options{
-			TLSOpts: webhookTLSOpts,
-			Port:    webhookPort,
-		}
-
-		if len(webhookCertPath) > 0 {
-			setupLog.Info("Initializing webhook certificate watcher using provided certificates",
-				"webhook-cert-path", webhookCertPath, "webhook-cert-name", webhookCertName, "webhook-cert-key", webhookCertKey)
-
-			webhookServerOptions.CertDir = webhookCertPath
-			webhookServerOptions.CertName = webhookCertName
-			webhookServerOptions.KeyName = webhookCertKey
-		}
-
-		webhookServer = webhook.NewServer(webhookServerOptions)
+func (f *managerFlags) buildWebhookServer(tlsOpts []func(*tls.Config)) (webhook.Server, bool) {
+	if os.Getenv("ENABLE_WEBHOOKS") == "false" || f.webhookPort <= 0 {
+		return nil, false
 	}
+	opts := webhook.Options{
+		TLSOpts: tlsOpts,
+		Port:    f.webhookPort,
+	}
+	if f.webhookCertPath != "" {
+		setupLog.Info("Initialized webhook certificate watcher",
+			"webhookCertPath", f.webhookCertPath,
+			"webhookCertName", f.webhookCertName,
+			"webhookCertKey", f.webhookCertKey)
+		opts.CertDir = f.webhookCertPath
+		opts.CertName = f.webhookCertName
+		opts.KeyName = f.webhookCertKey
+	}
+	return webhook.NewServer(opts), true
+}
 
-	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
-	// More info:
-	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/metrics/server
-	// - https://book.kubebuilder.io/reference/metrics.html
-	metricsServerOptions := metricsserver.Options{
-		BindAddress:   metricsAddr,
-		SecureServing: secureMetrics,
+func (f *managerFlags) buildMetricsOptions(tlsOpts []func(*tls.Config)) metricsserver.Options {
+	opts := metricsserver.Options{
+		BindAddress:   f.metricsAddr,
+		SecureServing: f.secureMetrics,
 		TLSOpts:       tlsOpts,
 	}
+	if f.secureMetrics {
+		opts.FilterProvider = filters.WithAuthenticationAndAuthorization
+	}
+	if f.metricsCertPath != "" {
+		setupLog.Info("Initialized metrics certificate watcher",
+			"metricsCertPath", f.metricsCertPath,
+			"metricsCertName", f.metricsCertName,
+			"metricsCertKey", f.metricsCertKey)
+		opts.CertDir = f.metricsCertPath
+		opts.CertName = f.metricsCertName
+		opts.KeyName = f.metricsCertKey
+	}
+	return opts
+}
 
-	if secureMetrics {
-		// FilterProvider is used to protect the metrics endpoint with authn/authz.
-		// These configurations ensure that only authorized users and service accounts
-		// can access the metrics endpoint. The RBAC are configured in 'config/rbac/kustomization.yaml'. More info:
-		// https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/metrics/filters#WithAuthenticationAndAuthorization
-		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
+func registerControllers(
+	ctx context.Context,
+	mgr ctrl.Manager,
+	cfg controller.Config,
+	maxConcurrent int,
+	enableWebhooks bool,
+) error {
+	if err := controller.RegisterFieldIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("register field indexes: %w", err)
+	}
+	if err := controller.RegisterCachedDevBoxMetrics(ctx, mgr.GetCache()); err != nil {
+		return fmt.Errorf("register cached DevBox metrics: %w", err)
 	}
 
-	// If the certificate is not specified, controller-runtime will automatically
-	// generate self-signed certificates for the metrics server. While convenient for development and testing,
-	// this setup is not recommended for production.
-	//
-	// TODO(user): If you enable certManager, uncomment the following lines:
-	// - [METRICS-WITH-CERTS] at config/default/kustomization.yaml to generate and use certificates
-	// managed by cert-manager for the metrics server.
-	// - [PROMETHEUS-WITH-CERTS] at config/prometheus/kustomization.yaml for TLS certification.
-	if len(metricsCertPath) > 0 {
-		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-			"metrics-cert-path", metricsCertPath, "metrics-cert-name", metricsCertName, "metrics-cert-key", metricsCertKey)
-
-		metricsServerOptions.CertDir = metricsCertPath
-		metricsServerOptions.CertName = metricsCertName
-		metricsServerOptions.KeyName = metricsCertKey
+	nodeIndex := controller.NewNodeImageIndex()
+	if err := nodeIndex.AttachCache(ctx, mgr.GetCache()); err != nil {
+		return fmt.Errorf("attach NodeImageIndex to cache: %w", err)
 	}
+	sharedExec := controller.NewSharedPodExecutor(mgr.GetConfig())
+
+	devBoxRec := &controller.DevBoxReconciler{
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  cfg,
+		IdleChecker:             &controller.ExecIdleChecker{Executor: sharedExec},
+		DiagnosticsChecker:      &controller.PodDiagnosticsChecker{Executor: sharedExec},
+		NodeIndex:               nodeIndex,
+		MaxConcurrentReconciles: maxConcurrent,
+	}
+	if cfg.DiagnosticsInterval > 0 {
+		diagPool := &controller.DiagnosticsPool{
+			Client:          mgr.GetClient(),
+			Checker:         devBoxRec.DiagnosticsChecker,
+			Recorder:        mgr.GetEventRecorder("devbox-diagnostics"),
+			Workers:         max(16, maxConcurrent),
+			OnStatusPatched: devBoxRec.RecordRVFence,
+		}
+		devBoxRec.DiagnosticsPool = diagPool
+		if err := mgr.Add(diagPool); err != nil {
+			return fmt.Errorf("register diagnostics worker pool: %w", err)
+		}
+	}
+	if err := devBoxRec.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("create devbox controller: %w", err)
+	}
+	if err := (&controller.DevBoxCommitReconciler{
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  cfg,
+		Flusher:                 &controller.ExecFlusher{Executor: sharedExec},
+		OnDevBoxPatched:         devBoxRec.RecordRVFence,
+		MaxConcurrentReconciles: maxConcurrent,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("create devboxcommit controller: %w", err)
+	}
+	if err := (&controller.ImagePrewarmReconciler{
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  cfg,
+		NodeIndex:               nodeIndex,
+		MaxConcurrentReconciles: maxConcurrent,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("create imageprewarm controller: %w", err)
+	}
+	if err := (&controller.DevBoxOperationReconciler{
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		Config:                  cfg,
+		Flusher:                 &controller.ExecFlusher{Executor: sharedExec},
+		OnDevBoxPatched:         devBoxRec.RecordRVFence,
+		MaxConcurrentReconciles: maxConcurrent,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("create devboxoperation controller: %w", err)
+	}
+	if enableWebhooks {
+		webhookOpts := webhookv1alpha1.WebhookOptions{
+			AllowedImageRegistries:     cfg.AllowedImageRegistries,
+			DefaultIdleShutdownMinutes: cfg.DefaultIdleShutdownMinutes,
+			MaxIdleShutdownMinutes:     cfg.MaxIdleShutdownMinutes,
+		}
+		if err := webhookv1alpha1.SetupDevBoxWebhookWithOptions(mgr, webhookOpts); err != nil {
+			return fmt.Errorf("create DevBox webhook: %w", err)
+		}
+		if err := webhookv1alpha1.SetupDevBoxTemplateWebhookWithManager(mgr, webhookOpts); err != nil {
+			return fmt.Errorf("create DevBoxTemplate webhook: %w", err)
+		}
+	}
+	if cfg.WakeProxyEnabled() {
+		if cfg.WakeAuthToken == "" {
+			setupLog.Info(
+				"WARNING: Wake proxy started without authentication; set DEVBOX_WAKE_AUTH_TOKEN or --wake-auth-token",
+				"wakeBindAddress", cfg.WakeBindAddress,
+			)
+		}
+		wakeServer := controller.NewWakeServer(
+			mgr.GetClient(), mgr.GetAPIReader(), cfg.WakeBindAddress,
+		)
+		wakeServer.AuthToken = cfg.WakeAuthToken
+		if err := wakeServer.AttachCache(ctx, mgr.GetCache()); err != nil {
+			return fmt.Errorf("attach wake server to cache: %w", err)
+		}
+		if err := mgr.Add(wakeServer); err != nil {
+			return fmt.Errorf("register auto-wake server: %w", err)
+		}
+	}
+	// +kubebuilder:scaffold:builder
+	return nil
+}
+
+func main() {
+	var flags managerFlags
+	flags.bind(flag.CommandLine)
+
+	zapOpts := zap.Options{Development: false}
+	zapOpts.BindFlags(flag.CommandLine)
+	flag.Parse()
+
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
+
+	operatorConfig, err := flags.buildOperatorConfig()
+	if err != nil {
+		setupLog.Error(err, "Failed to load operator configuration")
+		os.Exit(1)
+	}
+	logOperatorConfig(operatorConfig)
+
+	tlsOpts := buildTLSOpts(flags.enableHTTP2)
+	webhookServer, enableWebhooks := flags.buildWebhookServer(tlsOpts)
+	metricsServerOptions := flags.buildMetricsOptions(tlsOpts)
 
 	restCfg := ctrl.GetConfigOrDie()
-	if kubeAPIQPS > 0 {
-		restCfg.QPS = float32(kubeAPIQPS)
+	if flags.kubeAPIQPS > 0 {
+		restCfg.QPS = float32(flags.kubeAPIQPS)
 	}
-	if kubeAPIBurst > 0 {
-		restCfg.Burst = kubeAPIBurst
+	if flags.kubeAPIBurst > 0 {
+		restCfg.Burst = flags.kubeAPIBurst
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
+		HealthProbeBindAddress: flags.probeAddr,
+		LeaderElection:         flags.enableLeaderElection,
 		LeaderElectionID:       "devbox.scclabs.dev",
 		Cache:                  controller.ManagerCacheOptions(),
+		NewCache:               controller.NewManagerCache,
 		Client: client.Options{
 			Cache: &client.CacheOptions{
-				DisableFor: controller.ManagerCacheDisableObjects(),
+				DisableFor:   controller.ManagerCacheDisableObjects(),
+				Unstructured: true,
 			},
 		},
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
-		setupLog.Error(err, "Failed to start manager")
+		setupLog.Error(err, "Failed to create manager")
 		os.Exit(1)
 	}
 
-	if err := controller.RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
-		setupLog.Error(err, "Failed to register field indexes")
+	rootCtx := ctrl.SetupSignalHandler()
+	if err := registerControllers(
+		rootCtx, mgr, operatorConfig, flags.maxConcurrentReconciles, enableWebhooks,
+	); err != nil {
+		setupLog.Error(err, "Failed to register controllers and servers")
 		os.Exit(1)
 	}
-	controller.RegisterDevBoxMetrics(mgr.GetClient())
-
-	if err := (&controller.DevBoxReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		Config:                  operatorConfig,
-		IdleChecker:             &controller.ExecIdleChecker{Config: mgr.GetConfig()},
-		DiagnosticsChecker:      &controller.PodDiagnosticsChecker{Config: mgr.GetConfig()},
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "devbox")
-		os.Exit(1)
-	}
-	if err := (&controller.DevBoxCommitReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		Config:                  operatorConfig,
-		Flusher:                 &controller.ExecFlusher{Config: mgr.GetConfig()},
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "devboxcommit")
-		os.Exit(1)
-	}
-	// nolint:goconst
-	if enableWebhooks {
-		if err := webhookv1alpha1.SetupDevBoxWebhookWithOptions(mgr, webhookv1alpha1.DevBoxWebhookOptions{
-			AllowedImageRegistries:     operatorConfig.AllowedImageRegistries,
-			DefaultIdleShutdownMinutes: operatorConfig.DefaultIdleShutdownMinutes,
-			MaxIdleShutdownMinutes:     operatorConfig.MaxIdleShutdownMinutes,
-		}); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "DevBox")
-			os.Exit(1)
-		}
-	}
-	if err := (&controller.ImagePrewarmReconciler{
-		Client:                  mgr.GetClient(),
-		Scheme:                  mgr.GetScheme(),
-		Config:                  operatorConfig,
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "imageprewarm")
-		os.Exit(1)
-	}
-	if err := (&controller.DevBoxOperationReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		Config:                  operatorConfig,
-		Flusher:                 &controller.ExecFlusher{Config: mgr.GetConfig()},
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "devboxoperation")
-		os.Exit(1)
-	}
-	if operatorConfig.WakeProxyEnabled() {
-		wakeServer := controller.NewWakeServer(
-			mgr.GetClient(), mgr.GetAPIReader(), operatorConfig.WakeBindAddress,
-		)
-		if err := mgr.Add(wakeServer); err != nil {
-			setupLog.Error(err, "Failed to register auto-wake server",
-				"wakeBindAddress", operatorConfig.WakeBindAddress)
-			os.Exit(1)
-		}
-	}
-	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
@@ -567,7 +725,7 @@ func main() {
 	}
 
 	setupLog.Info("Starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(rootCtx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}

@@ -31,12 +31,15 @@ resources:
 - devboxcommit_admin_role.yaml
 - devboxcommit_editor_role.yaml
 - devboxcommit_viewer_role.yaml
+- devboxtemplate_admin_role.yaml
+- devboxtemplate_editor_role.yaml
+- devboxtemplate_viewer_role.yaml
 - devbox_admin_role.yaml
 - devbox_editor_role.yaml
 - devbox_viewer_role.yaml
-# End-user roles, aggregated by the workspace.scclabs.dev project operator into
-# project members. Unlike the admin/editor/viewer helpers above these are meant
-# to be the way a platform user reaches the DevBox API.
-- devbox_member_edit_role.yaml
-- devbox_member_view_role.yaml
+# Optional end-user roles for clusters aggregating member roles via an external
+# project operator (opt-in, matching Helm rbac.memberRoles: false). Uncomment if
+# your cluster consumes workspace.scclabs.dev/aggregate-to-member labels.
+#- devbox_member_edit_role.yaml
+#- devbox_member_view_role.yaml
 

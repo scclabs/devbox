@@ -1,0 +1,125 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"flag"
+	"slices"
+	"testing"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/controller"
+)
+
+func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
+	t.Setenv("DEVBOX_WAKE_AUTH_TOKEN", "")
+	t.Setenv("WAKE_AUTH_TOKEN", "")
+
+	fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+	var flags managerFlags
+	flags.bind(fs)
+
+	if err := fs.Parse([]string{"--devbox-init-image=ghcr.io/scclabs/devbox-init:v1"}); err != nil {
+		t.Fatalf("Parse(defaults) error = %v", err)
+	}
+	cfg, err := flags.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig(defaults) error = %v", err)
+	}
+	if cfg.RetentionReclaimMode() != controller.ReclaimDelete {
+		t.Fatalf("default RetentionReclaimMode = %q, want %q", cfg.RetentionReclaimMode(), controller.ReclaimDelete)
+	}
+	if cfg.EffectiveRetentionTrashLabel() != controller.LabelExpireAt {
+		t.Fatalf("default EffectiveRetentionTrashLabel = %q, want %q",
+			cfg.EffectiveRetentionTrashLabel(), controller.LabelExpireAt)
+	}
+	if cfg.EffectiveInstanceTypeLabel() != devpilotv1alpha1.LabelInstanceType {
+		t.Fatalf("default EffectiveInstanceTypeLabel = %q, want %q",
+			cfg.EffectiveInstanceTypeLabel(), devpilotv1alpha1.LabelInstanceType)
+	}
+	if cfg.CommitAllowLegacyProjectSecret {
+		t.Fatal("default CommitAllowLegacyProjectSecret = true, want false")
+	}
+	if cfg.WakeAuthToken != "" {
+		t.Fatalf("default WakeAuthToken = %q, want empty", cfg.WakeAuthToken)
+	}
+	if fs.Lookup("commit-freeze-timeout") != nil {
+		t.Fatal("deprecated --commit-freeze-timeout flag must be removed")
+	}
+
+	fs2 := flag.NewFlagSet("manager-custom", flag.ContinueOnError)
+	var custom managerFlags
+	custom.bind(fs2)
+	err = fs2.Parse([]string{
+		"--devbox-init-image=ghcr.io/scclabs/devbox-init:v1",
+		"--retention-reclaim=trash",
+		"--retention-trash-label=custom.example.com/expire-at",
+		"--commit-allow-legacy-project-secret=true",
+		"--target-arch=arm64",
+		"--access-tcp-host=tcp.example.com",
+		"--access-tcp-public-port=15432",
+		"--allowed-internal-registries=registry.devbox.svc:5000,*.corp.internal",
+		"--enable-tenant-network-policy=true",
+		"--tenant-netpol-gateway-namespaces=gw-http,gw-ssh",
+		"--tenant-netpol-gateway-pod-selector=app=gateway,tier=edge",
+		"--tenant-netpol-blocked-cidrs=10.96.0.0/12",
+		"--tenant-netpol-allowed-internal-cidrs=10.243.147.247/32",
+		"--allowed-pod-labels=kueue.x-k8s.io/queue-name,team.example.com/tier",
+		"--instance-type-label=flavor.example.com/type",
+		"--rdma-allowed-networks=rdma-net,kube-system/roce-net",
+	})
+	if err != nil {
+		t.Fatalf("Parse(custom) error = %v", err)
+	}
+	t.Setenv("DEVBOX_WAKE_AUTH_TOKEN", "env-secret-token")
+	cfg2, err := custom.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig(custom) error = %v", err)
+	}
+	if cfg2.RetentionReclaimMode() != controller.ReclaimTrash ||
+		cfg2.EffectiveRetentionTrashLabel() != "custom.example.com/expire-at" ||
+		!cfg2.CommitAllowLegacyProjectSecret ||
+		cfg2.EffectiveArch() != "arm64" ||
+		cfg2.AccessTCPHost != "tcp.example.com" ||
+		cfg2.AccessTCPPublicPort != 15432 ||
+		cfg2.WakeAuthToken != "env-secret-token" ||
+		cfg2.EffectiveInstanceTypeLabel() != "flavor.example.com/type" ||
+		!slices.Equal(cfg2.AllowedInternalRegistries, []string{"registry.devbox.svc:5000", "*.corp.internal"}) ||
+		!slices.Equal(cfg2.TenantNetPolGatewayNamespaces, []string{"gw-http", "gw-ssh"}) ||
+		cfg2.TenantNetPolGatewayPodSelector["app"] != "gateway" ||
+		!slices.Equal(cfg2.TenantNetPolBlockedCIDRs, []string{"10.96.0.0/12"}) ||
+		!slices.Equal(cfg2.TenantNetPolAllowedInternalCIDRs, []string{"10.243.147.247/32"}) ||
+		!slices.Equal(cfg2.AllowedPodLabels, []string{"kueue.x-k8s.io/queue-name", "team.example.com/tier"}) ||
+		!slices.Equal(cfg2.RDMAAllowedNetworks, []string{"rdma-net", "kube-system/roce-net"}) {
+		t.Fatalf("unexpected custom config: %+v", cfg2)
+	}
+}
+
+func TestResolveWakeAuthTokenPrecedence(t *testing.T) {
+	t.Setenv("DEVBOX_WAKE_AUTH_TOKEN", "primary-env")
+	t.Setenv("WAKE_AUTH_TOKEN", "legacy-env")
+	if got := resolveWakeAuthToken("flag-token"); got != "flag-token" {
+		t.Fatalf("flag precedence = %q, want flag-token", got)
+	}
+	if got := resolveWakeAuthToken(""); got != "primary-env" {
+		t.Fatalf("DEVBOX_WAKE_AUTH_TOKEN precedence = %q, want primary-env", got)
+	}
+	t.Setenv("DEVBOX_WAKE_AUTH_TOKEN", "")
+	if got := resolveWakeAuthToken(""); got != "legacy-env" {
+		t.Fatalf("WAKE_AUTH_TOKEN fallback = %q, want legacy-env", got)
+	}
+}

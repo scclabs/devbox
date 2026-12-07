@@ -17,7 +17,9 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -48,7 +51,7 @@ const (
 	crdTestLDPreload        = "LD_PRELOAD"
 	crdTestLDLibraryPath    = "LD_LIBRARY_PATH"
 	crdTestSSHMountPath     = "/run/devbox-ssh"
-	crdTestSSHPubKey        = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey test@host"
+	crdTestSSHPubKey        = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl devbox-example"
 	crdTestShPath           = "/bin/sh"
 	crdTestWeekdayStartCron = "0 9 * * 1-5"
 	crdTestHostKeySecret    = "box-hostkey"
@@ -61,6 +64,25 @@ const (
 	crdTestFieldNamespace   = "namespace"
 	crdTestFieldSpec        = "spec"
 	crdTestPortWeb          = "web"
+	crdTestProcMountPath    = "/proc"
+	crdTestVarLibDevBoxPath = "/var/lib/devbox"
+	crdTestProfileDPath     = "/etc/profile.d"
+	crdTestCfgMountPath     = "/etc/my-cfg"
+	crdTestWorkspaceDir     = "/workspace"
+	crdTestEnvFromPrefix    = "APP_"
+	crdTestCfgVolName       = "cfg"
+	crdTestCfgMapName       = "my-cfg"
+	crdTestZshPath          = "/bin/zsh"
+	crdTestHealthzPath      = "/healthz"
+	crdTestLoopbackIPv4     = "127.0.0.1"
+	crdTestLocalhost        = "localhost"
+	crdTestLocalTZ          = "Local"
+	crdTestStateMountPath   = "/run/devbox-state"
+	crdTestRegistrySecret   = "box-registry"
+	crdTestPullSecret       = "team-regcred"
+	crdTestBlankSpaces      = "   "
+	crdTestGPUDockerTpl     = "gpu-docker"
+	crdTestScratchVol       = "scratch"
 )
 
 var crdTestCounter int
@@ -128,21 +150,32 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					Expect(openErr).NotTo(HaveOccurred(), "open %s", path)
 
 					decoder := k8syaml.NewYAMLOrJSONDecoder(f, 4096)
-					obj := &unstructured.Unstructured{}
-					decodeErr := decoder.Decode(obj)
-					Expect(f.Close()).To(Succeed())
-					Expect(decodeErr).NotTo(HaveOccurred(), "decode %s", path)
-					Expect(obj.GetAPIVersion()).To(Equal(devpilotv1alpha1.GroupVersion.String()), "apiVersion in %s", path)
+					docsInFile := 0
+					for {
+						obj := &unstructured.Unstructured{}
+						decodeErr := decoder.Decode(obj)
+						if errors.Is(decodeErr, io.EOF) {
+							break
+						}
+						Expect(decodeErr).NotTo(HaveOccurred(), "decode %s", path)
+						if len(obj.Object) == 0 {
+							continue
+						}
+						Expect(obj.GetAPIVersion()).To(Equal(devpilotv1alpha1.GroupVersion.String()), "apiVersion in %s", path)
 
-					// ImagePrewarm and DevBoxTemplate are cluster-scoped; other resources live in a namespace.
-					if obj.GetKind() != "ImagePrewarm" && obj.GetKind() != "DevBoxTemplate" {
-						obj.SetNamespace(namespace)
-					} else {
-						obj.SetName(fmt.Sprintf("%s-%d", obj.GetName(), crdTestCounter))
+						// ImagePrewarm and DevBoxTemplate are cluster-scoped; other resources live in a namespace.
+						if obj.GetKind() != "ImagePrewarm" && obj.GetKind() != "DevBoxTemplate" {
+							obj.SetNamespace(namespace)
+						} else {
+							obj.SetName(fmt.Sprintf("%s-%d", obj.GetName(), crdTestCounter))
+						}
+
+						Expect(k8sClient.Create(ctx, obj, client.DryRunAll, client.FieldValidation("Strict"))).To(Succeed(),
+							"manifest %s doc %d should pass CRD schema, CEL and webhooks", path, docsInFile)
+						docsInFile++
 					}
-
-					Expect(k8sClient.Create(ctx, obj, client.DryRunAll, client.FieldValidation("Strict"))).To(Succeed(),
-						"manifest %s should pass CRD schema, CEL and webhooks", path)
+					Expect(f.Close()).To(Succeed())
+					Expect(docsInFile).To(BeNumerically(">=", 1), "expected at least one document in %s", path)
 					validatedFiles++
 				}
 			}
@@ -236,10 +269,11 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 				Expect(k8sClient.Create(ctx, envBox)).NotTo(Succeed(), "expected env %s to be rejected by CRD CEL/webhook", name)
 			}
 
-			By("rejecting wildcard Exists and control-plane tolerations while allowing GPU tolerations")
+			By("rejecting empty-key and control-plane tolerations while allowing GPU tolerations")
 			for i, tol := range []corev1.Toleration{
 				{Operator: corev1.TolerationOpExists},
 				{Key: "", Operator: corev1.TolerationOpExists},
+				{Key: "", Operator: corev1.TolerationOpEqual, Value: "x"},
 				{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists},
 				{Key: "node-role.kubernetes.io/master", Effect: corev1.TaintEffectNoSchedule},
 			} {
@@ -266,13 +300,15 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			Expect(k8sClient.Create(ctx, dupPortBox)).NotTo(Succeed())
 
 			By("rejecting reserved volume names, duplicate mountPaths, root/traversal paths, and out-of-range shmSizePercent")
-			badVolName := newMinimalDevBox("bad-vol-name", namespace)
-			badVolName.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
-				Name:                  "shm",
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
-				MountPath:             crdTestDataMount,
-			}}
-			Expect(k8sClient.Create(ctx, badVolName)).NotTo(Succeed())
+			for i, reservedVol := range []string{"shm", "devbox-state"} {
+				badVolName := newMinimalDevBox(fmt.Sprintf("bad-vol-name-%d", i), namespace)
+				badVolName.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name:                  reservedVol,
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: crdTestPVC},
+					MountPath:             crdTestDataMount,
+				}}
+				Expect(k8sClient.Create(ctx, badVolName)).NotTo(Succeed(), "expected reserved volume name %q to be rejected", reservedVol)
+			}
 
 			dupVolPath := newMinimalDevBox("dup-vol-path", namespace)
 			dupVolPath.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
@@ -283,7 +319,11 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 
 			traversalPath := newMinimalDevBox("bad-vol-traversal", namespace)
 			for _, badPath := range []string{
-				"/data/../dev/shm", "/run/./devbox", "/data/", "/run", "/mnt", "/dev", "/proc", "/sys", crdTestSSHMountPath, "/run/devbox-docker", "/run/devbox-docker/bin", "/mnt/.devbox-docker", "/mnt/.devbox-docker/overlay2",
+				"/data/../dev/shm", "/run/./devbox", "/data/", "/run", "/mnt", "/dev", crdTestProcMountPath, "/sys",
+				crdTestSSHMountPath, "/run/devbox-docker", "/run/devbox-docker/bin",
+				crdTestStateMountPath, "/run/devbox-state/ready",
+				"/mnt/.devbox-docker", "/mnt/.devbox-docker/overlay2",
+				crdTestVarLibDevBoxPath, "/var/lib/devbox/state", crdTestProfileDPath, "/etc/profile.d/zz.sh",
 			} {
 				traversalPath.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
 					Name:                  "a",
@@ -373,6 +413,20 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			Expect(k8sClient.Get(ctx, dockerPersistKey, dockerPersistBox)).To(Succeed())
 			dockerPersistBox.Spec.Docker.DataDisk.Size = apiresource.MustParse("80Gi")
 			Expect(k8sClient.Update(ctx, dockerPersistBox)).To(Succeed())
+
+			By("preserving zero docker.dataDisk.size on template-backed DevBoxes so template defaults inherit")
+			tplDockerBox := &devpilotv1alpha1.DevBox{
+				ObjectMeta: metav1.ObjectMeta{Name: "tpl-docker-inherit", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxSpec{
+					TemplateRef: &devpilotv1alpha1.DevBoxTemplateRef{Name: "gpu-docker-tpl"},
+					Docker: &devpilotv1alpha1.DockerSpec{
+						Enabled:  true,
+						DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, tplDockerBox)).To(Succeed())
+			Expect(tplDockerBox.Spec.Docker.DataDisk.Size.IsZero()).To(BeTrue())
 		})
 
 		It("admits v0.9.0 DevBox fields, enforces deletionProtection on DELETE, and rejects invalid CEL inputs", func() {
@@ -411,15 +465,15 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 			autoStop := metav1.NewTime(now.Add(2 * time.Hour))
 			fullBox := newMinimalDevBox("v090-full", namespace)
-			fullBox.Spec.WorkingDir = "/workspace"
+			fullBox.Spec.WorkingDir = crdTestWorkspaceDir
 			fullBox.Spec.EnvFrom = []corev1.EnvFromSource{
-				{Prefix: "APP_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-cfg"}}},
+				{Prefix: crdTestEnvFromPrefix, ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-cfg"}}},
 			}
 			fullBox.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
 				{
-					Name:      "cfg",
-					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "my-cfg"}},
-					MountPath: "/etc/my-cfg",
+					Name:      crdTestCfgVolName,
+					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: crdTestCfgMapName}},
+					MountPath: crdTestCfgMountPath,
 					SubPath:   "conf/app.yaml",
 				},
 				{
@@ -432,7 +486,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 				AutoWake: true,
 				SSH: &devpilotv1alpha1.SSHAccess{
 					AuthorizedKeys:             []string{crdTestSSHPubKey},
-					Shell:                      "/bin/zsh",
+					Shell:                      crdTestZshPath,
 					AllowAgentForwarding:       true,
 					AllowReversePortForwarding: true,
 				},
@@ -451,7 +505,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					TimeZone:  "UTC",
 				},
 				RetentionExempt:    true,
-				DeletionProtection: true,
+				DeletionProtection: new(true),
 				PostCreateCommand:  []string{crdTestShPath, "-c", "echo init"},
 				PostStartCommand:   []string{crdTestShPath, "-c", "echo start"},
 			}
@@ -462,7 +516,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 				SupplementalGroups: []int64{44},
 			}
 			fullBox.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
-				HTTPGet:       &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
+				HTTPGet:       &corev1.HTTPGetAction{Path: crdTestHealthzPath, Port: intstr.FromInt32(8080)},
 				PeriodSeconds: 10,
 			}
 			fullBox.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
@@ -495,9 +549,43 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			By("blocking DELETE via webhook while deletionProtection is true, then allowing once cleared")
 			Expect(k8sClient.Delete(ctx, got)).NotTo(Succeed())
 			Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
-			got.Spec.Lifecycle.DeletionProtection = false
+			got.Spec.Lifecycle.DeletionProtection = new(false)
 			Expect(k8sClient.Update(ctx, got)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, got)).To(Succeed())
+
+			By("blocking DELETE when deletionProtection is inherited from a DevBoxTemplate and allowing explicit false opt-out")
+			delTplName := fmt.Sprintf("tpl-del-protect-%d", crdTestCounter)
+			delTpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: delTplName},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Image: crdTestImage,
+						Lifecycle: &devpilotv1alpha1.DevBoxLifecycle{
+							DeletionProtection: new(true),
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, delTpl)).To(Succeed())
+			DeferCleanup(func() {
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, delTpl))
+			})
+
+			inheritedBox := &devpilotv1alpha1.DevBox{
+				ObjectMeta: metav1.ObjectMeta{Name: "tpl-del-protected-box", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxSpec{
+					TemplateRef: &devpilotv1alpha1.DevBoxTemplateRef{Name: delTplName},
+				},
+			}
+			Expect(k8sClient.Create(ctx, inheritedBox)).To(Succeed())
+			err := k8sClient.Delete(ctx, inheritedBox)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsForbidden(err)).To(BeTrue())
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(inheritedBox), inheritedBox)).To(Succeed())
+			inheritedBox.Spec.Lifecycle.DeletionProtection = new(false)
+			Expect(k8sClient.Update(ctx, inheritedBox)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, inheritedBox)).To(Succeed())
 
 			By("rejecting invalid v0.9.0 fields via CEL and webhook")
 			badSub := newMinimalDevBox("bad-subpath", namespace)
@@ -538,9 +626,57 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			badSec.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{RunAsUser: new(int64(-1))}
 			Expect(k8sClient.Create(ctx, badSec)).NotTo(Succeed())
 
+			badSecMax := newMinimalDevBox("bad-sec-max", namespace)
+			badSecMax.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{RunAsUser: new(int64(2147483648))}
+			Expect(k8sClient.Create(ctx, badSecMax)).NotTo(Succeed())
+
+			badSecSuppMax := newMinimalDevBox("bad-sec-supp-max", namespace)
+			badSecSuppMax.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{SupplementalGroups: []int64{2147483648}}
+			Expect(k8sClient.Create(ctx, badSecSuppMax)).NotTo(Succeed())
+
+			By("rejecting empty and managed imagePullSecrets via CEL and admitting valid ones")
+			for i, badSecName := range []string{"", crdTestHostKeySecret, crdTestRegistrySecret} {
+				badPull := newMinimalDevBox(fmt.Sprintf("bad-pull-%d", i), namespace)
+				badPull.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: badSecName}}
+				Expect(k8sClient.Create(ctx, badPull)).NotTo(Succeed(), "expected imagePullSecret %q to be rejected", badSecName)
+			}
+			okPull := newMinimalDevBox("ok-pull", namespace)
+			okPull.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: crdTestPullSecret}}
+			Expect(k8sClient.Create(ctx, okPull)).To(Succeed())
+
+			By("admitting disabled docker with zero dataDisk.size through Default, CEL, and ValidateCreate")
+			disabledDockerBox := newMinimalDevBox("disabled-docker-box", namespace)
+			disabledDockerBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{
+				Enabled:  false,
+				DataDisk: &devpilotv1alpha1.DockerDiskSpec{},
+			}
+			Expect(k8sClient.Create(ctx, disabledDockerBox)).To(Succeed())
+
 			badWorkdir := newMinimalDevBox("bad-wd", namespace)
 			badWorkdir.Spec.WorkingDir = "relative/path"
 			Expect(k8sClient.Create(ctx, badWorkdir)).NotTo(Succeed())
+
+			By("rejecting non-empty probe hosts (H2) including loopback via CEL and webhook")
+			for i, host := range []string{crdTestLoopbackIPv4, crdTestLocalhost} {
+				badProbeHost := newMinimalDevBox(fmt.Sprintf("bad-probe-host-%d", i), namespace)
+				badProbeHost.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
+					HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(8080), Host: host},
+				}
+				Expect(k8sClient.Create(ctx, badProbeHost)).NotTo(Succeed())
+			}
+
+			By("rejecting invalid SSH authorizedKeys and OpenSSH options (H7) via webhook")
+			for i, badKey := range []string{
+				"ssh-ed25519 not-valid",
+				`command="/bin/false" ` + crdTestSSHPubKey,
+				`restrict ` + crdTestSSHPubKey,
+			} {
+				badSSHBox := newMinimalDevBox(fmt.Sprintf("bad-ssh-%d", i), namespace)
+				badSSHBox.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{
+					AuthorizedKeys: []string{badKey},
+				}
+				Expect(k8sClient.Create(ctx, badSSHBox)).NotTo(Succeed())
+			}
 		})
 	})
 
@@ -665,7 +801,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					Description: "Standard PyTorch training image with 200Gi root disk",
 					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
 						Image:      crdTestImage,
-						WorkingDir: "/workspace",
+						WorkingDir: crdTestWorkspaceDir,
 						RootDisk: &devpilotv1alpha1.RootDiskSpec{
 							Size:             apiresource.MustParse("200Gi"),
 							StorageClassName: crdTestStorageNVMe,
@@ -720,6 +856,76 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, badTplSecret)).NotTo(Succeed())
+
+			By("enforcing DevBoxTemplate validating webhook for cron, timezone, probe host (H2), SSH keys (H7), and L2 mounts")
+			badTplCron := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-cron-%d", crdTestCounter)},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Lifecycle: &devpilotv1alpha1.DevBoxLifecycle{
+							Schedule: &devpilotv1alpha1.DevBoxSchedule{
+								StartCron: "bad cron",
+							},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, badTplCron)).NotTo(Succeed())
+
+			badTplTZ := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-tz-%d", crdTestCounter)},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Lifecycle: &devpilotv1alpha1.DevBoxLifecycle{
+							Schedule: &devpilotv1alpha1.DevBoxSchedule{
+								StartCron: crdTestWeekdayStartCron,
+								TimeZone:  crdTestLocalTZ,
+							},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, badTplTZ)).NotTo(Succeed())
+
+			badTplProbe := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-probe-%d", crdTestCounter)},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						ReadinessProbe: &devpilotv1alpha1.DevBoxProbe{
+							HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(8080), Host: crdTestLoopbackIPv4},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, badTplProbe)).NotTo(Succeed())
+
+			badTplSSH := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-ssh-%d", crdTestCounter)},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Access: &devpilotv1alpha1.DevBoxAccess{
+							SSH: &devpilotv1alpha1.SSHAccess{
+								AuthorizedKeys: []string{`restrict ` + crdTestSSHPubKey},
+							},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, badTplSSH)).NotTo(Succeed())
+
+			badTplMount := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-mount-%d", crdTestCounter)},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Volumes: []devpilotv1alpha1.DevBoxVolume{{
+							Name:      "bad-mount",
+							EmptyDir:  &corev1.EmptyDirVolumeSource{},
+							MountPath: crdTestVarLibDevBoxPath,
+						}},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, badTplMount)).NotTo(Succeed())
 		})
 	})
 
@@ -783,7 +989,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					PinImage: true,
 					ImagePullSecrets: []devpilotv1alpha1.PrewarmSecretReference{
 						{Name: "local-regcred"},
-						{Name: "team-regcred", Namespace: namespace},
+						{Name: crdTestPullSecret, Namespace: namespace},
 					},
 				},
 			}

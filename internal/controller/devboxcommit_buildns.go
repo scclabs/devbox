@@ -28,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -108,60 +109,72 @@ func (r *DevBoxCommitReconciler) syncRegistryCredential(
 	if r.Config.RegistrySecret == "" {
 		return "", nil
 	}
-	namespace := r.buildNamespace(commit)
-	if namespace == "" {
+	suffix := r.Config.BuildNamespaceSuffixMode()
+	if suffix == "" {
 		// Isolation is explicitly off: mount the project-namespace secret directly.
 		return r.Config.RegistrySecret, nil
 	}
+	namespace, err := validateBuildNamespaceName(commit.Namespace, suffix)
+	if err != nil {
+		return "", err
+	}
 
+	if err := r.ensureBuildNamespace(ctx, namespace, commit.Namespace); err != nil {
+		return "", err
+	}
 	source, err := r.readRegistryCredential(ctx, commit.Namespace, namespace)
 	if err != nil {
 		return "", err
 	}
-	if err := r.ensureBuildNamespace(ctx, namespace, commit.Namespace); err != nil {
-		return "", err
-	}
 	// If the authoritative secret already lives in the build namespace, mount
-	// it in place without rewriting its metadata. Otherwise mirror the legacy
-	// project-namespace secret into the build namespace.
+	// it in place without rewriting its metadata. Otherwise (when
+	// --commit-allow-legacy-project-secret is explicitly enabled) mirror the
+	// project-namespace dockerconfig secret into the build namespace.
 	if source.Namespace != namespace {
 		durable := credentialCopy(namespace, source.Name, source, map[string]string{
 			LabelManagedBy:  ValueManagedBy,
 			LabelProjectNS:  commit.Namespace,
 			LabelCredential: source.Name,
 		}, nil)
-		if err := r.upsertCredential(ctx, durable, false); err != nil {
+		if err := r.upsertCredential(ctx, durable); err != nil {
 			return "", err
 		}
 	}
 	return source.Name, nil
 }
 
-// readRegistryCredential finds the push credential, preferring the isolated
-// build namespace and falling back to the project namespace for backwards
-// compatibility with clusters that have not yet moved the source secret.
+// readRegistryCredential finds the push credential, strictly preferring the
+// isolated build namespace so a tenant cannot shadow the authoritative push
+// secret from their own namespace. Fallback to the project namespace is enabled
+// only when --commit-allow-legacy-project-secret is explicitly true.
 func (r *DevBoxCommitReconciler) readRegistryCredential(
 	ctx context.Context, projectNamespace, buildNamespace string,
 ) (*corev1.Secret, error) {
 	source := &corev1.Secret{}
-	// Check project namespace first only if the legacy secret exists there so
-	// rotations of a project-side source still refresh the durable copy;
-	// otherwise read straight from the build namespace.
-	key := types.NamespacedName{Namespace: projectNamespace, Name: r.Config.RegistrySecret}
-	err := r.Get(ctx, key, source)
+	buildKey := types.NamespacedName{Namespace: buildNamespace, Name: r.Config.RegistrySecret}
+	err := r.reader().Get(ctx, buildKey, source)
 	if err == nil {
 		return source, nil
 	}
 	if !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("read registry secret %s: %w", key, err)
+		return nil, fmt.Errorf("read registry secret %s: %w", buildKey, err)
 	}
-	key.Namespace = buildNamespace
-	if err := r.Get(ctx, key, source); err != nil {
+	if !r.Config.CommitAllowLegacyProjectSecret {
+		return nil, fmt.Errorf("%w: registry secret %s does not exist in isolated build namespace %s "+
+			"(provision it in %s or enable --commit-allow-legacy-project-secret)",
+			errRegistryCredentialPermanent, r.Config.RegistrySecret, buildNamespace, buildNamespace)
+	}
+	projectKey := types.NamespacedName{Namespace: projectNamespace, Name: r.Config.RegistrySecret}
+	if err := r.reader().Get(ctx, projectKey, source); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("registry secret %s does not exist in %s or %s",
-				r.Config.RegistrySecret, projectNamespace, buildNamespace)
+			return nil, fmt.Errorf("%w: registry secret %s does not exist in %s or %s",
+				errRegistryCredentialPermanent, r.Config.RegistrySecret, buildNamespace, projectNamespace)
 		}
-		return nil, fmt.Errorf("read registry secret %s: %w", key, err)
+		return nil, fmt.Errorf("read registry secret %s: %w", projectKey, err)
+	}
+	if source.Type != corev1.SecretTypeDockerConfigJson {
+		return nil, fmt.Errorf("%w: legacy project registry secret %s has unsupported type %q; expected %s",
+			errRegistryCredentialPermanent, projectKey, source.Type, corev1.SecretTypeDockerConfigJson)
 	}
 	return source, nil
 }
@@ -185,63 +198,87 @@ func credentialCopy(
 	}
 }
 
-// ensureBuildNamespace creates the build namespace on first use, labelled with
-// the project it belongs to so the platform can find them.
+// ensureBuildNamespace creates the build namespace on first use and strictly
+// verifies ownership labels so an unrelated pre-existing namespace can never
+// be used as an isolated commit target.
 func (r *DevBoxCommitReconciler) ensureBuildNamespace(ctx context.Context, name, projectNamespace string) error {
-	ns := &corev1.Namespace{}
-	err := r.Get(ctx, types.NamespacedName{Name: name}, ns)
-	if err == nil {
-		return nil
+	if len(name) > 63 || len(validation.IsDNS1123Label(name)) > 0 {
+		return fmt.Errorf("%w: invalid build namespace name %q", errRegistryCredentialPermanent, name)
 	}
-	if !apierrors.IsNotFound(err) {
+	ns := &corev1.Namespace{}
+	err := r.reader().Get(ctx, types.NamespacedName{Name: name}, ns)
+	if apierrors.IsNotFound(err) {
+		created := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+				Labels: map[string]string{
+					LabelManagedBy: ValueManagedBy,
+					LabelProjectNS: projectNamespace,
+				},
+			},
+		}
+		if createErr := r.Create(ctx, created); createErr != nil {
+			if apierrors.IsAlreadyExists(createErr) {
+				if getErr := r.reader().Get(ctx, types.NamespacedName{Name: name}, ns); getErr != nil {
+					return fmt.Errorf("get build namespace %s: %w", name, getErr)
+				}
+			} else {
+				return fmt.Errorf("create build namespace %s: %w", name, createErr)
+			}
+		} else {
+			ns = created
+			logf.FromContext(ctx).Info("Created build namespace", "namespace", name, "project", projectNamespace)
+		}
+	} else if err != nil {
 		return fmt.Errorf("get build namespace %s: %w", name, err)
 	}
-	created := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-			Labels: map[string]string{
-				LabelManagedBy: ValueManagedBy,
-				LabelProjectNS: projectNamespace,
-			},
-		},
+
+	if !ns.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("build namespace %s is terminating", name)
 	}
-	if err := r.Create(ctx, created); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("create build namespace %s: %w", name, err)
+	if ns.Labels[LabelManagedBy] != ValueManagedBy || ns.Labels[LabelProjectNS] != projectNamespace {
+		return fmt.Errorf("%w: build namespace %s is not labeled as managed by devbox for project %s",
+			errResourceNotOwned, name, projectNamespace)
 	}
-	logf.FromContext(ctx).Info("Created build namespace", "namespace", name, "project", projectNamespace)
-	return nil
+	return ensureBuildNamespaceNetworkPolicy(ctx, r.Client, r.reader(), name, r.Config)
 }
 
 // upsertCredential writes a credential copy, replacing an existing one whose
-// payload or type drifted from the source. requireOwned guards the per-commit
-// copy that lives in a tenant-writable namespace: if a tenant squatted the
-// name, devbox must fail rather than hand them the real credential by overwriting
-// it.
-func (r *DevBoxCommitReconciler) upsertCredential(ctx context.Context, desired *corev1.Secret, requireOwned bool) error {
+// payload or type drifted from the source. Immutable secrets are replaced via
+// Delete + Create.
+func (r *DevBoxCommitReconciler) upsertCredential(ctx context.Context, desired *corev1.Secret) error {
 	existing := &corev1.Secret{}
-	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	err := r.reader().Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	switch {
 	case apierrors.IsNotFound(err):
-		if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create credential copy %s/%s: %w", desired.Namespace, desired.Name, err)
+		if createErr := r.Create(ctx, desired); createErr != nil && !apierrors.IsAlreadyExists(createErr) {
+			return fmt.Errorf("create credential copy %s/%s: %w", desired.Namespace, desired.Name, createErr)
 		}
 		return nil
 	case err != nil:
 		return fmt.Errorf("get credential copy %s/%s: %w", desired.Namespace, desired.Name, err)
 	}
 
-	if requireOwned && existing.Labels[LabelManagedBy] != ValueManagedBy {
-		// Overwriting would hand the real push credential to whoever squatted
-		// the name; the copy is only ever refreshed when devbox created it.
-		return fmt.Errorf("secret %s/%s already exists and is not managed by devbox; delete or rename it and retry the commit",
-			desired.Namespace, desired.Name)
+	if existing.Labels[LabelManagedBy] != ValueManagedBy {
+		// Never overwrite an unmanaged secret.
+		return fmt.Errorf("%w: secret %s/%s already exists and is not managed by devbox; delete or rename it and retry the commit",
+			errResourceNotOwned, desired.Namespace, desired.Name)
 	}
 
 	if existing.Type == desired.Type && sameSecretData(existing.Data, desired.Data) &&
 		len(existing.OwnerReferences) == len(desired.OwnerReferences) {
 		return nil
 	}
-	existing.Immutable = nil
+	if existing.Immutable != nil && *existing.Immutable {
+		if delErr := r.Delete(ctx, existing); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return fmt.Errorf("delete immutable credential copy %s/%s: %w", desired.Namespace, desired.Name, delErr)
+		}
+		if createErr := r.Create(ctx, desired); createErr != nil {
+			return fmt.Errorf("recreate immutable credential copy %s/%s: %w", desired.Namespace, desired.Name, createErr)
+		}
+		logf.FromContext(ctx).Info("Recreated immutable credential copy", "namespace", desired.Namespace, "name", desired.Name)
+		return nil
+	}
 	existing.Type = desired.Type
 	existing.Data = desired.Data
 	existing.OwnerReferences = desired.OwnerReferences
@@ -266,7 +303,7 @@ func (r *DevBoxCommitReconciler) releaseRegistryCredential(ctx context.Context, 
 		Name:      commit.Name + CommitRegistrySuffix,
 	}}
 	existing := &corev1.Secret{}
-	err := r.Get(ctx, client.ObjectKeyFromObject(secret), existing)
+	err := r.reader().Get(ctx, client.ObjectKeyFromObject(secret), existing)
 	switch {
 	case apierrors.IsNotFound(err):
 		return nil
@@ -297,8 +334,19 @@ func sameSecretData(a, b map[string][]byte) bool {
 	return true
 }
 
-// validBuildNamespaceSuffix rejects a suffix that would fold into the project
-// namespace or produce an illegal name.
+// validBuildNamespaceSuffix rejects a suffix that is empty, too long, or could
+// produce an illegal DNS-1123 label when appended to a project namespace.
 func validBuildNamespaceSuffix(suffix string) bool {
-	return !strings.ContainsAny(suffix, " /:")
+	if suffix == "" || len(suffix) >= 63 {
+		return false
+	}
+	return len(validation.IsDNS1123Label("a"+suffix)) == 0
+}
+
+func validateBuildNamespaceName(projectNS, suffix string) (string, error) {
+	ns := projectNS + suffix
+	if len(ns) > 63 || len(validation.IsDNS1123Label(ns)) > 0 {
+		return "", fmt.Errorf("%w: isolated build namespace %q exceeds RFC 1123 label rules (max 63 chars)", errRegistryCredentialPermanent, ns)
+	}
+	return ns, nil
 }

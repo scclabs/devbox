@@ -19,6 +19,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -37,55 +42,70 @@ const (
 	// NetworkPolicySuffix is appended to the DevBox name for the optional
 	// operator-managed tenant isolation NetworkPolicy.
 	NetworkPolicySuffix = "-netpol"
+	// BuildNamespaceNetworkPolicyName is the NetworkPolicy applied inside
+	// isolated commit build namespaces when tenant NetworkPolicies are enabled.
+	BuildNamespaceNetworkPolicyName = "devbox-commit-build-netpol"
 
-	dnsServicePort int32 = 53
-	// cloudMetadataLinkLocalCIDR blocks link-local and cloud metadata IMDS
-	// endpoints (169.254.169.254/32 across AWS/GCP/OpenStack/Azure).
+	dnsServicePort             int32 = 53
+	coreDNSServicePort         int32 = 5353
+	namespaceMetadataNameLabel       = "kubernetes.io/metadata.name"
+	kubeSystemNamespace              = "kube-system"
+
+	// Default IPv4 and IPv6 non-public / private ranges blocked from tenant
+	// and commit-build egress unless explicitly allowed via
+	// --tenant-netpol-allowed-internal-cidrs.
+	ipv4ThisNetworkCIDR        = "0.0.0.0/8"
+	rfc1918ClassACIDR          = "10.0.0.0/8"
+	cgnatCIDR                  = "100.64.0.0/10"
+	alibabaMetadataCIDR        = "100.100.100.200/32"
+	ipv4LoopbackCIDR           = "127.0.0.0/8"
 	cloudMetadataLinkLocalCIDR = "169.254.0.0/16"
-	// alibabaMetadataCIDR blocks the Alibaba Cloud metadata service endpoint.
-	alibabaMetadataCIDR = "100.100.100.200/32"
+	rfc1918ClassBCIDR          = "172.16.0.0/12"
+	rfc1918ClassCCIDR          = "192.168.0.0/16"
+	ipv6LoopbackCIDR           = "::1/128"
+	nat64WellKnownCIDR         = "64:ff9b::/96"
+	nat64LocalUseCIDR          = "64:ff9b:1::/48"
+	ipv6ULACIDR                = "fc00::/7"
+	awsIPv6MetadataCIDR        = "fd00:ec2::254/128"
+	ipv6LinkLocalCIDR          = "fe80::/10"
+	defaultIPv4EgressCIDR      = "0.0.0.0/0"
+	defaultIPv6EgressCIDR      = "::/0"
 )
 
 // ensureTenantNetworkPolicy reconciles the optional tenant isolation
 // NetworkPolicy (<devbox>-netpol) when Config.EnableTenantNetworkPolicy is
-// enabled, or deletes any owned policy idempotently when disabled.
+// enabled. When disabled, it returns immediately without issuing cached reads
+// so no cluster-wide NetworkPolicy informer is started when NetworkPolicy RBAC
+// is feature-gated off.
 func (r *DevBoxReconciler) ensureTenantNetworkPolicy(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	if !r.Config.EnableTenantNetworkPolicy {
+		return nil
+	}
 	log := logf.FromContext(ctx)
 	key := client.ObjectKey{Namespace: box.Namespace, Name: box.Name + NetworkPolicySuffix}
 
-	if !r.Config.EnableTenantNetworkPolicy {
-		existing := &networkingv1.NetworkPolicy{}
-		err := r.Get(ctx, key, existing)
-		if isNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("get networkpolicy %s: %w", key.Name, err)
-		}
-		if !isOwnedByDevBox(existing, box) {
-			return nil
-		}
-		if delErr := r.Delete(ctx, existing); delErr != nil && !isNotFound(delErr) {
-			return fmt.Errorf("delete networkpolicy %s: %w", existing.Name, delErr)
-		}
-		log.Info("Deleted tenant NetworkPolicy", "networkPolicy", existing.Name)
-		return nil
-	}
-
-	wanted := tenantNetworkPolicy(box)
+	wanted := tenantNetworkPolicy(box, r.Config)
 	existing := &networkingv1.NetworkPolicy{}
 	err := r.Get(ctx, key, existing)
 	if isNotFound(err) {
 		if ownerErr := ctrlSetOwner(wanted, box, r.Scheme); ownerErr != nil {
 			return fmt.Errorf("set owner reference on networkpolicy %s: %w", wanted.Name, ownerErr)
 		}
-		if createErr := r.Create(ctx, wanted); createErr != nil && !isAlreadyExists(createErr) {
-			return fmt.Errorf("create networkpolicy %s: %w", wanted.Name, createErr)
+		if createErr := r.Create(ctx, wanted); createErr != nil {
+			if isAlreadyExists(createErr) {
+				// Re-read live via APIReader so an unlabelled foreign policy
+				// hidden from the managed-by cache selector is detected cleanly.
+				if getErr := r.reader().Get(ctx, key, existing); getErr != nil {
+					return fmt.Errorf("get networkpolicy %s: %w", wanted.Name, getErr)
+				}
+			} else {
+				return fmt.Errorf("create networkpolicy %s: %w", wanted.Name, createErr)
+			}
+		} else {
+			log.Info("Created tenant NetworkPolicy", "networkPolicy", wanted.Name)
+			return nil
 		}
-		log.Info("Created tenant NetworkPolicy", "networkPolicy", wanted.Name)
-		return nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return fmt.Errorf("get networkpolicy %s: %w", wanted.Name, err)
 	}
 	if !isOwnedByDevBox(existing, box) {
@@ -111,8 +131,12 @@ func (r *DevBoxReconciler) ensureTenantNetworkPolicy(ctx context.Context, box *d
 }
 
 // tenantNetworkPolicy builds the desired Ingress/Egress isolation policy for a
-// DevBox workload Pod.
-func tenantNetworkPolicy(box *devpilotv1alpha1.DevBox) *networkingv1.NetworkPolicy {
+// DevBox workload Pod. Gateway ingress is strictly scoped to explicit or
+// auto-derived gateway namespaces (never a wildcard namespace selector), DNS
+// egress is scoped to kube-system CoreDNS/kube-dns, and both IPv4 and IPv6
+// egress block link-local, loopback, cloud IMDS, the Kubernetes API server IP,
+// and any operator-configured blocked CIDRs.
+func tenantNetworkPolicy(box *devpilotv1alpha1.DevBox, cfg Config) *networkingv1.NetworkPolicy {
 	ingress := []networkingv1.NetworkPolicyIngressRule{
 		{
 			// Allow pods within the same tenant namespace.
@@ -122,41 +146,26 @@ func tenantNetworkPolicy(box *devpilotv1alpha1.DevBox) *networkingv1.NetworkPoli
 		},
 	}
 	if accessPorts := tenantNetworkPolicyIngressPorts(box); len(accessPorts) > 0 {
-		// Allow northbound gateways in any namespace to reach declared access ports.
-		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
-			From: []networkingv1.NetworkPolicyPeer{
-				{NamespaceSelector: &metav1.LabelSelector{}},
-			},
-			Ports: accessPorts,
-		})
+		if peers := tenantGatewayIngressPeers(cfg); len(peers) > 0 {
+			ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
+				From:  peers,
+				Ports: accessPorts,
+			})
+		}
 	}
 
-	egress := []networkingv1.NetworkPolicyEgressRule{
-		{
-			// Allow DNS resolution over UDP and TCP to cluster or node-local DNS.
-			Ports: []networkingv1.NetworkPolicyPort{
-				{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt32(dnsServicePort))},
-				{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(dnsServicePort))},
-			},
-		},
-		{
+	external := externalEgressRules(cfg)
+	egress := make([]networkingv1.NetworkPolicyEgressRule, 0, 2+len(external))
+	egress = append(egress,
+		dnsEgressRule(),
+		networkingv1.NetworkPolicyEgressRule{
 			// Allow communication with peers in the same tenant namespace.
 			To: []networkingv1.NetworkPolicyPeer{
 				{PodSelector: &metav1.LabelSelector{}},
 			},
 		},
-		{
-			// Allow external egress while blocking link-local / cloud IMDS endpoints.
-			To: []networkingv1.NetworkPolicyPeer{
-				{
-					IPBlock: &networkingv1.IPBlock{
-						CIDR:   "0.0.0.0/0",
-						Except: []string{cloudMetadataLinkLocalCIDR, alibabaMetadataCIDR},
-					},
-				},
-			},
-		},
-	}
+	)
+	egress = append(egress, external...)
 
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -182,6 +191,260 @@ func tenantNetworkPolicy(box *devpilotv1alpha1.DevBox) *networkingv1.NetworkPoli
 			Egress:  egress,
 		},
 	}
+}
+
+// buildNamespaceNetworkPolicy constructs a deny-all-ingress, hardened-egress
+// NetworkPolicy for DevBoxCommit helper Pods running in an isolated build
+// namespace.
+func buildNamespaceNetworkPolicy(buildNS string, cfg Config) *networkingv1.NetworkPolicy {
+	external := externalEgressRules(cfg)
+	egress := make([]networkingv1.NetworkPolicyEgressRule, 0, 1+len(external))
+	egress = append(egress, dnsEgressRule())
+	egress = append(egress, external...)
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      BuildNamespaceNetworkPolicyName,
+			Namespace: buildNS,
+			Labels: map[string]string{
+				LabelManagedBy: ValueManagedBy,
+			},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					LabelManagedBy:    ValueManagedBy,
+					LabelWorkloadRole: WorkloadRoleHelper,
+				},
+			},
+			PolicyTypes: []networkingv1.PolicyType{
+				networkingv1.PolicyTypeIngress,
+				networkingv1.PolicyTypeEgress,
+			},
+			Egress: egress,
+		},
+	}
+}
+
+// ensureBuildNamespaceNetworkPolicy creates or reconciles the build-namespace
+// NetworkPolicy for isolated DevBoxCommit Jobs when tenant NetworkPolicies are
+// enabled.
+func ensureBuildNamespaceNetworkPolicy(
+	ctx context.Context, c client.Client, reader client.Reader, buildNS string, cfg Config,
+) error {
+	if !cfg.EnableTenantNetworkPolicy || strings.TrimSpace(buildNS) == "" {
+		return nil
+	}
+	if reader == nil {
+		reader = c
+	}
+	wanted := buildNamespaceNetworkPolicy(buildNS, cfg)
+	key := client.ObjectKeyFromObject(wanted)
+	existing := &networkingv1.NetworkPolicy{}
+	err := reader.Get(ctx, key, existing)
+	if isNotFound(err) {
+		if createErr := c.Create(ctx, wanted); createErr != nil {
+			if isAlreadyExists(createErr) {
+				if getErr := reader.Get(ctx, key, existing); getErr != nil {
+					return fmt.Errorf("get build networkpolicy %s/%s: %w", buildNS, wanted.Name, getErr)
+				}
+			} else {
+				return fmt.Errorf("create build networkpolicy %s/%s: %w", buildNS, wanted.Name, createErr)
+			}
+		} else {
+			logf.FromContext(ctx).Info("Created build namespace NetworkPolicy",
+				"namespace", buildNS, "networkPolicy", wanted.Name)
+			return nil
+		}
+	} else if err != nil {
+		return fmt.Errorf("get build networkpolicy %s/%s: %w", buildNS, wanted.Name, err)
+	}
+	if existing.Labels[LabelManagedBy] != ValueManagedBy {
+		return fmt.Errorf("%w: networkpolicy %s/%s", errResourceNotOwned, existing.Namespace, existing.Name)
+	}
+	if equality.Semantic.DeepEqual(existing.Spec, wanted.Spec) {
+		return nil
+	}
+	before := existing.DeepCopy()
+	existing.Spec = wanted.Spec
+	if patchErr := c.Patch(ctx, existing, client.MergeFrom(before)); patchErr != nil {
+		return fmt.Errorf("update build networkpolicy %s/%s: %w", buildNS, wanted.Name, patchErr)
+	}
+	logf.FromContext(ctx).Info("Updated build namespace NetworkPolicy",
+		"namespace", buildNS, "networkPolicy", wanted.Name)
+	return nil
+}
+
+func tenantGatewayIngressPeers(cfg Config) []networkingv1.NetworkPolicyPeer {
+	namespaces := resolveTenantNetPolGatewayNamespaces(cfg)
+	if len(namespaces) == 0 {
+		return nil
+	}
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(namespaces))
+	for _, ns := range namespaces {
+		peer := networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{namespaceMetadataNameLabel: ns},
+			},
+		}
+		if len(cfg.TenantNetPolGatewayPodSelector) > 0 {
+			peer.PodSelector = &metav1.LabelSelector{
+				MatchLabels: maps.Clone(cfg.TenantNetPolGatewayPodSelector),
+			}
+		}
+		peers = append(peers, peer)
+	}
+	return peers
+}
+
+func resolveTenantNetPolGatewayNamespaces(cfg Config) []string {
+	var raw []string
+	if len(cfg.TenantNetPolGatewayNamespaces) > 0 {
+		raw = cfg.TenantNetPolGatewayNamespaces
+	} else {
+		if cfg.AccessHTTPGateway.Name != "" && cfg.AccessHTTPGateway.Namespace != "" {
+			raw = append(raw, cfg.AccessHTTPGateway.Namespace)
+		}
+		if cfg.AccessSSHGateway.Name != "" && cfg.AccessSSHGateway.Namespace != "" {
+			raw = append(raw, cfg.AccessSSHGateway.Namespace)
+		}
+		if cfg.AccessTCPGateway.Name != "" && cfg.AccessTCPGateway.Namespace != "" {
+			raw = append(raw, cfg.AccessTCPGateway.Namespace)
+		}
+		if cfg.WakeProxyEnabled() {
+			if opNS := strings.TrimSpace(os.Getenv("DEVBOX_NAMESPACE")); opNS != "" {
+				raw = append(raw, opNS)
+			}
+		}
+	}
+	out := make([]string, 0, len(raw))
+	for _, ns := range raw {
+		if trimmed := strings.TrimSpace(ns); trimmed != "" && !slices.Contains(out, trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func dnsEgressRule() networkingv1.NetworkPolicyEgressRule {
+	return networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{
+			{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{namespaceMetadataNameLabel: kubeSystemNamespace},
+				},
+				PodSelector: &metav1.LabelSelector{
+					MatchExpressions: []metav1.LabelSelectorRequirement{
+						{
+							Key:      "k8s-app",
+							Operator: metav1.LabelSelectorOpIn,
+							Values:   []string{"kube-dns", "coredns"},
+						},
+					},
+				},
+			},
+		},
+		Ports: []networkingv1.NetworkPolicyPort{
+			{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt32(dnsServicePort))},
+			{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(dnsServicePort))},
+			{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt32(coreDNSServicePort))},
+			{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(coreDNSServicePort))},
+		},
+	}
+}
+
+func externalEgressRules(cfg Config) []networkingv1.NetworkPolicyEgressRule {
+	exceptV4 := []string{
+		ipv4ThisNetworkCIDR,
+		rfc1918ClassACIDR,
+		cgnatCIDR,
+		alibabaMetadataCIDR,
+		ipv4LoopbackCIDR,
+		cloudMetadataLinkLocalCIDR,
+		rfc1918ClassBCIDR,
+		rfc1918ClassCCIDR,
+	}
+	exceptV6 := []string{
+		ipv6LoopbackCIDR,
+		nat64WellKnownCIDR,
+		nat64LocalUseCIDR,
+		ipv6ULACIDR,
+		awsIPv6MetadataCIDR,
+		ipv6LinkLocalCIDR,
+	}
+
+	if k8sHost := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")); k8sHost != "" {
+		if addr, err := netip.ParseAddr(k8sHost); err == nil {
+			addr = addr.Unmap()
+			if addr.Is4() {
+				exceptV4 = appendUniqueString(exceptV4, addr.String()+"/32")
+			} else if addr.Is6() {
+				exceptV6 = appendUniqueString(exceptV6, addr.String()+"/128")
+			}
+		}
+	}
+	for _, raw := range cfg.TenantNetPolBlockedCIDRs {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			masked := pfx.Masked()
+			if masked.Addr().Is4() {
+				exceptV4 = appendUniqueString(exceptV4, masked.String())
+			} else {
+				exceptV6 = appendUniqueString(exceptV6, masked.String())
+			}
+		}
+	}
+	slices.Sort(exceptV4)
+	slices.Sort(exceptV6)
+
+	rules := []networkingv1.NetworkPolicyEgressRule{
+		{
+			To: []networkingv1.NetworkPolicyPeer{
+				{
+					IPBlock: &networkingv1.IPBlock{
+						CIDR:   defaultIPv4EgressCIDR,
+						Except: exceptV4,
+					},
+				},
+			},
+		},
+		{
+			To: []networkingv1.NetworkPolicyPeer{
+				{
+					IPBlock: &networkingv1.IPBlock{
+						CIDR:   defaultIPv6EgressCIDR,
+						Except: exceptV6,
+					},
+				},
+			},
+		},
+	}
+
+	if len(cfg.TenantNetPolAllowedInternalCIDRs) > 0 {
+		allowed := make([]string, 0, len(cfg.TenantNetPolAllowedInternalCIDRs))
+		for _, raw := range cfg.TenantNetPolAllowedInternalCIDRs {
+			if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+				allowed = appendUniqueString(allowed, pfx.Masked().String())
+			}
+		}
+		slices.Sort(allowed)
+		if len(allowed) > 0 {
+			peers := make([]networkingv1.NetworkPolicyPeer, 0, len(allowed))
+			for _, cidr := range allowed {
+				peers = append(peers, networkingv1.NetworkPolicyPeer{
+					IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+				})
+			}
+			rules = append(rules, networkingv1.NetworkPolicyEgressRule{To: peers})
+		}
+	}
+	return rules
+}
+
+func appendUniqueString(dst []string, v string) []string {
+	if v == "" || slices.Contains(dst, v) {
+		return dst
+	}
+	return append(dst, v)
 }
 
 func tenantNetworkPolicyIngressPorts(box *devpilotv1alpha1.DevBox) []networkingv1.NetworkPolicyPort {

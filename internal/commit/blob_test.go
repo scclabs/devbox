@@ -17,26 +17,33 @@ limitations under the License.
 package commit
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+
+	"github.com/scclabs/devbox/internal/netutil"
 )
+
+const testV2PingPath = "/v2/"
 
 // fakeRegistry speaks just enough of the OCI distribution upload protocol to
 // exercise the chunked uploader: sessions, ranged PATCHes, GET for the offset
@@ -72,7 +79,7 @@ func (f *fakeRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	path := r.URL.Path
 	switch {
-	case r.Method == http.MethodGet && (path == "/v2/" || path == "/v2"):
+	case r.Method == http.MethodGet && (path == testV2PingPath || path == "/v2"):
 		// The transport pings this before its first upload.
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodHead && strings.HasPrefix(path, "/v2/") && strings.Contains(path, "/blobs/"):
@@ -284,7 +291,7 @@ func TestAbsoluteRejectsDowngradeAndInternalTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := absolute(repo, "/v2/team-a/app/blobs/uploads/123"); err != nil || got != "https://registry.example.com/v2/team-a/app/blobs/uploads/123" {
+	if got, err := absolute(repo, false, "/v2/team-a/app/blobs/uploads/123"); err != nil || got != "https://registry.example.com/v2/team-a/app/blobs/uploads/123" {
 		t.Fatalf("relative location = %q, err = %v", got, err)
 	}
 	for _, bad := range []string{
@@ -295,16 +302,16 @@ func TestAbsoluteRejectsDowngradeAndInternalTargets(t *testing.T) {
 		"https://metadata.google.internal/computeMetadata/v1/",
 		"file:///etc/passwd",
 	} {
-		if got, err := absolute(repo, bad); err == nil {
+		if got, err := absolute(repo, false, bad); err == nil {
 			t.Errorf("expected location %q to be rejected, got %q", bad, got)
 		}
 	}
 	// External HTTPS storage host (e.g. S3 presigned URL) is permitted, and treated as cross-origin.
 	ext := "https://storage.googleapis.com/bucket/upload?sig=abc"
-	if got, err := absolute(repo, ext); err != nil || got != ext {
+	if got, err := absolute(repo, false, ext); err != nil || got != ext {
 		t.Fatalf("external https location = %q, err = %v", got, err)
 	}
-	if isSameOrigin(repo, ext) {
+	if isSameOrigin(repo, safeTransportOptionsForRepo(repo, false), ext) {
 		t.Fatal("external storage host must not be classified as same-origin")
 	}
 }
@@ -330,7 +337,7 @@ func TestUploadStripsAuthHeaderOnCrossOriginLocation(t *testing.T) {
 	blobUploaded := false
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v2/":
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodHead:
 			if blobUploaded {
@@ -349,8 +356,9 @@ func TestUploadStripsAuthHeaderOnCrossOriginLocation(t *testing.T) {
 	defer registry.Close()
 
 	uploader := &RegistryUploader{
-		ChunkSize: 1024,
-		Auth:      &authn.Basic{Username: "robot", Password: "secret-password"},
+		ChunkSize:         1024,
+		Auth:              &authn.Basic{Username: "robot", Password: "secret-password"},
+		extraAllowedHosts: []string{external.Listener.Addr().String()},
 	}
 	layer := layerOf(t, []byte("hello cross-origin"))
 	if err := uploader.Upload(context.Background(), registry.Listener.Addr().String()+"/team/app", layer); err != nil {
@@ -381,19 +389,534 @@ func TestUploadSSRFBlocked(t *testing.T) {
 		if parseErr != nil {
 			t.Fatalf("parse %q: %v", rawURL, parseErr)
 		}
-		if err := validateUploadTarget(remoteRepo, parsed); err == nil {
+		if err := validateUploadTarget(remoteRepo, false, parsed); err == nil {
 			t.Errorf("validateUploadTarget(%q) unexpectedly succeeded", rawURL)
 		}
 	}
 
-	// Verify resolved-IP dialer rejects loopback/IMDS IPs when allowLoopback=false.
-	if err := validateUploadIP(net.ParseIP("127.0.0.1"), nil, false); err == nil {
-		t.Error("expected validateUploadIP(127.0.0.1, allowLoopback=false) to fail")
+	// Verify in-cluster *.local registry requires HTTPS unless plainHTTP/name.Insecure is explicitly requested.
+	inClusterHTTPSRepo, err := name.NewRepository("zot.llmdev.svc.cluster.local:5000/team/app")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := validateUploadIP(net.ParseIP("fd00:ec2::254"), nil, true); err == nil {
-		t.Error("expected validateUploadIP(fd00:ec2::254) to fail even when allowLoopback=true")
+	selfHTTPURL, _ := url.Parse("http://zot.llmdev.svc.cluster.local:5000/v2/team/app/blobs/uploads/1")
+	selfHTTPSURL, _ := url.Parse("https://zot.llmdev.svc.cluster.local:5000/v2/team/app/blobs/uploads/1")
+	if err := validateUploadTarget(inClusterHTTPSRepo, false, selfHTTPURL); err == nil {
+		t.Error("expected *.local registry without plainHTTP to reject http:// upload target")
 	}
-	if err := validateUploadIP(net.ParseIP("10.96.0.1"), net.ParseIP("10.96.0.1"), true); err == nil {
-		t.Error("expected validateUploadIP to reject Kubernetes API IP")
+	if err := validateUploadTarget(inClusterHTTPSRepo, false, selfHTTPSURL); err != nil {
+		t.Errorf("expected *.local registry without plainHTTP to allow https:// self target: %v", err)
+	}
+	if got, err := absolute(inClusterHTTPSRepo, false, "/v2/team/app/blobs/uploads/1"); err != nil || got != selfHTTPSURL.String() {
+		t.Errorf("absolute(*.local, plainHTTP=false) = %q, err = %v; want %q", got, err, selfHTTPSURL.String())
+	}
+
+	// Verify in-cluster registry with plainHTTP=true is allowed for itself while cross-origin
+	// cluster-internal, private RFC1918, loopback, and metadata targets remain blocked.
+	inClusterRepo, err := name.NewRepository("zot.llmdev.svc.cluster.local:5000/team/app", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateUploadTarget(inClusterRepo, true, selfHTTPURL); err != nil {
+		t.Errorf("in-cluster registry self URL unexpectedly rejected: %v", err)
+	}
+	if got, err := absolute(inClusterRepo, true, "/v2/team/app/blobs/uploads/1"); err != nil || got != selfHTTPURL.String() {
+		t.Errorf("absolute(*.local, plainHTTP=true) = %q, err = %v; want %q", got, err, selfHTTPURL.String())
+	}
+	for _, cross := range []string{
+		"http://other.llmdev.svc.cluster.local:5000/v2/blobs",
+		"http://10.96.0.1:443/api",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:8080/admin",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+	} {
+		parsed, parseErr := url.Parse(cross)
+		if parseErr != nil {
+			t.Fatalf("parse %q: %v", cross, parseErr)
+		}
+		if err := validateUploadTarget(inClusterRepo, true, parsed); err == nil {
+			t.Errorf("validateUploadTarget(%q) unexpectedly succeeded for in-cluster repo", cross)
+		}
+	}
+
+	// Verify a loopback registry on 127.0.0.1:5000 cannot redirect to a different loopback port.
+	loopbackRepo, err := name.NewRepository("127.0.0.1:5000/team/app", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopbackOpts := safeTransportOptionsForRepo(loopbackRepo, true)
+	if loopbackOpts.AllowLoopback {
+		t.Fatal("safeTransportOptionsForRepo must keep AllowLoopback=false and scope via AllowedHosts")
+	}
+	if err := validateUploadTarget(loopbackRepo, true, mustParseURL(t, "http://127.0.0.1:5000/v2/team/app/blobs/uploads/1")); err != nil {
+		t.Errorf("same loopback host:port unexpectedly rejected: %v", err)
+	}
+	for _, otherLoopback := range []string{
+		"http://127.0.0.1:8080/admin",
+		"http://localhost:5000/v2/blobs",
+		"http://[::1]:5000/v2/blobs",
+	} {
+		if err := validateUploadTarget(loopbackRepo, true, mustParseURL(t, otherLoopback)); err == nil {
+			t.Errorf("loopback registry unexpectedly allowed cross-port/host target %q", otherLoopback)
+		}
+	}
+
+	// Verify NewSafeTransport itself enforces IMDS/loopback blocks at dial time.
+	tr := netutil.NewSafeTransport(safeTransportOptionsForRepo(remoteRepo, false))
+	if _, err := tr.DialContext(context.Background(), "tcp", "127.0.0.1:80"); err == nil {
+		t.Error("expected safe transport to reject dialing 127.0.0.1 for non-loopback repo")
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "[fd00:ec2::254]:80"); err == nil {
+		t.Error("expected safe transport to reject dialing AWS IPv6 IMDS")
+	}
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", raw, err)
+	}
+	return u
+}
+
+func TestUploadCrossRepoBlobMount201(t *testing.T) {
+	var postMount, postFrom string
+	var patches, puts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/"):
+			postMount = r.URL.Query().Get("mount")
+			postFrom = r.URL.Query().Get("from")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch:
+			patches++
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut:
+			puts++
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	layer := layerOf(t, []byte("base-layer-bytes"))
+	digest, _ := layer.Digest()
+	u := uploaderFor(1024)
+	if err := u.UploadBlobs(context.Background(), server.Listener.Addr().String()+"/dest/app", "base/img", []v1.Layer{layer}); err != nil {
+		t.Fatalf("UploadBlobs: %v", err)
+	}
+	if postMount != digest.String() || postFrom != "base/img" {
+		t.Fatalf("mount query = (%q, %q), want (%q, %q)", postMount, postFrom, digest.String(), "base/img")
+	}
+	if patches != 0 || puts != 0 {
+		t.Fatalf("expected 0 PATCHes and 0 PUTs on 201 mount, got patches=%d puts=%d", patches, puts)
+	}
+}
+
+func TestUploadCrossRepoBlobMount202ContinuesChunked(t *testing.T) {
+	var posts int
+	var stored []byte
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			if stored != nil {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/"):
+			posts++
+			w.Header().Set("Location", "/v2/dest/app/blobs/uploads/session-from-mount")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
+			stored = append(stored, body...)
+			w.Header().Set("Location", r.URL.Path)
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut:
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	data := []byte("chunked-after-202-mount")
+	layer := layerOf(t, data)
+	u := uploaderFor(1024)
+	if err := u.UploadBlobs(context.Background(), server.Listener.Addr().String()+"/dest/app", "base/img", []v1.Layer{layer}); err != nil {
+		t.Fatalf("UploadBlobs: %v", err)
+	}
+	if posts != 1 {
+		t.Fatalf("posts = %d, want 1 (reuse 202 Location without second POST)", posts)
+	}
+	if !bytes.Equal(stored, data) {
+		t.Fatalf("stored = %q, want %q", stored, data)
+	}
+}
+
+func TestUploadCrossRepoBlobMount400FallsBack(t *testing.T) {
+	var plainPosts int
+	var stored []byte
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			if stored != nil {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/"):
+			if r.URL.Query().Get("mount") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			plainPosts++
+			w.Header().Set("Location", "/v2/dest/app/blobs/uploads/plain-1")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
+			stored = append(stored, body...)
+			w.Header().Set("Location", r.URL.Path)
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut:
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	data := []byte("fallback-after-400")
+	layer := layerOf(t, data)
+	u := uploaderFor(1024)
+	if err := u.UploadBlobs(context.Background(), server.Listener.Addr().String()+"/dest/app", "base/img", []v1.Layer{layer}); err != nil {
+		t.Fatalf("UploadBlobs: %v", err)
+	}
+	if plainPosts != 1 || !bytes.Equal(stored, data) {
+		t.Fatalf("plainPosts=%d stored=%q", plainPosts, stored)
+	}
+}
+
+func TestUploadBlobsReusesOneTransportAndUploadsInParallel(t *testing.T) {
+	fake := newFakeRegistry()
+	var v2Pings atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && (r.URL.Path == testV2PingPath || r.URL.Path == "/v2") {
+			v2Pings.Add(1)
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	layers := make([]v1.Layer, 6)
+	for i := range layers {
+		layers[i] = layerOf(t, []byte(fmt.Sprintf("layer-%d-%s", i, strings.Repeat("p", 2048))))
+	}
+	u := uploaderFor(1024)
+	u.Concurrency = 4
+	if err := u.UploadBlobs(context.Background(), server.Listener.Addr().String()+"/repo", "", layers); err != nil {
+		t.Fatalf("UploadBlobs: %v", err)
+	}
+	if pings := v2Pings.Load(); pings != 1 {
+		t.Fatalf("expected 1 shared /v2/ auth ping across 6 layers, got %d", pings)
+	}
+	if len(fake.blobs) != len(layers) {
+		t.Fatalf("stored blobs = %d, want %d", len(fake.blobs), len(layers))
+	}
+}
+
+func TestUploadResumeHandlesEmptyRange00AndRotatedLocation(t *testing.T) {
+	var mu sync.Mutex
+	var patchCount int
+	var sawRotatedPatch, sawRotatedPut bool
+	var stored []byte
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			if stored != nil {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case r.Method == http.MethodPost:
+			w.Header().Set("Location", "/v2/repo/blobs/uploads/sess?_state=s1")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPatch:
+			patchCount++
+			if patchCount == 1 {
+				// Fail the very first PATCH without storing any bytes.
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if r.URL.Query().Get("_state") == "rotated-s2" {
+				sawRotatedPatch = true
+			}
+			if got := r.Header.Get("Content-Range"); got != "0-511" {
+				t.Errorf("resumed first chunk Content-Range = %q, want 0-511 (must not advance Range 0-0 to 1)", got)
+			}
+			body, _ := io.ReadAll(r.Body)
+			stored = append(stored, body...)
+			w.Header().Set("Location", "/v2/repo/blobs/uploads/sess?_state=rotated-s3")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/uploads/"):
+			// CNCF Distribution / Harbor reports 0-0 for an empty 0-byte upload session
+			// and rotates the _state token in Location.
+			w.Header().Set("Range", "0-0")
+			w.Header().Set("Location", "/v2/repo/blobs/uploads/sess?_state=rotated-s2")
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut:
+			if r.URL.Query().Get("_state") == "rotated-s3" {
+				sawRotatedPut = true
+			}
+			got := sha256.Sum256(stored)
+			if r.URL.Query().Get("digest") != "sha256:"+hex.EncodeToString(got[:]) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	data := bytes.Repeat([]byte("A"), 512)
+	u := uploaderFor(512)
+	if err := u.Upload(context.Background(), server.Listener.Addr().String()+"/repo", layerOf(t, data)); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if !sawRotatedPatch || !sawRotatedPut {
+		t.Fatalf("rotated Location not propagated: patch=%v put=%v", sawRotatedPatch, sawRotatedPut)
+	}
+}
+
+func TestUploadCapsSeekBackResumeRetries(t *testing.T) {
+	var mu sync.Mutex
+	var patches int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost:
+			w.Header().Set("Location", "/v2/repo/blobs/uploads/hostile")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPatch:
+			patches++
+			// Accept chunk 0, then always fail chunk 1 while GET claims offset 0,
+			// forcing repeated seek-back to byte 0.
+			if r.Header.Get("Content-Range") == "0-511" {
+				w.Header().Set("Location", "/v2/repo/blobs/uploads/hostile")
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/uploads/"):
+			w.Header().Set("Range", "0-0")
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	// Use a seekable layer (stagedLayer over a temp file) so seek-back retries actually loop.
+	upper := writeTree(t, map[string]string{"a.bin": strings.Repeat("x", 2048)})
+	staged, err := stageLayer(Options{UpperDir: upper}, CompressionNone, t.TempDir())
+	if err != nil {
+		t.Fatalf("stageLayer: %v", err)
+	}
+	defer staged.Discard()
+
+	u := uploaderFor(512)
+	err = u.Upload(context.Background(), server.Listener.Addr().String()+"/repo", staged)
+	if err == nil || !strings.Contains(err.Error(), "exceeded maximum resume retries") {
+		t.Fatalf("expected max resume retries error, got %v", err)
+	}
+}
+
+func TestUploadSanitizesPresignedURLCredentialsInErrors(t *testing.T) {
+	const secretSig = "TOPSECRET_AMZ_SIGNATURE_VALUE"
+	external := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>AKIASECRET</AWSAccessKeyId><SignatureProvided>" + secretSig + "</SignatureProvided></Error>"))
+	}))
+	defer external.Close()
+
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost:
+			w.Header().Set("Location", external.URL+"/bucket/obj?X-Amz-Signature="+secretSig+"&X-Amz-Credential=AKIASECRET")
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer registry.Close()
+
+	u := uploaderFor(1024)
+	u.extraAllowedHosts = []string{external.Listener.Addr().String()}
+	err := u.Upload(context.Background(), registry.Listener.Addr().String()+"/repo", layerOf(t, []byte("secret-test")))
+	if err == nil {
+		t.Fatal("expected upload error on 403")
+	}
+	if strings.Contains(err.Error(), secretSig) || strings.Contains(err.Error(), "AKIASECRET") || strings.Contains(err.Error(), "X-Amz-") {
+		t.Fatalf("presigned URL query credentials or S3 XML body leaked in error: %v", err)
+	}
+}
+
+func TestUploadBlocksCrossPortLoopbackRedirectByDefault(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer other.Close()
+
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testV2PingPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost:
+			w.Header().Set("Location", other.URL+"/upload/evil")
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer registry.Close()
+
+	u := uploaderFor(1024)
+	err := u.Upload(context.Background(), registry.Listener.Addr().String()+"/repo", layerOf(t, []byte("test")))
+	if err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("expected cross-port loopback Location to be rejected, got %v", err)
+	}
+}
+
+func TestSanitizeHTTPErrorRedactsMalformedURLsAndTransportRawBody(t *testing.T) {
+	const secret = "SUPER_SECRET_SIG_999"
+	malformed := "https://user:pass@storage.example.com/upload\x7f?X-Amz-Signature=" + secret
+
+	repo, err := name.NewRepository("registry.example.com/team/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	safeOpts := safeTransportOptionsForRepo(repo, false)
+	u := &RegistryUploader{}
+
+	// Verify all request/URL-parse error paths redact raw *url.Error credentials.
+	if _, err := absoluteWithOpts(repo, safeOpts, malformed); err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "pass") {
+		t.Fatalf("absoluteWithOpts leaked secret or succeeded: %v", err)
+	}
+	if _, err := u.patchChunk(context.Background(), http.DefaultClient, repo, safeOpts, malformed, []byte("x"), 0, 1); err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "pass") {
+		t.Fatalf("patchChunk leaked secret or succeeded: %v", err)
+	}
+	if _, _, err := u.resumeAt(context.Background(), http.DefaultClient, repo, safeOpts, malformed); err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "pass") {
+		t.Fatalf("resumeAt leaked secret or succeeded: %v", err)
+	}
+	if err := u.commitUpload(context.Background(), http.DefaultClient, malformed, v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}); err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "pass") {
+		t.Fatalf("commitUpload leaked secret or succeeded: %v", err)
+	}
+
+	// Verify transport.Error with S3 XML rawBody and unparseable URL fallback to Opaque.
+	resp := &http.Response{
+		StatusCode: http.StatusForbidden,
+		Request: &http.Request{
+			Method: http.MethodPatch,
+			URL: &url.URL{
+				Scheme:   "http",
+				Host:     "bad host:port",
+				Path:     "/bucket/key",
+				RawQuery: "X-Amz-Signature=" + secret,
+			},
+		},
+		Body: io.NopCloser(strings.NewReader("<Error><Message>denied " + secret + "</Message></Error>")),
+	}
+	rawErr := transport.CheckError(resp, http.StatusAccepted)
+	cleaned := sanitizeHTTPError(rawErr)
+	if cleaned == nil {
+		t.Fatal("expected non-nil sanitized error")
+	}
+	if strings.Contains(cleaned.Error(), secret) || strings.Contains(cleaned.Error(), "<Error>") {
+		t.Fatalf("sanitizeHTTPError leaked secret or raw XML body: %v", cleaned)
+	}
+}
+
+func TestUploadBlobsReturnsContextErrOnCancel(t *testing.T) {
+	fake := newFakeRegistry()
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	layers := []v1.Layer{
+		layerOf(t, []byte("layer-a")),
+		layerOf(t, []byte("layer-b")),
+		layerOf(t, []byte("layer-c")),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	u := uploaderFor(1024)
+	u.Concurrency = 2
+	err := u.UploadBlobs(ctx, server.Listener.Addr().String()+"/repo", "", layers)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("UploadBlobs(cancelled ctx) = %v, want context.Canceled", err)
+	}
+}
+
+type shortReadLayer struct {
+	v1.Layer
+	claimedSize int64
+	actual      []byte
+}
+
+func (l shortReadLayer) Size() (int64, error) { return l.claimedSize, nil }
+func (l shortReadLayer) Compressed() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(l.actual)), nil
+}
+
+func TestStreamLayerChunksRejectsShortRead(t *testing.T) {
+	fake := newFakeRegistry()
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	base := layerOf(t, bytes.Repeat([]byte("a"), 1024))
+	badLayer := shortReadLayer{
+		Layer:       base,
+		claimedSize: 1024,
+		actual:      bytes.Repeat([]byte("a"), 100),
+	}
+	u := uploaderFor(512)
+	err := u.Upload(context.Background(), server.Listener.Addr().String()+"/repo", badLayer)
+	if err == nil || !strings.Contains(err.Error(), "short read on layer: read 100 of 1024 bytes") {
+		t.Fatalf("expected short read error, got %v", err)
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -42,10 +43,13 @@ import (
 )
 
 const (
-	testComment = "devbox-1"
-	testEcho    = "echo hello-from-the-devbox"
-	testHello   = "hello-from-the-devbox"
-	testUser    = "root"
+	testComment   = "devbox-1"
+	testEcho      = "echo hello-from-the-devbox"
+	testHello     = "hello-from-the-devbox"
+	testUser      = "root"
+	testPathEnv   = "PATH=/usr/bin"
+	testCoderUser = "coder"
+	testDevUser   = "dev"
 )
 
 // newSigner returns a throwaway ed25519 key, used for both host keys and
@@ -121,6 +125,22 @@ func TestAuthorizedKeysSkipsBlankLinesAndComments(t *testing.T) {
 	}
 	if len(keys) != 1 {
 		t.Fatalf("parsed %d keys, want 1", len(keys))
+	}
+}
+
+func TestAuthorizedKeysRejectsOpenSSHOptions(t *testing.T) {
+	signer := newSigner(t)
+	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+	for _, opt := range []string{
+		`command="/bin/true"`,
+		"restrict",
+		"no-port-forwarding",
+		`no-port-forwarding,permitopen="127.0.0.1:80"`,
+	} {
+		line := opt + " " + pub
+		if _, err := AuthorizedKeys([]string{line}); err == nil {
+			t.Errorf("AuthorizedKeys accepted unsupported OpenSSH option %q", opt)
+		}
 	}
 }
 
@@ -386,19 +406,13 @@ func TestLoopbackHost(t *testing.T) {
 	}
 }
 
-func TestServeRunsWrappedSessionsConcurrently(t *testing.T) {
+func TestServeRunsSessionsConcurrently(t *testing.T) {
 	host := newSigner(t)
 	client := newSigner(t)
-	// Give wrapper extra spare capacity so a buggy append(wrapper[1:], ...)
-	// would overwrite sibling goroutines' commands.
-	wrapper := make([]string, 2, 8)
-	wrapper[0] = "/usr/bin/env"
-	wrapper[1] = "--"
 
 	addr := serve(t, Config{
 		HostKey:            host,
 		AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
-		Wrapper:            wrapper,
 	})
 
 	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
@@ -422,7 +436,7 @@ func TestServeRunsWrappedSessionsConcurrently(t *testing.T) {
 				return
 			}
 			defer func() { _ = sess.Close() }()
-			want := fmt.Sprintf("wrapped-%d", i)
+			want := fmt.Sprintf("concurrent-%d", i)
 			out, runErr := sess.Output("echo " + want)
 			if runErr != nil {
 				t.Errorf("session %d run: %v", i, runErr)
@@ -435,7 +449,7 @@ func TestServeRunsWrappedSessionsConcurrently(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Exit status must propagate through the wrapper.
+	// Exit status must propagate cleanly.
 	exitSess, err := conn.NewSession()
 	if err != nil {
 		t.Fatalf("exit session: %v", err)
@@ -444,10 +458,10 @@ func TestServeRunsWrappedSessionsConcurrently(t *testing.T) {
 	err = exitSess.Run("exit 7")
 	var exitErr *ssh.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitStatus() != 7 {
-		t.Errorf("wrapped exit error = %v, want exit status 7", err)
+		t.Errorf("exit error = %v, want exit status 7", err)
 	}
 
-	// PTY sessions must keep working through the wrapper.
+	// PTY sessions must work cleanly.
 	ptySess, err := conn.NewSession()
 	if err != nil {
 		t.Fatalf("pty session: %v", err)
@@ -456,11 +470,11 @@ func TestServeRunsWrappedSessionsConcurrently(t *testing.T) {
 	if err := ptySess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
 		t.Fatalf("request pty: %v", err)
 	}
-	out, err := ptySess.Output("tty; echo pty-wrapped-ok")
+	out, err := ptySess.Output("tty; echo pty-concurrent-ok")
 	if err != nil {
 		t.Fatalf("pty output: %v (%q)", err, out)
 	}
-	if !strings.Contains(string(out), "/dev/") || !strings.Contains(string(out), "pty-wrapped-ok") {
+	if !strings.Contains(string(out), "/dev/") || !strings.Contains(string(out), "pty-concurrent-ok") {
 		t.Errorf("pty output = %q, want tty and marker", string(out))
 	}
 }
@@ -944,5 +958,824 @@ func TestServeSFTPSubprocessWithPrepareWait(t *testing.T) {
 			n, _ := countOpenFDs()
 			return n
 		})
+	}
+}
+
+func TestResolveSessionEnvDeduplicatesKeysAndClientTERMWins(t *testing.T) {
+	unknownUID := int64(999995)
+	env := resolveSessionEnv(
+		[]string{
+			testPathEnv,
+			"TERM=dumb",
+			"HOME=/root",
+			"USER=root",
+			"LOGNAME=root",
+			"SSH_AUTH_SOCK=/stale/agent.sock",
+		},
+		sessionSpec{
+			term:      "alacritty",
+			user:      "root",
+			pty:       true,
+			agentSock: "/run/devbox-state/agent-1234/agent.sock",
+		},
+		Config{
+			RunAsUser: &unknownUID,
+			WorkDir:   testWorkDirPath,
+		},
+	)
+
+	seen := make(map[string]string, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if prev, dup := seen[k]; dup {
+			t.Fatalf("duplicate env key %q in resolveSessionEnv: first=%q second=%q (env=%v)", k, prev, v, env)
+		}
+		seen[k] = v
+	}
+	if seen["TERM"] != "alacritty" {
+		t.Errorf("TERM = %q, want alacritty (client PTY TERM must win over baseEnv)", seen["TERM"])
+	}
+	if seen["HOME"] != testWorkDirPath {
+		t.Errorf("HOME = %q, want %s (non-root HOME must win over baseEnv /root)", seen["HOME"], testWorkDirPath)
+	}
+	if seen["SSH_AUTH_SOCK"] != "/run/devbox-state/agent-1234/agent.sock" {
+		t.Errorf("SSH_AUTH_SOCK = %q, want fresh agent socket", seen["SSH_AUTH_SOCK"])
+	}
+	if seen["PATH"] != "/usr/bin" {
+		t.Errorf("PATH = %q, want /usr/bin", seen["PATH"])
+	}
+}
+
+func TestResolveSessionEnvNonRootUserAndLognameNotClobbered(t *testing.T) {
+	origLookup := sessionLookupID
+	t.Cleanup(func() { sessionLookupID = origLookup })
+
+	baseEnv := []string{
+		testPathEnv,
+		"HOME=/root",
+		"USER=root",
+		"LOGNAME=root",
+	}
+
+	// 1. Passwd entry found: USER/LOGNAME/HOME use passwd account and beat baseEnv root values,
+	// regardless of whether client connected as root or another username.
+	sessionLookupID = func(uid string) (*user.User, error) {
+		if uid == "1000" {
+			return &user.User{Uid: "1000", Gid: "1000", Username: testCoderUser, HomeDir: "/home/coder"}, nil
+		}
+		return nil, errors.New("not found")
+	}
+	uid1000 := int64(1000)
+	for _, clientUser := range []string{"root", "", "alice"} {
+		env := resolveSessionEnv(baseEnv, sessionSpec{user: clientUser}, Config{
+			RunAsUser: &uid1000,
+			WorkDir:   testWorkDirPath,
+		})
+		if got := lastEnvValue(env, "USER"); got != testCoderUser {
+			t.Errorf("clientUser=%q: USER = %q, want %s", clientUser, got, testCoderUser)
+		}
+		if got := lastEnvValue(env, "LOGNAME"); got != testCoderUser {
+			t.Errorf("clientUser=%q: LOGNAME = %q, want %s", clientUser, got, testCoderUser)
+		}
+		if got := lastEnvValue(env, "HOME"); got != "/home/coder" {
+			t.Errorf("clientUser=%q: HOME = %q, want /home/coder", clientUser, got)
+		}
+	}
+
+	// 2. Passwd entry missing: non-root spec.user beats PID-1's USER=root/LOGNAME=root.
+	uidUnknown := int64(999995)
+	envFallback := resolveSessionEnv(baseEnv, sessionSpec{user: testDevUser}, Config{
+		RunAsUser: &uidUnknown,
+		WorkDir:   testWorkDirPath,
+	})
+	if got := lastEnvValue(envFallback, "USER"); got != testDevUser {
+		t.Errorf("unknown UID with spec.user=%s: USER = %q, want %s", testDevUser, got, testDevUser)
+	}
+	if got := lastEnvValue(envFallback, "LOGNAME"); got != testDevUser {
+		t.Errorf("unknown UID with spec.user=%s: LOGNAME = %q, want %s", testDevUser, got, testDevUser)
+	}
+}
+
+func TestServeCleanShutdownWithOpenSessionsDoesNotDeadlock(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	var prepareCalls atomic.Int64
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan string, 1)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- Serve(ctx, Config{
+			Addr:               testLoopbackListen,
+			HostKey:            host,
+			AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+			Shell:              "/bin/sh",
+			PrepareWait:        newDirectReapPrepareWait(t, &prepareCalls),
+			Ready:              func(a string) { ready <- a },
+		})
+	}()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("server never became ready")
+	}
+
+	// Open an SSH connection with BOTH an active interactive PTY shell AND a
+	// non-PTY exec spawning a child sleep process, plus an idle TCP connection
+	// stuck in handshake.
+	idleTCP, err := net.Dial("tcp", addr)
+	if err != nil {
+		cancel()
+		t.Fatalf("dial idle tcp: %v", err)
+	}
+	defer func() { _ = idleTCP.Close() }()
+
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("ssh dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Active interactive PTY session holding a child process open.
+	ptySess, err := conn.NewSession()
+	if err != nil {
+		cancel()
+		t.Fatalf("new pty session: %v", err)
+	}
+	if err := ptySess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		cancel()
+		t.Fatalf("request pty: %v", err)
+	}
+	ptyOut, err := ptySess.StdoutPipe()
+	if err != nil {
+		cancel()
+		t.Fatalf("pty stdout pipe: %v", err)
+	}
+	if err := ptySess.Start("echo pty-ready; sleep 60"); err != nil {
+		cancel()
+		t.Fatalf("start pty: %v", err)
+	}
+	buf := make([]byte, len("pty-ready"))
+	if _, err := io.ReadFull(ptyOut, buf); err != nil {
+		cancel()
+		t.Fatalf("wait pty ready: %v", err)
+	}
+
+	// Active non-PTY exec spawning a child process (no exec) to verify -pid kill.
+	execSess, err := conn.NewSession()
+	if err != nil {
+		cancel()
+		t.Fatalf("new exec session: %v", err)
+	}
+	execOut, err := execSess.StdoutPipe()
+	if err != nil {
+		cancel()
+		t.Fatalf("exec stdout pipe: %v", err)
+	}
+	if err := execSess.Start("echo exec-ready; sleep 60"); err != nil {
+		cancel()
+		t.Fatalf("start exec: %v", err)
+	}
+	ebuf := make([]byte, len("exec-ready"))
+	if _, err := io.ReadFull(execOut, ebuf); err != nil {
+		cancel()
+		t.Fatalf("wait exec ready: %v", err)
+	}
+
+	// Cancel ctx WITHOUT closing the client connections; Serve MUST return promptly.
+	cancel()
+	select {
+	case serveErr := <-serveDone:
+		if serveErr != nil {
+			t.Fatalf("Serve() after cancel = %v, want nil", serveErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve() deadlocked on ctx.Done() with open SSH sessions")
+	}
+}
+
+func TestNormalizeForwardHostsAndLocalhostDial(t *testing.T) {
+	hosts, ok := normalizeForwardHosts("localhost")
+	if !ok || len(hosts) != 2 || hosts[0] != loopbackIPv4 || hosts[1] != testLoopbackIPv6 {
+		t.Fatalf("normalizeForwardHosts(localhost) = (%v, %v), want ([127.0.0.1 ::1], true)", hosts, ok)
+	}
+	hosts, ok = normalizeForwardHosts("LOCALHOST")
+	if !ok || len(hosts) != 2 || hosts[0] != loopbackIPv4 || hosts[1] != testLoopbackIPv6 {
+		t.Fatalf("normalizeForwardHosts(LOCALHOST) = (%v, %v), want ([127.0.0.1 ::1], true)", hosts, ok)
+	}
+	hosts, ok = normalizeForwardHosts("127.0.0.53")
+	if !ok || len(hosts) != 1 || hosts[0] != "127.0.0.53" {
+		t.Fatalf("normalizeForwardHosts(127.0.0.53) = (%v, %v), want ([127.0.0.53], true)", hosts, ok)
+	}
+	if _, ok := normalizeForwardHosts("169.254.169.254"); ok {
+		t.Fatal("normalizeForwardHosts accepted metadata IP")
+	}
+
+	// End-to-end direct-tcpip with hostname "localhost" reaches a 127.0.0.1 listener.
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = echo.Close() }()
+	go func() {
+		c, acceptErr := echo.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _ = io.Copy(c, c)
+	}()
+
+	_, port, err := net.SplitHostPort(echo.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := dialTestServer(t, newSigner(t), newSigner(t))
+	tunnel, err := conn.Dial("tcp", net.JoinHostPort("localhost", port))
+	if err != nil {
+		t.Fatalf("forward localhost:%s: %v", port, err)
+	}
+	defer func() { _ = tunnel.Close() }()
+	if _, err := tunnel.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(tunnel, got); err != nil || string(got) != "ping" {
+		t.Fatalf("localhost forward echo = (%q, %v), want (ping, nil)", string(got), err)
+	}
+}
+
+func TestAuthorizedKeysCacheFailClosedAndRotation(t *testing.T) {
+	host := newSigner(t)
+	oldKey := newSigner(t)
+	newKey := newSigner(t)
+	path := writeAuthorizedKeys(t, oldKey.PublicKey())
+
+	// Pass BOTH AuthorizedKeys (boot-time copy) and AuthorizedKeysPath so any
+	// fallback to stale boot-time keys would immediately be caught.
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeys:     []ssh.PublicKey{oldKey.PublicKey()},
+		AuthorizedKeysPath: path,
+	})
+
+	dialKey := func(k ssh.Signer) error {
+		c, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+			User:            testUser,
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
+			HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+			Timeout:         5 * time.Second,
+		})
+		if err != nil {
+			return err
+		}
+		return c.Close()
+	}
+
+	// Initial login succeeds and populates cache.
+	if err := dialKey(oldKey); err != nil {
+		t.Fatalf("initial dial with oldKey: %v", err)
+	}
+
+	// Atomic rotation via rename swaps inode + content: newKey works, oldKey rejected.
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, ssh.MarshalAuthorizedKey(newKey.PublicKey()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialKey(newKey); err != nil {
+		t.Fatalf("dial with rotated newKey: %v", err)
+	}
+	if err := dialKey(oldKey); err == nil {
+		t.Fatal("revoked oldKey was still accepted after rotation")
+	}
+
+	// Corrupt authorized_keys MUST fail closed (never fall back to stale boot-time AuthorizedKeys).
+	tmpCorrupt := path + ".corrupt"
+	if err := os.WriteFile(tmpCorrupt, []byte("not-a-valid-ssh-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpCorrupt, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialKey(oldKey); err == nil {
+		t.Fatal("corrupt authorized_keys fell back to stale boot-time oldKey")
+	}
+	if err := dialKey(newKey); err == nil {
+		t.Fatal("corrupt authorized_keys fell back to cached newKey")
+	}
+
+	// 3. OpenSSH key options in rotated file MUST fail closed.
+	tmpOpt := path + ".options"
+	optLine := "restrict " + string(ssh.MarshalAuthorizedKey(newKey.PublicKey()))
+	if err := os.WriteFile(tmpOpt, []byte(optLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpOpt, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialKey(newKey); err == nil {
+		t.Fatal("authorized_keys with unsupported OpenSSH option was accepted")
+	}
+
+	// Deleted authorized_keys MUST fail closed (never fall back to stale boot-time AuthorizedKeys).
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialKey(oldKey); err == nil {
+		t.Fatal("missing authorized_keys fell back to stale boot-time oldKey")
+	}
+	if err := dialKey(newKey); err == nil {
+		t.Fatal("missing authorized_keys fell back to cached newKey")
+	}
+}
+
+func TestAuthorizedKeysCacheSameSecondSameSizeAndFutureMtime(t *testing.T) {
+	host := newSigner(t)
+	keyA := newSigner(t)
+	keyB := newSigner(t)
+	rawA := ssh.MarshalAuthorizedKey(keyA.PublicKey())
+	rawB := ssh.MarshalAuthorizedKey(keyB.PublicKey())
+	if len(rawA) != len(rawB) {
+		t.Fatalf("expected identical ed25519 key byte lengths, got %d vs %d", len(rawA), len(rawB))
+	}
+
+	path := filepath.Join(t.TempDir(), SSHAuthorizedKeysFile)
+	sameSec := time.Now().Truncate(time.Second)
+	if err := os.WriteFile(path, rawA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, sameSec, sameSec); err != nil {
+		t.Fatal(err)
+	}
+
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeysPath: path,
+	})
+	dialKey := func(k ssh.Signer) error {
+		c, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+			User:            testUser,
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
+			HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+			Timeout:         5 * time.Second,
+		})
+		if err != nil {
+			return err
+		}
+		return c.Close()
+	}
+
+	if err := dialKey(keyA); err != nil {
+		t.Fatalf("initial dial with keyA: %v", err)
+	}
+
+	// In-place overwrite with identical size, inode, and same-second mtime must NEVER serve revoked keyA.
+	if err := os.WriteFile(path, rawB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, sameSec, sameSec); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialKey(keyB); err != nil {
+		t.Fatalf("same-second in-place rotated keyB failed: %v", err)
+	}
+	if err := dialKey(keyA); err == nil {
+		t.Fatal("revoked keyA was accepted after same-second same-size in-place rotation")
+	}
+
+	// Future mtime (clock skew) must also bypass stat-only caching and pre-marshaled wireKeys must stay fresh.
+	cache := newAuthorizedKeysCache(path, nil)
+	future := time.Now().Add(30 * time.Second).Truncate(time.Second)
+	if err := os.WriteFile(path, rawA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	_, wireA, err := cache.allowedKeys()
+	if err != nil || len(wireA) != 1 || !bytes.Equal(wireA[0], keyA.PublicKey().Marshal()) {
+		t.Fatalf("future-mtime read keyA = (%d, %v)", len(wireA), err)
+	}
+	if err := os.WriteFile(path, rawB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	_, wireB, err := cache.allowedKeys()
+	if err != nil || len(wireB) != 1 || !bytes.Equal(wireB[0], keyB.PublicKey().Marshal()) {
+		t.Fatalf("future-mtime rotation to keyB served stale key: err=%v", err)
+	}
+}
+
+func TestServeMultiplexedSessionCloseCancelsPromptlyAndFreesSlot(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	var prepareCalls atomic.Int64
+
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+		MaxChannelsPerConn: 2,
+		PrepareWait:        newDirectReapPrepareWait(t, &prepareCalls),
+	})
+
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Keep session 2 alive for the entire test so connCtx never cancels.
+	keepSess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("keep session: %v", err)
+	}
+	defer func() { _ = keepSess.Close() }()
+	keepIn, err := keepSess.StdinPipe()
+	if err != nil {
+		t.Fatalf("keep stdin: %v", err)
+	}
+	keepOut, err := keepSess.StdoutPipe()
+	if err != nil {
+		t.Fatalf("keep stdout: %v", err)
+	}
+	if err := keepSess.Start("echo keep-ready; read line; echo keep:$line"); err != nil {
+		t.Fatalf("start keep session: %v", err)
+	}
+	keepBuf := make([]byte, len("keep-ready\n"))
+	if _, err := io.ReadFull(keepOut, keepBuf); err != nil {
+		t.Fatalf("wait keep ready: %v", err)
+	}
+
+	// Verify both non-PTY exec and PTY sessions cancel promptly on channel close
+	// without closing the multiplexed SSH connection.
+	for _, withPTY := range []bool{false, true} {
+		longSess, sessErr := conn.NewSession()
+		if sessErr != nil {
+			t.Fatalf("long session (pty=%v): %v", withPTY, sessErr)
+		}
+		if withPTY {
+			if ptyErr := longSess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); ptyErr != nil {
+				_ = longSess.Close()
+				t.Fatalf("request pty: %v", ptyErr)
+			}
+		}
+		longOut, outErr := longSess.StdoutPipe()
+		if outErr != nil {
+			_ = longSess.Close()
+			t.Fatalf("long stdout (pty=%v): %v", withPTY, outErr)
+		}
+		if startErr := longSess.Start("echo long-ready; sleep 60"); startErr != nil {
+			_ = longSess.Close()
+			t.Fatalf("start long session (pty=%v): %v", withPTY, startErr)
+		}
+		readyBuf := make([]byte, len("long-ready"))
+		if _, readErr := io.ReadFull(longOut, readyBuf); readErr != nil {
+			_ = longSess.Close()
+			t.Fatalf("wait long ready (pty=%v): %v", withPTY, readErr)
+		}
+
+		// Close ONLY longSess on the multiplexed connection.
+		_ = longSess.Close()
+
+		// Because MaxChannelsPerConn == 2 and keepSess holds 1 slot, opening a
+		// replacement session proves longSess exited and freed its slot promptly.
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			probeSess, probeErr := conn.NewSession()
+			if probeErr == nil {
+				out, runErr := probeSess.Output("echo probe-ok")
+				_ = probeSess.Close()
+				if runErr != nil || strings.TrimSpace(string(out)) != "probe-ok" {
+					t.Fatalf("probe session (pty=%v) = (%q, %v), want (probe-ok, nil)", withPTY, string(out), runErr)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("multiplexed session slot did not free after closing session (pty=%v): %v", withPTY, probeErr)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	// keepSess on the same SSH connection must still complete normally.
+	_, _ = io.WriteString(keepIn, "alive\n")
+	_ = keepIn.Close()
+	rest, err := io.ReadAll(keepOut)
+	if err != nil {
+		t.Fatalf("read keep stdout: %v", err)
+	}
+	if err := keepSess.Wait(); err != nil {
+		t.Fatalf("keep wait: %v", err)
+	}
+	if strings.TrimSpace(string(rest)) != "keep:alive" {
+		t.Fatalf("keep output = %q, want keep:alive", string(rest))
+	}
+}
+
+func TestServeOpenStdinTerminatesWithoutDeadlockAndStopsActivityOnReturn(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	var (
+		serveReturned atomic.Bool
+		lateActivity  atomic.Int64
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan string, 1)
+	serveDone := make(chan error, 1)
+	go func() {
+		err := Serve(ctx, Config{
+			Addr:               testLoopbackListen,
+			HostKey:            host,
+			AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+			OnActivity: func() {
+				if serveReturned.Load() {
+					lateActivity.Add(1)
+				}
+			},
+			Ready: func(a string) { ready <- a },
+		})
+		serveReturned.Store(true)
+		serveDone <- err
+	}()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("server never became ready")
+	}
+
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Run both a piped exec and a PTY exec while leaving StdinPipe open so the
+	// server's stdin copy goroutine stays blocked in channel.Read until channel.Close.
+	for _, withPTY := range []bool{false, true} {
+		sess, sessErr := conn.NewSession()
+		if sessErr != nil {
+			cancel()
+			t.Fatalf("new session (pty=%v): %v", withPTY, sessErr)
+		}
+		if withPTY {
+			if ptyErr := sess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); ptyErr != nil {
+				_ = sess.Close()
+				cancel()
+				t.Fatalf("request pty: %v", ptyErr)
+			}
+		}
+		// Deliberately keep stdin open without closing it before Wait().
+		_, stdinErr := sess.StdinPipe()
+		if stdinErr != nil {
+			_ = sess.Close()
+			cancel()
+			t.Fatalf("stdin pipe: %v", stdinErr)
+		}
+		var out bytes.Buffer
+		sess.Stdout = &out
+		if startErr := sess.Start("echo open-stdin-ok"); startErr != nil {
+			_ = sess.Close()
+			cancel()
+			t.Fatalf("start (pty=%v): %v", withPTY, startErr)
+		}
+		if waitErr := sess.Wait(); waitErr != nil {
+			_ = sess.Close()
+			cancel()
+			t.Fatalf("wait (pty=%v): %v", withPTY, waitErr)
+		}
+		_ = sess.Close()
+		if !strings.Contains(out.String(), "open-stdin-ok") {
+			cancel()
+			t.Fatalf("output (pty=%v) = %q, want open-stdin-ok", withPTY, out.String())
+		}
+	}
+
+	cancel()
+	select {
+	case serveErr := <-serveDone:
+		if serveErr != nil {
+			t.Fatalf("Serve() = %v, want nil", serveErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve() did not exit promptly")
+	}
+	if lateActivity.Load() != 0 {
+		t.Fatalf("OnActivity fired %d times after Serve() returned", lateActivity.Load())
+	}
+}
+
+func TestServeDirectForwardServerToClientRefreshesActivity(t *testing.T) {
+	accepted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		c, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		accepted <- struct{}{}
+		<-release
+		_, _ = c.Write([]byte("server-to-client-stream"))
+	}()
+
+	var activityCount atomic.Int64
+	conn := dialWithConfig(t, Config{
+		OnActivity: func() { activityCount.Add(1) },
+	})
+	tunnel, err := conn.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("forward dial: %v", err)
+	}
+	defer func() { _ = tunnel.Close() }()
+
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never accepted forwarded connection")
+	}
+	// Reset activity counter AFTER tunnel setup; client writes nothing.
+	activityCount.Store(0)
+	close(release)
+
+	buf := make([]byte, len("server-to-client-stream"))
+	if _, err := io.ReadFull(tunnel, buf); err != nil {
+		t.Fatalf("read server->client payload: %v", err)
+	}
+	if string(buf) != "server-to-client-stream" {
+		t.Fatalf("payload = %q", string(buf))
+	}
+	if activityCount.Load() == 0 {
+		t.Fatal("unidirectional server->client direct-tcpip traffic did not refresh OnActivity")
+	}
+}
+
+func TestServeEnforcesChannelAndDirectForwardConcurrencyLimits(t *testing.T) {
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = echo.Close() }()
+	go func() {
+		for {
+			c, acceptErr := echo.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+
+	host := newSigner(t)
+	client := newSigner(t)
+	addr := serve(t, Config{
+		HostKey:                  host,
+		AuthorizedKeys:           []ssh.PublicKey{client.PublicKey()},
+		MaxChannelsPerConn:       2,
+		MaxChannelsGlobal:        3,
+		MaxDirectForwardsPerConn: 1,
+		MaxDirectForwardsGlobal:  2,
+	})
+
+	dialClient := func() *ssh.Client {
+		c, dialErr := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+			User:            testUser,
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+			HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+			Timeout:         5 * time.Second,
+		})
+		if dialErr != nil {
+			t.Fatalf("dial: %v", dialErr)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	c1 := dialClient()
+	c2 := dialClient()
+
+	// 1. Per-conn direct-tcpip limit (1): first succeeds, second rejected.
+	fwd1, err := c1.Dial("tcp", echo.Addr().String())
+	if err != nil {
+		t.Fatalf("first direct forward on c1: %v", err)
+	}
+	if extraFwd, extraErr := c1.Dial("tcp", echo.Addr().String()); extraErr == nil {
+		_ = extraFwd.Close()
+		t.Fatal("expected 2nd direct forward on c1 to be rejected (MaxDirectForwardsPerConn=1)")
+	}
+
+	// 2. Per-conn channel limit (2): c1 has 1 forward + 1 session = 2, 3rd channel rejected.
+	s1, err := c1.NewSession()
+	if err != nil {
+		t.Fatalf("first session on c1: %v", err)
+	}
+	if extraSess, extraErr := c1.NewSession(); extraErr == nil {
+		_ = extraSess.Close()
+		t.Fatal("expected 3rd channel on c1 to be rejected (MaxChannelsPerConn=2)")
+	}
+
+	// 3. Global channel limit (3): c2 gets 1 channel (total 3), next rejected globally.
+	s2, err := c2.NewSession()
+	if err != nil {
+		t.Fatalf("first session on c2: %v", err)
+	}
+	if extraGlobal, extraErr := c2.NewSession(); extraErr == nil {
+		_ = extraGlobal.Close()
+		t.Fatal("expected 4th global channel to be rejected (MaxChannelsGlobal=3)")
+	}
+
+	// Releasing c1's forward frees both direct-forward and channel slots.
+	_ = fwd1.Close()
+	_ = s1.Close()
+	_ = s2.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		recovered, recErr := c1.Dial("tcp", echo.Addr().String())
+		if recErr == nil {
+			_ = recovered.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct forward slot did not recover after close: %v", recErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func BenchmarkAllowedKeysCache(b *testing.B) {
+	var buf bytes.Buffer
+	for range 8 {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			b.Fatal(err)
+		}
+		signer, err := ssh.NewSignerFromKey(key)
+		if err != nil {
+			b.Fatal(err)
+		}
+		buf.Write(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+	}
+	path := filepath.Join(b.TempDir(), SSHAuthorizedKeysFile)
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	// Set mtime > 1s in the past so the benchmark exercises the steady-state cached path.
+	stableTime := time.Now().Add(-10 * time.Second)
+	if err := os.Chtimes(path, stableTime, stableTime); err != nil {
+		b.Fatal(err)
+	}
+
+	cache := newAuthorizedKeysCache(path, nil)
+	if keys, wire, err := cache.allowedKeys(); err != nil || len(keys) != 8 || len(wire) != 8 {
+		b.Fatalf("warmup allowedKeys = (%d, %d, %v), want (8, 8, nil)", len(keys), len(wire), err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		keys, wire, err := cache.allowedKeys()
+		if err != nil || len(keys) != 8 || len(wire) != 8 {
+			b.Fatalf("allowedKeys = (%d, %d, %v)", len(keys), len(wire), err)
+		}
 	}
 }

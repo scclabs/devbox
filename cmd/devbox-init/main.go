@@ -95,6 +95,8 @@ func (f *optionalIDFlag) String() string {
 	return strconv.FormatInt(*f.val, 10)
 }
 
+const maxCredentialID = math.MaxUint32 - 1
+
 func (f *optionalIDFlag) Set(s string) error {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -102,8 +104,8 @@ func (f *optionalIDFlag) Set(s string) error {
 		return nil
 	}
 	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || v < 0 || v > math.MaxUint32 {
-		return fmt.Errorf("invalid ID %q: must be an integer in [0, %d]", s, uint64(math.MaxUint32))
+	if err != nil || v < 0 || v > maxCredentialID {
+		return fmt.Errorf("invalid ID %q: must be an integer in [0, %d]", s, uint64(maxCredentialID))
 	}
 	f.val = &v
 	return nil
@@ -121,7 +123,7 @@ func parseFlags(args []string, stderr *os.File) (cliOptions, []string, error) {
 	fs.DurationVar(&opts.gracePeriod, "grace-period", initroot.DefaultGracePeriod,
 		"How long the managed command gets to exit after SIGTERM before its process group is killed.")
 	fs.BoolVar(&opts.syncOnly, "sync", false,
-		"Flush dirty filesystem pages with sync(2) and exit; used before an online commit snapshot.")
+		"Flush dirty filesystem pages with syncfs(2) and exit; used before an online commit snapshot.")
 	fs.BoolVar(&opts.flushAlias, "flush", false,
 		"Deprecated alias for --sync.")
 	fs.BoolVar(&opts.noop, "noop", false,
@@ -166,10 +168,15 @@ func parseFlags(args []string, stderr *os.File) (cliOptions, []string, error) {
 		"Inspect in-container activity within this duration, emit JSON on stdout, and exit 0.")
 	fs.BoolVar(&opts.diagnostics, "diagnostics", false,
 		"Read tmpfs diagnostics state plus live accelerator activity, emit JSON on stdout, and exit 0.")
-	fs.StringVar(&opts.statePath, "state-path", initroot.DefaultRuntimeStatePath,
+	fs.StringVar(&opts.statePath, "state-path", initroot.DefaultStatePath(),
 		"Path to the tmpfs activity/diagnostics state file.")
 
 	if err := fs.Parse(args); err != nil {
+		return opts, nil, err
+	}
+	if opts.checkIdle < 0 {
+		err := fmt.Errorf("invalid --check-idle %s: must be non-negative", opts.checkIdle)
+		_, _ = fmt.Fprintln(stderr, err)
 		return opts, nil, err
 	}
 	return opts, fs.Args(), nil
@@ -348,9 +355,9 @@ func parseSupplementalGroups(raw string) ([]int64, error) {
 	for part := range strings.SplitSeq(raw, ",") {
 		tok := strings.TrimSpace(part)
 		v, err := strconv.ParseInt(tok, 10, 64)
-		if err != nil || v < 0 || v > math.MaxUint32 {
+		if err != nil || v < 0 || v > maxCredentialID {
 			return nil, fmt.Errorf("invalid supplemental group %q: must be an integer in [0, %d]",
-				tok, uint64(math.MaxUint32))
+				tok, uint64(maxCredentialID))
 		}
 		if !slices.Contains(groups, v) {
 			groups = append(groups, v)

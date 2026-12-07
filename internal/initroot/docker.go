@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -84,7 +85,7 @@ func SetupDocker(opts DockerOptions) error {
 	}
 
 	sockPath := filepath.Join(mountDir, "docker.sock")
-	fi, err := os.Stat(sockPath)
+	fi, err := os.Lstat(sockPath)
 	if err != nil {
 		return fmt.Errorf("docker-nri did not mount %s (%w); refusing to start without Docker support", sockPath, err)
 	}
@@ -119,8 +120,10 @@ if [ -S %s ] && [ -w %s ] && [ -z "${DOCKER_HOST:-}" ]; then
 fi
 `, quotedBin, quotedBin, quotedBin, quotedSock, quotedSock, quotedHost)
 
-	if mkErr := os.MkdirAll(filepath.Dir(profilePath), 0o755); mkErr == nil {
-		_ = os.WriteFile(profilePath, []byte(profileScript), 0o644)
+	if err := writeFileAtomicNoFollow(profilePath, []byte(profileScript), 0o644, false); err != nil {
+		if errors.Is(err, errSymlinkBlocked) {
+			return fmt.Errorf("write docker profile %s: %w", profilePath, err)
+		}
 	}
 
 	legacySock := opts.LegacySocketPath
@@ -152,7 +155,7 @@ func verifyDockerMountSafety(mountDir, dataMount, customMountInfo string) error 
 	}
 	f, err := os.Open(mountInfo)
 	if err != nil {
-		if !explicit && errors.Is(err, os.ErrNotExist) {
+		if !explicit && runtime.GOOS != "linux" && errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("read %s: %w", mountInfo, err)
@@ -184,7 +187,9 @@ func verifyDockerMountSafety(mountDir, dataMount, customMountInfo string) error 
 		return err
 	}
 	if !hasMountDirEntry {
-		return nil
+		return fmt.Errorf(
+			"docker-nri did not mount %s in %s; refusing to start without verified Docker mounts",
+			cleanMount, mountInfo)
 	}
 	for _, sub := range []string{"bin", "cli-plugins"} {
 		subPath := path.Join(cleanMount, sub)

@@ -7,10 +7,10 @@
 - HostKey 持久化在 `<name>-hostkey` Secret（`ssh_host_ed25519_key` / `.pub`），跨开关机与跨节点不变，客户端 `known_hosts` 不会报警。删除该 Secret 即可轮换。
 - 配置 SSH 网关时，网关自身的身份公钥由 `--ssh-gateway-trusted-keys` 指向的 ConfigMap（键 `authorized_keys`）提供，Operator 只把它渲染进 Secret 的 `authorized_keys`，从不写入用户的 `spec`；轮换后无需重建 Pod。
 - **内置功能与安全约束**：
-  - 交互式 Shell、`exec` 与内置纯 Go **SFTP 子系统**（开箱兼容现代 OpenSSH `scp` / `sftp` 与 VS Code / Cursor / JetBrains Remote-SSH 文件传输，驻留内存卷 `/run/devbox`，根盘 100% 写满时仍可登录删文件自救）。
-  - **非 root 降权**：配置 `spec.security.runAsUser` / `runAsGroup` / `supplementalGroups` 时，容器内 `devbox-init` 仅以 UID 0 监听 22 端口与读取 `0600` HostKey，所有受管进程、生命周期钩子、SSH Shell/Exec 及独立子进程 `--sftp-server` 均以目标 UID/GID 降权运行（SFTP 永不以 root 进程内执行）。
+  - 交互式 Shell、`exec` 与内置纯 Go **SFTP 子系统**（开箱兼容现代 OpenSSH `scp` / `sftp` 与 VS Code / Cursor / JetBrains Remote-SSH 文件传输；`devbox-init` 二进制位于只读内存卷 `/run/devbox`，运行时状态与会话套接字位于独立可写内存卷 `/run/devbox-state`，根盘 100% 写满时仍可登录删文件自救）。
+  - **非 root 降权与 `NO_NEW_PRIVS`**：配置 `spec.security.runAsUser` / `runAsGroup` / `supplementalGroups` 时，容器内 `devbox-init` 仅以 UID 0 监听 22 端口与读取 `0600` HostKey，对所有受管进程、生命周期钩子、SSH Shell/Exec 及独立子进程 `--sftp-server` 降权运行（SFTP 永不以 root 进程内执行），并施加 `PR_SET_NO_NEW_PRIVS` 防止子进程通过 setuid-root 二进制或文件能力提权回 UID 0。
   - **本地端口转发（`ssh -L`）**：默认支持 `direct-tcpip`，转发目标仅限回环地址（`localhost` / `127.0.0.0/8` / `::1`）。
-  - **SSH Agent 转发（可选）**：默认关闭；设置 `spec.access.ssh.allowAgentForwarding: true` 后处理 `auth-agent-req@openssh.com`，为每会话在 `/run/devbox/agent-<rand>/agent.sock` 创建 `0700`/`0600`（按需 chown 至 `runAsUser`）Unix Socket 并注入 `SSH_AUTH_SOCK`，会话退出前彻底删除；不实现 X11 转发。
+  - **SSH Agent 转发（可选）**：默认关闭；设置 `spec.access.ssh.allowAgentForwarding: true` 后处理 `auth-agent-req@openssh.com`，为每会话在 `/run/devbox-state/agent-<rand>/agent.sock` 创建 `0700`/`0600`（按需 chown 至 `runAsUser`）Unix Socket 并注入 `SSH_AUTH_SOCK`，会话退出前彻底删除；不实现 X11 转发。
   - **SSH 反向端口转发（可选）**：默认关闭；设置 `spec.access.ssh.allowReversePortForwarding: true` 后处理 `tcpip-forward` / `cancel-tcpip-forward`，强制仅允许回环绑定（`""`/`localhost` 归一化为 `127.0.0.1` 或 `::1`，拒绝 `0.0.0.0`/`::`/非回环地址），单连接上限 16 条，断连或取消时自动关闭监听。
   - 交互式登录首屏自动提示近期子进程 Cgroup OOM 与根盘高水位诊断告警（不污染 `exec` / SFTP 流）。
   - 当启用 SSH 且未自定义 `spec.readinessProbe` 时，控制器自动附加 TCP `:22` 就绪探针，确保 Pod 就绪即可连入。
@@ -20,11 +20,11 @@
 `spec.access.ports` 的每个端口都会发布到共享 ClusterIP `Service/<devbox>`，并声明 `appProtocol`（`http` / `grpc` / `tcp`）。
 
 - **HTTP / gRPC**：配置 `--access-http-gateway` 后，Operator 为每个端口创建 `HTTPRoute` 或 `GRPCRoute`，主机名为 `<port>-<devbox>-<namespace>-<hash>.<domain>`（附加基于 `namespace\0name\0port` 的 8 位确定性短哈希，防跨命名空间连字符命名碰撞且兼容单级泛域名 TLS 证书），并在 `status.endpoints.ports` 发布 URL。
-- **TCP 端口**：配置 `--access-tcp-gateway`（可选 `--access-tcp-section`）后，Operator 为 `protocol: TCP` 端口创建 Gateway API `v1alpha2` `TCPRoute`，并在 `status.endpoints.ports` 发布 `tcp://<host>[:<port>]`。
+- **TCP 端口**：配置 `--access-tcp-gateway`（可选 `--access-tcp-section`）后，Operator 为 `protocol: TCP` 端口创建 Gateway API `v1alpha2` `TCPRoute`，并通过 `--access-tcp-host` / `--access-tcp-public-port`（留空时自动读取对应 `Gateway` 对象的 `status.addresses[0]` 与匹配监听器端口，仍为空时按需回退至 `access.domain` 派生主机名）在 `status.endpoints.ports` 发布 `tcp://<host>[:<port>]`。
 - **端口可见性（`visibility`）**：每个端口支持 `Private`（默认）或 `Public`，控制器将小写值写入对应路由的 `devbox.scclabs.dev/visibility` 注解，供外部网关/鉴权策略区分需鉴权私有端口与公开分享端口。
-- **Scale-to-Zero Auto-Wake**：当 `spec.access.autoWake: true` 时，控制器在共享 Service 及所有生成的 `HTTPRoute`/`GRPCRoute`/`TCPRoute`/`SSHRoute` 上写入 `devbox.scclabs.dev/auto-wake: "true"`。启用 `--wake-bind-address`（Helm `wake.enabled: true`）后，管理器对外暴露内部唤醒服务 `<fullname>-wake`：
+- **Scale-to-Zero Auto-Wake**：当 `spec.access.autoWake: true`（或由 `DevBoxTemplate` 继承）时，控制器在共享 Service 及所有生成的 `HTTPRoute`/`GRPCRoute`/`TCPRoute`/`SSHRoute` 上写入 `devbox.scclabs.dev/auto-wake: "true"`。启用 `--wake-bind-address`（Helm `wake.enabled: true`）后，管理器对外暴露内部唤醒服务 `<fullname>-wake`：
   - `GET /healthz`：存活探针。
-  - `GET|POST /wake/{namespace}/{name}[?wait=true&timeout=120s]`（超时上限钳制至 `300s`，并发受限）：对未开启 `autoWake` 的实例严格 fail-closed 返回 `403`；对已停机实例通过 SSA 置为 `Running` 并刷新 `devbox.scclabs.dev/last-active`，返回 `200`（Ready）/ `202`（Starting）/ `503`（Failed 或超时）JSON 响应。
+  - **`POST /wake/{namespace}/{name}[?wait=true&timeout=120s]`**（严格仅接受 `POST`，`GET` 返回 `405 Method Not Allowed`；超时上限钳制至 `300s`，支持可选 Bearer Token 鉴权 `DEVBOX_WAKE_AUTH_TOKEN`、按 IP/实例令牌桶限流、并发去重 singleflight 与 Informer Watch 就绪唤醒）：对未开启 `autoWake` 的实例严格 fail-closed 返回 `403`；对已停机实例通过 SSA 置为 `Running` 并刷新 `devbox.scclabs.dev/last-active`，返回 `200`（Ready）/ `202`（Starting）/ `503`（Failed 或超时）JSON 响应。生产环境建议开启 `wake.authTokenSecretName` 与 `wake.networkPolicy.enabled=true` 将入站严格收敛至网关命名空间。
 
 DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行启动的服务只要监听 `0.0.0.0` 并通过 `access.ports` 暴露即可访问。Token / 密码由用户进程自行管理。
 
@@ -36,18 +36,19 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `--access-http-section` | `access.httpSection` | HTTP / gRPC 绑定的 listener（`sectionName`）；空则绑定所有 |
 | `--access-tcp-gateway=<ns>/<name>` | `access.tcpGateway` | 每个 `protocol: TCP` 端口生成一条 `TCPRoute` |
 | `--access-tcp-section` | `access.tcpSection` | TCP 绑定的 listener（`sectionName`）；空则绑定所有 |
-| `--access-domain` | `access.domain` | 路由主机名后缀，配置 HTTP 网关时必填 |
+| `--access-tcp-host` / `--access-tcp-public-port` | `access.tcpHost` / `access.tcpPublicPort` | 覆盖 `protocol: TCP` 发布地址/端口；空则从 TCP Gateway 自动发现 |
+| `--access-domain` | `access.domain` | 路由主机名后缀（`<port>-<devbox>-<namespace>-<hash>.<domain>`），配置 HTTP 网关时必填 |
 | `--access-scheme` / `--access-public-port` | `access.scheme` / `access.publicPort` | 发布 URL 的协议与外部端口（如 `7443`） |
 | `--access-ssh-gateway=<ns>/<name>` | `access.sshGateway` | 每个配置了公钥的 DevBox 生成一条 `sshgw` `SSHRoute`，用户名 `<devbox>-<namespace>-<hash>` |
 | `--access-ssh-host` | `access.sshHost` | 覆盖发布的 SSH 地址；空则取 `SSHGateway.status.addresses[0]` |
 | `--ssh-gateway-trusted-keys=<ns>/<name>` | `access.sshTrustedKeys` | 网关身份公钥 ConfigMap |
-| `--wake-bind-address=:8082` | `wake.enabled` / `wake.port` | 启动 Scale-to-Zero Auto-Wake 代理与 `<fullname>-wake` Service |
+| `--wake-bind-address=:8082` / `DEVBOX_WAKE_AUTH_TOKEN` | `wake.enabled` / `wake.port` / `wake.authTokenSecretName` / `wake.networkPolicy` | 启动 `POST`-only Auto-Wake 代理、Bearer Token 鉴权（由 Secret 环境变量注入）与可选 `<fullname>-wake` NetworkPolicy |
 
 - 路由以 SSA（`fieldManager: devbox`）写入，带指向 DevBox 的 controller OwnerReference 与 `devbox.scclabs.dev/devbox` 标签；删除端口或关闭 SSH 时只清理自有路由。
 - 配置了任一网关时，Operator 是 `status.endpoints` 的唯一写者，且每个地址都来自它实际 apply 成功的路由；未配置网关时完全不碰该字段。
 - `AccessReady` 汇总各路由的 `Accepted` 与 `ResolvedRefs`，原因：`RoutesAccepted`、`RoutePending`、`RouteRejected`、`RouteAPIUnavailable`、`RouteApplyFailed`、`NoAuthorizedKeys`。路由失败只影响 Condition，30 秒后重试，不阻塞工作负载。
 - 未安装 Gateway API 或 `sshgw` 时保持默认关闭即可零报错运行，使用 `kubectl devbox ssh` / `kubectl devbox port-forward` 直连。
-- Chart 可选创建自己的 Gateway（`access.gateway.create: true`，默认 `gatewayClassName: agentgateway`、端口 `2233`），并可经 cert-manager 签发 TLS 证书。
+- Chart 可选创建自己的 Gateway（`access.gateway.create: true`，须显式指定 `access.gateway.gatewayClassName`，默认端口 `2233`），并可经 cert-manager 签发 TLS 证书（证书仅在 `access.gateway.create: true` 时渲染）。
 
 ## 安全边界
 
@@ -59,18 +60,18 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `capabilities.drop` | `["ALL"]` | 清空默认能力集 |
 | `capabilities.add` | `CHOWN`、`DAC_OVERRIDE`、`FOWNER`、`FSETID`、`KILL`、`SETGID`、`SETUID`、`NET_BIND_SERVICE`、`SYS_CHROOT`（仅在 `--enable-rdma` 且请求 RDMA 资源时追加 `IPC_LOCK`） | 仅保留包管理、内置 SSH 与按需 RDMA 所需的最小能力集；**全程不含 `CAP_SYS_ADMIN` 与 `CAP_MKNOD`**（涵盖 PID 1、SSH 与 `kubectl exec`） |
 | `seccompProfile` | Pod 级 `RuntimeDefault` | OverlayFS 组装下沉至宿主机 `overlay-nri`，容器全生命周期受 `RuntimeDefault` Seccomp 约束，`mount` / `pivot_root` / `unshare` 等高危系统调用均被内核拦截 |
-| 准入收敛（CRD CEL + Webhook + 控制器 + `devbox-init`） | 禁止 `spec.env` / `envFrom` 覆盖 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH`（`devbox-init` 亦在进程启动前防御性剥离 `LD_*`）；无 GPU DevBox 显式注入 `NVIDIA_VISIBLE_DEVICES=void`；禁止 `spec.volumes` / `envFrom` 引用受管 `-rootdisk` / `-docker` / `-hostkey` / `-registry` / `managed-by=devbox` 对象；`subPath` 禁止路径穿越；禁止通配 `Exists` 与 `control-plane`/`master` toleration；可选 `--allowed-image-registries` 仓库白名单同时在 Webhook 与控制器解析/Rebase 生效 | 阻断运行时环境变量劫持、跨 DevBox 篡改根盘/窃取密钥、调度至控制面节点及未授权镜像拉取 |
-| 可选租户 `NetworkPolicy` | `--enable-tenant-network-policy`（Helm `networkPolicy.tenant.enabled: true`） | 为每个 DevBox Pod 托管 `<name>-netpol`：Ingress 放行同命名空间及 DevBox 接入端口（22 + `access.ports`）；Egress 放行 DNS（53）、同命名空间与 `0.0.0.0/0` 并**显式排除 `169.254.0.0/16`**，阻断云元数据服务（IMDS）与链路本地访问 |
+| 准入收敛（CRD CEL + `DevBox`/`DevBoxTemplate` Webhook + 控制器 + `devbox-init`） | 禁止 `spec.env` / `envFrom` 覆盖 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH`（`devbox-init` 运行时防御性剥离 `LD_PRELOAD`/`LD_AUDIT`/`LD_ORIGIN_PATH`/`GCONV_PATH`，保留镜像内置 `LD_LIBRARY_PATH` 供 CUDA/NCCL 使用）；只读挂载 `/run/devbox` 保护 `devbox-init`，状态与 Agent Socket 隔离于 `/run/devbox-state`；非 root `runAsUser` 强制施加 `PR_SET_NO_NEW_PRIVS`；探针 `host` 必须为空；Webhook 严格校验 OpenSSH 公钥语法并拒绝 `command=`/`restrict` 等选项；禁止 `spec.volumes` 遮蔽 `/var/lib/devbox`、`/etc/profile.d`、`/run/devbox-state` 等路径或引用受管 `-rootdisk`/`-docker`/`-hostkey`/`-registry`/`--devbox-registry-secret` 对象；禁止通配 `Exists` 与 `control-plane`/`master` toleration；Pod 标签透传收敛为 `--instance-type-label` + 可选 `--allowed-pod-labels`；Multus NAD 严格绑定 RDMA 请求并支持 `--rdma-allowed-networks` 白名单；可选 `--allowed-image-registries` 同时在 `DevBox` / `DevBoxTemplate` Webhook 与控制器解析/Rebase 生效 | 阻断动态链接器劫持、探针/SSH 注入、非 root 回升提权、跨 DevBox 篡改根盘/窃取密钥、越权网络接入与未授权镜像拉取 |
+| 可选租户 `NetworkPolicy` | `--enable-tenant-network-policy`（Helm `networkPolicy.tenant.enabled: true`） | 为每个 DevBox Pod 托管 `<name>-netpol` 并为隔离构建命名空间托管 `devbox-commit-build-netpol`（deny-all Ingress + 加固 Egress）：DevBox Ingress 仅放行同命名空间与显式/自动推导的网关命名空间（支持 `--tenant-netpol-gateway-namespaces` / `--tenant-netpol-gateway-pod-selector`，永不使用通配命名空间）；DNS Egress 限定 `kube-system` CoreDNS/kube-dns（53/5353）；IPv4 `0.0.0.0/0` 与 IPv6 `::/0` 默认排除 `169.254.0.0/16`、`100.100.100.200/32`、`127.0.0.0/8`、`0.0.0.0/8`、RFC 1918（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT（`100.64.0.0/10`）、`fe80::/10`、`fc00::/7`、`fd00:ec2::254/128`、`64:ff9b::/96`、`64:ff9b:1::/48`、`::1/128`、K8s API Server IP 与 `--tenant-netpol-blocked-cidrs`（访问集群内/私网镜像仓库或内网服务须通过 `--tenant-netpol-allowed-internal-cidrs` 显式放行） | 阻断 IPv4/IPv6 云元数据服务（IMDS）、API Server、节点 Kubelet 与跨租户/内网横移，同时隔离 Commit 构建 Job 网络 |
 | `sysctls` | `net.ipv4.ping_group_range: "0 2147483647"`（可由 `--devbox-ping-group-range` 收敛或禁用） | Kubernetes Safe Sysctl，允许容器内通过无特权 `SOCK_DGRAM` ICMP 套接字执行 `ping`，无需 `CAP_NET_RAW` |
 | `automountServiceAccountToken` | `false` | 容器内无 ServiceAccount Token |
-| 防误删双保险 | `spec.lifecycle.deletionProtection: true` | Webhook `ValidateDelete` 返回 `Forbidden` + 控制器 Finalizer `devbox.scclabs.dev/deletion-protection` 兜底 |
+| 防误删双保险 | `spec.lifecycle.deletionProtection: true`（支持模板继承与显式 `false` 覆盖） | 模板感知 Webhook `ValidateDelete` 返回 `Forbidden` + 控制器 Finalizer `devbox.scclabs.dev/deletion-protection` 兜底，并自动豁免停机保留回收 |
 | 资源归属防混同代理人 | 控制器对 Pod / PVC 的接管、打标、扩容、`pods/exec`、回收与删除均强制校验 `OwnerReference` 与 `managed-by=devbox` 归属 | 防止受限项目成员驱使控制器越权操作同命名空间非受管 Pod / PVC |
-| 镜像解析与传输防护 | 控制器侧 `RegistryResolver` 拦截回环、链路本地/IMDS、集群内 `.svc`/`.cluster.local` 及 K8s API Server IP，限制 Config Blob ≤ 4 MiB；分片上传器跨域重定向自动剥离认证头 | 阻断控制面 SSRF、超大 Config Blob 触发 OOM DoS 与推送凭证外泄 |
+| 镜像解析与传输防护 | 控制器 `RegistryResolver` 与 `devbox-commit` 全链路使用 SSRF 加固 `netutil.SafeRoundTripper`（拦截回环、链路本地/IMDS、未白名单私网 IP 与集群内 `.svc`/`.cluster.local`，合法内部仓库经 `--allowed-internal-registries` 显式放行）；限制 Config Blob ≤ 4 MiB；URL/错误日志凭证脱敏；分片上传器跨域重定向自动剥离认证头；`devbox-commit` 默认禁止向非回环明文 HTTP 仓库发送凭证 | 阻断控制面与构建侧 SSRF、超大 Config Blob OOM DoS 与推送凭证外泄 |
 
 Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities.add: ["DAC_OVERRIDE"]`、`seccompProfile: RuntimeDefault`、只读挂载源卷，不接触 `containerd.sock`，也不执行 `pivot_root`，并施加默认 CPU / 内存 / `/scratch` `emptyDir.sizeLimit` 上限（可由 `commit.resources` / `commit.scratchSizeLimit` 调整）：
 
-- **凭证命名空间完全隔离**：启用 `--build-namespace-suffix`（默认 `-build`）与 `--devbox-registry-secret` 时，控制器通过 `DeletionPolicy: Retain` 静态 `VolumeSnapshotContent` 将只读快照桥接至 `<project>-build` 命名空间，克隆 PVC 与构建 Job 均在 `<project>-build` 内执行并直接挂载隔离推送 Secret，**不在租户命名空间落盘任何推送凭证**；同时支持 `--commit-allowed-repositories`（含 `{namespace}` 占位符）约束目标推送仓库前缀。
-- **防根盘篡改与凭证打包**：控制器向 `devbox-commit` 显式传入可信 `--base-image` / `--base-digest`（优先于盘内 `.meta/base-image.json`）；扫描器通过 `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` / `os.OpenRoot` 防中间目录软链逃逸，并默认剔除 `~/.ssh/id_*`、`~/.kube/**`、`~/.docker/config.json`、`~/.netrc`、`~/.git-credentials`、`~/.aws/credentials`、`~/.cache/huggingface/token` 等常见用户个人凭证。
+- **凭证命名空间完全隔离**：启用 `--build-namespace-suffix`（默认 `-build`）与 `--devbox-registry-secret` 时，控制器通过 `DeletionPolicy: Retain` 静态 `VolumeSnapshotContent` 将只读快照桥接至 `<project>-build` 命名空间，克隆 PVC 与构建 Job 均在 `<project>-build` 内执行并直接挂载隔离推送 Secret，**不在租户命名空间落盘任何推送凭证**（默认 `--commit-allow-legacy-project-secret=false` fail-closed，不会静默回退读取项目命名空间 Secret）；同时支持 `--commit-allowed-repositories`（含 `{namespace}` 占位符）约束目标推送仓库前缀。
+- **防根盘篡改、凭证打包与提权残留**：控制器向 `devbox-commit` 显式传入可信 `--base-image` / `--base-digest`（优先于盘内 `.meta/base-image.json`）与 `--arch`；扫描器通过 `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` / `os.OpenRoot` 防中间目录软链逃逸，保留文件真实数字 UID/GID 属主的同时自动剥离非 root/未知属主文件的 `setuid`/`setgid` 位与 `security.capability` 扩展属性，并默认剔除 `var/lib/devbox/**` 以及 `/root` 与 `/home/*` 下的 `~/.ssh/{id_*,*.pem,*.key,authorized_keys}`、`~/.kube/**`、`~/.docker/config.json`、`~/.netrc`、`~/.npmrc`、`~/.pypirc`、`~/.pgpass`、`~/.git-credentials`、`~/.aws/{credentials,sso/cache/**}`、`~/.config/gh/hosts.yml`、`~/.config/gcloud/**`、`~/.azure/**`、`~/.vault-token`、`~/.cache/huggingface/{token,stored_tokens}` 等用户个人凭证。
 - **多租户 P2P 镜像分发提示**：若集群启用 Spegel，**严禁**将私有租户固化镜像仓库加入 Spegel `registries`，仅限公共基础镜像库。
 - **可选 NRI 准入策略**：Chart 提供 `admissionPolicy.nri.enabled: true`（Kubernetes ≥ 1.30 `ValidatingAdmissionPolicy`），禁止除 DevBox 控制器外的任何主体在裸 Pod 上写入 `overlay.nri.scclabs.dev/*`、`docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` 注解。
 
@@ -78,10 +79,11 @@ Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities
 
 ## RBAC
 
-Chart 创建：
-
-- `devbox-member-edit`：项目成员可创建 / 修改 / 删除 / 查看 `devboxes`、`devboxcommits`、`devboxoperations`（`/status` 子资源仅授予 `get` 只读权限，不可篡改状态），并对集群级 `devboxtemplates` 具有**只读**权限（`get` / `list` / `watch`）。
-- `devbox-member-view`：只读 `devboxes`、`devboxcommits`、`devboxoperations`、`devboxtemplates` 及对应 `/status`。
-- 两者带 `workspace.scclabs.dev/aggregate-to-member: edit|view` 标签，由 `workspace` 项目 Operator 聚合；集群没有该 Operator 时可设 `rbac.memberRoles: false`。
-
-`DevBoxTemplate`（写操作）与 `ImagePrewarm` 均为集群级资源，由集群管理员统一管理。控制器 ClusterRole 另包含 `devboxtemplates`（只读）、`networking.k8s.io/networkpolicies`、`gateway.networking.k8s.io/{httproutes,grpcroutes,tcproutes}`、`storage.k8s.io/storageclasses`（只读）与 `snapshot.storage.k8s.io/volumesnapshots`。
+- **用户聚合角色（默认关闭，按需启用）**：Chart 默认 `rbac.memberRoles: false`（不硬编码外部项目 Operator 标签），开启后渲染 `<prefix>-member-edit` 与 `<prefix>-member-view`（前缀由 `rbac.memberRolesNamePrefix` 控制，默认 `<fullname>`；设为 `"devbox"` 兼容旧名）：
+  - `*-member-edit`：可创建 / 修改 / 删除 / 查看 `devboxes`、`devboxcommits`、`devboxoperations`（`/status` 子资源仅授予 `get` 只读权限，不可篡改状态），并对集群级 `devboxtemplates` 具有**只读**权限（`get` / `list` / `watch`）。
+  - `*-member-view`：只读 `devboxes`、`devboxcommits`、`devboxoperations`、`devboxtemplates` 及对应 `/status`。
+  - 聚合标签由 `rbac.memberRoleLabels.{edit,view}` 自由配置（如 Kubernetes 内置 `rbac.authorization.k8s.io/aggregate-to-edit: "true"` 或外部项目角色聚合标签）。
+- **管理辅助角色**：`DevBoxTemplate`（写操作）与 `ImagePrewarm` 均为集群级资源，由集群管理员统一管理；`config/rbac/` 为所有 CRD（含 `devboxtemplate_{admin,editor,viewer}_role.yaml`）提供标准最小权限辅助角色。
+- **控制器最小权限 ClusterRole**：
+  - 核心权限：`devbox.scclabs.dev` 资源（`devboxes`、`devboxcommits`、`devboxoperations`、`imageprewarms`、`devboxtemplates` 只读及对应 `/status` 与在用 `/finalizers`）、`pods`、`pods/exec`（`create`）、`services`、`secrets`、`persistentvolumeclaims`、`configmaps`（`get`）、`namespaces`（仅 `create`/`get`）、`nodes` 与 `persistentvolumes`（只读）、`batch/jobs`、`storage.k8s.io/storageclasses`（只读）、`snapshot.storage.k8s.io/{volumesnapshots,volumesnapshotcontents}` 及 `volumesnapshots/status`（`get`）、`events`。
+  - 按功能门控的可选权限：`networking.k8s.io/networkpolicies`（仅 `networkPolicy.tenant.enabled: true`）、`gateway.networking.k8s.io/{httproutes,grpcroutes}`（仅启用 HTTP 网关）、`gateway.networking.k8s.io/{tcproutes,gateways(get)}`（仅配置 `access.tcpGateway`）、`sshgw.scclabs.dev/{sshroutes,sshgateways}`（仅配置 `access.sshGateway`）、`tokenreviews`/`subjectaccessreviews`（仅 `metrics.enabled: true`）。Leader Election Role 授予命名空间级 `coordination.k8s.io/leases`（含 `delete`）与 `events`（`create`/`patch`）。

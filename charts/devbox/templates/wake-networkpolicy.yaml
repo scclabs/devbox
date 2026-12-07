@@ -1,0 +1,59 @@
+{{- $wake := .Values.wake | default dict }}
+{{- $np := $wake.networkPolicy | default dict }}
+{{- if and (eq (toString $wake.enabled) "true") (eq (toString $np.enabled) "true") }}
+{{- $ns := include "devbox.namespace" . }}
+{{- $allowedNS := list }}
+{{- if kindIs "slice" $np.allowedNamespaces }}
+{{- range $np.allowedNamespaces }}
+{{- if and (not (kindIs "invalid" .)) (ne (trim (toString .)) "") }}
+{{- $allowedNS = append $allowedNS (trim (toString .)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devbox.fullname" . }}-wake
+  namespace: {{ $ns }}
+  labels:
+    control-plane: controller-manager
+    {{- include "devbox.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: controller-manager
+      {{- include "devbox.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- if gt (len $allowedNS) 0 }}
+    # Permit TCP ingress to the auto-wake proxy ONLY from explicitly allowlisted
+    # namespaces (e.g. gateway/proxy namespaces). When allowedNamespaces is
+    # empty, no ingress rule is emitted for wake.port (fail-closed).
+    - ports:
+        - port: {{ $wake.port | default 8082 }}
+          protocol: TCP
+      from:
+        {{- range $allowedNS }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+    {{- end }}
+    # Keep manager health probes reachable when Ingress policy isolation is active.
+    - ports:
+        - port: 8081
+          protocol: TCP
+    {{- if eq (toString (.Values.metrics).enabled) "true" }}
+    # Keep authenticated HTTPS metrics endpoint reachable by Prometheus scrapers.
+    - ports:
+        - port: 8443
+          protocol: TCP
+    {{- end }}
+    {{- if (.Values.webhook).enabled }}
+    # Keep admission webhook server reachable by kube-apiserver.
+    - ports:
+        - port: {{ .Values.webhook.port | default 9443 }}
+          protocol: TCP
+    {{- end }}
+{{- end }}

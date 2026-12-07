@@ -48,6 +48,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/netutil"
 )
 
 const (
@@ -56,6 +57,7 @@ const (
 )
 
 func TestRegistrySSRFValidation(t *testing.T) {
+	opts := netutil.SafeTransportOptions{}
 	for _, host := range []string{
 		"localhost",
 		"sub.localhost",
@@ -64,33 +66,43 @@ func TestRegistrySSRFValidation(t *testing.T) {
 		"foo.cluster.local",
 		"metadata.google.internal",
 	} {
-		if err := validateRegistryHost(host); err == nil {
+		if err := netutil.ValidateTargetURL("https://"+host+"/v2/", opts); err == nil {
 			t.Errorf("expected host %q to be rejected", host)
 		}
 	}
 	for _, host := range []string{testRegistryNVCR, "cr.dev1.bz1.paratera.com", "ghcr.io"} {
-		if err := validateRegistryHost(host); err != nil {
+		if err := netutil.ValidateTargetURL("https://"+host+"/v2/", opts); err != nil {
 			t.Errorf("expected host %q to be allowed, got %v", host, err)
 		}
 	}
+	// Explicitly allowlisted cluster-internal registry host succeeds (Bug #7a).
+	allowInternal := netutil.SafeTransportOptions{
+		AllowedHosts: []string{"registry.devbox.svc:5000"},
+	}
+	if err := netutil.ValidateTargetURL("https://registry.devbox.svc:5000/v2/", allowInternal); err != nil {
+		t.Errorf("expected allowlisted internal registry host to be allowed, got %v", err)
+	}
 
-	k8sAPI := net.ParseIP("172.23.0.1")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "172.23.0.1")
 	for _, ipStr := range []string{
 		"127.0.0.1",
-		"::1",
+		"[::1]",
 		"169.254.169.254",
-		"fe80::1",
+		"[fe80::1]",
 		net.IPv4zero.String(),
 		"224.0.0.1",
 		"172.23.0.1",
+		"10.243.147.247",
 	} {
-		if err := validateRegistryIP(net.ParseIP(ipStr), k8sAPI); err == nil {
-			t.Errorf("expected IP %s to be rejected", ipStr)
+		if err := netutil.ValidateTargetURL("https://"+ipStr+"/v2/", opts); err == nil {
+			t.Errorf("expected IP %s to be rejected by default", ipStr)
 		}
 	}
-	// Corporate LAN Harbor IP must remain allowed.
-	if err := validateRegistryIP(net.ParseIP("10.243.147.247"), k8sAPI); err != nil {
-		t.Errorf("expected corporate Harbor LAN IP to be allowed, got %v", err)
+	// Explicitly allowlisted corporate LAN Harbor IP is permitted.
+	if err := netutil.ValidateTargetURL("https://10.243.147.247/v2/", netutil.SafeTransportOptions{
+		AllowedHosts: []string{"10.243.147.247"},
+	}); err != nil {
+		t.Errorf("expected allowlisted corporate Harbor LAN IP to be allowed, got %v", err)
 	}
 }
 
@@ -150,8 +162,8 @@ func TestRegistryResolverRejectsOversizedConfigResponse(t *testing.T) {
 		t.Fatalf("expected Resolve to reject oversized config manifest, got err = %v", err)
 	}
 
-	// Verify cappedResponseTransport blocks responses exceeding limit even when Content-Length is chunked/unknown.
-	capped := &cappedResponseTransport{base: srv.Client().Transport, limit: 32}
+	// Verify netutil.NewCappedTransport blocks responses exceeding limit even when Content-Length is chunked/unknown.
+	capped := netutil.NewCappedTransport(srv.Client().Transport, 32)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/big", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +174,7 @@ func TestRegistryResolverRejectsOversizedConfigResponse(t *testing.T) {
 		_, err = io.ReadAll(resp.Body)
 	}
 	if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed") {
-		t.Fatalf("expected cappedResponseTransport to fail on oversized body, got %v", err)
+		t.Fatalf("expected NewCappedTransport to fail on oversized body, got %v", err)
 	}
 }
 
@@ -387,7 +399,7 @@ var _ = Describe("Security ownership and volume isolation", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("not managed by devbox"))
 
-		Expect(r.ensureAccessService(ctx, victimBox)).To(Succeed())
+		Expect(r.ensureAccessService(ctx, victimBox)).To(MatchError(errResourceNotOwned))
 		afterSvc := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(spoofedSvc), afterSvc)).To(Succeed())
 		Expect(afterSvc.Spec.Selector).To(Equal(map[string]string{"workload": "attacker"}))
@@ -691,7 +703,8 @@ var _ = Describe("Security ownership and volume isolation", func() {
 		Expect(svc.Spec.Ports).To(HaveLen(1))
 		Expect(svc.Spec.Ports[0].Port).To(Equal(SSHPort))
 
-		Expect(r.moveToTrash(ctx, box, pvcKey.Name, time.Now().UTC())).To(Succeed())
+		_, err = r.moveToTrash(ctx, box, pvcKey.Name, time.Now().UTC())
+		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, pvcKey, pvc)).To(Succeed())
 		Expect(pvc.Annotations).To(HaveKeyWithValue(annBindKey, annBindVal))
 	})

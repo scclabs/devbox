@@ -17,11 +17,17 @@ limitations under the License.
 package controller
 
 import (
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -32,15 +38,19 @@ const lastAppliedConfigurationAnnotation = "kubectl.kubernetes.io/last-applied-c
 
 // ManagerCacheOptions builds memory-hardened controller-runtime cache options:
 //   - strips ManagedFields and kubectl last-applied-configuration across all cached types,
-//   - strips unused heavy fields from Pods, Nodes, PVCs, Services, and PVs,
-//   - filters cluster Jobs to DevBox-managed build Jobs only,
+//   - scopes Pod, PVC, Service, NetworkPolicy, and Job informers to DevBox-managed resources,
+//   - strips unused heavy fields from Pods, Nodes, PVCs, Services, and NetworkPolicies,
 //   - disables DeepCopy on read-only Node objects to avoid O(N_nodes) copies per reconcile.
+//
+// Optional CRD types (VolumeSnapshot and Gateway/SSH routes) are added dynamically by
+// NewManagerCache via AddOptionalCacheObjects when their CRDs exist in the cluster.
 func ManagerCacheOptions() cache.Options {
 	managedSelector := labels.SelectorFromSet(labels.Set{LabelManagedBy: ValueManagedBy})
 	return cache.Options{
 		DefaultTransform: StripObjectMetadata,
 		ByObject: map[client.Object]cache.ByObject{
 			&corev1.Pod{}: {
+				Label:     managedSelector,
 				Transform: TransformPod,
 			},
 			&corev1.Node{}: {
@@ -48,13 +58,16 @@ func ManagerCacheOptions() cache.Options {
 				UnsafeDisableDeepCopy: new(true),
 			},
 			&corev1.PersistentVolumeClaim{}: {
+				Label:     managedSelector,
 				Transform: TransformPVC,
 			},
 			&corev1.Service{}: {
+				Label:     managedSelector,
 				Transform: TransformService,
 			},
-			&corev1.PersistentVolume{}: {
-				Transform: TransformPV,
+			&networkingv1.NetworkPolicy{}: {
+				Label:     managedSelector,
+				Transform: TransformNetworkPolicy,
 			},
 			&batchv1.Job{}: {
 				Label:     managedSelector,
@@ -64,15 +77,57 @@ func ManagerCacheOptions() cache.Options {
 	}
 }
 
+// NewManagerCache wraps cache.New to register label-scoped, transformed ByObject
+// entries for optional CRDs (VolumeSnapshot and Gateway/SSH routes) only when
+// those CRDs are installed in the cluster RESTMapper.
+func NewManagerCache(config *rest.Config, opts cache.Options) (cache.Cache, error) {
+	AddOptionalCacheObjects(opts.Mapper, &opts)
+	return cache.New(config, opts)
+}
+
+// AddOptionalCacheObjects registers ByObject scoping and transforms for optional
+// CRD types present in mapper so clusters without Gateway API or VolumeSnapshot
+// CRDs never fail manager startup while clusters with them keep informers
+// strictly scoped to DevBox-managed resources.
+func AddOptionalCacheObjects(mapper meta.RESTMapper, opts *cache.Options) {
+	if mapper == nil || opts == nil {
+		return
+	}
+	if opts.ByObject == nil {
+		opts.ByObject = map[client.Object]cache.ByObject{}
+	}
+	managedSelector := labels.SelectorFromSet(labels.Set{LabelManagedBy: ValueManagedBy})
+	if snapshotAPIAvailable(mapper) {
+		opts.ByObject[&snapshotv1.VolumeSnapshot{}] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: StripObjectMetadata,
+		}
+	}
+	for _, gvk := range []schema.GroupVersionKind{httpRouteGVK, grpcRouteGVK, tcpRouteGVK, sshRouteGVK} {
+		if !gvkAvailable(mapper, gvk) {
+			continue
+		}
+		tmpl := &unstructured.Unstructured{}
+		tmpl.SetGroupVersionKind(gvk)
+		opts.ByObject[tmpl] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: TransformRoute,
+		}
+	}
+}
+
 // ManagerCacheDisableObjects returns object types that must bypass the informer
-// cache (Secrets, ConfigMaps, Events) so cluster-wide Secrets/ConfigMaps/Events
-// are never held in controller memory.
+// cache (Secrets, ConfigMaps, Events, PVs, VolumeSnapshotContents, Namespaces)
+// so cluster-wide non-managed objects are never held in controller memory.
 func ManagerCacheDisableObjects() []client.Object {
 	return []client.Object{
 		&corev1.Secret{},
 		&corev1.ConfigMap{},
 		&corev1.Event{},
 		&eventsv1.Event{},
+		&corev1.PersistentVolume{},
+		&snapshotv1.VolumeSnapshotContent{},
+		&corev1.Namespace{},
 	}
 }
 
@@ -86,6 +141,8 @@ func StripObjectMetadata(obj any) (any, error) {
 				delete(anns, lastAppliedConfigurationAnnotation)
 				if len(anns) == 0 {
 					metaObj.SetAnnotations(nil)
+				} else {
+					metaObj.SetAnnotations(anns)
 				}
 			}
 		}
@@ -154,6 +211,9 @@ func TransformPod(obj any) (any, error) {
 	pod.Status.QOSClass = ""
 	pod.Status.EphemeralContainerStatuses = nil
 	pod.Status.ResourceClaimStatuses = nil
+	for i := range pod.Status.Conditions {
+		pod.Status.Conditions[i].LastProbeTime = metav1.Time{}
+	}
 	pod.Status.InitContainerStatuses = trimContainerStatuses(pod.Status.InitContainerStatuses)
 	pod.Status.ContainerStatuses = trimContainerStatuses(pod.Status.ContainerStatuses)
 	return pod, nil
@@ -178,12 +238,16 @@ func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus
 		}
 		if s.State.Terminated != nil {
 			out[i].State.Terminated = &corev1.ContainerStateTerminated{
-				Message: s.State.Terminated.Message,
+				Reason:   s.State.Terminated.Reason,
+				ExitCode: s.State.Terminated.ExitCode,
+				Message:  s.State.Terminated.Message,
 			}
 		}
 		if s.LastTerminationState.Terminated != nil {
 			out[i].LastTerminationState.Terminated = &corev1.ContainerStateTerminated{
-				Message: s.LastTerminationState.Terminated.Message,
+				Reason:   s.LastTerminationState.Terminated.Reason,
+				ExitCode: s.LastTerminationState.Terminated.ExitCode,
+				Message:  s.LastTerminationState.Terminated.Message,
 			}
 		}
 	}
@@ -260,22 +324,31 @@ func TransformService(obj any) (any, error) {
 	return svc, nil
 }
 
-// TransformPV strips unused PersistentVolume fields, preserving only Spec.CSI.
-func TransformPV(obj any) (any, error) {
+// TransformNetworkPolicy strips ManagedFields and last-applied-configuration
+// from cached NetworkPolicy objects.
+func TransformNetworkPolicy(obj any) (any, error) {
+	return StripObjectMetadata(obj)
+}
+
+// TransformRoute strips ManagedFields, last-applied-configuration, and unused
+// status subfields from cached unstructured Gateway/SSH route objects while
+// keeping apiVersion, kind, metadata, spec, and status.parents.
+func TransformRoute(obj any) (any, error) {
 	if _, err := StripObjectMetadata(obj); err != nil {
 		return nil, err
 	}
-	pv, ok := obj.(*corev1.PersistentVolume)
-	if !ok {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok || u.Object == nil {
 		return obj, nil
 	}
-	pv.Annotations = nil
-	pv.Finalizers = nil
-	pv.Status = corev1.PersistentVolumeStatus{}
-	pv.Spec = corev1.PersistentVolumeSpec{
-		PersistentVolumeSource: corev1.PersistentVolumeSource{
-			CSI: pv.Spec.CSI,
-		},
+	if statusRaw, exists := u.Object["status"]; exists {
+		if statusMap, ok := statusRaw.(map[string]any); ok {
+			if parents, hasParents := statusMap["parents"]; hasParents {
+				u.Object["status"] = map[string]any{"parents": parents}
+			} else {
+				delete(u.Object, "status")
+			}
+		}
 	}
-	return pv, nil
+	return u, nil
 }

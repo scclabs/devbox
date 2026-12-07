@@ -7,8 +7,9 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# Image injected as the devbox-init container that performs the overlay
-# chroot/pivot_root and PID 1 supervision. It must be a static binary image.
+# Image injected as the unprivileged devbox-init container that performs
+# fail-closed overlay-nri verification, hooks, built-in SSH/SFTP, and PID 1
+# supervision. It must be a static binary image.
 init:
   image:
     repository: ghcr.io/scclabs/devbox-init
@@ -37,6 +38,9 @@ commit:
       memory: "2Gi"
   # Size limit for the build Job's /scratch emptyDir and ephemeral-storage limit.
   scratchSizeLimit: "64Gi"
+  # Allow DevBoxCommit to fall back to a legacy push secret in the project
+  # namespace when absent from the isolated build namespace. False fails closed.
+  allowLegacyProjectSecret: false
 
 build:
   # Suffix of the per-project namespace that holds the durable registry push
@@ -52,10 +56,12 @@ retention:
   # Set to 0 to disable automatic release.
   daysAfterStop: 15
   # What happens to the root disk of a DevBox that sat out its retention window:
-  # trash hands the claim to the voltrash recycler, which holds it for a
-  # recovery buffer before deleting the volume; delete removes the claim
-  # together with the DevBox.
-  reclaim: trash
+  # delete removes the claim together with the DevBox (default); trash labels
+  # the claim for an external recycler such as voltrash (opt-in when installed).
+  reclaim: delete
+  # Optional PVC label key applied when retention.reclaim is "trash".
+  # Empty defaults to "voltrash.scclabs.dev/expire-at".
+  trashLabel: ""
 
 prewarm:
   # Namespace where ImagePrewarm zero-GPU Pods run. Empty defaults to the
@@ -92,6 +98,11 @@ rdma:
   enabled: false
   # Comma-separated extended Kubernetes resource names treated as RDMA devices.
   resources: "rdma/hca"
+  # Optional list of Multus NetworkAttachmentDefinition names (<name> or
+  # <namespace>/<name>) permitted on RDMA-enabled DevBoxes. Empty permits only
+  # same-namespace NADs when RDMA is requested (cross-namespace NADs and JSON
+  # syntax are always rejected unless explicitly listed).
+  allowedNetworks: []
 
 # Periodic in-container runtime diagnostics sampling (root disk utilization,
 # OOM kills, GPU activity) surfaced into status.diagnostics and Conditions.
@@ -100,19 +111,46 @@ diagnostics:
   interval: ""
 
 # Optional operator-managed tenant isolation NetworkPolicy per DevBox workload
-# Pod (blocks cloud metadata IMDS 169.254.0.0/16 while permitting DNS,
-# same-namespace traffic, and configured access ports).
+# Pod and isolated commit build namespace (blocks IPv4/IPv6 cloud metadata IMDS
+# 169.254.0.0/16, 100.100.100.200/32, fe80::/10, fd00:ec2::254/128, loopback,
+# RFC 1918/CGNAT/ULA/NAT64/0.0.0.0/8 private ranges, and Kubernetes API server
+# IP by default while permitting kube-system DNS, same-namespace traffic,
+# public internet egress, and scoped gateway ingress).
 networkPolicy:
   tenant:
     enabled: false
+    # Optional list of namespaces permitted to reach DevBox access ports.
+    # Empty auto-derives namespaces from configured gateways (plus the operator
+    # namespace when wake.enabled is true).
+    gatewayNamespaces: []
+    # Optional pod label selector (map or "k=v,...") narrowing gateway Ingress
+    # peers inside gatewayNamespaces.
+    gatewayPodSelector: {}
+    # Optional additional IPv4/IPv6 CIDR blocks excluded from tenant and
+    # commit-build NetworkPolicy egress.
+    blockedCIDRs: []
+    # Optional internal IPv4/IPv6 CIDR blocks explicitly permitted in tenant
+    # and commit-build NetworkPolicy egress (required to reach in-cluster/VPC
+    # registries or private services when tenant NetworkPolicy is enabled).
+    allowedInternalCIDRs: []
 
 # Scale-to-Zero auto-wake HTTP proxy for DevBoxes with spec.access.autoWake=true.
-# Serves /healthz and /wake/{namespace}/{name} when enabled.
+# Serves GET /healthz and POST /wake/{namespace}/{name} when enabled.
 wake:
   enabled: false
   port: 8082
   service:
     port: 8082
+  # Optional Secret in the operator namespace containing the bearer token
+  # required on POST /wake requests. Injected via DEVBOX_WAKE_AUTH_TOKEN
+  # environment variable (never passed via CLI args).
+  authTokenSecretName: ""
+  authTokenSecretKey: "token"
+  # Optional NetworkPolicy selecting manager pods so TCP ingress on wake.port
+  # is restricted exclusively to allowedNamespaces (fail-closed when empty).
+  networkPolicy:
+    enabled: false
+    allowedNamespaces: []
 
 # Northbound access. With a gateway set, the operator owns the routes for
 # every DevBox and is the only writer of status.endpoints; with none set,
@@ -131,6 +169,12 @@ access:
   tcpGateway: ""
   # Listener (sectionName) on tcpGateway to bind TCPRoutes to; empty binds to all.
   tcpSection: ""
+  # Public host (optionally host:port) published for protocol=TCP endpoints.
+  # Empty discovers the TCP Gateway's reported address.
+  tcpHost: ""
+  # External port published for protocol=TCP endpoints when access.tcpHost
+  # omits a port. 0 uses the TCP Gateway listener port if available.
+  tcpPublicPort: 0
   # sshgw SSHGateway for SSH, <namespace>/<name>. The operator creates one
   # SSHRoute per DevBox with at least one authorized key.
   sshGateway: ""
@@ -138,8 +182,9 @@ access:
   # public keys the SSH gateway logs in to DevBoxes with. Rendered into every
   # DevBox's authorized_keys file, never into its spec.
   sshTrustedKeys: ""
-  # Public DNS suffix of route hostnames, <port>-<devbox>-<namespace>.<domain>,
-  # e.g. dev.example.com. Required with httpGateway.
+  # Public DNS suffix of route hostnames,
+  # <port>-<devbox>-<namespace>-<hash>.<domain>, e.g. dev.example.com.
+  # Required with httpGateway.
   domain: ""
   # URL scheme for published HTTP endpoints: https or http (which also switches
   # gRPC endpoints to grpc). When empty, defaults to https (or http when
@@ -160,7 +205,8 @@ access:
   gateway:
     create: false
     name: devbox
-    gatewayClassName: agentgateway
+    # Required when access.gateway.create is true (e.g. envoy, cilium, istio).
+    gatewayClassName: ""
     port: 2233
     # Listener name on the Gateway. Defaults to "https" when tls.enabled is
     # true, otherwise "http".
@@ -169,7 +215,8 @@ access:
     # tls.enabled is true with access.domain set, defaults to "*.<access.domain>".
     hostname: ""
     annotations: {}
-    # Optional Gateway spec.infrastructure (e.g. AgentgatewayParameters ref).
+    # Optional Gateway spec.infrastructure (controller-specific parametersRef,
+    # labels, or annotations).
     infrastructure: {}
     # Optional TLS termination on the Gateway listener.
     tls:
@@ -183,6 +230,7 @@ access:
         issuerRef:
           kind: ClusterIssuer
           name: ""
+          group: ""
         # Optional explicit SANs; defaults to [listener hostname] (or
         # ["*.<access.domain>"]).
         dnsNames: []
@@ -203,11 +251,24 @@ rbac:
   # Create the ClusterRole/ClusterRoleBinding granting the controller access to
   # devboxes and their child resources.
   create: true
-  # Create devbox-member-edit and devbox-member-view, the ClusterRoles the
-  # workspace.scclabs.dev project operator aggregates into project members by
-  # label. Disable when the cluster has no such operator and members are
-  # granted access some other way.
-  memberRoles: true
+  # Opt-in end-user ClusterRoles (<prefix>-member-edit and <prefix>-member-view)
+  # granting access to DevBox APIs (read-only on DevBoxTemplates and /status).
+  # Off by default so clusters integrate their own RBAC or aggregation labels.
+  memberRoles: false
+  # Name prefix for member ClusterRoles. Empty defaults to "<fullname>"; set
+  # "devbox" for legacy unprefixed names (devbox-member-edit / devbox-member-view).
+  memberRolesNamePrefix: ""
+  # Optional extra labels added to the member ClusterRoles for RBAC aggregation,
+  # for example:
+  #   edit:
+  #     rbac.authorization.k8s.io/aggregate-to-edit: "true"
+  #     # or workspace.scclabs.dev/aggregate-to-member: edit
+  #   view:
+  #     rbac.authorization.k8s.io/aggregate-to-view: "true"
+  #     # or workspace.scclabs.dev/aggregate-to-member: view
+  memberRoleLabels:
+    edit: {}
+    view: {}
 
 leaderElection:
   enabled: true
@@ -216,6 +277,14 @@ controller:
   kubeAPIQPS: 50
   kubeAPIBurst: 100
   maxConcurrentReconciles: 10
+  # Go runtime soft memory limit (GOMEMLIMIT). Empty auto-derives ~80% of
+  # resources.limits.memory (as Go MiB/MB); set "off" to disable; or pass an
+  # explicit Go memory limit such as "1600MiB".
+  goMemLimit: ""
+  # Recommended scale presets (pair with resources below):
+  #   ~1k DevBoxes (default): kubeAPIQPS=50,  kubeAPIBurst=100, maxConcurrentReconciles=10, resources=500m/256Mi
+  #   ~10k DevBoxes:          kubeAPIQPS=150, kubeAPIBurst=300, maxConcurrentReconciles=32, resources=2/1Gi
+  #   ~100k DevBoxes:         kubeAPIQPS=400, kubeAPIBurst=800, maxConcurrentReconciles=64, resources=4/4Gi
 
 metrics:
   enabled: true
@@ -234,12 +303,16 @@ metrics:
     scrapeTimeout: ""
     # Bearer token file presented to the HTTPS metrics endpoint (protected by
     # controller-runtime authn/authz filter). Set to "" to omit.
+    # WARNING: avoid combining insecureSkipVerify: true with bearerTokenFile in
+    # production; supply tlsConfig.ca / tlsConfig.caFile (e.g. via cert-manager)
+    # so Prometheus verifies the server certificate before sending the token.
     bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
-    # Set to false with serverName and tlsConfig (ca/cert/keySecret) in
-    # production when metrics TLS certificates are managed by cert-manager.
-    insecureSkipVerify: true
+    # When null/omitted, automatically defaults to false if tlsConfig specifies
+    # ca or caFile, and true otherwise (for controller-runtime self-signed certs).
+    # Set explicitly to true or false to override.
+    insecureSkipVerify: null
     serverName: ""
-    # Additional Prometheus Operator tlsConfig fields (e.g. ca, cert, keySecret).
+    # Additional Prometheus Operator tlsConfig fields (e.g. ca, caFile, cert, keySecret).
     tlsConfig: {}
 
 webhook:
@@ -266,6 +339,7 @@ webhook:
       # Issuer or ClusterIssuer.
       kind: Issuer
       name: ""
+      group: ""
     annotations: {}
 
 # Namespace where the operator runs. Empty means the release namespace.
@@ -291,9 +365,10 @@ resources:
     memory: 128Mi
 
 # Optional ValidatingAdmissionPolicy (Kubernetes >= 1.30) restricting NRI Pod
-# annotations (overlay.nri.scclabs.dev/* and docker.nri.scclabs.dev/*) to the
-# DevBox controller ServiceAccount and explicitly exempted users. Keep false if
-# another cluster policy (such as workspace Pod hardening) already enforces it.
+# annotations (overlay.nri.scclabs.dev/*, docker.nri.scclabs.dev/*, and
+# resview.nri.scclabs.dev/*) to the DevBox controller ServiceAccount and
+# explicitly exempted users. Keep false if another cluster policy already
+# enforces it.
 admissionPolicy:
   nri:
     enabled: false
@@ -309,17 +384,19 @@ defaults:
   # claims: ReadWriteOnce (default, compatible with all CSI drivers) or
   # ReadWriteOncePod (for CSI drivers supporting SINGLE_NODE_SINGLE_WRITER).
   rootDiskAccessMode: "ReadWriteOnce"
-  # Storage class assumed to support CSI snapshots for online commits.
-  # When using the standalone scclabs/loop-csi driver, map its StorageClass to
-  # its VolumeSnapshotClass here (e.g. devbox-loop-vast: loop-csi-snapclass).
-  snapshotClassByStorageClass:
-    block-nvme: csi-rbdplugin-snapclass
-    block-vast-cs: vast-snapshot-cs
+  # Map root disk StorageClass names to their VolumeSnapshotClass for online
+  # commits and DevBoxOperation snapshots. Empty by default; configure per
+  # cluster, for example:
+  #   standard-rwo: csi-snapclass
+  #   loop-shared: loop-csi-snapclass
+  snapshotClassByStorageClass: {}
   # CSI drivers whose online commits automatically promote Sync consistency to
   # Freeze (e.g. ext4 disk.img volumes served by scclabs/loop-csi).
   freezeCSIDrivers:
     - loop.csi.scclabs.dev
-    - loop.devbox.scclabs.dev
+  # Default target CPU architecture for OCI image resolution and devbox-commit
+  # Jobs (e.g. "amd64", "arm64"). Empty uses the manager host architecture.
+  targetArch: ""
   # Inclusive GID range applied via the pod-level net.ipv4.ping_group_range
   # safe sysctl so DevBox containers can run ping without CAP_NET_RAW.
   # Narrow to "0 0" for root-only ping, set to "1 0" to explicitly disable ICMP
@@ -336,6 +413,17 @@ defaults:
   # Optional list of allowed registry hosts or repository prefixes for DevBox
   # base images (e.g. ["nvcr.io", "ghcr.io/scclabs/"]). Empty permits any registry.
   allowedImageRegistries: []
+  # Optional list of internal registry host patterns (e.g.
+  # ["registry.devbox.svc:5000", "*.corp.internal"]) permitted to resolve to
+  # private IPs or cluster-internal DNS during manifest inspection.
+  allowedInternalRegistries: []
+  # Optional list of DevBox label keys permitted to propagate onto workload Pods
+  # (e.g. ["kueue.x-k8s.io/queue-name"]). Reserved operator/NRI prefixes are
+  # always rejected. Empty propagates only instanceTypeLabel.
+  allowedPodLabels: []
+  # Label/annotation key propagated onto workload Pods for external
+  # flavor-injection webhooks. Empty defaults to "workspace.scclabs.dev/instance-type".
+  instanceTypeLabel: ""
   # Comma-separated GPU/accelerator resource to RuntimeClass mappings
   # (resourceName[=runtimeClass], e.g. "nvidia.com/gpu=nvidia,amd.com/gpu").
   gpuResources: "nvidia.com/gpu=nvidia"

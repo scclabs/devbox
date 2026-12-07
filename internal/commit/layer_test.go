@@ -17,9 +17,12 @@ limitations under the License.
 package commit
 
 import (
+	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"testing"
@@ -27,6 +30,7 @@ import (
 	"github.com/containerd/stargz-snapshotter/estargz"
 	"github.com/containerd/stargz-snapshotter/estargz/zstdchunked"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/klauspost/compress/flate"
 )
 
 // containerd decompresses the uploaded blob and compares its digest against
@@ -158,5 +162,137 @@ func TestStageLayerZstdChunkedEmptyUpper(t *testing.T) {
 	defer layer.Discard()
 	if size, err := layer.Size(); err != nil || size == 0 {
 		t.Fatalf("Size = %d (%v), want > 0", size, err)
+	}
+}
+
+func TestParallelGzipSingleMemberRoundTripAndDeterminism(t *testing.T) {
+	const blockSize = 64 << 10
+	randomData := make([]byte, blockSize*3+12345)
+	if _, err := rand.Read(randomData); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	compressible := bytes.Repeat([]byte("devbox-commit-parallel-gzip-test-line\n"), 8000)
+
+	cases := map[string][]byte{
+		"empty":           nil,
+		"small":           []byte("hello parallel gzip\n"),
+		"exact-two-block": bytes.Repeat([]byte("A"), blockSize*2),
+		"compressible":    compressible,
+		"incompressible":  randomData,
+		"mixed":           append(append([]byte{}, compressible...), randomData...),
+	}
+
+	for name, input := range cases {
+		t.Run(name, func(t *testing.T) {
+			compressOnce := func() []byte {
+				var out bytes.Buffer
+				w := newParallelGzipWriter(&out, flate.DefaultCompression, blockSize, 4)
+				// Write in uneven chunks to exercise buffering across boundaries.
+				for off := 0; off < len(input); {
+					step := min(len(input)-off, 17321)
+					n, err := w.Write(input[off : off+step])
+					if err != nil || n != step {
+						t.Fatalf("Write: n=%d err=%v", n, err)
+					}
+					off += step
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				// Second Close must be idempotent.
+				if err := w.Close(); err != nil {
+					t.Fatalf("second Close: %v", err)
+				}
+				return out.Bytes()
+			}
+
+			first := compressOnce()
+			second := compressOnce()
+			if !bytes.Equal(first, second) {
+				t.Fatal("parallelGzipWriter output is not deterministic")
+			}
+
+			// Verify single-member RFC 1952 compliance with stdlib compress/gzip Multistream(false).
+			zr, err := gzip.NewReader(bytes.NewReader(first))
+			if err != nil {
+				t.Fatalf("gzip.NewReader: %v", err)
+			}
+			zr.Multistream(false)
+			decoded, err := io.ReadAll(zr)
+			if err != nil {
+				t.Fatalf("decompress: %v", err)
+			}
+			if err := zr.Close(); err != nil {
+				t.Fatalf("close reader: %v", err)
+			}
+			if !bytes.Equal(decoded, input) {
+				t.Fatalf("decoded len = %d, want %d", len(decoded), len(input))
+			}
+
+			// Also verify via newDecompressor (klauspost/compress/gzip).
+			dec, err := newDecompressor(bytes.NewReader(first), CompressionGzip)
+			if err != nil {
+				t.Fatalf("newDecompressor: %v", err)
+			}
+			decoded2, err := io.ReadAll(dec)
+			_ = dec.Close()
+			if err != nil || !bytes.Equal(decoded2, input) {
+				t.Fatalf("klauspost decompress err=%v len=%d", err, len(decoded2))
+			}
+		})
+	}
+}
+
+type failingWriter struct {
+	limit int
+	n     int
+	err   error
+}
+
+func (f *failingWriter) Write(p []byte) (int, error) {
+	if f.n+len(p) > f.limit {
+		return 0, f.err
+	}
+	f.n += len(p)
+	return len(p), nil
+}
+
+func TestParallelGzipPropagatesWriteErrorsWithoutLeak(t *testing.T) {
+	wantErr := errors.New("disk full")
+	fw := &failingWriter{limit: 64, err: wantErr}
+	w := newParallelGzipWriter(fw, flate.DefaultCompression, 32<<10, 4)
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16<<10) // 256 KiB
+	_, writeErr := w.Write(payload)
+	closeErr := w.Close()
+	if !errors.Is(writeErr, wantErr) && !errors.Is(closeErr, wantErr) {
+		t.Fatalf("expected %v from Write (%v) or Close (%v)", wantErr, writeErr, closeErr)
+	}
+}
+
+func TestParallelGzipTinyWriteAvoidsFullBlockAllocation(t *testing.T) {
+	var out bytes.Buffer
+	w := newParallelGzipWriter(&out, flate.BestSpeed, pgzipBlockSize, 4)
+	pgw, ok := w.(*parallelGzipWriter)
+	if !ok {
+		t.Fatalf("expected *parallelGzipWriter, got %T", w)
+	}
+	payload := []byte("tiny sync-path payload\n")
+	if _, err := pgw.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if cap(pgw.buf) >= pgzipBlockSize {
+		t.Fatalf("tiny write allocated %d-byte buffer, want < %d", cap(pgw.buf), pgzipBlockSize)
+	}
+	if err := pgw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(out.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	decoded, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || !bytes.Equal(decoded, payload) {
+		t.Fatalf("decoded = %q, err = %v", decoded, err)
 	}
 }

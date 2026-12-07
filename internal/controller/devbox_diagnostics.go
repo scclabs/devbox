@@ -23,12 +23,15 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -43,10 +46,14 @@ const (
 	// processes inside the DevBox container.
 	ConditionOOMKilled = devpilotv1alpha1.ConditionOOMKilled
 
-	defaultDiagnosticsTimeout          = 10 * time.Second
-	diskPressureThresholdPercent int32 = 90
-	reasonDiskPressure                 = "RootDiskHighUsage"
-	reasonOOMKilled                    = "OOMKilled"
+	defaultDiagnosticsTimeout              = 10 * time.Second
+	defaultDiagnosticsPoolWorkers          = 16
+	defaultDiagnosticsPoolQueueSize        = 4096
+	maxDiagnosticsLastSampledEntries       = 131_072
+	minDiagnosticsBytesDelta         int64 = 64 << 20
+	diskPressureThresholdPercent     int32 = 90
+	reasonDiskPressure                     = "RootDiskHighUsage"
+	reasonOOMKilled                        = "OOMKilled"
 )
 
 // DiagnosticsChecker samples in-container runtime health telemetry (root disk
@@ -62,10 +69,24 @@ type DiagnosticsChecker interface {
 // on overlay-nri pods, or /proc/1/exe on legacy pre-NRI pods) inside a running
 // DevBox container over pods/exec after strictly verifying DevBox ownership.
 type PodDiagnosticsChecker struct {
-	Config  *rest.Config
-	Timeout time.Duration
+	Config   *rest.Config
+	Executor *SharedPodExecutor
+	Timeout  time.Duration
 
-	clients execClientCache
+	fallbackOnce sync.Once
+	fallbackExec *SharedPodExecutor
+}
+
+func (c *PodDiagnosticsChecker) podExecutor() *SharedPodExecutor {
+	if c.Executor != nil {
+		return c.Executor
+	}
+	c.fallbackOnce.Do(func() {
+		if c.Config != nil {
+			c.fallbackExec = NewSharedPodExecutor(c.Config)
+		}
+	})
+	return c.fallbackExec
 }
 
 func diagnosticsCommand(pod *corev1.Pod) []string {
@@ -75,36 +96,238 @@ func diagnosticsCommand(pod *corev1.Pod) []string {
 // CheckDiagnostics executes `devbox-init --diagnostics` inside pod and decodes
 // its JSON RuntimeState output.
 func (c *PodDiagnosticsChecker) CheckDiagnostics(ctx context.Context, pod *corev1.Pod) (initroot.RuntimeState, error) {
-	if c == nil || c.Config == nil {
+	if c == nil {
 		return initroot.RuntimeState{}, errors.New("no rest config for diagnostics exec")
-	}
-	if pod == nil || pod.Labels[LabelManagedBy] != ValueManagedBy || pod.Labels[LabelDevBoxName] == "" {
-		return initroot.RuntimeState{}, fmt.Errorf("%w: refusing to exec diagnostics on unmanaged pod", errResourceNotOwned)
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
 		timeout = defaultDiagnosticsTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	argv := diagnosticsCommand(pod)
-	exec, err := c.clients.executor(c.Config, pod, argv, false)
+	stdout, _, err := c.podExecutor().Run(ctx, pod, diagnosticsCommand(pod), timeout, "diagnostics")
 	if err != nil {
-		return initroot.RuntimeState{}, fmt.Errorf("open diagnostics exec: %w", err)
-	}
-	var stdout, stderr outputBuffer
-	if err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdout: &stdout,
-		Stderr: &stderr,
-	}); err != nil {
-		return initroot.RuntimeState{}, fmt.Errorf("diagnostics exec on pod %s: %w: %s", pod.Name, err, stderr.String())
+		return initroot.RuntimeState{}, err
 	}
 	var st initroot.RuntimeState
-	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &st); err != nil {
-		return initroot.RuntimeState{}, fmt.Errorf("parse diagnostics output %q: %w", stdout.String(), err)
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil {
+		return initroot.RuntimeState{}, fmt.Errorf("parse diagnostics output %q: %w", stdout, err)
 	}
 	return st, nil
+}
+
+type diagnosticsWorkItem struct {
+	key types.NamespacedName
+	uid types.UID
+	pod *corev1.Pod
+}
+
+// DiagnosticsPool executes DevBox runtime diagnostics probes off the reconcile
+// worker goroutines on a bounded worker pool and suppresses no-op status PATCH
+// writes when telemetry has not materially changed.
+type DiagnosticsPool struct {
+	Client          client.Client
+	Checker         DiagnosticsChecker
+	Recorder        events.EventRecorder
+	Workers         int
+	QueueSize       int
+	OnStatusPatched func(*devpilotv1alpha1.DevBox)
+
+	initOnce    sync.Once
+	mu          sync.Mutex
+	queue       chan diagnosticsWorkItem
+	inFlight    map[types.NamespacedName]struct{}
+	lastSampled *boundedLRU[types.NamespacedName, time.Time]
+}
+
+func (p *DiagnosticsPool) ensureInit() {
+	p.initOnce.Do(func() {
+		qSize := p.QueueSize
+		if qSize <= 0 {
+			qSize = defaultDiagnosticsPoolQueueSize
+		}
+		p.queue = make(chan diagnosticsWorkItem, qSize)
+		p.inFlight = make(map[types.NamespacedName]struct{})
+		p.lastSampled = newBoundedLRU[types.NamespacedName, time.Time](maxDiagnosticsLastSampledEntries)
+	})
+}
+
+// NeedLeaderElection keeps diagnostics workers active only on the elected leader.
+func (*DiagnosticsPool) NeedLeaderElection() bool {
+	return true
+}
+
+// Start runs the bounded diagnostics worker pool until ctx is canceled.
+func (p *DiagnosticsPool) Start(ctx context.Context) error {
+	p.ensureInit()
+	workers := p.Workers
+	if workers <= 0 {
+		workers = defaultDiagnosticsPoolWorkers
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case item := <-p.queue:
+					p.processItem(ctx, item)
+				}
+			}
+		}()
+	}
+	<-ctx.Done()
+	wg.Wait()
+	return nil
+}
+
+// Forget removes cached sampling timestamps when a DevBox stops or is deleted.
+func (p *DiagnosticsPool) Forget(key types.NamespacedName) {
+	if p == nil {
+		return
+	}
+	p.ensureInit()
+	p.lastSampled.Delete(key)
+}
+
+// ScheduleIfDue enqueues an asynchronous diagnostics probe when interval has
+// elapsed since the last sample and returns the duration until the next check.
+// It never blocks the reconcile loop.
+func (p *DiagnosticsPool) ScheduleIfDue(
+	box *devpilotv1alpha1.DevBox,
+	pod *corev1.Pod,
+	interval time.Duration,
+	now time.Time,
+) time.Duration {
+	if p == nil || interval <= 0 || p.Checker == nil || box == nil || box.Status.Phase != devpilotv1alpha1.PhaseRunning {
+		return 0
+	}
+	if pod == nil || !isOwnedByDevBox(pod, box) || pod.Status.Phase != corev1.PodRunning || !pod.DeletionTimestamp.IsZero() {
+		return 0
+	}
+	p.ensureInit()
+	key := client.ObjectKeyFromObject(box)
+
+	p.mu.Lock()
+	last, hasLast := p.lastSampled.Get(key)
+	if !hasLast && box.Status.Diagnostics != nil && box.Status.Diagnostics.SampledAt != nil {
+		last = box.Status.Diagnostics.SampledAt.Time
+		hasLast = true
+	}
+	if hasLast {
+		if elapsed := now.Sub(last); elapsed >= 0 && elapsed < interval {
+			p.mu.Unlock()
+			return interval - elapsed
+		}
+	}
+	if _, busy := p.inFlight[key]; busy {
+		p.mu.Unlock()
+		return interval
+	}
+	item := diagnosticsWorkItem{key: key, uid: box.UID, pod: pod.DeepCopy()}
+	select {
+	case p.queue <- item:
+		p.inFlight[key] = struct{}{}
+	default:
+		// Queue saturated; retry on next interval rather than blocking reconcile.
+	}
+	p.mu.Unlock()
+	return interval
+}
+
+func (p *DiagnosticsPool) processItem(ctx context.Context, item diagnosticsWorkItem) {
+	p.ensureInit()
+	forget := false
+	defer func() {
+		p.mu.Lock()
+		delete(p.inFlight, item.key)
+		p.mu.Unlock()
+		if forget {
+			p.lastSampled.Delete(item.key)
+		} else {
+			p.lastSampled.Set(item.key, timeNow())
+		}
+	}()
+	if p.Checker == nil || p.Client == nil {
+		return
+	}
+	st, err := p.Checker.CheckDiagnostics(ctx, item.pod)
+	if err != nil {
+		logf.FromContext(ctx).V(1).Info("Failed to sample DevBox runtime diagnostics",
+			"devbox", item.key.Name, "pod", item.pod.Name, "err", err.Error())
+		return
+	}
+	box := &devpilotv1alpha1.DevBox{}
+	if err := p.Client.Get(ctx, item.key, box); err != nil {
+		if isNotFound(err) {
+			forget = true
+		}
+		return
+	}
+	if box.Status.Phase != devpilotv1alpha1.PhaseRunning || !box.DeletionTimestamp.IsZero() {
+		forget = true
+		return
+	}
+	if item.uid != "" && box.UID != item.uid {
+		forget = true
+		return
+	}
+	if !diagnosticsMateriallyChanged(box.Status.Diagnostics, st) {
+		return
+	}
+	before := box.DeepCopy()
+	applyRuntimeDiagnosticsWithRecorder(box, st, timeNow(), p.Recorder)
+	if err := p.Client.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		if isNotFound(err) {
+			forget = true
+			return
+		}
+		if isConflict(err) {
+			forget = true
+			logf.FromContext(ctx).V(1).Info("Skipped diagnostics status patch due to optimistic lock conflict",
+				"devbox", item.key.Name)
+			return
+		}
+		logf.FromContext(ctx).V(1).Info("Failed to patch DevBox diagnostics status",
+			"devbox", item.key.Name, "err", err.Error())
+		return
+	}
+	if p.OnStatusPatched != nil {
+		p.OnStatusPatched(box)
+	}
+}
+
+// diagnosticsMateriallyChanged reports whether st differs enough from prev to
+// warrant an etcd status PATCH. Suppressing timestamp-only refreshes avoids
+// thousands of steady-state writes per minute across idle DevBoxes.
+func diagnosticsMateriallyChanged(prev *devpilotv1alpha1.DevBoxDiagnostics, st initroot.RuntimeState) bool {
+	if prev == nil {
+		return true
+	}
+	if clampDiskPercent(st.RootDiskPercent) != prev.RootDiskPercent {
+		return true
+	}
+	if max(st.OOMKills, 0) != prev.OOMKills {
+		return true
+	}
+	if st.GPUActive != prev.GPUActive {
+		return true
+	}
+	newTotal := clampUint64ToInt64(st.RootDiskTotal)
+	if newTotal != prev.RootDiskTotalBytes {
+		return true
+	}
+	if !st.LastOOMAt.IsZero() && (prev.LastOOMAt == nil || !prev.LastOOMAt.Time.Equal(st.LastOOMAt.UTC())) {
+		return true
+	}
+	newUsed := clampUint64ToInt64(st.RootDiskUsed)
+	delta := newUsed - prev.RootDiskUsedBytes
+	if delta < 0 {
+		delta = -delta
+	}
+	threshold := max(minDiagnosticsBytesDelta, max(newTotal, prev.RootDiskTotalBytes)/100)
+	return delta >= threshold
 }
 
 // ApplyIdleCheckDiagnostics projects runtime diagnostics returned by
@@ -174,6 +397,12 @@ func (r *DevBoxReconciler) ReconcileDiagnostics(
 }
 
 func (r *DevBoxReconciler) applyRuntimeDiagnostics(box *devpilotv1alpha1.DevBox, st initroot.RuntimeState, now time.Time) {
+	applyRuntimeDiagnosticsWithRecorder(box, st, now, r.Recorder)
+}
+
+func applyRuntimeDiagnosticsWithRecorder(
+	box *devpilotv1alpha1.DevBox, st initroot.RuntimeState, now time.Time, rec events.EventRecorder,
+) {
 	prevDiskPressure, prevOOMCond, prevOOMKills, prevDiag := snapshotPreviousDiagnostics(box)
 	oomKills := max(st.OOMKills, 0)
 
@@ -196,7 +425,7 @@ func (r *DevBoxReconciler) applyRuntimeDiagnostics(box *devpilotv1alpha1.DevBox,
 		GPUActive:          st.GPUActive,
 		SampledAt:          new(metav1.NewTime(now.UTC())),
 	}
-	r.syncDiagnosticConditionsAndEvents(box, prevDiskPressure, prevOOMCond, prevOOMKills)
+	syncDiagnosticConditionsWithRecorder(box, prevDiskPressure, prevOOMCond, prevOOMKills, rec)
 }
 
 func (r *DevBoxReconciler) syncDiagnosticConditionsAndEvents(
@@ -204,9 +433,23 @@ func (r *DevBoxReconciler) syncDiagnosticConditionsAndEvents(
 	prevDiskPressure, prevOOMCond bool,
 	prevOOMKills int64,
 ) {
+	syncDiagnosticConditionsWithRecorder(box, prevDiskPressure, prevOOMCond, prevOOMKills, r.Recorder)
+}
+
+func syncDiagnosticConditionsWithRecorder(
+	box *devpilotv1alpha1.DevBox,
+	prevDiskPressure, prevOOMCond bool,
+	prevOOMKills int64,
+	rec events.EventRecorder,
+) {
 	diag := box.Status.Diagnostics
 	if diag == nil {
 		return
+	}
+	emitWarning := func(reason, message string) {
+		if rec != nil {
+			rec.Eventf(box, nil, corev1.EventTypeWarning, reason, reason, message)
+		}
 	}
 
 	if diag.RootDiskPercent >= diskPressureThresholdPercent {
@@ -218,23 +461,23 @@ func (r *DevBoxReconciler) syncDiagnosticConditionsAndEvents(
 			message = fmt.Sprintf("Persistent root disk is %d%% full; free space or expand spec.rootDisk.size",
 				diag.RootDiskPercent)
 		}
-		r.setCondition(box, ConditionDiskPressure, metav1ConditionTrue, reasonDiskPressure, message)
+		upsertCondition(&box.Status.Conditions, ConditionDiskPressure, metav1ConditionTrue, reasonDiskPressure, message, box.Generation)
 		if !prevDiskPressure {
-			r.eventf(box, corev1.EventTypeWarning, "DiskPressure", message)
+			emitWarning("DiskPressure", message)
 		}
 	} else {
-		r.clearCondition(box, ConditionDiskPressure)
+		removeCondition(&box.Status.Conditions, ConditionDiskPressure)
 	}
 
 	if diag.OOMKills > 0 {
 		message := fmt.Sprintf("Kernel OOM killer terminated %d process(es) inside the DevBox container; increase spec.resources memory limit",
 			diag.OOMKills)
-		r.setCondition(box, ConditionOOMKilled, metav1ConditionTrue, reasonOOMKilled, message)
+		upsertCondition(&box.Status.Conditions, ConditionOOMKilled, metav1ConditionTrue, reasonOOMKilled, message, box.Generation)
 		if diag.OOMKills > prevOOMKills || !prevOOMCond {
-			r.eventf(box, corev1.EventTypeWarning, reasonOOMKilled, message)
+			emitWarning(reasonOOMKilled, message)
 		}
 	} else {
-		r.clearCondition(box, ConditionOOMKilled)
+		removeCondition(&box.Status.Conditions, ConditionOOMKilled)
 	}
 }
 

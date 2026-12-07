@@ -35,14 +35,16 @@ import (
 )
 
 const (
-	testWorkDir          = "/workspace"
-	testShellBin         = "/bin/sh"
-	testTrueBin          = "/bin/true"
-	testTrueCmd          = "true"
-	testPathEnv          = "PATH=/usr/bin"
-	testLDPreloadPrefix  = "LD_PRELOAD="
-	testLDAuditPrefix    = "LD_AUDIT="
-	testLDLibraryPathEnv = "LD_LIBRARY_PATH=/usr/local/cuda/lib64"
+	testWorkDir            = "/workspace"
+	testShellBin           = "/bin/sh"
+	testTrueBin            = "/bin/true"
+	testTrueCmd            = "true"
+	testPathEnv            = "PATH=/usr/bin"
+	testLDPreloadPrefix    = "LD_PRELOAD="
+	testLDAuditPrefix      = "LD_AUDIT="
+	testLDOriginPathPrefix = "LD_ORIGIN_PATH="
+	testGconvPathPrefix    = "GCONV_PATH="
+	testLDLibraryPathEnv   = "LD_LIBRARY_PATH=/usr/local/cuda/lib64"
 )
 
 func TestSanitizeEnvAndNonRootHome(t *testing.T) {
@@ -50,12 +52,19 @@ func TestSanitizeEnvAndNonRootHome(t *testing.T) {
 		testPathEnv,
 		"LD_PRELOAD=/tmp/evil.so",
 		"LD_AUDIT=/tmp/audit.so",
+		"LD_ORIGIN_PATH=/tmp/origin",
+		"GCONV_PATH=/tmp/gconv",
 		testLDLibraryPathEnv,
 		"CUDA_VISIBLE_DEVICES=0",
 		"HOME=" + defaultRootHome,
 	}
 	sanitized := SanitizeEnv(in)
-	for _, forbidden := range []string{testLDPreloadPrefix, testLDAuditPrefix} {
+	for _, forbidden := range []string{
+		testLDPreloadPrefix,
+		testLDAuditPrefix,
+		testLDOriginPathPrefix,
+		testGconvPathPrefix,
+	} {
 		for _, entry := range sanitized {
 			if strings.HasPrefix(entry, forbidden) {
 				t.Fatalf("forbidden variable %q survived SanitizeEnv: %v", entry, sanitized)
@@ -96,7 +105,7 @@ func TestSanitizeEnvAndNonRootHome(t *testing.T) {
 }
 
 func TestBootLifecycleHooksOrderingMarkerAndEnvSanitization(t *testing.T) {
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	workDir := filepath.Join(dir, "work")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -116,6 +125,7 @@ func TestBootLifecycleHooksOrderingMarkerAndEnvSanitization(t *testing.T) {
 		var gotCmd Command
 		code, err := Boot(BootOptions{
 			Root:             DefaultRootDisk,
+			StatePath:        filepath.Join(dir, "state.json"),
 			WorkDir:          workDir,
 			PostCreateMarker: marker,
 			HookTimeout:      5 * time.Second,
@@ -189,13 +199,14 @@ func TestBootLifecycleHooksOrderingMarkerAndEnvSanitization(t *testing.T) {
 }
 
 func TestBootPostCreateFailureIsFailVisibleWithoutMarker(t *testing.T) {
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	marker := filepath.Join(dir, ".post-create-done")
 	postStartRan := false
 	commandStarted := false
 
 	code, err := Boot(BootOptions{
 		Root:              DefaultRootDisk,
+		StatePath:         filepath.Join(dir, "state.json"),
 		PostCreateMarker:  marker,
 		PostCreateCommand: []string{testShellBin, "-c", "exit 42"},
 		PostStartCommand:  []string{testShellBin, "-c", testTrueCmd},
@@ -231,9 +242,11 @@ func TestBootPostCreateFailureIsFailVisibleWithoutMarker(t *testing.T) {
 }
 
 func TestBootPostStartFailureAndTimeout(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
 	started := false
 	code, err := Boot(BootOptions{
 		Root:             DefaultRootDisk,
+		StatePath:        statePath,
 		PostStartCommand: []string{testShellBin, "-c", "exit 7"},
 		Command:          Command{Path: testTrueBin},
 		VerifyRootFn:     func(string) error { return nil },
@@ -256,6 +269,7 @@ func TestBootPostStartFailureAndTimeout(t *testing.T) {
 	start := time.Now()
 	code, err = Boot(BootOptions{
 		Root:             DefaultRootDisk,
+		StatePath:        statePath,
 		HookTimeout:      150 * time.Millisecond,
 		PostStartCommand: []string{testShellBin, "-c", "sleep 30"},
 		Command:          Command{Path: testTrueBin},
@@ -343,6 +357,7 @@ func TestBootPropagatesWorkDirCredentialsAndSSHFlags(t *testing.T) {
 	served := make(chan sshhost.Config, 1)
 	bootOpts := BootOptions{
 		Root:               DefaultRootDisk,
+		StatePath:          filepath.Join(t.TempDir(), "state.json"),
 		WorkDir:            workDir,
 		RunAsUser:          &uid,
 		RunAsGroup:         &gid,
@@ -414,12 +429,75 @@ func TestBootRejectsInvalidCredentialBounds(t *testing.T) {
 	// Invalid credential bounds fail fast before starting anything.
 	if code, err := Boot(BootOptions{
 		Root:         DefaultRootDisk,
+		StatePath:    filepath.Join(t.TempDir(), "state.json"),
 		RunAsUser:    new(int64(-1)),
 		VerifyRootFn: func(string) error { return nil },
 	}); err == nil || code != 1 {
 		t.Fatalf("Boot(negative RunAsUser) = (%d, %v), want (1, error)", code, err)
 	}
+	maxID := int64(math.MaxUint32)
+	if code, err := Boot(BootOptions{
+		Root:         DefaultRootDisk,
+		StatePath:    filepath.Join(t.TempDir(), "state.json"),
+		RunAsUser:    &maxID,
+		VerifyRootFn: func(string) error { return nil },
+	}); err == nil || code != 1 {
+		t.Fatalf("Boot(MaxUint32 RunAsUser) = (%d, %v), want (1, error)", code, err)
+	}
+	if err := validateCredentialIDs(&maxID, nil, nil); err == nil {
+		t.Fatal("expected error for runAsUser == MaxUint32")
+	}
+	if err := validateCredentialIDs(nil, &maxID, nil); err == nil {
+		t.Fatal("expected error for runAsGroup == MaxUint32")
+	}
+	if err := validateCredentialIDs(nil, nil, []int64{maxID}); err == nil {
+		t.Fatal("expected error for supplemental group == MaxUint32")
+	}
 	if err := validateCredentialIDs(nil, new(int64(math.MaxUint32)+1), nil); err == nil {
 		t.Fatal("expected error for runAsGroup > MaxUint32")
+	}
+}
+
+func TestWriteMarkerAtomicRejectsSymlinkParentAndTarget(t *testing.T) {
+	dir := realTempDir(t)
+
+	// 1. Symlink parent dir must fail closed and leave victim dir untouched.
+	victimDir := filepath.Join(dir, "victim-dir")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(dir, "marker-dir-link")
+	if err := os.Symlink(victimDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMarkerAtomic(filepath.Join(linkDir, ".post-create-done")); err == nil {
+		t.Fatal("writeMarkerAtomic(symlink parent) succeeded, want error")
+	}
+	if _, statErr := os.Lstat(filepath.Join(victimDir, ".post-create-done")); !os.IsNotExist(statErr) {
+		t.Fatalf("marker created inside symlink parent target: err=%v", statErr)
+	}
+
+	// 2. Symlink at marker target itself must fail closed and leave victim file untouched.
+	victimFile := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victimFile, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkMarker := filepath.Join(dir, ".post-create-done")
+	if err := os.Symlink(victimFile, linkMarker); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMarkerAtomic(linkMarker); err == nil {
+		t.Fatal("writeMarkerAtomic(symlink marker) succeeded, want error")
+	}
+	if raw, err := os.ReadFile(victimFile); err != nil || string(raw) != "untouched" {
+		t.Fatalf("victim file modified through symlink marker: %q err=%v", string(raw), err)
+	}
+
+	// 3. runLifecycleHooks also refuses a symlink marker rather than skipping postCreateCommand.
+	if err := runLifecycleHooks(context.Background(), BootOptions{
+		PostCreateCommand: []string{testTrueBin},
+		PostCreateMarker:  linkMarker,
+	}); err == nil {
+		t.Fatal("runLifecycleHooks accepted symlink post-create marker")
 	}
 }

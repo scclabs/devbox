@@ -19,23 +19,31 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/initroot"
 )
 
 const (
@@ -684,6 +692,458 @@ func BenchmarkCacheTransformDeepCopy(b *testing.B) {
 				if totalBytes == 0 {
 					b.Fatal("unexpected zero")
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkDevBoxStateCollectorScrape(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		s := benchScheme(b)
+		now := time.Now().UTC()
+		segs := make([]devpilotv1alpha1.UsageSegment, maxUsageSegments)
+		for j := range maxUsageSegments {
+			st := metav1.NewTime(now.Add(-time.Duration(j+2) * time.Hour))
+			et := metav1.NewTime(now.Add(-time.Duration(j+1) * time.Hour))
+			segs[j] = devpilotv1alpha1.UsageSegment{ID: int64(j + 1), StartTime: st, EndTime: &et}
+		}
+		objs := make([]client.Object, 0, n)
+		boxes := make([]*devpilotv1alpha1.DevBox, 0, n)
+		for i := range n {
+			phase := devpilotv1alpha1.PhaseRunning
+			stopReason := devpilotv1alpha1.StopReasonNone
+			if i%3 == 0 {
+				phase = devpilotv1alpha1.PhaseStopped
+				stopReason = devpilotv1alpha1.StopReasonIdleTimeout
+			}
+			box := &devpilotv1alpha1.DevBox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("box-%05d", i),
+					Namespace: fmt.Sprintf("ns-%02d", i%20),
+				},
+				Spec: devpilotv1alpha1.DevBoxSpec{
+					Image: testDevBoxImage,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("4"),
+							corev1.ResourceMemory: resource.MustParse("16Gi"),
+						},
+					},
+				},
+				Status: devpilotv1alpha1.DevBoxStatus{
+					Phase:      phase,
+					StopReason: stopReason,
+					Segments:   segs,
+				},
+			}
+			objs = append(objs, box)
+			boxes = append(boxes, box)
+		}
+
+		b.Run(fmt.Sprintf("ListBaseline/N=%d", n), func(b *testing.B) {
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+			col := NewDevBoxStateCollector(cl)
+			ch := make(chan prometheus.Metric, 256)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				go func() {
+					col.Collect(ch)
+					ch <- nil
+				}()
+				for m := range ch {
+					if m == nil {
+						break
+					}
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("EventDriven/N=%d", n), func(b *testing.B) {
+			col := NewEventDrivenDevBoxStateCollector()
+			for _, box := range boxes {
+				col.OnDevBoxAddOrUpdate(box)
+			}
+			ch := make(chan prometheus.Metric, 256)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				go func() {
+					col.Collect(ch)
+					ch <- nil
+				}()
+				for m := range ch {
+					if m == nil {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkInspectImageCacheUnscheduled(b *testing.B) {
+	const targetDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const targetImage = "nvcr.io/nvidia/pytorch:25.08-py3"
+
+	for _, n := range []int{100, 1000} {
+		s := benchScheme(b)
+		objs := make([]client.Object, 0, n)
+		idx := NewNodeImageIndex()
+		for i := range n {
+			raw := makeRealisticClusterNode(i)
+			if i == n/2 {
+				raw.Status.Images[0].Names = append(raw.Status.Images[0].Names, targetImage, "nvcr.io/nvidia/pytorch@"+targetDigest)
+			}
+			transformed, err := TransformNode(raw)
+			if err != nil {
+				b.Fatal(err)
+			}
+			nd := transformed.(*corev1.Node)
+			objs = append(objs, nd)
+			idx.OnNodeAddOrUpdate(nd)
+		}
+		box := &devpilotv1alpha1.DevBox{
+			ObjectMeta: metav1.ObjectMeta{Name: "dbox-unsched", Namespace: benchNamespace},
+			Spec:       devpilotv1alpha1.DevBoxSpec{Image: targetImage},
+		}
+		info := ImageInfo{ImageRef: targetImage, Digest: targetDigest}
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+		ctx := context.Background()
+
+		b.Run(fmt.Sprintf("LinearScan/N=%d", n), func(b *testing.B) {
+			r := &DevBoxReconciler{Client: cl, Scheme: s}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				sum, err := r.inspectImageCache(ctx, box, info, "")
+				if err != nil || !sum.AnyEligibleCached {
+					b.Fatalf("inspectImageCache(linear) = (%+v, %v), want AnyEligibleCached=true", sum, err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("NodeImageIndex/N=%d", n), func(b *testing.B) {
+			r := &DevBoxReconciler{Client: cl, Scheme: s, NodeIndex: idx}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				sum, err := r.inspectImageCache(ctx, box, info, "")
+				if err != nil || !sum.AnyEligibleCached {
+					b.Fatalf("inspectImageCache(indexed) = (%+v, %v), want AnyEligibleCached=true", sum, err)
+				}
+			}
+		})
+	}
+}
+
+type routeIndexedBenchClient struct {
+	client.Client
+	routeIdx map[schema.GroupVersionKind]toolscache.Indexer
+}
+
+func (c *routeIndexedBenchClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	ul, isUnstruct := list.(*unstructured.UnstructuredList)
+	if !isUnstruct {
+		return c.Client.List(ctx, list, opts...)
+	}
+	var listOpts client.ListOptions
+	listOpts.ApplyOptions(opts)
+	if listOpts.FieldSelector == nil {
+		return c.Client.List(ctx, list, opts...)
+	}
+	reqs := listOpts.FieldSelector.Requirements()
+	if len(reqs) != 1 || reqs[0].Field != indexRouteByDevBox {
+		return c.Client.List(ctx, list, opts...)
+	}
+	gvk := ul.GroupVersionKind()
+	gvk.Kind = strings.TrimSuffix(gvk.Kind, "List")
+	idx, ok := c.routeIdx[gvk]
+	if !ok {
+		return c.Client.List(ctx, list, opts...)
+	}
+	items, err := idx.ByIndex(indexRouteByDevBox, reqs[0].Value)
+	if err != nil {
+		return err
+	}
+	ul.Items = ul.Items[:0]
+	for _, item := range items {
+		u := item.(*unstructured.Unstructured)
+		if listOpts.Namespace == "" || u.GetNamespace() == listOpts.Namespace {
+			ul.Items = append(ul.Items, *u.DeepCopy())
+		}
+	}
+	return nil
+}
+
+type countingBenchReader struct {
+	client.Reader
+	gets atomic.Int64
+}
+
+func (r *countingBenchReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	r.gets.Add(1)
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func BenchmarkDevBoxSteadyStateReconcileFull(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+			s := benchScheme(b)
+			mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{
+				httpRouteGVK.GroupVersion(),
+				sshRouteGVK.GroupVersion(),
+			})
+			mapper.Add(httpRouteGVK, meta.RESTScopeNamespace)
+			mapper.Add(grpcRouteGVK, meta.RESTScopeNamespace)
+			mapper.Add(sshRouteGVK, meta.RESTScopeNamespace)
+
+			info := ImageInfo{ImageRef: testDevBoxImage, Digest: overhaulDigest}
+			tpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "bench-tpl"},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Image: testDevBoxImage,
+					},
+				},
+			}
+			box := &devpilotv1alpha1.DevBox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "dbox-full",
+					Namespace:  benchNamespace,
+					UID:        types.UID("uid-full"),
+					Generation: 1,
+				},
+				Spec: devpilotv1alpha1.DevBoxSpec{
+					DesiredState: devpilotv1alpha1.DesiredStateRunning,
+					TemplateRef:  &devpilotv1alpha1.DevBoxTemplateRef{Name: tpl.Name},
+					RootDisk: devpilotv1alpha1.RootDiskSpec{
+						Size:             resource.MustParse("100Gi"),
+						StorageClassName: testStorageClassNVMe,
+					},
+					Access: devpilotv1alpha1.DevBoxAccess{
+						SSH: &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}},
+						Ports: []devpilotv1alpha1.DevBoxPort{
+							{Name: testHTTPGateway, Port: 8080, Protocol: ProtocolHTTP},
+							{Name: "api", Port: 9090, Protocol: ProtocolGRPC},
+						},
+					},
+				},
+				Status: devpilotv1alpha1.DevBoxStatus{
+					ObservedGeneration: 1,
+					Phase:              devpilotv1alpha1.PhaseRunning,
+					ActiveImage:        testDevBoxImage,
+					ActiveImageDigest:  info.Digest,
+					RootDiskPVC:        "dbox-full" + RootDiskPVCSuffix,
+					RootDisk:           &devpilotv1alpha1.RootDiskStatus{StorageClassName: testStorageClassNVMe},
+					PodName:            "dbox-full",
+					NodeName:           benchTargetNode,
+					LastNodeName:       benchTargetNode,
+					ImageCacheState:    devpilotv1alpha1.ImageCacheStateCacheHit,
+					Diagnostics: &devpilotv1alpha1.DevBoxDiagnostics{
+						SampledAt:       new(metav1.Now()),
+						RootDiskPercent: 30,
+					},
+				},
+			}
+			sc := testStorageClassNVMe
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "dbox-full" + RootDiskPVCSuffix,
+					Namespace: benchNamespace,
+					Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: devpilotv1alpha1.GroupVersion.String(),
+						Kind:       kindDevBox,
+						Name:       box.Name,
+						UID:        box.UID,
+						Controller: new(true),
+					}},
+				},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					StorageClassName: &sc,
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("100Gi")},
+					},
+				},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+
+			cfg := Config{
+				InitImage:                   "devbox-init:v1",
+				DefaultRootDiskStorageClass: testStorageClassNVMe,
+				AccessDomain:                "dev.example.com",
+				AccessHTTPGateway:           types.NamespacedName{Namespace: "gw", Name: "http"},
+				AccessSSHGateway:            types.NamespacedName{Namespace: "gw", Name: AppProtocolSSH},
+				AccessSSHHost:               "ssh.example.com:2222",
+				DiagnosticsInterval:         5 * time.Minute,
+			}
+
+			var ssaWrites atomic.Int64
+			routeIdx := map[schema.GroupVersionKind]toolscache.Indexer{}
+			for _, gvk := range []schema.GroupVersionKind{httpRouteGVK, grpcRouteGVK, sshRouteGVK} {
+				routeIdx[gvk] = toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
+					indexRouteByDevBox: func(obj any) ([]string, error) {
+						u := obj.(*unstructured.Unstructured)
+						if name := u.GetLabels()[LabelDevBoxName]; name != "" {
+							return []string{name}, nil
+						}
+						return nil, nil
+					},
+				})
+			}
+
+			objs := make([]client.Object, 0, n+4)
+			objs = append(objs, tpl, box, pvc)
+			for i := range n {
+				otherRoute := &unstructured.Unstructured{Object: map[string]any{
+					overhaulFieldAPIVersion: overhaulGatewayAPIVersion,
+					overhaulFieldKind:       "HTTPRoute",
+					overhaulFieldMetadata: map[string]any{
+						fieldName:      fmt.Sprintf("other-box-%05d-web", i),
+						fieldNamespace: benchNamespace,
+						"labels":       map[string]any{LabelManagedBy: ValueManagedBy, LabelDevBoxName: fmt.Sprintf("other-box-%05d", i)},
+					},
+				}}
+				objs = append(objs, otherRoute)
+				_ = routeIdx[httpRouteGVK].Add(otherRoute)
+			}
+
+			base := fake.NewClientBuilder().
+				WithScheme(s).
+				WithRESTMapper(mapper).
+				WithObjects(objs...).
+				WithStatusSubresource(&devpilotv1alpha1.DevBox{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+						ssaWrites.Add(1)
+						return c.Apply(ctx, obj, opts...)
+					},
+				}).
+				Build()
+			indexedClient := &routeIndexedBenchClient{Client: base, routeIdx: routeIdx}
+			apiReader := &countingBenchReader{Reader: base}
+
+			diagPool := &DiagnosticsPool{
+				Client:  indexedClient,
+				Checker: &fakeDiagnosticsChecker{state: initroot.RuntimeState{RootDiskPercent: 30}},
+			}
+			diagPool.ensureInit()
+
+			r := &DevBoxReconciler{
+				Client:          indexedClient,
+				APIReader:       apiReader,
+				Scheme:          s,
+				Config:          cfg,
+				Images:          benchImageResolver{info: info},
+				DiagnosticsPool: diagPool,
+				UseFieldIndex:   true,
+			}
+
+			eff := applyDevBoxTemplateDefaults(box, &tpl.Spec.Defaults)
+			pod, err := r.buildPod(context.Background(), eff, pvc, info, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			pod.Spec.NodeName = benchTargetNode
+			pod.Status = corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			}
+			if err := base.Create(context.Background(), pod); err != nil {
+				b.Fatal(err)
+			}
+
+			// Warm-up reconcile creates Service, SSH Secret, and Routes, then indexes target routes.
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)}
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				b.Fatal(err)
+			}
+			for _, gvk := range []schema.GroupVersionKind{httpRouteGVK, grpcRouteGVK, sshRouteGVK} {
+				ul := &unstructured.UnstructuredList{}
+				ul.SetGroupVersionKind(schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind + "List"})
+				if err := base.List(context.Background(), ul, client.InNamespace(benchNamespace)); err == nil {
+					for i := range ul.Items {
+						if ul.Items[i].GetLabels()[LabelDevBoxName] == box.Name {
+							_ = routeIdx[gvk].Add(ul.Items[i].DeepCopy())
+						}
+					}
+				}
+			}
+			// Second warm-up settles status conditions/RVFence.
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				b.Fatal(err)
+			}
+
+			apiReader.gets.Store(0)
+			ssaWrites.Store(0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := r.Reconcile(context.Background(), req); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			if got := apiReader.gets.Load(); got != 0 {
+				b.Fatalf("steady-state full reconcile performed %d APIReader GETs, want 0", got)
+			}
+			if got := ssaWrites.Load(); got != 0 {
+				b.Fatalf("steady-state full reconcile performed %d SSA writes, want 0", got)
+			}
+		})
+	}
+}
+
+func BenchmarkImagePrewarmNodeImageChurn(b *testing.B) {
+	for _, n := range []int{100, 1000} {
+		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+			s := benchScheme(b)
+			objs := make([]client.Object, 0, n)
+			for i := range n {
+				objs = append(objs, &devpilotv1alpha1.ImagePrewarm{
+					ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ipw-%05d", i)},
+					Spec:       devpilotv1alpha1.ImagePrewarmSpec{Image: fmt.Sprintf("nvcr.io/nvidia/pytorch:25.%02d-py3", i%50)},
+					Status: devpilotv1alpha1.ImagePrewarmStatus{
+						DesiredNodes:   10,
+						ResolvedDigest: fmt.Sprintf("sha256:%064x", i+1000),
+					},
+				})
+			}
+			var secretLists atomic.Int64
+			cl := fake.NewClientBuilder().
+				WithScheme(s).
+				WithObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, isSec := list.(*corev1.SecretList); isSec {
+							secretLists.Add(1)
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).
+				Build()
+			r := &ImagePrewarmReconciler{Client: cl, APIReader: cl, Scheme: s}
+
+			oldNode := makeRealisticClusterNode(1)
+			newNode := oldNode.DeepCopy()
+			// Simulate kubelet pulling an unrelated sidecar image.
+			newNode.Status.Images = append(newNode.Status.Images, corev1.ContainerImage{
+				Names: []string{"docker.io/library/busybox:1.36", "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			})
+
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				reqs := r.requestsForNodeUpdate(ctx, oldNode, newNode)
+				if len(reqs) != 0 {
+					b.Fatalf("unrelated node image churn enqueued %d ImagePrewarms, want 0", len(reqs))
+				}
+			}
+			b.StopTimer()
+			if got := secretLists.Load(); got != 0 {
+				b.Fatalf("unrelated node image churn performed %d Secret LISTs, want 0", got)
 			}
 		})
 	}

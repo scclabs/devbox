@@ -22,18 +22,26 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/name"
+
 	"github.com/scclabs/devbox/internal/commit"
+	"github.com/scclabs/devbox/internal/ext4"
 	"github.com/scclabs/devbox/internal/initroot"
 )
 
 const (
-	testShell   = "/bin/bash"
-	testBaseRef = "registry.example.com/base/pytorch:2"
+	testShell    = "/bin/bash"
+	testBaseRef  = "registry.example.com/base/pytorch:2"
+	testRepoRef  = "dest.example.com/team/app"
+	testTagsFlag = "--tags=v1"
 )
 
 func TestSplitCommand(t *testing.T) {
@@ -123,19 +131,21 @@ func TestResolveBasePrefersExplicitFlagsOverRecordedPin(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, initroot.MetaDir, initroot.BaseImageFile), data, 0o644); err != nil {
 		t.Fatalf("write pin: %v", err)
 	}
+	meta, metaErr := initroot.ReadBaseImageMeta(root)
 
-	image, digest := testBaseRef, "sha256:2222222222222222222222222222222222222222222222222222222222222222"
-	if err := resolveBase(root, &image, &digest); err != nil {
-		t.Fatalf("resolveBase: %v", err)
+	wantDigest := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	image, digest := testBaseRef, wantDigest
+	if err := resolveBaseMeta(meta, metaErr, &image, &digest); err != nil {
+		t.Fatalf("resolveBaseMeta: %v", err)
 	}
-	if image != testBaseRef || digest != "sha256:2222222222222222222222222222222222222222222222222222222222222222" {
+	if image != testBaseRef || digest != wantDigest {
 		t.Errorf("base = %s@%s, want the explicit operator flags", image, digest)
 	}
 
 	// When flags are omitted (standalone CLI usage), fall back to the recorded pin.
 	emptyImg, emptyDigest := "", ""
-	if err := resolveBase(root, &emptyImg, &emptyDigest); err != nil {
-		t.Fatalf("resolveBase fallback to pin: %v", err)
+	if err := resolveBaseMeta(meta, metaErr, &emptyImg, &emptyDigest); err != nil {
+		t.Fatalf("resolveBaseMeta fallback to pin: %v", err)
 	}
 	if emptyImg != pin.ImageRef || emptyDigest != pin.ImageDigest {
 		t.Errorf("fallback base = %s@%s, want the recorded pin", emptyImg, emptyDigest)
@@ -146,16 +156,18 @@ func TestResolveBasePrefersExplicitFlagsOverRecordedPin(t *testing.T) {
 // startup error rather than a mysterious failure during the push.
 func TestResolveBaseFallsBackToFlags(t *testing.T) {
 	root := t.TempDir()
+	meta, metaErr := initroot.ReadBaseImageMeta(root)
+
 	image, digest := testBaseRef, "sha256:3333"
-	if err := resolveBase(root, &image, &digest); err != nil {
-		t.Fatalf("resolveBase: %v", err)
+	if err := resolveBaseMeta(meta, metaErr, &image, &digest); err != nil {
+		t.Fatalf("resolveBaseMeta: %v", err)
 	}
 	if image != testBaseRef || digest != "sha256:3333" {
 		t.Errorf("base = %s@%s, want the flags unchanged", image, digest)
 	}
 
 	empty := ""
-	if err := resolveBase(root, &empty, &digest); err == nil {
+	if err := resolveBaseMeta(meta, metaErr, &empty, &digest); err == nil {
 		t.Fatal("expected an error when no base image is known")
 	}
 }
@@ -210,9 +222,9 @@ func TestParseListJSONKeepsCommas(t *testing.T) {
 	}
 }
 
-func decompressFixture(t *testing.T, name, dst string) {
+func decompressFixture(t *testing.T, fixtureName, dst string) {
 	t.Helper()
-	src, err := os.Open(filepath.Join("..", "..", "internal", "ext4", "testdata", name+".img.gz"))
+	src, err := os.Open(filepath.Join("..", "..", "internal", "ext4", "testdata", fixtureName+".img.gz"))
 	if err != nil {
 		t.Fatalf("open fixture: %v", err)
 	}
@@ -266,6 +278,23 @@ func TestOpenCommitInputSelectsDiskImg(t *testing.T) {
 	image, digest := testBaseRef, "sha256:4444"
 	if err := resolveBaseMeta(input.meta, input.metaErr, &image, &digest); err != nil {
 		t.Fatalf("resolveBaseMeta fallback: %v", err)
+	}
+}
+
+func TestReadExt4JSONCapsSizeAt1MiB(t *testing.T) {
+	diskPath := filepath.Join(t.TempDir(), diskImageFile)
+	decompressFixture(t, "clean", diskPath)
+	img, err := ext4.OpenFile(diskPath)
+	if err != nil {
+		t.Fatalf("ext4.OpenFile: %v", err)
+	}
+	defer func() { _ = img.Close() }()
+
+	// big.bin in clean.img is 5 MiB (> 1 MiB cap).
+	var out map[string]any
+	err = readExt4JSON(img, "big.bin", &out)
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("expected 1 MiB cap error for big.bin, got %v", err)
 	}
 }
 
@@ -352,5 +381,353 @@ func TestBuildChangesRejectsReservedEnv(t *testing.T) {
 	}
 	if len(ch.Env) != 1 || ch.Env[0].Name != "APP_ENV" || ch.Env[0].Value != "prod" {
 		t.Fatalf("unexpected env parsed: %+v", ch.Env)
+	}
+}
+
+func TestRegistryAuthenticatorSupportsTokenOnlyAuth(t *testing.T) {
+	auth, err := registryAuthenticator("", "bearer-secret-token", testRepoRef, false)
+	if err != nil {
+		t.Fatalf("registryAuthenticator(token-only): %v", err)
+	}
+	cfg, err := auth.Authorization()
+	if err != nil {
+		t.Fatalf("Authorization: %v", err)
+	}
+	if cfg.RegistryToken != "bearer-secret-token" {
+		t.Errorf("RegistryToken = %q, want bearer-secret-token", cfg.RegistryToken)
+	}
+
+	if _, err := registryAuthenticator("alice", "", testRepoRef, false); err == nil {
+		t.Fatal("expected error when username is given without password")
+	}
+	if _, err := registryOptions("alice", "", nil); err == nil {
+		t.Fatal("expected registryOptions error when username is given without password")
+	}
+	opts, err := registryOptions("", "bearer-secret-token", nil)
+	if err != nil || len(opts) != 1 {
+		t.Fatalf("registryOptions(token-only) = len %d, err %v", len(opts), err)
+	}
+}
+
+func TestConfigureRegistryClientsPlainHTTPCredentialGuard(t *testing.T) {
+	// Point DOCKER_CONFIG to an empty directory so local workstation creds don't interfere.
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+
+	// Non-loopback + --plain-http + credentials without --allow-insecure-credentials -> rejected.
+	_, err := configureRegistryClients(
+		testBaseRef, testRepoRef, "robot", "secret", true, false,
+	)
+	if err == nil || !strings.Contains(err.Error(), "allow-insecure-credentials") {
+		t.Fatalf("expected plain-HTTP credential rejection, got %v", err)
+	}
+
+	// Non-loopback + --plain-http + token-only without --allow-insecure-credentials -> rejected.
+	_, err = configureRegistryClients(
+		testBaseRef, testRepoRef, "", "secret-token", true, false,
+	)
+	if err == nil || !strings.Contains(err.Error(), "allow-insecure-credentials") {
+		t.Fatalf("expected plain-HTTP token-only credential rejection, got %v", err)
+	}
+
+	// Non-loopback + --plain-http + credentials WITH --allow-insecure-credentials -> allowed.
+	if _, err := configureRegistryClients(
+		testBaseRef, testRepoRef, "robot", "secret", true, true,
+	); err != nil {
+		t.Fatalf("expected --allow-insecure-credentials=true to succeed, got %v", err)
+	}
+
+	// Loopback + --plain-http + credentials without --allow-insecure-credentials -> allowed.
+	if _, err := configureRegistryClients(
+		"127.0.0.1:5000/base/img:1", "127.0.0.1:5000/team/app", "robot", "secret", true, false,
+	); err != nil {
+		t.Fatalf("expected loopback plain-HTTP with credentials to succeed, got %v", err)
+	}
+
+	// Non-loopback + --plain-http + anonymous (no credentials) -> allowed.
+	if _, err := configureRegistryClients(
+		"zot.llmdev.svc.cluster.local:5000/base/img:1",
+		"zot.llmdev.svc.cluster.local:5000/team/app",
+		"", "", true, false,
+	); err != nil {
+		t.Fatalf("expected anonymous plain-HTTP to in-cluster registry to succeed, got %v", err)
+	}
+
+	// Different base vs dest registries isolate BaseOptions from destination creds.
+	cfg, err := configureRegistryClients(
+		testBaseRef, testRepoRef, "dest-user", "dest-pass", false, false,
+	)
+	if err != nil {
+		t.Fatalf("configureRegistryClients cross-registry: %v", err)
+	}
+	if reflect.DeepEqual(cfg.destOptions, cfg.baseOptions) {
+		t.Fatal("expected BaseOptions to be isolated from destination credentials for distinct registries")
+	}
+}
+
+func TestParseCLIArchDefaultAndOverride(t *testing.T) {
+	opts, err := parseCLI(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLI default: %v", err)
+	}
+	if opts.arch != runtime.GOARCH {
+		t.Errorf("default --arch = %q, want %q", opts.arch, runtime.GOARCH)
+	}
+	if opts.allowInsecureCreds {
+		t.Error("default --allow-insecure-credentials should be false")
+	}
+
+	opts, err = parseCLI([]string{"--arch=arm64", "--allow-insecure-credentials"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLI override: %v", err)
+	}
+	if opts.arch != "arm64" || !opts.allowInsecureCreds {
+		t.Errorf("parsed = arch=%q allowInsecure=%v", opts.arch, opts.allowInsecureCreds)
+	}
+}
+
+func TestRunWritesEarlyErrorsToResultFile(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, initroot.UpperDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantSub  string
+	}{
+		{
+			name:     "missing base image",
+			args:     []string{"--rootdisk=" + root, "--repository=" + testRepoRef, testTagsFlag},
+			wantCode: 1,
+			wantSub:  "no base image reference",
+		},
+		{
+			name:     "missing repository",
+			args:     []string{"--rootdisk=" + root, "--base-image=" + testBaseRef, testTagsFlag},
+			wantCode: 2,
+			wantSub:  "destination repository is required",
+		},
+		{
+			name:     "missing tags",
+			args:     []string{"--rootdisk=" + root, "--base-image=" + testBaseRef, "--repository=" + testRepoRef},
+			wantCode: 2,
+			wantSub:  "at least one destination tag is required",
+		},
+		{
+			name: "bad env",
+			args: []string{
+				"--rootdisk=" + root, "--base-image=" + testBaseRef,
+				"--repository=" + testRepoRef, testTagsFlag, "--env=DEVBOX_X=1",
+			},
+			wantCode: 2,
+			wantSub:  "reserved environment variable",
+		},
+		{
+			name: "bad exclude",
+			args: []string{
+				"--rootdisk=" + root, "--base-image=" + testBaseRef,
+				"--repository=" + testRepoRef, testTagsFlag, `--exclude=["unterminated`,
+			},
+			wantCode: 2,
+			wantSub:  "invalid --exclude",
+		},
+		{
+			name: "missing password file",
+			args: []string{
+				"--rootdisk=" + root, "--base-image=" + testBaseRef,
+				"--repository=" + testRepoRef, testTagsFlag,
+				"--password-file=" + filepath.Join(t.TempDir(), "absent"),
+			},
+			wantCode: 2,
+			wantSub:  "no such file",
+		},
+		{
+			name: "plain-http non-loopback creds rejected",
+			args: []string{
+				"--rootdisk=" + root, "--base-image=" + testBaseRef,
+				"--repository=" + testRepoRef, testTagsFlag,
+				"--plain-http", "--username=u", "--password=p",
+			},
+			wantCode: 2,
+			wantSub:  "allow-insecure-credentials",
+		},
+		{
+			name: "negative upload chunk size rejected",
+			args: []string{
+				"--rootdisk=" + root, "--base-image=" + testBaseRef,
+				"--repository=" + testRepoRef, testTagsFlag,
+				"--upload-chunk-size=-1",
+			},
+			wantCode: 2,
+			wantSub:  "invalid --upload-chunk-size",
+		},
+		{
+			name: "invalid working-dir rejected",
+			args: []string{
+				"--rootdisk=" + root, "--base-image=" + testBaseRef,
+				"--repository=" + testRepoRef, testTagsFlag,
+				"--working-dir=relative/dir",
+			},
+			wantCode: 2,
+			wantSub:  "invalid --working-dir",
+		},
+	}
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = devNull.Close() }()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resFile := filepath.Join(t.TempDir(), "termination-log")
+			args := append([]string{"--result-file=" + resFile}, tc.args...)
+			code := run(args, devNull, devNull)
+			if code != tc.wantCode {
+				t.Fatalf("exit code = %d, want %d", code, tc.wantCode)
+			}
+			raw, err := os.ReadFile(resFile)
+			if err != nil {
+				t.Fatalf("expected error written to result file %s: %v", resFile, err)
+			}
+			var payload map[string]string
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				t.Fatalf("unmarshal result file %q: %v", string(raw), err)
+			}
+			if !strings.Contains(payload["error"], tc.wantSub) {
+				t.Errorf("result error = %q, want substring %q", payload["error"], tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestOpenCommitInputRejectsSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	outsideDisk := filepath.Join(outside, diskImageFile)
+	decompressFixture(t, "clean", outsideDisk)
+
+	t.Run("symlinked default upper dir", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(root, initroot.UpperDir)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := openCommitInput(root, "", nil); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink rejection for default upper dir, got %v", err)
+		}
+	})
+
+	t.Run("symlinked explicit upper dir", func(t *testing.T) {
+		root := t.TempDir()
+		link := filepath.Join(root, "custom-upper")
+		if err := os.Symlink(outside, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := openCommitInput(root, link, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink rejection for explicit upper dir, got %v", err)
+		}
+	})
+
+	t.Run("symlinked disk.img", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Symlink(outsideDisk, filepath.Join(root, diskImageFile)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := openCommitInput(root, "", nil); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink rejection for disk.img, got %v", err)
+		}
+	})
+}
+
+func TestBuildChangesValidatesWorkingDirAndEnvKey(t *testing.T) {
+	for _, badDir := range []string{"relative/path", "/opt/app/", "/opt/../etc", "/opt/app\n"} {
+		if _, err := buildChanges("", "", "", badDir, ""); err == nil {
+			t.Errorf("expected workingDir %q to be rejected", badDir)
+		}
+	}
+	for _, goodDir := range []string{"", "/", "/opt/app"} {
+		if _, err := buildChanges("", "", "", goodDir, ""); err != nil {
+			t.Errorf("expected workingDir %q to be allowed, got %v", goodDir, err)
+		}
+	}
+	for _, badEnv := range []string{"BAD KEY=1", "BAD\tKEY=1", "BAD\nKEY=1"} {
+		if _, err := buildChanges("", "", badEnv, "", ""); err == nil {
+			t.Errorf("expected env %q to be rejected", badEnv)
+		}
+	}
+}
+
+func TestConfigureRegistryClientsCrossRegistryPlainHTTPAndCanonicalHost(t *testing.T) {
+	dockerCfgDir := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", dockerCfgDir)
+	// Seed Docker Hub credentials to prove cross-registry --plain-http keeps
+	// upstream Docker Hub pulls on HTTPS and does not trip the plain-HTTP cred guard.
+	authJSON := `{"auths":{"https://index.docker.io/v1/":{"auth":"dXNlcjpwYXNz"}}}`
+	if err := os.WriteFile(filepath.Join(dockerCfgDir, "config.json"), []byte(authJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := configureRegistryClients(
+		"ubuntu:24.04",
+		"zot.llmdev.svc.cluster.local:5000/team/app",
+		"", "", true, false,
+	)
+	if err != nil {
+		t.Fatalf("cross-registry plain-HTTP configure failed: %v", err)
+	}
+	baseRef, err := name.ParseReference("ubuntu:24.04", cfg.baseNameOptions...)
+	if err != nil {
+		t.Fatalf("parse base with baseNameOptions: %v", err)
+	}
+	if baseRef.Context().Scheme() != "https" {
+		t.Fatalf("base scheme = %q, want https (must not inherit destination --plain-http)", baseRef.Context().Scheme())
+	}
+	// baseTransport must reject plain http:// requests for non-loopback base host.
+	req, _ := http.NewRequest(http.MethodGet, "http://index.docker.io/v2/", nil)
+	if _, err := cfg.baseTransport.RoundTrip(req); err == nil || !strings.Contains(err.Error(), "must use https") {
+		t.Fatalf("expected baseTransport to require HTTPS, got %v", err)
+	}
+
+	// Canonical Docker Hub aliases (registry-1.docker.io vs docker.io) must be
+	// recognized as the same registry so explicit creds are rejected under --plain-http.
+	_, err = configureRegistryClients(
+		"registry-1.docker.io/library/ubuntu:24.04",
+		"docker.io/team/app",
+		"u", "p", true, false,
+	)
+	if err == nil || !strings.Contains(err.Error(), "allow-insecure-credentials") {
+		t.Fatalf("expected canonical Docker Hub plain-HTTP creds rejection, got %v", err)
+	}
+
+	// Same canonical host with trailing dot must inherit base plain-HTTP when allowed.
+	dotCfg, err := configureRegistryClients(
+		"zot.llmdev.svc.cluster.local.:5000/base/img:1",
+		"zot.llmdev.svc.cluster.local:5000/team/app",
+		"", "", true, false,
+	)
+	if err != nil {
+		t.Fatalf("trailing-dot same-registry configure failed: %v", err)
+	}
+	if len(dotCfg.baseNameOptions) == 0 {
+		t.Fatal("expected trailing-dot same registry to inherit plain-HTTP baseNameOptions")
+	}
+}
+
+func TestSafeRegistryTransportEnforcesLoopbackPortScopeAndLocalHTTPS(t *testing.T) {
+	// Loopback transport for 127.0.0.1:5000 must reject a different loopback port.
+	loopRT := safeRegistryTransport("127.0.0.1:5000", true)
+	otherPortReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/secret", nil)
+	if _, err := loopRT.RoundTrip(otherPortReq); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("expected loopback transport to reject arbitrary loopback port, got %v", err)
+	}
+
+	// *.local registry without --plain-http must enforce RequireHTTPS.
+	localRT := safeRegistryTransport("zot.llmdev.svc.cluster.local:5000", false)
+	plainLocalReq, _ := http.NewRequest(http.MethodGet, "http://zot.llmdev.svc.cluster.local:5000/v2/", nil)
+	if _, err := localRT.RoundTrip(plainLocalReq); err == nil || !strings.Contains(err.Error(), "must use https") {
+		t.Fatalf("expected *.local transport without plainHTTP to require HTTPS, got %v", err)
 	}
 }

@@ -28,20 +28,25 @@ import (
 const (
 	defaultRootHome = "/root"
 	fallbackTmpHome = "/tmp"
+	maxCredentialID = math.MaxUint32 - 1
 )
 
-// forbiddenDynamicLoaderEnvKeys are dynamic linker preload/audit hooks that
-// DevBox forbids so untrusted envFrom ConfigMaps/Secrets cannot inject shared
-// objects into managed processes, hooks, or SSH sessions. LD_LIBRARY_PATH is
-// preserved because official GPU/accelerator images (CUDA, PyTorch, ROCm,
-// Ascend) rely on image-defined library search paths.
+// forbiddenDynamicLoaderEnvKeys are dynamic linker and glibc module-loading
+// hooks that DevBox strips so untrusted envFrom ConfigMaps/Secrets cannot
+// inject shared objects into managed processes, hooks, or SSH sessions.
+// LD_LIBRARY_PATH is explicitly preserved because official GPU/accelerator
+// images (CUDA, NCCL, PyTorch, ROCm, Ascend) rely on image-defined library
+// search paths.
 var forbiddenDynamicLoaderEnvKeys = map[string]struct{}{
-	"LD_PRELOAD": {},
-	"LD_AUDIT":   {},
+	"LD_PRELOAD":     {},
+	"LD_AUDIT":       {},
+	"LD_ORIGIN_PATH": {},
+	"GCONV_PATH":     {},
 }
 
-// SanitizeEnv returns a copy of env with forbidden dynamic loader variables
-// (LD_PRELOAD, LD_AUDIT) removed while preserving LD_LIBRARY_PATH.
+// SanitizeEnv returns a copy of env with forbidden dynamic loader / glibc
+// variables (LD_PRELOAD, LD_AUDIT, LD_ORIGIN_PATH, GCONV_PATH) removed while
+// preserving LD_LIBRARY_PATH for CUDA/NCCL workloads.
 func SanitizeEnv(env []string) []string {
 	if len(env) == 0 {
 		return nil
@@ -99,15 +104,15 @@ func lastHomeEnv(env []string) string {
 }
 
 func validateCredentialIDs(runAsUser, runAsGroup *int64, supplementalGroups []int64) error {
-	if runAsUser != nil && (*runAsUser < 0 || *runAsUser > math.MaxUint32) {
-		return fmt.Errorf("runAsUser %d out of range [0, %d]", *runAsUser, uint64(math.MaxUint32))
+	if runAsUser != nil && (*runAsUser < 0 || *runAsUser > maxCredentialID) {
+		return fmt.Errorf("runAsUser %d out of range [0, %d]", *runAsUser, uint64(maxCredentialID))
 	}
-	if runAsGroup != nil && (*runAsGroup < 0 || *runAsGroup > math.MaxUint32) {
-		return fmt.Errorf("runAsGroup %d out of range [0, %d]", *runAsGroup, uint64(math.MaxUint32))
+	if runAsGroup != nil && (*runAsGroup < 0 || *runAsGroup > maxCredentialID) {
+		return fmt.Errorf("runAsGroup %d out of range [0, %d]", *runAsGroup, uint64(maxCredentialID))
 	}
 	for _, g := range supplementalGroups {
-		if g < 0 || g > math.MaxUint32 {
-			return fmt.Errorf("supplemental group %d out of range [0, %d]", g, uint64(math.MaxUint32))
+		if g < 0 || g > maxCredentialID {
+			return fmt.Errorf("supplemental group %d out of range [0, %d]", g, uint64(maxCredentialID))
 		}
 	}
 	return nil

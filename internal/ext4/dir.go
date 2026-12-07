@@ -44,7 +44,6 @@ const (
 	maxDirEntries   = 1 << 22
 	maxDirNameBytes = 256 << 20
 	maxDirBlocks    = 1 << 22
-	dirReadChunk    = 64 // blocks per ReadAt when scanning directories
 )
 
 // ErrNotDir is returned when a directory operation is applied to a non-directory.
@@ -130,7 +129,26 @@ func (img *Image) iterateDir(dir *Inode, fn direntVisitor) error {
 	}
 	bs := img.blockSize
 	nblocks := uint64((dir.Size + bs - 1) / bs)
-	buf := make([]byte, min(int64(nblocks), dirReadChunk)*bs)
+	if nblocks == 0 {
+		return nil
+	}
+	var bp *[]byte
+	var maxChunk uint64
+	if nblocks == 1 {
+		bp = img.blockPool.Get().(*[]byte)
+		maxChunk = 1
+	} else {
+		bp = img.raPool.Get().(*[]byte)
+		maxChunk = uint64(img.raBlocks)
+	}
+	defer func() {
+		if nblocks == 1 {
+			img.blockPool.Put(bp)
+		} else {
+			img.raPool.Put(bp)
+		}
+	}()
+	buf := *bp
 	stopped := false
 	errStop := errors.New("stop")
 	scanned := uint64(0)
@@ -145,7 +163,7 @@ func (img *Image) iterateDir(dir *Inode, fn direntVisitor) error {
 			return corruptf("directory inode %d: more than %d data blocks", dir.Number, limit)
 		}
 		for done := uint64(0); done < r.count; {
-			n := min(r.count-done, dirReadChunk)
+			n := min(r.count-done, maxChunk)
 			chunk := buf[:int64(n)*bs]
 			if err := img.readPhys(chunk, r.pblk+done, 0); err != nil {
 				return err

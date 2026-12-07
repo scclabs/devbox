@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -47,7 +48,7 @@ func FormatMessage(msg string, kv ...any) string {
 	return b.String()
 }
 
-// Command describes the process devbox-init supervises after pivot_root.
+// Command describes the managed process devbox-init supervises.
 type Command struct {
 	Path               string
 	Args               []string
@@ -88,9 +89,8 @@ type ShutdownConfig struct {
 	// while the command is still exiting, so the final Flush only has the tail
 	// left to write. Nil skips it.
 	EarlySync func() error
-	// Flush persists overlay state and pushes dirty pages to the root disk.
-	// Nil means Sync() only; devbox-init supplies a closure that also
-	// refreshes the opaque directory index.
+	// Flush pushes dirty pages to the persistent root disk on shutdown.
+	// Nil defaults to Sync().
 	Flush func() error
 	// Logf receives lifecycle messages as a message plus key/value pairs,
 	// following the Kubernetes logging conventions. Nil discards them.
@@ -107,8 +107,8 @@ func (c ShutdownConfig) logf(msg string, kv ...any) {
 }
 
 // Run is the PID 1 loop: forward signals to the child's process group, reap
-// orphans, and on shutdown refresh the opaque index and sync the root disk
-// before exiting. It returns the child's exit code.
+// orphans, and sync the root disk before exiting. It returns the child's exit
+// code.
 func Run(cmd Command, start Starter, cfg ShutdownConfig) (int, error) {
 	if start == nil {
 		return 1, errors.New("no process starter configured")
@@ -145,12 +145,18 @@ func Run(cmd Command, start Starter, cfg ShutdownConfig) (int, error) {
 	for {
 		select {
 		case code := <-done:
+			drainReaper()
 			reportFlush(cfg, flush(cfg))
 			return code, nil
-		case sig := <-sigs:
+		case sig, ok := <-sigs:
+			if !ok {
+				sigs = nil
+				continue
+			}
 			switch sig {
 			case syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT:
 				code := shutdown(child, done, sig, cfg)
+				drainReaper()
 				reportFlush(cfg, flush(cfg))
 				return code, nil
 			case syscall.SIGHUP:
@@ -212,14 +218,55 @@ func reportFlush(cfg ShutdownConfig, err error) {
 
 // RunContext runs the supervisor until ctx is cancelled, then treats the
 // cancellation as SIGTERM without leaking the watcher goroutine on normal exit.
+// Signal delivery is wired before listening for ctx cancellation, and any
+// caller-injected cfg.Signals channel is preserved without signaling the
+// current process.
 func RunContext(ctx context.Context, cmd Command, start Starter, cfg ShutdownConfig) (int, error) {
-	cctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go func() {
-		<-cctx.Done()
-		if ctx.Err() != nil {
-			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	if ctx == nil {
+		return Run(cmd, start, cfg)
+	}
+
+	srcSigs := cfg.Signals
+	if srcSigs == nil {
+		osSigs := make(chan os.Signal, 8)
+		signal.Notify(osSigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGHUP)
+		defer signal.Stop(osSigs)
+		srcSigs = osSigs
+	}
+
+	merged := make(chan os.Signal, 8)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ctxDone := ctx.Done()
+		for {
+			select {
+			case <-done:
+				return
+			case sig, ok := <-srcSigs:
+				if !ok {
+					srcSigs = nil
+					continue
+				}
+				select {
+				case merged <- sig:
+				case <-done:
+					return
+				}
+			case <-ctxDone:
+				ctxDone = nil
+				select {
+				case merged <- syscall.SIGTERM:
+				case <-done:
+					return
+				}
+			}
 		}
-	}()
-	return Run(cmd, start, cfg)
+	})
+
+	cfg.Signals = merged
+	code, err := Run(cmd, start, cfg)
+	close(done)
+	wg.Wait()
+	return code, err
 }

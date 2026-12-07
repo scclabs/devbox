@@ -29,7 +29,7 @@ DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://githu
 helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
   --version 0.9.0 \
   --namespace devbox-system --create-namespace \
-  --set defaults.rootDiskStorageClass=block-nvme
+  --set defaults.rootDiskStorageClass=standard-rwo
 ```
 
 如需同时启用准入 Webhook（由 Helm Chart 内置渲染 Service、WebhookConfiguration 及可选 cert-manager Certificate）与 Prometheus `ServiceMonitor`：
@@ -38,7 +38,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
   --version 0.9.0 \
   --namespace devbox-system --create-namespace \
-  --set defaults.rootDiskStorageClass=block-nvme \
+  --set defaults.rootDiskStorageClass=standard-rwo \
   --set webhook.enabled=true \
   --set webhook.certManager.enabled=true \
   --set webhook.certManager.issuerRef.name=selfsigned-issuer \
@@ -64,11 +64,11 @@ spec:
       nvidia.com/gpu: "1"
   rootDisk:
     size: 50Gi
-    storageClassName: block-nvme
+    storageClassName: standard-rwo  # 替换为集群中的 RWO 块存储 StorageClass
   access:
     ssh:
       authorizedKeys:
-        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"
     ports:
       - name: tensorboard
         port: 6006
@@ -90,7 +90,7 @@ export PATH="$PWD/bin:$PATH"
 
 kubectl devbox list
 kubectl devbox status pytorch-dev
-kubectl devbox ssh pytorch-dev --write-ssh-config   # 幂等写入 ~/.ssh/config，供 VS Code / Cursor / JetBrains Remote-SSH 直连
+kubectl devbox ssh pytorch-dev --write-ssh-config   # 幂等写入 ~/.ssh/config（Host devbox.<namespace>.<name>），供 VS Code / Cursor / JetBrains Remote-SSH 直连
 kubectl devbox snapshot pytorch-dev --name snap-v1 --wait
 kubectl devbox clone pytorch-dev pytorch-dev-clone --snapshot snap-v1 --wait
 kubectl devbox commit pytorch-dev --repo registry.example.com/team/pytorch --tag v1 --wait

@@ -19,7 +19,6 @@ package sshhost
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -37,6 +36,7 @@ const (
 	cancelTCPIPForwardRequestType = "cancel-tcpip-forward"
 	forwardedTCPIPChannelType     = "forwarded-tcpip"
 	loopbackIPv4                  = "127.0.0.1"
+	loopbackIPv6                  = "::1"
 )
 
 // tcpipForwardPayload is the wire payload of tcpip-forward and
@@ -66,6 +66,8 @@ type reverseForwarder struct {
 	ctx         context.Context
 	sshConn     ssh.Conn
 	cfg         Config
+	limits      *connLimits
+	wg          *sync.WaitGroup
 	logf        func(string, ...any)
 	maxForwards int
 
@@ -78,6 +80,8 @@ func newReverseForwarder(
 	ctx context.Context,
 	sshConn ssh.Conn,
 	cfg Config,
+	limits *connLimits,
+	wg *sync.WaitGroup,
 	logf func(string, ...any),
 ) *reverseForwarder {
 	limit := cfg.MaxReverseForwards
@@ -88,10 +92,27 @@ func newReverseForwarder(
 		ctx:         ctx,
 		sshConn:     sshConn,
 		cfg:         cfg,
+		limits:      limits,
+		wg:          wg,
 		logf:        logf,
 		maxForwards: limit,
 		listeners:   make(map[reverseForwardKey]net.Listener),
 	}
+}
+
+func (r *reverseForwarder) globalListenerSem() semaphore {
+	if r.limits == nil || r.limits.global == nil {
+		return nil
+	}
+	return r.limits.global.reverseListeners
+}
+
+func (r *reverseForwarder) spawn(fn func()) {
+	if r.wg != nil {
+		r.wg.Go(fn)
+		return
+	}
+	go fn()
 }
 
 func (r *reverseForwarder) handleGlobalRequests(reqs <-chan *ssh.Request) {
@@ -136,15 +157,24 @@ func (r *reverseForwarder) handleStart(req *ssh.Request) {
 	}
 	r.mu.Unlock()
 
+	globalSem := r.globalListenerSem()
+	if !globalSem.tryAcquire() {
+		r.logf("Rejected reverse port forward: global limit reached")
+		_ = req.Reply(false, nil)
+		return
+	}
+
 	bindTarget := net.JoinHostPort(bindHost, strconv.FormatUint(uint64(payload.BindPort), 10))
 	ln, err := net.Listen("tcp", bindTarget)
 	if err != nil {
+		globalSem.release()
 		r.logf("Could not bind reverse port forward", "addr", bindTarget, "err", err.Error())
 		_ = req.Reply(false, nil)
 		return
 	}
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok || tcpAddr == nil {
+		globalSem.release()
 		_ = ln.Close()
 		_ = req.Reply(false, nil)
 		return
@@ -155,12 +185,14 @@ func (r *reverseForwarder) handleStart(req *ssh.Request) {
 	r.mu.Lock()
 	if r.closed || len(r.listeners) >= r.maxForwards {
 		r.mu.Unlock()
+		globalSem.release()
 		_ = ln.Close()
 		_ = req.Reply(false, nil)
 		return
 	}
 	if _, exists := r.listeners[key]; exists {
 		r.mu.Unlock()
+		globalSem.release()
 		_ = ln.Close()
 		_ = req.Reply(false, nil)
 		return
@@ -175,7 +207,9 @@ func (r *reverseForwarder) handleStart(req *ssh.Request) {
 	_ = req.Reply(true, replyPayload)
 	notifyActivity(r.cfg)
 
-	go r.serveListener(ln, payload.BindAddr, boundPort)
+	r.spawn(func() {
+		r.serveListener(key, ln, payload.BindAddr, boundPort)
+	})
 }
 
 func (r *reverseForwarder) handleCancel(req *ssh.Request) {
@@ -206,11 +240,29 @@ func (r *reverseForwarder) handleCancel(req *ssh.Request) {
 		_ = req.Reply(false, nil)
 		return
 	}
+	r.globalListenerSem().release()
 	_ = ln.Close()
 	_ = req.Reply(true, nil)
 }
 
-func (r *reverseForwarder) serveListener(ln net.Listener, origBindAddr string, boundPort uint32) {
+func (r *reverseForwarder) serveListener(key reverseForwardKey, ln net.Listener, origBindAddr string, boundPort uint32) {
+	defer func() {
+		// Always close the listener and release its quota slot (both per-conn
+		// and global) if this listener is still registered — prevents leaking
+		// FDs and quota slots on non-ErrClosed accept errors.
+		released := false
+		r.mu.Lock()
+		if cur, ok := r.listeners[key]; ok && cur == ln {
+			delete(r.listeners, key)
+			released = true
+		}
+		r.mu.Unlock()
+		if released {
+			r.globalListenerSem().release()
+		}
+		_ = ln.Close()
+	}()
+
 	for {
 		localConn, err := ln.Accept()
 		if err != nil {
@@ -220,7 +272,22 @@ func (r *reverseForwarder) serveListener(ln net.Listener, origBindAddr string, b
 			r.logf("Reverse port forward accept failed", "port", boundPort, "err", err.Error())
 			return
 		}
-		go r.bridgeConn(localConn, origBindAddr, boundPort)
+		var globalBridge, connBridge semaphore
+		if r.limits != nil {
+			connBridge = r.limits.reverseBridges
+			if r.limits.global != nil {
+				globalBridge = r.limits.global.reverseBridges
+			}
+		}
+		if !tryAcquireBoth(globalBridge, connBridge) {
+			r.logf("Rejected reverse port forward connection: concurrency limit reached", "port", boundPort)
+			_ = localConn.Close()
+			continue
+		}
+		r.spawn(func() {
+			defer releaseBoth(globalBridge, connBridge)
+			r.bridgeConn(localConn, origBindAddr, boundPort)
+		})
 	}
 }
 
@@ -251,13 +318,13 @@ func (r *reverseForwarder) bridgeConn(localConn net.Conn, origBindAddr string, b
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _ = io.Copy(localConn, wrapActivityReader(channel, r.cfg))
+		copyPooled(localConn, wrapActivityReader(channel, r.cfg))
 		if tcpConn, ok := localConn.(*net.TCPConn); ok {
 			_ = tcpConn.CloseWrite()
 		}
 	})
 	wg.Go(func() {
-		_, _ = io.Copy(channel, wrapActivityReader(localConn, r.cfg))
+		copyPooled(channel, wrapActivityReader(localConn, r.cfg))
 		_ = channel.CloseWrite()
 	})
 	wg.Wait()
@@ -275,7 +342,9 @@ func (r *reverseForwarder) CloseAll() {
 	clear(r.listeners)
 	r.mu.Unlock()
 
+	globalSem := r.globalListenerSem()
 	for _, ln := range toClose {
+		globalSem.release()
 		_ = ln.Close()
 	}
 }
@@ -288,8 +357,8 @@ func normalizeReverseBindAddr(addr string) (string, bool) {
 	switch {
 	case addr == "", strings.EqualFold(addr, "localhost"), addr == loopbackIPv4:
 		return loopbackIPv4, true
-	case addr == "::1":
-		return "::1", true
+	case addr == loopbackIPv6:
+		return loopbackIPv6, true
 	default:
 		return "", false
 	}

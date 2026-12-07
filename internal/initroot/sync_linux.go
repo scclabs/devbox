@@ -50,10 +50,14 @@ func Sync() error {
 // intercept the container and the container would otherwise run on an ephemeral
 // rootfs while leaving the raw persistent volume exposed.
 func VerifyOverlayRoot(root string) error {
+	return verifyOverlayRootFromMountInfo(root, "/proc/self/mountinfo")
+}
+
+func verifyOverlayRootFromMountInfo(root, mountInfoPath string) error {
 	target := path.Clean(root)
-	f, err := os.Open("/proc/self/mountinfo")
+	f, err := os.Open(mountInfoPath)
 	if err != nil {
-		return fmt.Errorf("read /proc/self/mountinfo: %w", err)
+		return fmt.Errorf("read %s: %w", mountInfoPath, err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -61,14 +65,14 @@ func VerifyOverlayRoot(root string) error {
 	scanner.Buffer(make([]byte, 32*1024), 512*1024)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 5 && fields[4] == target {
+		if len(fields) >= 5 && path.Clean(strings.ReplaceAll(fields[4], `\040`, " ")) == target {
 			return fmt.Errorf(
 				"overlay-nri did not intercept %s (still mounted as raw volume); refusing to start on ephemeral rootfs",
 				target)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan /proc/self/mountinfo: %w", err)
+		return fmt.Errorf("scan %s: %w", mountInfoPath, err)
 	}
 	return nil
 }

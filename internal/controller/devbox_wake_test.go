@@ -116,11 +116,13 @@ func TestWakeServerHealthzValidationAndConcurrency(t *testing.T) {
 		t.Fatalf("POST /healthz = %d, want 405", rec.Code)
 	}
 
-	// Method not allowed on /wake.
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, testWakePathValid, nil))
-	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, POST" {
-		t.Fatalf("DELETE /wake = (%d, Allow=%q), want (405, GET, POST)", rec.Code, rec.Header().Get("Allow"))
+	// Method not allowed on /wake (POST-only).
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, testWakePathValid, nil))
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
+			t.Fatalf("%s /wake = (%d, Allow=%q), want (405, POST)", method, rec.Code, rec.Header().Get("Allow"))
+		}
 	}
 
 	// Invalid DNS-1123 namespace / name rejected with 400.
@@ -143,7 +145,7 @@ func TestWakeServerHealthzValidationAndConcurrency(t *testing.T) {
 
 	// Invalid query parameter rejected with 400.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testWakePathValid+"?wait=invalid", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, testWakePathValid+"?wait=invalid", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid query = %d, want 400", rec.Code)
 	}
@@ -234,7 +236,7 @@ func TestWakeServerWaitPollsCachedClient(t *testing.T) {
 	srv.PollInterval = 15 * time.Millisecond
 
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testWakePathValid+"?wait=true&timeout=80ms", nil))
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, testWakePathValid+"?wait=true&timeout=80ms", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("wait timeout status = %d, want 503", rec.Code)
 	}
@@ -316,7 +318,7 @@ var _ = Describe("DevBox WakeServer", func() {
 		upsertCondition(&box.Status.Conditions, ConditionReady, metav1.ConditionTrue, testWakeReadyReason, testWakeReadyMsg, box.Generation)
 		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
-		rec, resp := doWake(http.MethodGet, fmt.Sprintf(testWakePathFmt, namespace, box.Name))
+		rec, resp := doWake(http.MethodPost, fmt.Sprintf(testWakePathFmt, namespace, box.Name))
 		Expect(rec.Code).To(Equal(http.StatusOK))
 		Expect(resp.Ready).To(BeTrue())
 		Expect(resp.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
@@ -442,7 +444,7 @@ var _ = Describe("DevBox WakeServer", func() {
 		slowBox.Status.Phase = devpilotv1alpha1.PhaseStarting
 		Expect(k8sClient.Status().Update(ctx, slowBox)).To(Succeed())
 
-		rec, resp = doWake(http.MethodGet, fmt.Sprintf("/wake/%s/%s?wait=true&timeout=120ms", namespace, slowBox.Name))
+		rec, resp = doWake(http.MethodPost, fmt.Sprintf("/wake/%s/%s?wait=true&timeout=120ms", namespace, slowBox.Name))
 		Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
 		Expect(resp.Ready).To(BeFalse())
 		Expect(resp.Message).To(ContainSubstring("timed out"))

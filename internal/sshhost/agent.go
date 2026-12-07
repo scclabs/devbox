@@ -22,7 +22,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -52,6 +51,7 @@ type agentForwarder struct {
 	listener   net.Listener
 	cancel     context.CancelFunc
 	acceptDone chan struct{}
+	bridgeWG   sync.WaitGroup
 	closeOnce  sync.Once
 }
 
@@ -59,6 +59,7 @@ func startAgentForwarder(
 	ctx context.Context,
 	sshConn ssh.Conn,
 	cfg Config,
+	limits *connLimits,
 	logf func(string, ...any),
 ) (*agentForwarder, error) {
 	dir, sockPath, listener, err := createAgentSocket(cfg)
@@ -81,6 +82,7 @@ func startAgentForwarder(
 	go func() {
 		defer close(fwd.acceptDone)
 		defer stop()
+		defer func() { _ = listener.Close() }()
 		for {
 			localConn, acceptErr := listener.Accept()
 			if acceptErr != nil {
@@ -90,7 +92,22 @@ func startAgentForwarder(
 				logf("Agent forward accept failed", "err", acceptErr.Error())
 				return
 			}
-			go bridgeAgentConn(fwdCtx, sshConn, localConn, cfg, logf)
+			var globalBridge, connBridge semaphore
+			if limits != nil {
+				connBridge = limits.agentBridges
+				if limits.global != nil {
+					globalBridge = limits.global.agentBridges
+				}
+			}
+			if !tryAcquireBoth(globalBridge, connBridge) {
+				logf("Rejected SSH agent connection: concurrency limit reached")
+				_ = localConn.Close()
+				continue
+			}
+			fwd.bridgeWG.Go(func() {
+				defer releaseBoth(globalBridge, connBridge)
+				bridgeAgentConn(fwdCtx, sshConn, localConn, cfg, logf)
+			})
 		}
 	}()
 	return fwd, nil
@@ -113,6 +130,7 @@ func (f *agentForwarder) Close() {
 		f.cancel()
 		_ = f.listener.Close()
 		<-f.acceptDone
+		f.bridgeWG.Wait()
 		_ = os.RemoveAll(f.dir)
 	})
 }
@@ -224,13 +242,13 @@ func bridgeAgentConn(
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _ = io.Copy(localConn, wrapActivityReader(channel, cfg))
+		copyPooled(localConn, wrapActivityReader(channel, cfg))
 		if unixConn, ok := localConn.(*net.UnixConn); ok {
 			_ = unixConn.CloseWrite()
 		}
 	})
 	wg.Go(func() {
-		_, _ = io.Copy(channel, wrapActivityReader(localConn, cfg))
+		copyPooled(channel, wrapActivityReader(localConn, cfg))
 		_ = channel.CloseWrite()
 	})
 	wg.Wait()

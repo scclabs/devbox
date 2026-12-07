@@ -18,85 +18,82 @@ package v1alpha1
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strconv"
+	"math"
+	"slices"
 	"strings"
-	"time"
-	"unicode"
 
-	ociref "github.com/google/go-containerregistry/pkg/name"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/cron"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 // nolint:unused
 // log is for logging in this package.
 var devboxlog = logf.Log.WithName("devbox-resource")
 
-// Reserved environment prefixes and variables blocked for security isolation.
-// The CRD CEL rule enforces the same policy so admission stays consistent even
-// when webhooks are disabled.
 const (
-	reservedEnvPrefix           = "DEVBOX_"
-	nvidiaEnvPrefix             = "NVIDIA_"
-	loaderEnvPrefix             = "LD_"
-	managedHostKeySecretSuffix  = "-hostkey"
-	managedRegistrySecretSuffix = "-registry"
-	loopbackIPv4                = "127.0.0.1"
-	loopbackHostname            = "localhost"
-	canonicalDockerHub          = "docker.io"
-	maxEnvFromEntries           = 16
-	maxLifecycleCmdItems        = 64
-	maxSupplementalGrps         = 64
+	maxImagePullSecrets  = 16
+	maxEnvFromEntries    = 16
+	maxVolumes           = 32
+	maxAccessPorts       = 16
+	maxPortNameLength    = 15
+	maxTolerations       = 64
+	maxLifecycleCmdItems = 64
+	maxSupplementalGrps  = 64
+	maxAuthorizedKeys    = 64
+
+	dockerStorageClassImmutableMsg = "storageClassName is immutable while a Docker disk exists; run a DevBoxOperation (ResetRootDisk) to move it"
 )
 
-var forbiddenEnvNames = map[string]struct{}{
-	"LD_PRELOAD":      {},
-	"LD_AUDIT":        {},
-	"LD_LIBRARY_PATH": {},
-}
-
-var forbiddenTolerationKeys = map[string]struct{}{
-	"node-role.kubernetes.io/control-plane": {},
-	"node-role.kubernetes.io/master":        {},
-}
-
-// DevBoxWebhookOptions configures operator-level admission policies enforced by
-// the DevBox defaulting and validating webhooks.
-type DevBoxWebhookOptions struct {
-	// AllowedImageRegistries restricts spec.image to matching registry hosts or
+// WebhookOptions configures operator-level admission policies enforced by the
+// DevBox and DevBoxTemplate webhooks.
+type WebhookOptions struct {
+	// AllowedImageRegistries restricts base images to matching registry hosts or
 	// repository prefixes. Empty permits any registry.
 	AllowedImageRegistries []string
-	// DefaultIdleShutdownMinutes fills spec.lifecycle.idleShutdownMinutes when
-	// omitted (and no templateRef is set). Zero disables defaulting.
+	// DefaultIdleShutdownMinutes fills DevBox spec.lifecycle.idleShutdownMinutes
+	// when omitted (and no templateRef is set). Zero disables defaulting.
 	DefaultIdleShutdownMinutes int32
-	// MaxIdleShutdownMinutes caps spec.lifecycle.idleShutdownMinutes. Zero
-	// disables the cap.
+	// MaxIdleShutdownMinutes caps idleShutdownMinutes on DevBox and DevBoxTemplate.
+	// Zero disables the cap.
 	MaxIdleShutdownMinutes int32
 }
+
+// DevBoxWebhookOptions is an alias for WebhookOptions retained for compatibility.
+type DevBoxWebhookOptions = WebhookOptions
 
 // SetupDevBoxWebhookWithManager registers the webhook for DevBox in the manager
 // with default (unrestricted) options.
 func SetupDevBoxWebhookWithManager(mgr ctrl.Manager) error {
-	return SetupDevBoxWebhookWithOptions(mgr, DevBoxWebhookOptions{})
+	return SetupDevBoxWebhookWithOptions(mgr, WebhookOptions{})
 }
 
 // SetupDevBoxWebhookWithOptions registers the webhook for DevBox in the manager
 // with operator-configured admission policies.
-func SetupDevBoxWebhookWithOptions(mgr ctrl.Manager, opts DevBoxWebhookOptions) error {
+func SetupDevBoxWebhookWithOptions(mgr ctrl.Manager, opts WebhookOptions) error {
+	reader := mgr.GetAPIReader()
+	if reader == nil {
+		reader = mgr.GetClient()
+	}
 	return ctrl.NewWebhookManagedBy(mgr, &devpilotv1alpha1.DevBox{}).
 		WithValidator(&DevBoxValidator{
 			AllowedImageRegistries: opts.AllowedImageRegistries,
 			MaxIdleShutdownMinutes: opts.MaxIdleShutdownMinutes,
+			Reader:                 reader,
 		}).
 		WithDefaulter(&DevBoxDefaulter{
 			DefaultIdleShutdownMinutes: opts.DefaultIdleShutdownMinutes,
@@ -117,6 +114,8 @@ type DevBoxDefaulter struct {
 	DefaultIdleShutdownMinutes int32
 }
 
+var _ admission.Defaulter[*devpilotv1alpha1.DevBox] = &DevBoxDefaulter{}
+
 // Default implements admission.Defaulter so a webhook will be registered for the Kind DevBox.
 func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBox) error {
 	hasTemplate := obj.Spec.TemplateRef != nil && strings.TrimSpace(obj.Spec.TemplateRef.Name) != ""
@@ -130,9 +129,10 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 		if obj.Spec.RootDisk.Size.IsZero() {
 			obj.Spec.RootDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)
 		}
-	}
-	if obj.Spec.Docker != nil && obj.Spec.Docker.DataDisk != nil && obj.Spec.Docker.DataDisk.Size.IsZero() {
-		obj.Spec.Docker.DataDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultDockerDiskSize)
+		if obj.Spec.Docker != nil && obj.Spec.Docker.Enabled &&
+			obj.Spec.Docker.DataDisk != nil && obj.Spec.Docker.DataDisk.Size.IsZero() {
+			obj.Spec.Docker.DataDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultDockerDiskSize)
+		}
 	}
 	for i := range obj.Spec.Access.Ports {
 		if obj.Spec.Access.Ports[i].Protocol == "" {
@@ -165,12 +165,27 @@ type DevBoxValidator struct {
 	// MaxIdleShutdownMinutes caps spec.lifecycle.idleShutdownMinutes. Zero
 	// disables the cap.
 	MaxIdleShutdownMinutes int32
+	// Reader optionally looks up cluster-scoped DevBoxTemplate objects during
+	// ValidateDelete to enforce template-inherited deletionProtection. Nil is
+	// gracefully skipped in stateless unit tests.
+	Reader client.Reader
 }
 
-var devBoxGroupKind = schema.GroupKind{
-	Group: devpilotv1alpha1.GroupVersion.Group,
-	Kind:  "DevBox",
-}
+// DevBoxCustomValidator is an alias for DevBoxValidator.
+type DevBoxCustomValidator = DevBoxValidator
+
+var _ admission.Validator[*devpilotv1alpha1.DevBox] = &DevBoxValidator{}
+
+var (
+	devBoxGroupKind = schema.GroupKind{
+		Group: devpilotv1alpha1.GroupVersion.Group,
+		Kind:  "DevBox",
+	}
+	devBoxGroupResource = schema.GroupResource{
+		Group:    devpilotv1alpha1.GroupVersion.Group,
+		Resource: "devboxes",
+	}
+)
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type DevBox.
 func (v *DevBoxValidator) ValidateCreate(_ context.Context, obj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
@@ -194,100 +209,136 @@ func (v *DevBoxValidator) ValidateUpdate(_ context.Context, oldObj, newObj *devp
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type DevBox.
-func (v *DevBoxValidator) ValidateDelete(_ context.Context, obj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
+func (v *DevBoxValidator) ValidateDelete(ctx context.Context, obj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
 	devboxlog.V(1).Info("Validating DevBox on deletion", "name", obj.GetName())
-	if obj.Spec.Lifecycle.DeletionProtection {
-		return nil, apierrors.NewForbidden(
-			schema.GroupResource{Group: devBoxGroupKind.Group, Resource: "devboxes"},
-			obj.GetName(),
-			fmt.Errorf("deletion is blocked because spec.lifecycle.deletionProtection is true; clear spec.lifecycle.deletionProtection before deleting"),
-		)
+	if obj.Spec.Lifecycle.DeletionProtection != nil {
+		if *obj.Spec.Lifecycle.DeletionProtection {
+			return nil, apierrors.NewForbidden(
+				devBoxGroupResource,
+				obj.GetName(),
+				errors.New("deletion is blocked because spec.lifecycle.deletionProtection is true; set spec.lifecycle.deletionProtection to false before deleting"),
+			)
+		}
+		return nil, nil
+	}
+	if obj.Spec.TemplateRef != nil && v.Reader != nil {
+		tplName := strings.TrimSpace(obj.Spec.TemplateRef.Name)
+		if tplName != "" {
+			tpl := &devpilotv1alpha1.DevBoxTemplate{}
+			if err := v.Reader.Get(ctx, client.ObjectKey{Name: tplName}, tpl); err != nil {
+				if apierrors.IsNotFound(err) {
+					return nil, nil
+				}
+				return nil, apierrors.NewInternalError(
+					fmt.Errorf("resolve DevBoxTemplate %q for deletionProtection check: %w", tplName, err),
+				)
+			}
+			if tpl.Spec.Defaults.Lifecycle != nil && tpl.Spec.Defaults.Lifecycle.IsDeletionProtected() {
+				return nil, apierrors.NewForbidden(
+					devBoxGroupResource,
+					obj.GetName(),
+					fmt.Errorf("deletion is blocked because referenced DevBoxTemplate %q sets defaults.lifecycle.deletionProtection=true; set spec.lifecycle.deletionProtection to false before deleting", tplName),
+				)
+			}
+		}
 	}
 	return nil, nil
 }
 
 // validateDevBoxSpec checks the stateless rules. They mirror the CRD's CEL
 // rules so the same message reaches the user whether or not the webhook is
-// installed, plus richer checks (registry allowlist, cron, timezone, ports).
+// installed, plus richer checks (registry allowlist, cron, timezone, ports, SSH keys).
 func (v *DevBoxValidator) validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 	var errs field.ErrorList
 	spec := &obj.Spec
+	specPath := field.NewPath("spec")
 
-	errs = append(errs, v.validateImageAndTemplate(spec)...)
-	if spec.WorkingDir != "" && !isCleanAbsPath(spec.WorkingDir, true) {
-		errs = append(errs, field.Invalid(field.NewPath("spec", "workingDir"), spec.WorkingDir,
+	errs = append(errs, v.validateImageAndTemplate(spec, specPath)...)
+	if spec.WorkingDir != "" && !policy.IsCleanAbsPath(spec.WorkingDir) {
+		errs = append(errs, field.Invalid(specPath.Child("workingDir"), spec.WorkingDir,
 			"workingDir must be a clean normalized absolute path"))
 	}
 	hasTemplate := spec.TemplateRef != nil && strings.TrimSpace(spec.TemplateRef.Name) != ""
 	if spec.RootDisk.Size.Sign() < 0 {
-		errs = append(errs, field.Invalid(field.NewPath("spec", "rootDisk", "size"),
+		errs = append(errs, field.Invalid(specPath.Child("rootDisk", "size"),
 			spec.RootDisk.Size.String(), "rootDisk.size must be greater than zero"))
 	} else if spec.RootDisk.Size.IsZero() && !hasTemplate {
-		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
+		errs = append(errs, field.Required(specPath.Child("rootDisk", "size"),
 			"a root disk size is required"))
 	}
-	if spec.Docker != nil && spec.Docker.DataDisk != nil && spec.Docker.DataDisk.Size.Cmp(apiresource.Quantity{}) <= 0 {
-		errs = append(errs, field.Invalid(field.NewPath("spec", "docker", "dataDisk", "size"),
-			spec.Docker.DataDisk.Size.String(), "docker.dataDisk.size must be greater than zero"))
+	if spec.Docker != nil && spec.Docker.DataDisk != nil {
+		if spec.Docker.DataDisk.Size.Sign() < 0 || (spec.Docker.Enabled && spec.Docker.DataDisk.Size.IsZero() && !hasTemplate) {
+			errs = append(errs, field.Invalid(specPath.Child("docker", "dataDisk", "size"),
+				spec.Docker.DataDisk.Size.String(), "docker.dataDisk.size must be greater than zero"))
+		}
 	}
 	if p := spec.ShmSizePercent; p != nil && (*p < 1 || *p > 100) {
-		errs = append(errs, field.Invalid(field.NewPath("spec", "shmSizePercent"),
+		errs = append(errs, field.Invalid(specPath.Child("shmSizePercent"),
 			*p, "shmSizePercent must be between 1 and 100"))
 	}
-	errs = append(errs, validateEnv(spec.Env)...)
-	errs = append(errs, validateEnvFrom(spec.EnvFrom)...)
-	errs = append(errs, validateTolerations(spec.Tolerations)...)
-	errs = append(errs, validateVolumes(spec.Volumes)...)
-	errs = append(errs, validateAccess(spec.Access)...)
-	errs = append(errs, validateLifecycle(spec.Lifecycle, v.MaxIdleShutdownMinutes)...)
-	errs = append(errs, validateSecurity(spec.Security)...)
-	errs = append(errs, validateProbe(spec.ReadinessProbe, field.NewPath("spec", "readinessProbe"), false)...)
-	errs = append(errs, validateProbe(spec.StartupProbe, field.NewPath("spec", "startupProbe"), true)...)
+	errs = append(errs, validateImagePullSecrets(spec.ImagePullSecrets, specPath.Child("imagePullSecrets"))...)
+	errs = append(errs, validateEnv(spec.Env, specPath.Child("env"))...)
+	errs = append(errs, validateEnvFrom(spec.EnvFrom, specPath.Child("envFrom"))...)
+	errs = append(errs, validateTolerations(spec.Tolerations, specPath.Child("tolerations"))...)
+	errs = append(errs, validateVolumes(spec.Volumes, specPath.Child("volumes"))...)
+	errs = append(errs, validateAccess(spec.Access, specPath.Child("access"))...)
+	errs = append(errs, validateLifecycle(spec.Lifecycle, v.MaxIdleShutdownMinutes, specPath.Child("lifecycle"))...)
+	errs = append(errs, validateSecurity(spec.Security, specPath.Child("security"))...)
+	errs = append(errs, validateProbe(spec.ReadinessProbe, specPath.Child("readinessProbe"), false)...)
+	errs = append(errs, validateProbe(spec.StartupProbe, specPath.Child("startupProbe"), true)...)
 	return errs
 }
 
-func (v *DevBoxValidator) validateImageAndTemplate(spec *devpilotv1alpha1.DevBoxSpec) field.ErrorList {
+func (v *DevBoxValidator) validateImageAndTemplate(spec *devpilotv1alpha1.DevBoxSpec, specPath *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	hasImage := strings.TrimSpace(spec.Image) != ""
 	hasTemplate := spec.TemplateRef != nil && strings.TrimSpace(spec.TemplateRef.Name) != ""
 	if spec.TemplateRef != nil && !hasTemplate {
-		errs = append(errs, field.Required(field.NewPath("spec", "templateRef", "name"),
+		errs = append(errs, field.Required(specPath.Child("templateRef", "name"),
 			"templateRef.name is required when templateRef is set"))
 	}
 	if !hasImage && !hasTemplate {
-		errs = append(errs, field.Required(field.NewPath("spec", "image"),
+		errs = append(errs, field.Required(specPath.Child("image"),
 			"a base image or spec.templateRef.name is required"))
+		return errs
 	}
-	if hasImage && len(v.AllowedImageRegistries) > 0 && !ImageRegistryAllowed(spec.Image, v.AllowedImageRegistries) {
-		errs = append(errs, field.Forbidden(field.NewPath("spec", "image"),
-			fmt.Sprintf("image %q is not from an allowed registry", spec.Image)))
+	if spec.Image != "" {
+		if err := policy.ValidateImageAllowed(spec.Image, v.AllowedImageRegistries); err != nil {
+			errs = append(errs, field.Forbidden(specPath.Child("image"), err.Error()))
+		}
 	}
 	return errs
 }
 
-func validateEnv(env []corev1.EnvVar) field.ErrorList {
+func validateImagePullSecrets(secrets []corev1.LocalObjectReference, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	base := field.NewPath("spec", "env")
+	if len(secrets) > maxImagePullSecrets {
+		errs = append(errs, field.TooMany(base, len(secrets), maxImagePullSecrets))
+	}
+	for i, s := range secrets {
+		name := strings.TrimSpace(s.Name)
+		idxPath := base.Index(i).Child("name")
+		if name == "" {
+			errs = append(errs, field.Required(idxPath, "imagePullSecrets[].name is required"))
+		} else if policy.IsManagedSecretName(name) {
+			errs = append(errs, field.Forbidden(idxPath,
+				fmt.Sprintf("imagePullSecrets[].name %q must not reference a managed DevBox hostkey or registry Secret", name)))
+		}
+	}
+	return errs
+}
+
+func validateEnv(env []corev1.EnvVar, base *field.Path) field.ErrorList {
+	var errs field.ErrorList
 	for i, entry := range env {
-		switch {
-		case strings.HasPrefix(entry.Name, reservedEnvPrefix):
+		if policy.IsForbiddenEnvName(entry.Name) {
 			errs = append(errs, field.Forbidden(
 				base.Index(i).Child("name"),
-				fmt.Sprintf("%s* names are reserved for the operator", reservedEnvPrefix)))
-		case strings.HasPrefix(entry.Name, nvidiaEnvPrefix):
-			errs = append(errs, field.Forbidden(
-				base.Index(i).Child("name"),
-				fmt.Sprintf("%s* variables are managed by the runtime and cannot be overridden", nvidiaEnvPrefix)))
-		default:
-			if _, blocked := forbiddenEnvNames[entry.Name]; blocked {
-				errs = append(errs, field.Forbidden(
-					base.Index(i).Child("name"),
-					fmt.Sprintf("%s is forbidden in spec.env", entry.Name)))
-			}
+				fmt.Sprintf("environment variable %q is reserved or forbidden", entry.Name)))
 		}
 		if entry.ValueFrom != nil && entry.ValueFrom.SecretKeyRef != nil {
 			secName := strings.TrimSpace(entry.ValueFrom.SecretKeyRef.Name)
-			if strings.HasSuffix(secName, managedHostKeySecretSuffix) || strings.HasSuffix(secName, managedRegistrySecretSuffix) {
+			if policy.IsManagedSecretName(secName) {
 				errs = append(errs, field.Forbidden(
 					base.Index(i).Child("valueFrom", "secretKeyRef", "name"),
 					fmt.Sprintf("secretKeyRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
@@ -297,20 +348,16 @@ func validateEnv(env []corev1.EnvVar) field.ErrorList {
 	return errs
 }
 
-func validateEnvFrom(envFrom []corev1.EnvFromSource) field.ErrorList {
+func validateEnvFrom(envFrom []corev1.EnvFromSource, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	base := field.NewPath("spec", "envFrom")
 	if len(envFrom) > maxEnvFromEntries {
 		errs = append(errs, field.TooMany(base, len(envFrom), maxEnvFromEntries))
 	}
 	for i, src := range envFrom {
 		idx := base.Index(i)
-		if strings.HasPrefix(src.Prefix, reservedEnvPrefix) ||
-			strings.HasPrefix(src.Prefix, nvidiaEnvPrefix) ||
-			strings.HasPrefix(src.Prefix, loaderEnvPrefix) {
+		if policy.IsForbiddenEnvFromPrefix(src.Prefix) {
 			errs = append(errs, field.Forbidden(idx.Child("prefix"),
-				fmt.Sprintf("envFrom prefix %q must not start with reserved %s, %s, or %s prefixes",
-					src.Prefix, reservedEnvPrefix, nvidiaEnvPrefix, loaderEnvPrefix)))
+				fmt.Sprintf("envFrom prefix %q must not start with reserved DEVBOX_, NVIDIA_, or LD_ prefixes", src.Prefix)))
 		}
 		hasCM := src.ConfigMapRef != nil
 		hasSecret := src.SecretRef != nil
@@ -331,7 +378,7 @@ func validateEnvFrom(envFrom []corev1.EnvFromSource) field.ErrorList {
 			if secName == "" {
 				errs = append(errs, field.Required(idx.Child("secretRef", "name"),
 					"secretRef.name is required"))
-			} else if strings.HasSuffix(secName, managedHostKeySecretSuffix) || strings.HasSuffix(secName, managedRegistrySecretSuffix) {
+			} else if policy.IsManagedSecretName(secName) {
 				errs = append(errs, field.Forbidden(idx.Child("secretRef", "name"),
 					fmt.Sprintf("secretRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
 			}
@@ -340,42 +387,47 @@ func validateEnvFrom(envFrom []corev1.EnvFromSource) field.ErrorList {
 	return errs
 }
 
-func validateTolerations(tolerations []corev1.Toleration) field.ErrorList {
+func validateTolerations(tolerations []corev1.Toleration, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	base := field.NewPath("spec", "tolerations")
+	if len(tolerations) > maxTolerations {
+		errs = append(errs, field.TooMany(base, len(tolerations), maxTolerations))
+	}
 	for i, t := range tolerations {
-		if t.Key == "" && t.Operator == corev1.TolerationOpExists {
-			errs = append(errs, field.Forbidden(base.Index(i),
-				"wildcard Exists toleration without a key is forbidden"))
-		} else if _, blocked := forbiddenTolerationKeys[t.Key]; blocked {
-			errs = append(errs, field.Forbidden(base.Index(i).Child("key"),
-				fmt.Sprintf("tolerating %q is forbidden", t.Key)))
+		if policy.IsForbiddenToleration(t.Key, string(t.Operator)) {
+			if strings.TrimSpace(t.Key) == "" {
+				errs = append(errs, field.Forbidden(base.Index(i).Child("key"),
+					"toleration key must be non-empty; wildcard tolerations are forbidden"))
+			} else {
+				errs = append(errs, field.Forbidden(base.Index(i).Child("key"),
+					fmt.Sprintf("tolerating %q is forbidden", t.Key)))
+			}
 		}
 	}
 	return errs
 }
 
-var reservedVolumeNames = map[string]struct{}{
-	"devbox-init": {},
-	"rootdisk":    {},
-	"docker-data": {},
-	"shm":         {},
-	"ssh-hostkey": {},
-}
-
-func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
+func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, volumesPath *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	volumesPath := field.NewPath("spec", "volumes")
+	if len(volumes) > maxVolumes {
+		errs = append(errs, field.TooMany(volumesPath, len(volumes), maxVolumes))
+	}
+	seenNames := make(map[string]struct{}, len(volumes))
 	seenMountPaths := make(map[string]string, len(volumes))
 
 	for i, volume := range volumes {
 		idxPath := volumesPath.Index(i)
-		if _, reserved := reservedVolumeNames[volume.Name]; reserved {
+		if strings.TrimSpace(volume.Name) == "" {
+			errs = append(errs, field.Required(idxPath.Child("name"), "volume name is required"))
+		} else if policy.IsReservedVolumeName(volume.Name) {
 			errs = append(errs, field.Forbidden(idxPath.Child("name"),
 				fmt.Sprintf("%q is reserved for an operator-managed volume", volume.Name)))
+		} else if _, dup := seenNames[volume.Name]; dup {
+			errs = append(errs, field.Duplicate(idxPath.Child("name"), volume.Name))
+		} else {
+			seenNames[volume.Name] = struct{}{}
 		}
 		errs = append(errs, validateVolumeSource(volume, idxPath)...)
-		if volume.SubPath != "" && !isCleanRelativePath(volume.SubPath) {
+		if volume.SubPath != "" && !policy.IsCleanRelativePath(volume.SubPath) {
 			errs = append(errs, field.Invalid(idxPath.Child("subPath"), volume.SubPath,
 				"subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"))
 		}
@@ -383,10 +435,10 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume) field.ErrorList {
 		if !strings.HasPrefix(mp, "/") || mp == "/" {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				"mountPath must be a non-root absolute path"))
-		} else if strings.HasSuffix(mp, "/") || strings.Contains(mp, "//") || hasDotSegment(mp) || hasControlChar(mp) {
+		} else if !policy.IsCleanNonRootAbsPath(mp) {
 			errs = append(errs, field.Invalid(idxPath.Child("mountPath"), mp,
 				"mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"))
-		} else if owned := forbiddenVolumeMountTarget(mp); owned != "" {
+		} else if owned := policy.ForbiddenVolumeMountTarget(mp); owned != "" {
 			errs = append(errs, field.Forbidden(idxPath.Child("mountPath"),
 				fmt.Sprintf("mountPath must not shadow or mount inside %s, a path the operator owns", owned)))
 		} else if prev, dup := seenMountPaths[mp]; dup {
@@ -426,7 +478,7 @@ func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, idxPath *field.P
 		if claim == "" {
 			errs = append(errs, field.Required(idxPath.Child("persistentVolumeClaim", "claimName"),
 				"claimName is required"))
-		} else if strings.HasSuffix(claim, "-rootdisk") || strings.HasSuffix(claim, "-docker") {
+		} else if policy.IsManagedPVCName(claim) {
 			errs = append(errs, field.Forbidden(idxPath.Child("persistentVolumeClaim", "claimName"),
 				fmt.Sprintf("claimName %q must not reference a managed DevBox rootdisk or docker PVC", claim)))
 		}
@@ -435,7 +487,7 @@ func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, idxPath *field.P
 		if secName == "" {
 			errs = append(errs, field.Required(idxPath.Child("secret", "secretName"),
 				"secretName is required"))
-		} else if strings.HasSuffix(secName, managedHostKeySecretSuffix) || strings.HasSuffix(secName, managedRegistrySecretSuffix) {
+		} else if policy.IsManagedSecretName(secName) {
 			errs = append(errs, field.Forbidden(idxPath.Child("secret", "secretName"),
 				fmt.Sprintf("secretName %q must not reference a managed DevBox hostkey or registry Secret", secName)))
 		}
@@ -445,78 +497,27 @@ func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, idxPath *field.P
 				"configMap.name is required"))
 		}
 	case volume.EmptyDir != nil:
-		if volume.EmptyDir.SizeLimit != nil && volume.EmptyDir.SizeLimit.Sign() < 0 {
+		med := string(volume.EmptyDir.Medium)
+		switch {
+		case med == string(corev1.StorageMediumHugePages) || strings.HasPrefix(med, string(corev1.StorageMediumHugePagesPrefix)):
+			errs = append(errs, field.Forbidden(idxPath.Child("emptyDir", "medium"),
+				fmt.Sprintf("emptyDir.medium %q is forbidden", volume.EmptyDir.Medium)))
+		case volume.EmptyDir.Medium == corev1.StorageMediumMemory:
+			if volume.EmptyDir.SizeLimit == nil || volume.EmptyDir.SizeLimit.Sign() <= 0 {
+				errs = append(errs, field.Invalid(idxPath.Child("emptyDir", "sizeLimit"),
+					volume.EmptyDir.SizeLimit, "emptyDir.sizeLimit must be set and greater than zero when emptyDir.medium is Memory"))
+			}
+		case volume.EmptyDir.Medium != corev1.StorageMediumDefault:
+			errs = append(errs, field.NotSupported(idxPath.Child("emptyDir", "medium"),
+				volume.EmptyDir.Medium, []string{string(corev1.StorageMediumDefault), string(corev1.StorageMediumMemory)}))
+		}
+		if volume.EmptyDir.Medium != corev1.StorageMediumMemory &&
+			volume.EmptyDir.SizeLimit != nil && volume.EmptyDir.SizeLimit.Sign() < 0 {
 			errs = append(errs, field.Invalid(idxPath.Child("emptyDir", "sizeLimit"),
 				volume.EmptyDir.SizeLimit.String(), "emptyDir.sizeLimit must not be negative"))
 		}
 	}
 	return errs
-}
-
-// operatorOwnedMountPaths and kernelPseudoMountPaths mirror the CEL rule on volumes[].mountPath.
-var (
-	operatorOwnedMountPaths = []string{"/mnt/.devbox-rootdisk", "/mnt/.devbox-docker", "/run/devbox", "/run/devbox-ssh", "/run/devbox-docker", "/dev/shm"}
-	kernelPseudoMountPaths  = []string{"/proc", "/sys", "/dev"}
-)
-
-// forbiddenVolumeMountTarget returns the operator or pseudo-fs path p conflicts with, or "".
-func forbiddenVolumeMountTarget(p string) string {
-	for _, owned := range operatorOwnedMountPaths {
-		if p == owned || strings.HasPrefix(p, owned+"/") || strings.HasPrefix(owned, p+"/") {
-			return owned
-		}
-	}
-	for _, sys := range kernelPseudoMountPaths {
-		if p == sys || strings.HasPrefix(p, sys+"/") {
-			return sys
-		}
-	}
-	return ""
-}
-
-func isCleanAbsPath(p string, allowRoot bool) bool {
-	if !strings.HasPrefix(p, "/") || hasControlChar(p) {
-		return false
-	}
-	if p == "/" {
-		return allowRoot
-	}
-	return !strings.HasSuffix(p, "/") && !strings.Contains(p, "//") && !hasDotSegment(p)
-}
-
-func isCleanRelativePath(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") ||
-		strings.Contains(p, "//") || hasDotSegment(p) || hasControlChar(p) {
-		return false
-	}
-	return true
-}
-
-func hasDotSegment(p string) bool {
-	for seg := range strings.SplitSeq(p, "/") {
-		if seg == "." || seg == ".." {
-			return true
-		}
-	}
-	return false
-}
-
-func hasControlChar(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasWhitespaceOrControl(s string) bool {
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
 }
 
 // reservedServicePortNames are the ports the operator reserves on the shared
@@ -528,31 +529,59 @@ var (
 	validPortVisibilities = []string{devpilotv1alpha1.PortVisibilityPrivate, devpilotv1alpha1.PortVisibilityPublic}
 )
 
-// validateAccess checks SSH settings and port layouts on spec.access.
-func validateAccess(access devpilotv1alpha1.DevBoxAccess) field.ErrorList {
+func validateSSHAuthorizedKey(line string) error {
+	return policy.ValidateSSHAuthorizedKey(line)
+}
+
+// validateAccess checks SSH settings and port layouts on access.
+func validateAccess(access devpilotv1alpha1.DevBoxAccess, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if access.SSH != nil && access.SSH.Shell != "" {
-		sh := access.SSH.Shell
-		if !isCleanAbsPath(sh, false) || hasWhitespaceOrControl(sh) {
-			errs = append(errs, field.Invalid(field.NewPath("spec", "access", "ssh", "shell"), sh,
-				"ssh.shell must be a clean non-root absolute path without whitespace"))
+	if access.SSH != nil {
+		sshPath := base.Child("ssh")
+		if len(access.SSH.AuthorizedKeys) > maxAuthorizedKeys {
+			errs = append(errs, field.TooMany(sshPath.Child("authorizedKeys"), len(access.SSH.AuthorizedKeys), maxAuthorizedKeys))
+		}
+		for i, key := range access.SSH.AuthorizedKeys {
+			if err := validateSSHAuthorizedKey(key); err != nil {
+				errs = append(errs, field.Invalid(sshPath.Child("authorizedKeys").Index(i), "", err.Error()))
+			}
+		}
+		if access.SSH.Shell != "" {
+			sh := access.SSH.Shell
+			if !policy.IsCleanNonRootAbsPath(sh) || policy.HasWhitespaceOrControl(sh) {
+				errs = append(errs, field.Invalid(sshPath.Child("shell"), sh,
+					"ssh.shell must be a clean non-root absolute path without whitespace"))
+			}
 		}
 	}
-	portsPath := field.NewPath("spec", "access", "ports")
+	portsPath := base.Child("ports")
+	if len(access.Ports) > maxAccessPorts {
+		errs = append(errs, field.TooMany(portsPath, len(access.Ports), maxAccessPorts))
+	}
 
 	sshOn := access.SSH != nil && len(access.SSH.AuthorizedKeys) > 0
-	seen := map[int32]string{}
+	seenPorts := map[int32]string{}
+	seenNames := make(map[string]struct{}, len(access.Ports))
 	for i, extra := range access.Ports {
 		idx := portsPath.Index(i)
+		if extra.Name == "" || len(extra.Name) > maxPortNameLength || len(validation.IsDNS1123Label(extra.Name)) > 0 {
+			errs = append(errs, field.Invalid(idx.Child("name"), extra.Name,
+				"port name must be a valid DNS-1123 label of 1 to 15 characters"))
+		} else if slices.Contains(reservedServicePortNames, extra.Name) {
+			errs = append(errs, field.Forbidden(idx.Child("name"),
+				fmt.Sprintf("%q is reserved for the operator's own access port", extra.Name)))
+		} else if _, dup := seenNames[extra.Name]; dup {
+			errs = append(errs, field.Duplicate(idx.Child("name"), extra.Name))
+		} else {
+			seenNames[extra.Name] = struct{}{}
+		}
+		if extra.Port < 1 || extra.Port > 65535 {
+			errs = append(errs, field.Invalid(idx.Child("port"), extra.Port,
+				"port must be between 1 and 65535"))
+		}
 		if sshOn && extra.Port == 22 {
 			errs = append(errs, field.Forbidden(idx.Child("port"),
 				"port 22 is reserved by the built-in SSH server"))
-		}
-		for _, reserved := range reservedServicePortNames {
-			if extra.Name == reserved {
-				errs = append(errs, field.Forbidden(idx.Child("name"),
-					fmt.Sprintf("%q is reserved for the operator's own access port", reserved)))
-			}
 		}
 		switch extra.Protocol {
 		case "", devpilotv1alpha1.PortProtocolHTTP, devpilotv1alpha1.PortProtocolGRPC, devpilotv1alpha1.PortProtocolTCP:
@@ -564,19 +593,18 @@ func validateAccess(access devpilotv1alpha1.DevBoxAccess) field.ErrorList {
 		default:
 			errs = append(errs, field.NotSupported(idx.Child("visibility"), extra.Visibility, validPortVisibilities))
 		}
-		if other, dup := seen[extra.Port]; dup {
+		if other, dup := seenPorts[extra.Port]; dup {
 			errs = append(errs, field.Invalid(idx.Child("port"), extra.Port,
 				fmt.Sprintf("port %d is already used by %q", extra.Port, other)))
 			continue
 		}
-		seen[extra.Port] = extra.Name
+		seenPorts[extra.Port] = extra.Name
 	}
 	return errs
 }
 
-func validateLifecycle(lc devpilotv1alpha1.DevBoxLifecycle, maxIdleMinutes int32) field.ErrorList {
+func validateLifecycle(lc devpilotv1alpha1.DevBoxLifecycle, maxIdleMinutes int32, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	base := field.NewPath("spec", "lifecycle")
 	if lc.IdleShutdownMinutes < 0 {
 		errs = append(errs, field.Invalid(base.Child("idleShutdownMinutes"), lc.IdleShutdownMinutes,
 			"idleShutdownMinutes must be non-negative"))
@@ -609,52 +637,47 @@ func validateSchedule(sched *devpilotv1alpha1.DevBoxSchedule, schedPath *field.P
 			"schedule must specify at least one of startCron or stopCron"))
 	}
 	if start != "" {
-		if err := ValidateCronExpression(start); err != nil {
+		if err := cron.Validate(start); err != nil {
 			errs = append(errs, field.Invalid(schedPath.Child("startCron"), sched.StartCron, err.Error()))
 		}
 	}
 	if stop != "" {
-		if err := ValidateCronExpression(stop); err != nil {
+		if err := cron.Validate(stop); err != nil {
 			errs = append(errs, field.Invalid(schedPath.Child("stopCron"), sched.StopCron, err.Error()))
 		}
 	}
 	if tz := strings.TrimSpace(sched.TimeZone); tz != "" {
-		if tz == "Local" {
-			errs = append(errs, field.Invalid(schedPath.Child("timeZone"), sched.TimeZone,
-				"timeZone must be an explicit IANA time zone name, not \"Local\""))
-		} else if _, err := time.LoadLocation(tz); err != nil {
-			errs = append(errs, field.Invalid(schedPath.Child("timeZone"), sched.TimeZone,
-				fmt.Sprintf("invalid IANA time zone: %v", err)))
+		if _, err := cron.LoadLocation(tz); err != nil {
+			errs = append(errs, field.Invalid(schedPath.Child("timeZone"), sched.TimeZone, err.Error()))
 		}
 	}
 	return errs
 }
 
-func validateSecurity(sec *devpilotv1alpha1.DevBoxSecurity) field.ErrorList {
+func validateSecurity(sec *devpilotv1alpha1.DevBoxSecurity, base *field.Path) field.ErrorList {
 	if sec == nil {
 		return nil
 	}
 	var errs field.ErrorList
-	base := field.NewPath("spec", "security")
-	if sec.RunAsUser != nil && *sec.RunAsUser < 0 {
+	if sec.RunAsUser != nil && (*sec.RunAsUser < 0 || *sec.RunAsUser > math.MaxInt32) {
 		errs = append(errs, field.Invalid(base.Child("runAsUser"), *sec.RunAsUser,
-			"security.runAsUser must be non-negative"))
+			fmt.Sprintf("security.runAsUser must be between 0 and %d", math.MaxInt32)))
 	}
-	if sec.RunAsGroup != nil && *sec.RunAsGroup < 0 {
+	if sec.RunAsGroup != nil && (*sec.RunAsGroup < 0 || *sec.RunAsGroup > math.MaxInt32) {
 		errs = append(errs, field.Invalid(base.Child("runAsGroup"), *sec.RunAsGroup,
-			"security.runAsGroup must be non-negative"))
+			fmt.Sprintf("security.runAsGroup must be between 0 and %d", math.MaxInt32)))
 	}
-	if sec.FSGroup != nil && *sec.FSGroup < 0 {
+	if sec.FSGroup != nil && (*sec.FSGroup < 0 || *sec.FSGroup > math.MaxInt32) {
 		errs = append(errs, field.Invalid(base.Child("fsGroup"), *sec.FSGroup,
-			"security.fsGroup must be non-negative"))
+			fmt.Sprintf("security.fsGroup must be between 0 and %d", math.MaxInt32)))
 	}
 	if len(sec.SupplementalGroups) > maxSupplementalGrps {
 		errs = append(errs, field.TooMany(base.Child("supplementalGroups"), len(sec.SupplementalGroups), maxSupplementalGrps))
 	}
 	for i, gid := range sec.SupplementalGroups {
-		if gid < 0 {
+		if gid < 0 || gid > math.MaxInt32 {
 			errs = append(errs, field.Invalid(base.Child("supplementalGroups").Index(i), gid,
-				"security.supplementalGroups entries must be non-negative"))
+				fmt.Sprintf("security.supplementalGroups entries must be between 0 and %d", math.MaxInt32)))
 		}
 	}
 	return errs
@@ -674,8 +697,8 @@ func validateProbe(p *devpilotv1alpha1.DevBoxProbe, fldPath *field.Path, isStart
 		errs = append(errs, field.Invalid(fldPath, "", "probe must specify exactly one of httpGet or tcpSocket"))
 	case hasHTTP:
 		errs = append(errs, validateProbePort(p.HTTPGet.Port, fldPath.Child("httpGet", "port"))...)
-		if err := validateProbeHost(p.HTTPGet.Host, fldPath.Child("httpGet", "host")); err != nil {
-			errs = append(errs, err)
+		if err := policy.ValidateProbeHost(p.HTTPGet.Host); err != nil {
+			errs = append(errs, field.Forbidden(fldPath.Child("httpGet", "host"), err.Error()))
 		}
 		if p.HTTPGet.Scheme != "" && p.HTTPGet.Scheme != corev1.URISchemeHTTP && p.HTTPGet.Scheme != corev1.URISchemeHTTPS {
 			errs = append(errs, field.NotSupported(fldPath.Child("httpGet", "scheme"), p.HTTPGet.Scheme,
@@ -683,8 +706,8 @@ func validateProbe(p *devpilotv1alpha1.DevBoxProbe, fldPath *field.Path, isStart
 		}
 	case hasTCP:
 		errs = append(errs, validateProbePort(p.TCPSocket.Port, fldPath.Child("tcpSocket", "port"))...)
-		if err := validateProbeHost(p.TCPSocket.Host, fldPath.Child("tcpSocket", "host")); err != nil {
-			errs = append(errs, err)
+		if err := policy.ValidateProbeHost(p.TCPSocket.Host); err != nil {
+			errs = append(errs, field.Forbidden(fldPath.Child("tcpSocket", "host"), err.Error()))
 		}
 	}
 	if p.InitialDelaySeconds < 0 {
@@ -727,14 +750,6 @@ func validateProbePort(port intstr.IntOrString, fldPath *field.Path) field.Error
 	return nil
 }
 
-func validateProbeHost(host string, fldPath *field.Path) *field.Error {
-	h := strings.TrimSpace(host)
-	if h == "" || h == loopbackIPv4 || h == loopbackHostname {
-		return nil
-	}
-	return field.Forbidden(fldPath, "probe host must be empty or loopback (127.0.0.1/localhost)")
-}
-
 // validateImmutableFields rejects changes that would invalidate the data in
 // the root disk's upper layer.
 func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.ErrorList {
@@ -745,7 +760,7 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 	// over a different base silently corrupts the devbox. The operator's own
 	// rebase is the exception: the new image is the digest the commit published
 	// and devbox-init clears upper/ before it runs, so the move is safe.
-	rebase := newObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == newObj.Status.PendingRebaseImage
+	rebase := oldObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == oldObj.Status.PendingRebaseImage
 	if oldObj.Status.ActiveImageDigest != "" && oldObj.Spec.Image != newObj.Spec.Image && !rebase {
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "image"),
 			fmt.Sprintf("the root disk was created from %s (%s); commit the devbox or run a DevBoxOperation (ResetRootDisk/Rebase) before changing the base image",
@@ -783,18 +798,40 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 
 func validateImmutableDockerDisk(oldObj, newObj *devpilotv1alpha1.DevBox) field.ErrorList {
 	var errs field.ErrorList
-	if oldObj.Spec.Docker == nil || oldObj.Spec.Docker.DataDisk == nil {
-		return nil
-	}
 	hasDockerDisk := oldObj.Status.DockerDiskPVC != "" ||
 		(oldObj.Status.DockerDisk != nil && oldObj.Status.DockerDisk.StorageClassName != "")
-	if newObj.Spec.Docker == nil || newObj.Spec.Docker.DataDisk == nil {
+
+	if hasDockerDisk && newObj.Spec.Docker != nil && !newObj.Spec.Docker.Enabled {
+		errs = append(errs, field.Forbidden(field.NewPath("spec", "docker", "enabled"),
+			"docker cannot be disabled while a Docker disk exists; stop the DevBox and run ResetRootDisk first"))
+	}
+
+	oldHasDataDisk := oldObj.Spec.Docker != nil && oldObj.Spec.Docker.DataDisk != nil
+	newHasDataDisk := newObj.Spec.Docker != nil && newObj.Spec.Docker.DataDisk != nil
+
+	if !oldHasDataDisk {
+		if hasDockerDisk && newHasDataDisk {
+			newSC := newObj.Spec.Docker.DataDisk.StorageClassName
+			boundSC := ""
+			if oldObj.Status.DockerDisk != nil {
+				boundSC = oldObj.Status.DockerDisk.StorageClassName
+			}
+			if newSC != "" && newSC != boundSC {
+				errs = append(errs, field.Forbidden(field.NewPath("spec", "docker", "dataDisk", "storageClassName"),
+					dockerStorageClassImmutableMsg))
+			}
+		}
+		return errs
+	}
+
+	if !newHasDataDisk {
 		if hasDockerDisk {
 			errs = append(errs, field.Forbidden(field.NewPath("spec", "docker", "dataDisk"),
 				"docker.dataDisk cannot be removed while a Docker disk exists; stop the DevBox and run ResetRootDisk first"))
 		}
 		return errs
 	}
+
 	oldDisk := oldObj.Spec.Docker.DataDisk
 	newDisk := newObj.Spec.Docker.DataDisk
 	if newDisk.Size.Cmp(oldDisk.Size) < 0 {
@@ -807,154 +844,8 @@ func validateImmutableDockerDisk(oldObj, newObj *devpilotv1alpha1.DevBox) field.
 			newDisk.StorageClassName == oldObj.Status.DockerDisk.StorageClassName
 		if !backfill {
 			errs = append(errs, field.Forbidden(field.NewPath("spec", "docker", "dataDisk", "storageClassName"),
-				"storageClassName is immutable while a Docker disk exists; run a DevBoxOperation (ResetRootDisk) to move it"))
+				dockerStorageClassImmutableMsg))
 		}
 	}
 	return errs
-}
-
-// ImageRegistryAllowed reports whether image matches at least one allowed
-// registry host or repository prefix. Empty allowlist permits all images.
-func ImageRegistryAllowed(image string, allowed []string) bool {
-	if len(allowed) == 0 {
-		return true
-	}
-	ref, err := ociref.ParseReference(strings.TrimSpace(image))
-	if err != nil {
-		return false
-	}
-	reg := canonicalRegistry(ref.Context().RegistryStr())
-	repo := strings.ToLower(ref.Context().RepositoryStr())
-
-	for _, rawPattern := range allowed {
-		pat := strings.TrimSpace(rawPattern)
-		if _, after, ok := strings.Cut(pat, "://"); ok {
-			pat = after
-		}
-		pat = strings.TrimRight(strings.ToLower(strings.TrimSpace(pat)), "/")
-		if pat == "" {
-			continue
-		}
-		patHost, patPath, hasPath := strings.Cut(pat, "/")
-		patHost = canonicalRegistry(patHost)
-		if reg != patHost {
-			continue
-		}
-		if !hasPath {
-			return true
-		}
-		if repo == patPath || strings.HasPrefix(repo, patPath+"/") {
-			return true
-		}
-		if patHost == canonicalDockerHub && !strings.Contains(patPath, "/") && repo == "library/"+patPath {
-			return true
-		}
-	}
-	return false
-}
-
-func canonicalRegistry(raw string) string {
-	host := strings.ToLower(strings.TrimSpace(raw))
-	switch host {
-	case "", canonicalDockerHub, "index.docker.io", "registry-1.docker.io":
-		return canonicalDockerHub
-	default:
-		return host
-	}
-}
-
-type cronFieldSpec struct {
-	label string
-	min   int
-	max   int
-	names map[string]int
-}
-
-var cronFieldSpecs = [5]cronFieldSpec{
-	{label: "minute", min: 0, max: 59},
-	{label: "hour", min: 0, max: 23},
-	{label: "day-of-month", min: 1, max: 31},
-	{label: "month", min: 1, max: 12, names: map[string]int{
-		"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
-		"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
-	}},
-	{label: "day-of-week", min: 0, max: 7, names: map[string]int{
-		"SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6,
-	}},
-}
-
-// ValidateCronExpression validates a standard 5-field cron expression
-// ("minute hour day-of-month month day-of-week").
-func ValidateCronExpression(expr string) error {
-	parts := strings.Fields(expr)
-	if len(parts) != 5 {
-		return fmt.Errorf("expected standard 5-field cron expression (minute hour dom month dow), got %d field(s)", len(parts))
-	}
-	for i, part := range parts {
-		if err := validateCronField(part, cronFieldSpecs[i]); err != nil {
-			return fmt.Errorf("invalid %s field %q: %w", cronFieldSpecs[i].label, part, err)
-		}
-	}
-	return nil
-}
-
-func validateCronField(raw string, spec cronFieldSpec) error {
-	for item := range strings.SplitSeq(raw, ",") {
-		if item == "" {
-			return fmt.Errorf("empty list element")
-		}
-		rangeExpr, stepExpr, hasStep := strings.Cut(item, "/")
-		if hasStep {
-			if strings.Contains(stepExpr, "/") || stepExpr == "" {
-				return fmt.Errorf("invalid step in %q", item)
-			}
-			step, err := strconv.Atoi(stepExpr)
-			if err != nil || step < 1 {
-				return fmt.Errorf("step %q must be a positive integer", stepExpr)
-			}
-		}
-		if rangeExpr == "*" {
-			continue
-		}
-		if startRaw, endRaw, hasDash := strings.Cut(rangeExpr, "-"); hasDash {
-			if strings.Contains(endRaw, "-") {
-				return fmt.Errorf("invalid range %q", rangeExpr)
-			}
-			start, err := parseCronAtom(startRaw, spec)
-			if err != nil {
-				return err
-			}
-			end, err := parseCronAtom(endRaw, spec)
-			if err != nil {
-				return err
-			}
-			if start > end {
-				return fmt.Errorf("range start %d exceeds end %d", start, end)
-			}
-			continue
-		}
-		if _, err := parseCronAtom(rangeExpr, spec); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func parseCronAtom(tok string, spec cronFieldSpec) (int, error) {
-	if tok == "" {
-		return 0, fmt.Errorf("empty value")
-	}
-	if spec.names != nil {
-		if v, ok := spec.names[strings.ToUpper(tok)]; ok {
-			return v, nil
-		}
-	}
-	v, err := strconv.Atoi(tok)
-	if err != nil {
-		return 0, fmt.Errorf("%q is not a valid value", tok)
-	}
-	if v < spec.min || v > spec.max {
-		return 0, fmt.Errorf("value %d out of range [%d, %d]", v, spec.min, spec.max)
-	}
-	return v, nil
 }

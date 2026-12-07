@@ -21,16 +21,21 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	ociref "github.com/google/go-containerregistry/pkg/name"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 // Config carries the operator-wide knobs that are not derived from a DevBox.
@@ -58,15 +63,22 @@ type Config struct {
 	// DefaultRetentionDays (15); 0 disables automatic release.
 	RetentionDaysAfterStop *int32
 	// RetentionReclaim says what happens to a root disk whose DevBox sat out
-	// its retention window: ReclaimTrash labels it for the voltrash
-	// recycler so the data can be recovered for the buffer period, and
-	// ReclaimDelete deletes it at once. Empty means ReclaimTrash.
+	// its retention window: ReclaimDelete deletes it with the DevBox (default),
+	// and ReclaimTrash labels it for an external recycler such as voltrash.
+	// Empty means ReclaimDelete.
 	RetentionReclaim string
+	// RetentionTrashLabel sets the label key applied to expired PVCs when
+	// RetentionReclaim is ReclaimTrash. Empty defaults to LabelExpireAt.
+	RetentionTrashLabel string
 	// BuildNamespaceSuffix turns on credential isolation: the push credential
 	// is copied into <project><suffix> and the build Job mounts it from there,
 	// so project members cannot read a token that pushes to the registry.
 	// Empty keeps the credential in the project namespace.
 	BuildNamespaceSuffix string
+	// CommitAllowLegacyProjectSecret permits falling back to a legacy push
+	// credential in the project namespace when absent from the isolated build
+	// namespace. Defaults to false (fail closed).
+	CommitAllowLegacyProjectSecret bool
 	// PrewarmNamespace is the namespace where cluster-scoped ImagePrewarm
 	// resources create their zero-GPU pre-warm and sentinel Pods. When empty,
 	// DEVBOX_NAMESPACE or DefaultPrewarmNamespace is used.
@@ -75,14 +87,15 @@ type Config struct {
 	// layer sizes) that triggers automatic two-phase GPU-free pre-pulling when
 	// DevBox.spec.scheduling.prepull is Auto. Zero disables Auto pre-pulling.
 	PrepullThresholdBytes int64
-	// CommitFreezeTimeout bounds how long an online commit keeps the root disk
-	// frozen while it waits for the CSI driver to cut the snapshot. Zero means
-	// DefaultCommitFreezeTimeout.
-	CommitFreezeTimeout time.Duration
 	// FreezeCSIDrivers lists CSI driver names whose online commits must
 	// promote Sync consistency to Freeze (e.g. loop-backed ext4 images served
 	// by scclabs/loop-csi). Nil defaults to DefaultFreezeCSIDrivers.
 	FreezeCSIDrivers []string
+
+	// TargetArch sets the default CPU architecture used when resolving OCI
+	// base image manifests and running devbox-commit Jobs (e.g. "amd64",
+	// "arm64"). Empty defaults to runtime.GOARCH.
+	TargetArch string
 
 	// AccessHTTPGateway is the Gateway API Gateway that HTTP and gRPC access
 	// ports attach to. When set, the operator owns one HTTPRoute (or
@@ -118,11 +131,21 @@ type Config struct {
 	// AccessTCPSection is the listener (sectionName) on AccessTCPGateway that
 	// TCPRoutes bind to. Empty binds to every compatible listener.
 	AccessTCPSection string
+	// AccessTCPHost overrides the published host (optionally host:port) for
+	// protocol=TCP endpoints. Empty discovers the TCP Gateway's reported address.
+	AccessTCPHost string
+	// AccessTCPPublicPort is the external port published for protocol=TCP
+	// endpoints when AccessTCPHost does not include a port. Zero omits it
+	// unless discovered from the TCP Gateway listener.
+	AccessTCPPublicPort int
 
 	// WakeBindAddress is the HTTP listen address (e.g. ":8090") for the
 	// auto-wake proxy serving DevBoxes with spec.access.autoWake=true. Empty or
 	// "0" disables the wake proxy.
 	WakeBindAddress string
+	// WakeAuthToken optionally requires "Authorization: Bearer <token>" on
+	// POST /wake/{namespace}/{name} requests. Empty disables token auth.
+	WakeAuthToken string
 
 	// DefaultIdleShutdownMinutes is the cluster-wide default idle shutdown
 	// duration applied when spec.lifecycle.idleShutdownMinutes is omitted or 0.
@@ -136,10 +159,36 @@ type Config struct {
 	// matching registry hosts or repository prefixes (e.g. "nvcr.io",
 	// "ghcr.io/scclabs/"). Empty permits any registry.
 	AllowedImageRegistries []string
+	// AllowedInternalRegistries optionally lists internal registry hosts or
+	// wildcards (e.g. "harbor.corp.internal", "registry.devbox.svc:5000")
+	// permitted to resolve to RFC1918/ULA private IPs or cluster-internal DNS.
+	AllowedInternalRegistries []string
 
 	// EnableTenantNetworkPolicy enables operator-managed NetworkPolicy isolation
-	// for DevBox workload Pods.
+	// for DevBox workload Pods and isolated Commit build namespaces.
 	EnableTenantNetworkPolicy bool
+	// TenantNetPolGatewayNamespaces lists namespaces permitted to reach DevBox
+	// access ports under tenant NetworkPolicy. When empty, namespaces are
+	// auto-derived from configured gateways (plus operator namespace when wake
+	// proxy is enabled).
+	TenantNetPolGatewayNamespaces []string
+	// TenantNetPolGatewayPodSelector optionally narrows gateway Ingress peers
+	// to pods carrying all specified labels.
+	TenantNetPolGatewayPodSelector map[string]string
+	// TenantNetPolBlockedCIDRs lists additional IPv4/IPv6 CIDR blocks excluded
+	// from tenant and build-namespace NetworkPolicy egress.
+	TenantNetPolBlockedCIDRs []string
+	// TenantNetPolAllowedInternalCIDRs lists explicit internal IPv4/IPv6 CIDR
+	// blocks permitted for tenant and build-namespace NetworkPolicy egress.
+	TenantNetPolAllowedInternalCIDRs []string
+
+	// AllowedPodLabels lists additional DevBox label keys permitted to propagate
+	// onto workload Pods (e.g. "kueue.x-k8s.io/queue-name"). Reserved operator
+	// and NRI prefixes are always rejected.
+	AllowedPodLabels []string
+	// InstanceTypeLabel sets the label/annotation key propagated for external
+	// flavor-injection Pod webhooks. Empty defaults to LabelInstanceType.
+	InstanceTypeLabel string
 
 	// GPUResources maps extended GPU/accelerator resource names to optional
 	// Kubernetes RuntimeClass names (empty string omits RuntimeClassName).
@@ -152,6 +201,9 @@ type Config struct {
 	// RDMAResources lists extended Kubernetes resource names treated as RDMA
 	// devices. Nil defaults to ["rdma/hca"].
 	RDMAResources []corev1.ResourceName
+	// RDMAAllowedNetworks optionally restricts Multus NADs propagated via
+	// k8s.v1.cni.cncf.io/networks on RDMA-enabled DevBoxes.
+	RDMAAllowedNetworks []string
 
 	// DiagnosticsInterval controls how often the controller samples in-container
 	// runtime diagnostics (root disk utilization, OOM kills, GPU activity) into
@@ -231,26 +283,18 @@ func ParseObjectRef(raw string) (types.NamespacedName, error) {
 	return types.NamespacedName{Namespace: namespace, Name: name}, nil
 }
 
-// DefaultCommitFreezeTimeout is kept for CLI flag compatibility (--commit-freeze-timeout
-// is a deprecated no-op; host-side filesystem freeze is now owned natively by the CSI driver).
 const (
 	// LoopCSIDriverName is the standalone scclabs/loop-csi driver name.
 	LoopCSIDriverName = "loop.csi.scclabs.dev"
-	// LegacyLoopCSIDriverName is the former bundled loop CSI driver name.
-	LegacyLoopCSIDriverName = "loop.devbox.scclabs.dev"
-
-	// DefaultCommitFreezeTimeout is kept for CLI flag compatibility.
-	DefaultCommitFreezeTimeout = 30 * time.Second
 )
 
 // DefaultFreezeCSIDrivers are the CSI drivers that store root disks as ext4
-// images and require a filesystem freeze around online snapshots. Includes both
-// the standalone scclabs/loop-csi driver name and the legacy bundled name.
-var DefaultFreezeCSIDrivers = []string{LoopCSIDriverName, LegacyLoopCSIDriverName}
+// images and require a filesystem freeze around online snapshots.
+var DefaultFreezeCSIDrivers = []string{LoopCSIDriverName}
 
 // DefaultFreezeCSIDriversFlag is the comma-separated CLI default for
 // --freeze-csi-drivers.
-const DefaultFreezeCSIDriversFlag = LoopCSIDriverName + "," + LegacyLoopCSIDriverName
+const DefaultFreezeCSIDriversFlag = LoopCSIDriverName
 
 // ParseCSIDriverList parses a comma-separated list of CSI driver names.
 func ParseCSIDriverList(raw string) []string {
@@ -279,14 +323,6 @@ func (c Config) RequiresFreeze(driver string) bool {
 		drivers = DefaultFreezeCSIDrivers
 	}
 	return slices.Contains(drivers, driver)
-}
-
-// CommitFreezeWindow returns the effective freeze window.
-func (c Config) CommitFreezeWindow() time.Duration {
-	if c.CommitFreezeTimeout <= 0 {
-		return DefaultCommitFreezeTimeout
-	}
-	return c.CommitFreezeTimeout
 }
 
 // The two ways an expired root disk is reclaimed.
@@ -375,12 +411,167 @@ func (c Config) EffectivePingGroupRange() string {
 }
 
 // RetentionReclaimMode returns the reclaim behaviour for expired root disks,
-// defaulting to the recycler.
+// defaulting to immediate deletion alongside the DevBox.
 func (c Config) RetentionReclaimMode() string {
 	if strings.TrimSpace(c.RetentionReclaim) == "" {
-		return ReclaimTrash
+		return ReclaimDelete
 	}
 	return c.RetentionReclaim
+}
+
+// EffectiveRetentionTrashLabel returns the PVC label key applied when
+// RetentionReclaimMode is ReclaimTrash.
+func (c Config) EffectiveRetentionTrashLabel() string {
+	if key := strings.TrimSpace(c.RetentionTrashLabel); key != "" {
+		return key
+	}
+	return devpilotv1alpha1.LabelExpireAt
+}
+
+// EffectiveInstanceTypeLabel returns the label/annotation key propagated onto
+// workload Pods for external flavor-injection webhooks.
+func (c Config) EffectiveInstanceTypeLabel() string {
+	if key := strings.TrimSpace(c.InstanceTypeLabel); key != "" {
+		return key
+	}
+	return devpilotv1alpha1.LabelInstanceType
+}
+
+// EffectiveArch returns the default target CPU architecture for OCI image
+// resolution and devbox-commit Jobs.
+func (c Config) EffectiveArch() string {
+	if arch := strings.ToLower(strings.TrimSpace(c.TargetArch)); arch != "" {
+		return arch
+	}
+	return runtime.GOARCH
+}
+
+var reservedOperatorLabelPrefixes = []string{
+	"devbox.scclabs.dev/",
+	"overlay.nri.scclabs.dev/",
+	"docker.nri.scclabs.dev/",
+	"resview.nri.scclabs.dev/",
+}
+
+func isReservedOperatorLabelKey(key string) bool {
+	if key == LabelManagedBy {
+		return true
+	}
+	for _, prefix := range reservedOperatorLabelPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowedPodLabelSet returns the set of DevBox label keys permitted to
+// propagate onto workload Pods.
+func (c Config) AllowedPodLabelSet() map[string]struct{} {
+	out := make(map[string]struct{}, 1+len(c.AllowedPodLabels))
+	if instKey := c.EffectiveInstanceTypeLabel(); instKey != "" && !isReservedOperatorLabelKey(instKey) {
+		out[instKey] = struct{}{}
+	}
+	for _, raw := range c.AllowedPodLabels {
+		key := strings.TrimSpace(raw)
+		if key == "" || isReservedOperatorLabelKey(key) {
+			continue
+		}
+		out[key] = struct{}{}
+	}
+	return out
+}
+
+// AllowedPodAnnotationSet returns the set of DevBox annotation keys permitted
+// to propagate onto workload Pods.
+func (c Config) AllowedPodAnnotationSet() map[string]struct{} {
+	out := map[string]struct{}{
+		AnnotationLastActive: {},
+	}
+	if instKey := c.EffectiveInstanceTypeLabel(); instKey != "" && !isReservedOperatorLabelKey(instKey) {
+		out[instKey] = struct{}{}
+	}
+	return out
+}
+
+// EffectiveAllowedInternalRegistries returns the deduplicated list of operator-
+// configured registry hosts permitted to resolve to RFC1918/ULA private IPs or
+// cluster-internal DNS in RegistryResolver. Public FQDNs and wildcards from
+// AllowedImageRegistries or CommitAllowedRepositories are never trusted for
+// internal-IP resolution; only explicit --allowed-internal-registries entries
+// (plus unambiguous cluster-local *.svc / *.cluster.local or private IP literal
+// hosts from InitImage/CommitImage) are included.
+func (c Config) EffectiveAllowedInternalRegistries() []string {
+	var out []string
+	addHost := func(raw string) {
+		h := extractRegistryHostPattern(raw)
+		if h == "" || strings.Contains(h, "{") || slices.Contains(out, h) {
+			return
+		}
+		out = append(out, h)
+	}
+	for _, entry := range c.AllowedInternalRegistries {
+		addHost(entry)
+	}
+	for _, img := range []string{c.InitImage, c.CommitImage} {
+		trimmed := strings.TrimSpace(img)
+		if trimmed == "" || !strings.Contains(trimmed, "/") {
+			continue
+		}
+		first, _, _ := strings.Cut(trimmed, "/")
+		if strings.Contains(first, ".") || strings.Contains(first, ":") {
+			if h := extractRegistryHostPattern(first); isUnambiguousInternalRegistryHost(h) {
+				addHost(h)
+			}
+		}
+	}
+	return out
+}
+
+func isUnambiguousInternalRegistryHost(hostPattern string) bool {
+	if hostPattern == "" || strings.Contains(hostPattern, "*") {
+		return false
+	}
+	host := hostPattern
+	if h, _, err := net.SplitHostPort(hostPattern); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	if host == "" {
+		return false
+	}
+	if strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".cluster.local") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+		if ip.IsPrivate() {
+			return true
+		}
+		cgnatPrefix := netip.MustParsePrefix("100.64.0.0/10")
+		alibabaMeta := netip.MustParseAddr("100.100.100.200")
+		return cgnatPrefix.Contains(ip) && ip != alibabaMeta
+	}
+	return false
+}
+
+func extractRegistryHostPattern(raw string) string {
+	s := strings.TrimSpace(raw)
+	if _, after, ok := strings.Cut(s, "://"); ok {
+		s = after
+	}
+	if before, _, ok := strings.Cut(s, "/"); ok {
+		s = before
+	}
+	s = strings.ToLower(strings.TrimSpace(s))
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		return net.JoinHostPort(strings.TrimRight(h, "."), p)
+	}
+	return strings.TrimRight(s, ".")
 }
 
 // BuildNamespaceSuffixMode returns the suffix of the per-project build
@@ -476,9 +667,19 @@ func (c Config) Validate() error {
 	if c.PrepullThresholdBytes < 0 {
 		errs = append(errs, fmt.Errorf("prepull threshold %d must be non-negative", c.PrepullThresholdBytes))
 	}
-	if c.CommitFreezeTimeout < 0 {
-		errs = append(errs, fmt.Errorf("commit freeze timeout %s must not be negative", c.CommitFreezeTimeout))
+	errs = append(errs, c.validateAccessConfig()...)
+	errs = append(errs, c.validateStorageAndCommitConfig()...)
+	if err := c.validateV090Config(); err != nil {
+		errs = append(errs, err)
 	}
+	if err := c.validateHardeningConfig(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (c Config) validateAccessConfig() []error {
+	var errs []error
 	switch strings.ToLower(strings.TrimSpace(c.AccessScheme)) {
 	case "", accessSchemeHTTP, DefaultAccessScheme:
 	default:
@@ -487,28 +688,36 @@ func (c Config) Validate() error {
 	if c.AccessPublicPort < 0 || c.AccessPublicPort > 65535 {
 		errs = append(errs, fmt.Errorf("access public port %d must be between 0 and 65535", c.AccessPublicPort))
 	}
+	if c.AccessTCPPublicPort < 0 || c.AccessTCPPublicPort > 65535 {
+		errs = append(errs, fmt.Errorf("access TCP public port %d must be between 0 and 65535", c.AccessTCPPublicPort))
+	}
 	if domain := strings.TrimSpace(c.AccessDomain); domain != "" && strings.ContainsAny(domain, "/: ") {
 		errs = append(errs, fmt.Errorf("access domain %q must be a bare DNS suffix", c.AccessDomain))
 	}
 	if host := strings.TrimSpace(c.AccessSSHHost); host != "" && strings.Contains(host, "://") {
 		errs = append(errs, fmt.Errorf("access SSH host %q must not carry a URL scheme", c.AccessSSHHost))
 	}
+	if host := strings.TrimSpace(c.AccessTCPHost); host != "" && (strings.Contains(host, "://") || policy.HasWhitespaceOrControl(host)) {
+		errs = append(errs, fmt.Errorf("access TCP host %q must not carry a URL scheme or whitespace", c.AccessTCPHost))
+	}
 	if c.AccessHTTPGateway.Name != "" && strings.Trim(strings.TrimSpace(c.AccessDomain), ".") == "" {
 		// Route hostnames are <port>-<devbox>-<namespace>.<domain>; without a
 		// domain every route would claim the bare label and collide.
 		errs = append(errs, errors.New("an access HTTP gateway requires an access domain for route hostnames"))
 	}
+	return errs
+}
+
+func (c Config) validateStorageAndCommitConfig() []error {
+	var errs []error
 	if c.PingGroupRange != nil {
 		if _, err := ParsePingGroupRange(*c.PingGroupRange); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if raw := strings.TrimSpace(c.DockerStorageLimit); raw != "" {
-		q, err := apiresource.ParseQuantity(raw)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("invalid docker storage limit %q: %w", raw, err))
-		} else if q.Sign() <= 0 {
-			errs = append(errs, fmt.Errorf("docker storage limit %q must be greater than zero", raw))
+		if err := validatePositiveQuantity("docker storage limit", raw); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	switch mode := c.RootDiskAccessMode; mode {
@@ -517,10 +726,7 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("root disk access mode %q must be %q or %q",
 			mode, corev1.ReadWriteOnce, corev1.ReadWriteOncePod))
 	}
-	for _, field := range []struct {
-		name  string
-		value string
-	}{
+	for _, field := range []struct{ name, value string }{
 		{"commit CPU request", c.CommitCPURequest},
 		{"commit CPU limit", c.CommitCPULimit},
 		{"commit memory request", c.CommitMemoryRequest},
@@ -528,18 +734,123 @@ func (c Config) Validate() error {
 		{"commit scratch size limit", c.CommitScratchSizeLimit},
 	} {
 		if raw := strings.TrimSpace(field.value); raw != "" {
-			q, err := apiresource.ParseQuantity(raw)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("invalid %s %q: %w", field.name, raw, err))
-			} else if q.Sign() <= 0 {
-				errs = append(errs, fmt.Errorf("%s %q must be greater than zero", field.name, raw))
+			if err := validatePositiveQuantity(field.name, raw); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
-	if err := c.validateV090Config(); err != nil {
+	return errs
+}
+
+func validatePositiveQuantity(label, raw string) error {
+	q, err := apiresource.ParseQuantity(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", label, raw, err)
+	}
+	if q.Sign() <= 0 {
+		return fmt.Errorf("%s %q must be greater than zero", label, raw)
+	}
+	return nil
+}
+
+func (c Config) validateHardeningConfig() error {
+	var errs []error
+	if arch := strings.TrimSpace(c.TargetArch); arch != "" {
+		if len(arch) > 32 || policy.HasWhitespaceOrControl(arch) || strings.Contains(arch, "/") {
+			errs = append(errs, fmt.Errorf("invalid target arch %q", c.TargetArch))
+		}
+	}
+	if key := strings.TrimSpace(c.RetentionTrashLabel); key != "" {
+		if msgs := validation.IsQualifiedName(key); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid retention trash label %q: %s", c.RetentionTrashLabel, strings.Join(msgs, "; ")))
+		}
+	}
+	if key := strings.TrimSpace(c.InstanceTypeLabel); key != "" {
+		if msgs := validation.IsQualifiedName(key); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid instance type label %q: %s", c.InstanceTypeLabel, strings.Join(msgs, "; ")))
+		} else if isReservedOperatorLabelKey(key) {
+			errs = append(errs, fmt.Errorf("instance type label %q uses a reserved operator or NRI prefix", c.InstanceTypeLabel))
+		}
+	}
+	for _, raw := range c.AllowedPodLabels {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		if msgs := validation.IsQualifiedName(key); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid allowed pod label %q: %s", raw, strings.Join(msgs, "; ")))
+		} else if isReservedOperatorLabelKey(key) {
+			errs = append(errs, fmt.Errorf("allowed pod label %q uses a reserved operator or NRI prefix", raw))
+		}
+	}
+	for _, raw := range c.RDMAAllowedNetworks {
+		if err := validateAllowedRDMANetworkEntry(raw); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := c.validateNetworkPolicyConfig(); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+func (c Config) validateNetworkPolicyConfig() error {
+	var errs []error
+	for _, raw := range c.TenantNetPolGatewayNamespaces {
+		ns := strings.TrimSpace(raw)
+		if ns == "" {
+			continue
+		}
+		if msgs := validation.IsDNS1123Label(ns); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid tenant network policy gateway namespace %q: %s", raw, strings.Join(msgs, "; ")))
+		}
+	}
+	for k, v := range c.TenantNetPolGatewayPodSelector {
+		if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid tenant network policy gateway pod selector key %q: %s", k, strings.Join(msgs, "; ")))
+		}
+		if msgs := validation.IsValidLabelValue(v); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid tenant network policy gateway pod selector value %q for key %q: %s", v, k, strings.Join(msgs, "; ")))
+		}
+	}
+	for _, raw := range c.TenantNetPolBlockedCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
+			errs = append(errs, fmt.Errorf("invalid tenant network policy blocked CIDR %q: %w", raw, err))
+		}
+	}
+	for _, raw := range c.TenantNetPolAllowedInternalCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
+			errs = append(errs, fmt.Errorf("invalid tenant network policy allowed internal CIDR %q: %w", raw, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func validateAllowedRDMANetworkEntry(raw string) error {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return errors.New("RDMA allowed network entry must not be empty")
+	}
+	if strings.ContainsAny(entry, "[]{}\"'@") || policy.HasWhitespaceOrControl(entry) {
+		return fmt.Errorf("invalid RDMA allowed network %q: must be [<namespace>/]<name>", raw)
+	}
+	ns, name, hasSlash := strings.Cut(entry, "/")
+	if hasSlash {
+		if strings.Contains(name, "/") {
+			return fmt.Errorf("invalid RDMA allowed network %q: must be [<namespace>/]<name>", raw)
+		}
+		if len(validation.IsDNS1123Label(ns)) > 0 {
+			return fmt.Errorf("invalid RDMA allowed network %q: namespace %q is not a DNS-1123 label", raw, ns)
+		}
+		if len(validation.IsDNS1123Label(name)) > 0 {
+			return fmt.Errorf("invalid RDMA allowed network %q: name %q is not a DNS-1123 label", raw, name)
+		}
+		return nil
+	}
+	if len(validation.IsDNS1123Label(entry)) > 0 {
+		return fmt.Errorf("invalid RDMA allowed network %q: name %q is not a DNS-1123 label", raw, entry)
+	}
+	return nil
 }
 
 func (c Config) validateV090Config() error {
@@ -740,7 +1051,6 @@ const (
 	DefaultRDMAResourcesFlag = "rdma/hca"
 
 	defaultGPURuntimeClass = "nvidia"
-	canonicalDockerIO      = "docker.io"
 	whitespaceChars        = " \t\r\n"
 )
 
@@ -914,49 +1224,5 @@ func (c Config) ImageRegistryAllowed(image string) bool {
 // Docker Hub aliases (docker.io, index.docker.io, registry-1.docker.io, and
 // bare official images such as "ubuntu:24.04") normalize to "docker.io".
 func ImageRegistryAllowed(image string, allowed []string) bool {
-	if len(allowed) == 0 {
-		return true
-	}
-	ref, err := ociref.ParseReference(strings.TrimSpace(image))
-	if err != nil {
-		return false
-	}
-	reg := canonicalRegistryHost(ref.Context().RegistryStr())
-	repo := strings.ToLower(ref.Context().RepositoryStr())
-
-	for _, rawPattern := range allowed {
-		pat := strings.TrimSpace(rawPattern)
-		if _, after, ok := strings.Cut(pat, "://"); ok {
-			pat = after
-		}
-		pat = strings.TrimRight(strings.ToLower(strings.TrimSpace(pat)), "/")
-		if pat == "" {
-			continue
-		}
-		patHost, patPath, hasPath := strings.Cut(pat, "/")
-		patHost = canonicalRegistryHost(patHost)
-		if reg != patHost {
-			continue
-		}
-		if !hasPath {
-			return true
-		}
-		if repo == patPath || strings.HasPrefix(repo, patPath+"/") {
-			return true
-		}
-		if patHost == canonicalDockerIO && !strings.Contains(patPath, "/") && repo == "library/"+patPath {
-			return true
-		}
-	}
-	return false
-}
-
-func canonicalRegistryHost(raw string) string {
-	host := strings.ToLower(strings.TrimSpace(raw))
-	switch host {
-	case "", canonicalDockerIO, "index.docker.io", "registry-1.docker.io":
-		return canonicalDockerIO
-	default:
-		return host
-	}
+	return policy.ValidateImageAllowed(image, allowed) == nil
 }

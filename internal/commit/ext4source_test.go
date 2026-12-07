@@ -123,8 +123,35 @@ func TestExt4SourceCleanImage(t *testing.T) {
 	if got := layer["hello.txt"]; got.content != "hello world\n" || got.header.Mode != 0o640 {
 		t.Errorf("hello.txt content=%q mode=%#o", got.content, got.header.Mode)
 	}
+	assertExt4CleanXattrs(t, layer)
 	if stats.Whiteouts != 2 || stats.OpaqueDirs != 2 || stats.Hardlinks != 1 {
 		t.Errorf("unexpected stats: %+v", stats)
+	}
+}
+
+func assertExt4CleanXattrs(t *testing.T, layer map[string]layerEntry) {
+	t.Helper()
+	// Safe user.* xattrs on xattrs.txt are preserved as SCHILY.xattr.* PAX records,
+	// while trusted.*, overlay.*, and system.data xattrs are omitted.
+	if xfile, ok := layer["xattrs.txt"]; !ok {
+		t.Error("xattrs.txt missing from layer")
+	} else {
+		if got := xfile.header.PAXRecords["SCHILY.xattr.user.small"]; got != "v" {
+			t.Errorf("xattrs.txt user.small = %q, want v", got)
+		}
+		if got := len(xfile.header.PAXRecords["SCHILY.xattr.user.big"]); got != 3000 {
+			t.Errorf("xattrs.txt user.big len = %d, want 3000", got)
+		}
+		if _, exists := xfile.header.PAXRecords["SCHILY.xattr.trusted.t"]; exists {
+			t.Error("trusted.t must not be copied into layer PAXRecords")
+		}
+	}
+	if opqDir, ok := layer["opaque/"]; ok {
+		for k := range opqDir.header.PAXRecords {
+			if strings.Contains(k, "overlay.") {
+				t.Errorf("overlay xattr %q leaked into opaque/ PAXRecords", k)
+			}
+		}
 	}
 }
 

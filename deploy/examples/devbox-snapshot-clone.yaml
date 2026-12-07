@@ -31,12 +31,12 @@ spec:
       nvidia.com/gpu: "1"
   rootDisk:
     size: 100Gi
-    storageClassName: block-nvme
+    storageClassName: standard-rwo  # Replace with your cluster's RWO block StorageClass
     fromSnapshot: pytorch-dev-checkpoint-v1
   access:
     ssh:
       authorizedKeys:
-        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"
 ---
 # Step 3 (optional): Roll back a Stopped/Failed DevBox root disk to the snapshot.
 apiVersion: devbox.scclabs.dev/v1alpha1

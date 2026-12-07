@@ -18,7 +18,7 @@ spec:
     shmSizePercent: 50
     rootDisk:
       size: 100Gi
-      storageClassName: block-nvme
+      storageClassName: standard-rwo  # Replace with your cluster's RWO block StorageClass
     access:
       ssh:
         shell: /bin/bash
@@ -62,7 +62,7 @@ spec:
   access:
     ssh:
       authorizedKeys:
-        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@laptop"
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"
       shell: /bin/zsh
       allowAgentForwarding: true
       allowReversePortForwarding: true

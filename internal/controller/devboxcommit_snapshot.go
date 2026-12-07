@@ -27,6 +27,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +36,39 @@ import (
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
+
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots/status,verbs=get
+
+var (
+	// errCommitTerminal signals that failCommit already moved the DevBoxCommit
+	// to a terminal Failed phase, so callers must return immediately without
+	// requeuing or returning a retryable error.
+	errCommitTerminal = errors.New("commit reached terminal phase")
+	// errSnapshotFailed signals that a VolumeSnapshot reported status.error.
+	errSnapshotFailed = errors.New("volume snapshot failed")
+	// errRootDiskMissing signals that the DevBox root disk PVC does not exist.
+	errRootDiskMissing = errors.New("root disk claim missing")
+	// errRegistryCredentialPermanent marks non-retryable registry credential errors
+	// (missing secret, unsupported secret type, or invalid build namespace name).
+	errRegistryCredentialPermanent = errors.New("permanent registry credential error")
+)
+
+func isPermanentCommitError(err error) bool {
+	return errors.Is(err, errResourceNotOwned) ||
+		errors.Is(err, errSnapshotFailed) ||
+		errors.Is(err, errRootDiskMissing) ||
+		errors.Is(err, errRegistryCredentialPermanent) ||
+		apierrors.IsNotFound(err) ||
+		apierrors.IsInvalid(err) ||
+		apierrors.IsForbidden(err)
+}
+
+func snapshotStatusErrorMessage(snapErr *snapshotv1.VolumeSnapshotError) string {
+	if snapErr != nil && snapErr.Message != nil && strings.TrimSpace(*snapErr.Message) != "" {
+		return strings.TrimSpace(*snapErr.Message)
+	}
+	return "unknown CSI snapshot error"
+}
 
 const (
 	// CommitSnapshotSuffix is appended to the commit name for the temporary
@@ -95,11 +129,11 @@ func (r *DevBoxCommitReconciler) resolveSource(
 	pod, err := findDevBoxPod(ctx, r.Client, box)
 	if err != nil {
 		if errors.Is(err, errResourceNotOwned) {
-			_ = r.failCommit(ctx, commit, "ResourceConflict", err)
-			return commitSource{}, true, errors.New(commit.Status.Message)
+			_ = r.failCommit(ctx, commit, reasonResourceConflict, err)
+			return commitSource{}, false, errCommitTerminal
 		}
 		log.Error(err, "Could not read the DevBox pod", "devbox", box.Name)
-		return commitSource{}, true, nil
+		return commitSource{}, false, err
 	}
 
 	// OfflineOnly waits for the pod to go before anything else, so an offline
@@ -118,10 +152,7 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		_ = r.failCommit(ctx, commit, "RebaseOnLiveCommit",
 			fmt.Errorf("rebaseDevBox is only allowed while no pod holds the root disk of %s: "+
 				"stop the DevBox or set consistency to OfflineOnly", box.Name))
-
-		// The phase is already Failed; reporting it as an error stops the caller
-		// from treating the empty source as a resolved one.
-		return commitSource{}, true, errors.New(commit.Status.Message)
+		return commitSource{}, false, errCommitTerminal
 	}
 
 	// Once an online snapshot is in flight, stay on it even if the pod exits
@@ -135,8 +166,11 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		// it can be mounted read-only directly in the project namespace.
 		if _, err := r.rootDiskClaim(ctx, box); err != nil {
 			if errors.Is(err, errResourceNotOwned) {
-				_ = r.failCommit(ctx, commit, "ResourceConflict", err)
-				return commitSource{}, true, errors.New(commit.Status.Message)
+				_ = r.failCommit(ctx, commit, reasonResourceConflict, err)
+				return commitSource{}, false, errCommitTerminal
+			}
+			if !errors.Is(err, errRootDiskMissing) && !isNotFound(err) {
+				return commitSource{}, false, err
 			}
 			// Missing PVC is handled uniformly by ensureBuildJob (RootDiskMissing).
 		}
@@ -154,11 +188,30 @@ func (r *DevBoxCommitReconciler) resolveSource(
 	}
 
 	if isolated {
-		// Validate push credentials exist before taking any CSI snapshot.
+		// Validate push credentials and build namespace ownership before taking
+		// any CSI snapshot. Fail permanently only on non-retryable credential
+		// or ownership errors; retry transient API/conflict errors with backoff.
 		if _, credErr := r.syncRegistryCredential(ctx, commit); credErr != nil {
-			_ = r.failCommit(ctx, commit, "RegistryCredentialFailed", credErr)
-			return commitSource{}, true, errors.New(commit.Status.Message)
+			if isPermanentCommitError(credErr) {
+				_ = r.failCommit(ctx, commit, "RegistryCredentialFailed", credErr)
+				return commitSource{}, false, errCommitTerminal
+			}
+			return commitSource{}, false, credErr
 		}
+	}
+
+	if r.RESTMapper() != nil && !snapshotAPIAvailable(r.RESTMapper()) {
+		if isolated {
+			_ = r.failCommit(ctx, commit, "SnapshotAPIUnavailable",
+				fmt.Errorf("isolated build namespace %s requires the VolumeSnapshot CRD (snapshot.storage.k8s.io/v1); "+
+					"install external-snapshotter CRDs or disable isolation with --build-namespace-suffix=\"\"",
+					r.buildNamespace(commit)))
+			return commitSource{}, false, errCommitTerminal
+		}
+		commit.Status.Phase = devpilotv1alpha1.CommitPhasePending
+		commit.Status.Message = fmt.Sprintf(
+			"Waiting for the pod of %s to terminate: VolumeSnapshot CRD is not installed in this cluster", box.Name)
+		return commitSource{}, true, nil
 	}
 
 	class, err := r.snapshotClass(ctx, box)
@@ -168,7 +221,7 @@ func (r *DevBoxCommitReconciler) resolveSource(
 				fmt.Errorf("isolated build namespace %s requires a VolumeSnapshotClass for the root disk of %s (%w); "+
 					"configure --registry-default-snapshot-class or disable isolation with --build-namespace-suffix=\"\"",
 					r.buildNamespace(commit), box.Name, err))
-			return commitSource{}, true, errors.New(commit.Status.Message)
+			return commitSource{}, false, errCommitTerminal
 		}
 		// Stopping the DevBox is a valid answer when isolation is off, so wait
 		// rather than failing: the offline path picks up once the pod is gone.
@@ -183,8 +236,11 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		return r.ensureIsolatedSnapshotSource(ctx, commit, box, pod, class, mode)
 	}
 	pvcName, waiting, err := r.ensureSnapshotSource(ctx, commit, box, pod, class, mode)
-	if err != nil || waiting {
-		return commitSource{}, true, err
+	if err != nil {
+		return commitSource{}, false, err
+	}
+	if waiting {
+		return commitSource{}, true, nil
 	}
 	return commitSource{Namespace: commit.Namespace, PVCName: pvcName, Mode: mode}, false, nil
 }
@@ -234,12 +290,16 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 	switch err := r.Get(ctx, snapKey, snap); {
 	case isNotFound(err):
 		if _, claimErr := r.rootDiskClaim(ctx, box); claimErr != nil {
-			reason := "RootDiskMissing"
-			if errors.Is(claimErr, errResourceNotOwned) {
-				reason = "ResourceConflict"
+			switch {
+			case errors.Is(claimErr, errResourceNotOwned):
+				_ = r.failCommit(ctx, commit, reasonResourceConflict, claimErr)
+				return nil, false, errCommitTerminal
+			case errors.Is(claimErr, errRootDiskMissing) || isNotFound(claimErr):
+				_ = r.failCommit(ctx, commit, "RootDiskMissing", claimErr)
+				return nil, false, errCommitTerminal
+			default:
+				return nil, false, claimErr
 			}
-			_ = r.failCommit(ctx, commit, reason, claimErr)
-			return nil, true, errors.New(commit.Status.Message)
 		}
 		if pod != nil && commit.Spec.Consistency == devpilotv1alpha1.ConsistencyFreeze {
 			driver, supported, chkErr := r.rootDiskSupportsHostFreeze(ctx, box)
@@ -251,20 +311,21 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 					fmt.Errorf("consistency Freeze requires a CSI driver with host-side snapshot freeze (e.g. %s), "+
 						"but the root disk of %s uses %q; use consistency Sync or OfflineOnly",
 						LoopCSIDriverName, box.Name, driver))
-				return nil, true, errors.New(commit.Status.Message)
+				return nil, false, errCommitTerminal
 			}
 		}
 		if err := r.flushRootDisk(ctx, pod); err != nil {
 			_ = r.failCommit(ctx, commit, "FlushFailed",
 				fmt.Errorf("flush the root disk of %s before snapshotting: %w", box.Name, err))
-			// Returning the error keeps the caller from mistaking the empty
-			// source for a ready one while still recording the terminal phase.
-			return nil, true, errors.New(commit.Status.Message)
+			return nil, false, errCommitTerminal
 		}
 		created, err := r.createSnapshot(ctx, commit, box, class)
 		if err != nil {
 			if isAlreadyExists(err) {
-				return nil, true, nil
+				if getErr := r.reader().Get(ctx, snapKey, snap); getErr != nil {
+					return nil, false, fmt.Errorf("get existing volume snapshot %s: %w", snapKey.Name, getErr)
+				}
+				break
 			}
 			return nil, false, fmt.Errorf("create volume snapshot %s: %w", snapKey.Name, err)
 		}
@@ -279,13 +340,18 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 		return nil, false, fmt.Errorf("get volume snapshot %s: %w", snapKey.Name, err)
 	}
 	if !isOwnedByCommit(snap, commit) {
-		_ = r.failCommit(ctx, commit, "ResourceConflict",
+		_ = r.failCommit(ctx, commit, reasonResourceConflict,
 			fmt.Errorf("%w: volume snapshot %s/%s", errResourceNotOwned, snap.Namespace, snap.Name))
-		return nil, true, errors.New(commit.Status.Message)
+		return nil, false, errCommitTerminal
 	}
 
 	commit.Status.Mode = mode
 	commit.Status.SnapshotName = snap.Name
+	if snap.Status != nil && snap.Status.Error != nil {
+		_ = r.failCommit(ctx, commit, "SnapshotFailed",
+			fmt.Errorf("%w: volume snapshot %s/%s: %s", errSnapshotFailed, snap.Namespace, snap.Name, snapshotStatusErrorMessage(snap.Status.Error)))
+		return nil, false, errCommitTerminal
+	}
 	// Status is a pointer and stays nil until the CSI snapshot controller first
 	// touches the object, which is exactly the window right after Create.
 	if snap.Status == nil || snap.Status.ReadyToUse == nil || !*snap.Status.ReadyToUse {
@@ -307,15 +373,21 @@ func (r *DevBoxCommitReconciler) ensureSnapshotSource(
 	mode devpilotv1alpha1.CommitMode,
 ) (string, bool, error) {
 	if _, waiting, err := r.ensureSourceSnapshot(ctx, commit, box, pod, class, mode); err != nil || waiting {
-		return "", true, err
+		return "", waiting, err
 	}
-	// A ready snapshot is the point in time the build must read, so a failed
-	// restore is fatal instead of falling back to the live claim.
+	// A ready snapshot is the point in time the build must read, so a permanent
+	// restore error is fatal while transient API errors are retried with backoff.
 	pvcName, waiting, err := r.ensureClonePVC(ctx, commit, box, commit.Namespace, commitSnapshotName(commit), mode)
 	if err != nil {
-		_ = r.failCommit(ctx, commit, "CloneFailed",
-			fmt.Errorf("restore the root disk snapshot of %s: %w", box.Name, err))
-		return "", true, errors.New(commit.Status.Message)
+		if errors.Is(err, errCommitTerminal) {
+			return "", false, errCommitTerminal
+		}
+		if isPermanentCommitError(err) {
+			_ = r.failCommit(ctx, commit, "CloneFailed",
+				fmt.Errorf("restore the root disk snapshot of %s: %w", box.Name, err))
+			return "", false, errCommitTerminal
+		}
+		return "", false, err
 	}
 	if waiting {
 		return "", true, nil
@@ -337,7 +409,7 @@ func (r *DevBoxCommitReconciler) ensureIsolatedSnapshotSource(
 ) (commitSource, bool, error) {
 	sourceSnap, waiting, err := r.ensureSourceSnapshot(ctx, commit, box, pod, class, mode)
 	if err != nil || waiting {
-		return commitSource{}, true, err
+		return commitSource{}, waiting, err
 	}
 	if sourceSnap.Status == nil || sourceSnap.Status.BoundVolumeSnapshotContentName == nil ||
 		*sourceSnap.Status.BoundVolumeSnapshotContentName == "" {
@@ -348,8 +420,8 @@ func (r *DevBoxCommitReconciler) ensureIsolatedSnapshotSource(
 
 	sourceVSC := &snapshotv1.VolumeSnapshotContent{}
 	vscName := *sourceSnap.Status.BoundVolumeSnapshotContentName
-	if err := r.Get(ctx, types.NamespacedName{Name: vscName}, sourceVSC); err != nil {
-		return commitSource{}, true, fmt.Errorf("get bound volume snapshot content %s: %w", vscName, err)
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: vscName}, sourceVSC); err != nil {
+		return commitSource{}, false, fmt.Errorf("get bound volume snapshot content %s: %w", vscName, err)
 	}
 	if sourceVSC.Status == nil || sourceVSC.Status.SnapshotHandle == nil || *sourceVSC.Status.SnapshotHandle == "" {
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
@@ -359,18 +431,32 @@ func (r *DevBoxCommitReconciler) ensureIsolatedSnapshotSource(
 
 	buildNS := r.buildNamespace(commit)
 	if err := r.ensureBuildNamespace(ctx, buildNS, commit.Namespace); err != nil {
-		return commitSource{}, true, err
+		if isPermanentCommitError(err) {
+			_ = r.failCommit(ctx, commit, reasonResourceConflict, err)
+			return commitSource{}, false, errCommitTerminal
+		}
+		return commitSource{}, false, err
 	}
 	buildSnapName := commitSnapshotName(commit)
 	staticVSCName := buildSnapshotContentName(commit)
 	if err := r.ensureStaticSnapshotContent(ctx, commit, sourceVSC, staticVSCName, buildNS, buildSnapName); err != nil {
-		_ = r.failCommit(ctx, commit, "CloneFailed", err)
-		return commitSource{}, true, errors.New(commit.Status.Message)
+		if isPermanentCommitError(err) {
+			_ = r.failCommit(ctx, commit, "CloneFailed", err)
+			return commitSource{}, false, errCommitTerminal
+		}
+		return commitSource{}, false, err
 	}
 	ready, err := r.ensureBuildVolumeSnapshot(ctx, commit, sourceVSC, staticVSCName, buildNS, buildSnapName)
 	if err != nil {
-		_ = r.failCommit(ctx, commit, "CloneFailed", err)
-		return commitSource{}, true, errors.New(commit.Status.Message)
+		if isPermanentCommitError(err) {
+			reason := "CloneFailed"
+			if errors.Is(err, errSnapshotFailed) {
+				reason = "SnapshotFailed"
+			}
+			_ = r.failCommit(ctx, commit, reason, err)
+			return commitSource{}, false, errCommitTerminal
+		}
+		return commitSource{}, false, err
 	}
 	if !ready {
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
@@ -380,9 +466,15 @@ func (r *DevBoxCommitReconciler) ensureIsolatedSnapshotSource(
 
 	pvcName, pvcWaiting, err := r.ensureClonePVC(ctx, commit, box, buildNS, buildSnapName, mode)
 	if err != nil {
-		_ = r.failCommit(ctx, commit, "CloneFailed",
-			fmt.Errorf("restore the root disk snapshot of %s in %s: %w", box.Name, buildNS, err))
-		return commitSource{}, true, errors.New(commit.Status.Message)
+		if errors.Is(err, errCommitTerminal) {
+			return commitSource{}, false, errCommitTerminal
+		}
+		if isPermanentCommitError(err) {
+			_ = r.failCommit(ctx, commit, "CloneFailed",
+				fmt.Errorf("restore the root disk snapshot of %s in %s: %w", box.Name, buildNS, err))
+			return commitSource{}, false, errCommitTerminal
+		}
+		return commitSource{}, false, err
 	}
 	if pvcWaiting {
 		return commitSource{}, true, nil
@@ -397,14 +489,14 @@ func (r *DevBoxCommitReconciler) ensureStaticSnapshotContent(
 	staticVSCName, buildNS, buildSnapName string,
 ) error {
 	existing := &snapshotv1.VolumeSnapshotContent{}
-	err := r.Get(ctx, types.NamespacedName{Name: staticVSCName}, existing)
+	err := r.reader().Get(ctx, types.NamespacedName{Name: staticVSCName}, existing)
 	switch {
 	case err == nil:
 		if existing.Labels[LabelManagedBy] != ValueManagedBy ||
 			existing.Labels[LabelProjectNS] != commit.Namespace ||
 			existing.Labels[CommitJobLabel] != commit.Name {
-			return fmt.Errorf("volume snapshot content %s already exists and is not managed for commit %s/%s",
-				staticVSCName, commit.Namespace, commit.Name)
+			return fmt.Errorf("%w: volume snapshot content %s already exists and is not managed for commit %s/%s",
+				errResourceNotOwned, staticVSCName, commit.Namespace, commit.Name)
 		}
 		return nil
 	case !isNotFound(err):
@@ -475,7 +567,13 @@ func (r *DevBoxCommitReconciler) ensureBuildVolumeSnapshot(
 				},
 			},
 		}
-		if err := r.Create(ctx, created); err != nil && !isAlreadyExists(err) {
+		if err := r.Create(ctx, created); err != nil {
+			if isAlreadyExists(err) {
+				if getErr := r.reader().Get(ctx, key, snap); getErr != nil {
+					return false, fmt.Errorf("get existing isolated volume snapshot %s/%s: %w", buildNS, buildSnapName, getErr)
+				}
+				break
+			}
 			return false, fmt.Errorf("create isolated volume snapshot %s/%s: %w", buildNS, buildSnapName, err)
 		}
 		logf.FromContext(ctx).Info("Created isolated build VolumeSnapshot",
@@ -483,6 +581,13 @@ func (r *DevBoxCommitReconciler) ensureBuildVolumeSnapshot(
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("get isolated volume snapshot %s/%s: %w", buildNS, buildSnapName, err)
+	}
+	if !isOwnedByCommit(snap, commit) {
+		return false, fmt.Errorf("%w: isolated volume snapshot %s/%s", errResourceNotOwned, buildNS, buildSnapName)
+	}
+	if snap.Status != nil && snap.Status.Error != nil {
+		return false, fmt.Errorf("%w: isolated volume snapshot %s/%s: %s",
+			errSnapshotFailed, buildNS, buildSnapName, snapshotStatusErrorMessage(snap.Status.Error))
 	}
 	return snap.Status != nil && snap.Status.ReadyToUse != nil && *snap.Status.ReadyToUse, nil
 }
@@ -576,18 +681,31 @@ func (r *DevBoxCommitReconciler) ensureClonePVC(
 	case isNotFound(err):
 		source, err := r.rootDiskClaim(ctx, box)
 		if err != nil {
-			return "", false, err
+			switch {
+			case errors.Is(err, errResourceNotOwned):
+				_ = r.failCommit(ctx, commit, reasonResourceConflict, err)
+				return "", false, errCommitTerminal
+			case errors.Is(err, errRootDiskMissing) || isNotFound(err):
+				_ = r.failCommit(ctx, commit, "RootDiskMissing", err)
+				return "", false, errCommitTerminal
+			default:
+				return "", false, err
+			}
 		}
 		created, err := r.clonePVC(commit, box, source, targetNamespace, snapshotName)
 		if err != nil {
 			_ = r.failCommit(ctx, commit, "CloneFailed",
 				fmt.Errorf("prepare the read-only clone of the root disk: %w", err))
-			return "", false, errors.New(commit.Status.Message)
+			return "", false, errCommitTerminal
 		}
 		if err := r.Create(ctx, created); err != nil {
-			if !isAlreadyExists(err) {
-				return "", false, fmt.Errorf("create clone claim %s/%s: %w", targetNamespace, pvcName, err)
+			if isAlreadyExists(err) {
+				if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: pvcName}, pvc); getErr != nil {
+					return "", false, fmt.Errorf("get existing clone claim %s/%s: %w", targetNamespace, pvcName, getErr)
+				}
+				break
 			}
+			return "", false, fmt.Errorf("create clone claim %s/%s: %w", targetNamespace, pvcName, err)
 		}
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
 		commit.Status.Message = fmt.Sprintf("Restoring the snapshot into %s", pvcName)
@@ -619,7 +737,8 @@ func (r *DevBoxCommitReconciler) rootDiskClaim(
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: name}, pvc); err != nil {
 		if isNotFound(err) {
-			return nil, fmt.Errorf("root disk claim %s of devbox %s does not exist", name, box.Name)
+			return nil, fmt.Errorf("%w: root disk claim %s of devbox %s does not exist (%w)",
+				errRootDiskMissing, name, box.Name, err)
 		}
 		return nil, fmt.Errorf("get root disk claim %s: %w", name, err)
 	}
@@ -758,7 +877,7 @@ func (r *DevBoxCommitReconciler) releaseEphemeral(ctx context.Context, commit *d
 					errs = append(errs, fmt.Errorf("delete static volume snapshot content %s: %w", vscName, delErr))
 				}
 			}
-		} else if !isNotFound(err) && !apierrors.IsForbidden(err) {
+		} else if !isNotFound(err) && !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err) {
 			errs = append(errs, fmt.Errorf("get static volume snapshot content %s: %w", vscName, err))
 		}
 	}
@@ -781,7 +900,7 @@ func (r *DevBoxCommitReconciler) deleteOwnedByCommit(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, obj client.Object, opts ...client.DeleteOption,
 ) error {
 	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
-		if isNotFound(err) {
+		if isNotFound(err) || meta.IsNoMatchError(err) {
 			return nil
 		}
 		return err
@@ -789,7 +908,7 @@ func (r *DevBoxCommitReconciler) deleteOwnedByCommit(
 	if !isOwnedByCommit(obj, commit) {
 		return nil
 	}
-	if err := r.Delete(ctx, obj, opts...); err != nil && !isNotFound(err) {
+	if err := r.Delete(ctx, obj, opts...); err != nil && !isNotFound(err) && !meta.IsNoMatchError(err) {
 		return err
 	}
 	return nil
