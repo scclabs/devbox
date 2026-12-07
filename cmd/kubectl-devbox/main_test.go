@@ -50,20 +50,23 @@ func TestParseGlobalPrefix(t *testing.T) {
 			wantHelp: true,
 		},
 		{
-			name:     "global flags before subcommand",
-			args:     []string{"-n", "ml-team", "--context=prod", "--kubeconfig", "/tmp/kc", "-o", "json", "list", "-A"},
-			wantOpts: globalOptions{namespace: "ml-team", context: "prod", kubeconfig: "/tmp/kc", output: outputJSON},
-			wantRest: []string{"list", "-A"},
+			name: "global flags before subcommand",
+			args: []string{
+				"-n", testNS, "--context=prod", "--kubeconfig", "/tmp/kc",
+				"-o", outputJSON, testSubcmdList, "-A",
+			},
+			wantOpts: globalOptions{namespace: testNS, context: "prod", kubeconfig: "/tmp/kc", output: outputJSON},
+			wantRest: []string{testSubcmdList, "-A"},
 		},
 		{
 			name:     "long namespace inline",
-			args:     []string{"--namespace=team-b", "status", "mybox"},
+			args:     []string{"--namespace=team-b", subcmdStatus, testMyBox},
 			wantOpts: globalOptions{namespace: "team-b", output: outputTable},
-			wantRest: []string{"status", "mybox"},
+			wantRest: []string{subcmdStatus, testMyBox},
 		},
 		{
 			name:     "help flag",
-			args:     []string{"--help"},
+			args:     []string{testFlagHelp},
 			wantOpts: globalOptions{output: outputTable},
 			wantHelp: true,
 		},
@@ -75,7 +78,7 @@ func TestParseGlobalPrefix(t *testing.T) {
 		},
 		{
 			name:    "unknown flag before subcommand",
-			args:    []string{"--unknown", "list"},
+			args:    []string{"--unknown", testSubcmdList},
 			wantErr: true,
 		},
 		{
@@ -131,18 +134,18 @@ func TestParseSubcommandFlagsReordering(t *testing.T) {
 	fs.Var(&tags, "tag", "tags")
 
 	args := []string{
-		"mybox", "--wait", "-n", "override", "--tail", "-1",
-		"--tag", "v1,v2", "--tag=v3", "-o", "yaml",
-		"--", "-L", "8080:127.0.0.1:8080", "-n", "not-namespace",
+		testMyBox, testFlagWait, "-n", "override", "--tail", "-1",
+		testFlagTag, "v1,v2", "--tag=v3", "-o", outputYAML,
+		"--", "-L", testForwardSpec, "-n", "not-namespace",
 	}
 	pos, dashArgs, err := parseSubcommandFlags(fs, args)
 	if err != nil {
 		t.Fatalf("parseSubcommandFlags: %v", err)
 	}
-	if !slices.Equal(pos, []string{"mybox"}) {
+	if !slices.Equal(pos, []string{testMyBox}) {
 		t.Errorf("pos = %v, want [mybox]", pos)
 	}
-	wantDash := []string{"-L", "8080:127.0.0.1:8080", "-n", "not-namespace"}
+	wantDash := []string{"-L", testForwardSpec, "-n", "not-namespace"}
 	if !slices.Equal(dashArgs, wantDash) {
 		t.Errorf("dashArgs = %v, want %v", dashArgs, wantDash)
 	}
@@ -168,15 +171,15 @@ func TestParseSubcommandFlagsHelpAndErrors(t *testing.T) {
 
 	a := &app{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
 	opts := globalOptions{output: outputTable}
-	fs := a.newFlagSet("start", "start <name>", &opts)
+	fs := a.newFlagSet(testSubcmdStart, "start <name>", &opts)
 
-	_, _, err := parseSubcommandFlags(fs, []string{"mybox", "--help"})
+	_, _, err := parseSubcommandFlags(fs, []string{testMyBox, testFlagHelp})
 	if !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp, got %v", err)
 	}
 
-	fs2 := a.newFlagSet("start", "start <name>", &opts)
-	_, _, err = parseSubcommandFlags(fs2, []string{"mybox", "--nonexistent"})
+	fs2 := a.newFlagSet(testSubcmdStart, "start <name>", &opts)
+	_, _, err = parseSubcommandFlags(fs2, []string{testMyBox, "--nonexistent"})
 	if err == nil {
 		t.Fatalf("expected error for unknown flag")
 	}
@@ -192,7 +195,7 @@ func TestRootHelpVersionAndUnknownCommand(t *testing.T) {
 		if code := a.run(context.Background(), nil); code != 0 {
 			t.Fatalf("exit code = %d, want 0", code)
 		}
-		if !strings.Contains(stdout.String(), "kubectl-devbox") || !strings.Contains(stdout.String(), "snapshot") {
+		if !strings.Contains(stdout.String(), "kubectl-devbox") || !strings.Contains(stdout.String(), subcmdSnapshot) {
 			t.Errorf("unexpected root usage: %s", stdout.String())
 		}
 	})
@@ -201,7 +204,7 @@ func TestRootHelpVersionAndUnknownCommand(t *testing.T) {
 		t.Parallel()
 		var stdout, stderr bytes.Buffer
 		a := &app{stdout: &stdout, stderr: &stderr}
-		if code := a.run(context.Background(), []string{"help", "ssh"}); code != 0 {
+		if code := a.run(context.Background(), []string{testSubcmdHelp, sshBin}); code != 0 {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
 		if !strings.Contains(stdout.String(), "--write-ssh-config") {
@@ -213,7 +216,7 @@ func TestRootHelpVersionAndUnknownCommand(t *testing.T) {
 		t.Parallel()
 		var stdout, stderr bytes.Buffer
 		a := &app{stdout: &stdout, stderr: &stderr}
-		if code := a.run(context.Background(), []string{"version"}); code != 0 {
+		if code := a.run(context.Background(), []string{testSubcmdVersion}); code != 0 {
 			t.Fatalf("exit code = %d, want 0", code)
 		}
 		if !strings.Contains(stdout.String(), "kubectl-devbox ") {
@@ -277,7 +280,7 @@ func TestFormatObjectNameBoundsDNS1123Length(t *testing.T) {
 	t.Parallel()
 
 	longName := strings.Repeat("a", 60)
-	got := formatObjectName(longName, "snapshot", "1234abcd")
+	got := formatObjectName(longName, subcmdSnapshot, "1234abcd")
 	if len(got) > 63 {
 		t.Fatalf("name length = %d, want <= 63 (%q)", len(got), got)
 	}
@@ -286,7 +289,7 @@ func TestFormatObjectNameBoundsDNS1123Length(t *testing.T) {
 	}
 
 	trailingDash := strings.Repeat("b", 44) + "---"
-	got2 := formatObjectName(trailingDash, "snapshot", "1234abcd")
+	got2 := formatObjectName(trailingDash, subcmdSnapshot, "1234abcd")
 	if strings.Contains(got2, "--") {
 		t.Errorf("name should not contain double hyphen at truncation boundary: %q", got2)
 	}
@@ -295,8 +298,8 @@ func TestFormatObjectNameBoundsDNS1123Length(t *testing.T) {
 func TestBuildKubectlBaseArgs(t *testing.T) {
 	t.Parallel()
 
-	got := buildKubectlBaseArgs(globalOptions{kubeconfig: "/etc/kc", context: "dev"}, "ml-team")
-	want := []string{"--kubeconfig", "/etc/kc", "--context", "dev", "-n", "ml-team"}
+	got := buildKubectlBaseArgs(globalOptions{kubeconfig: "/etc/kc", context: testDevToken}, testNS)
+	want := []string{"--kubeconfig=/etc/kc", "--context=dev", "--namespace=ml-team"}
 	if !slices.Equal(got, want) {
 		t.Errorf("buildKubectlBaseArgs = %v, want %v", got, want)
 	}

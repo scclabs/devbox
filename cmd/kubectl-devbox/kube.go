@@ -31,12 +31,13 @@ import (
 	"sync"
 	"time"
 
+	// Enable exec, OIDC, and cloud auth plugins from kubeconfig.
+	_ "k8s.io/client-go/plugin/pkg/client/auth"
+
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	// Enable exec, OIDC, and cloud auth plugins from kubeconfig.
-	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -86,15 +87,15 @@ func loadKubeClient(opts globalOptions) (ctrlclient.Client, string, error) {
 }
 
 func buildKubectlBaseArgs(opts globalOptions, namespace string) []string {
-	args := make([]string, 0, 6)
+	args := make([]string, 0, 3)
 	if opts.kubeconfig != "" {
-		args = append(args, "--kubeconfig", opts.kubeconfig)
+		args = append(args, "--kubeconfig="+opts.kubeconfig)
 	}
 	if opts.context != "" {
-		args = append(args, "--context", opts.context)
+		args = append(args, "--context="+opts.context)
 	}
 	if namespace != "" {
-		args = append(args, "-n", namespace)
+		args = append(args, "--namespace="+namespace)
 	}
 	return args
 }

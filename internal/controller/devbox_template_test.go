@@ -78,7 +78,7 @@ func fullTestTemplate() *devpilotv1alpha1.DevBoxTemplate {
 					{Name: "reg-shared"},
 				},
 				Command:    []string{"/usr/bin/python3"},
-				Args:       []string{"-m", "http.server", "8080"},
+				Args:       []string{"-m", testHTTPServerModule, "8080"},
 				WorkingDir: testTplWorkDir,
 				Env: []corev1.EnvVar{
 					{Name: "FOO", Value: "from-tpl"},
@@ -113,8 +113,8 @@ func fullTestTemplate() *devpilotv1alpha1.DevBoxTemplate {
 						ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "ds-cfg"}},
 					},
 					{
-						Name:      "scratch",
-						MountPath: "/scratch",
+						Name:      testScratchVolName,
+						MountPath: CommitScratchMount,
 						EmptyDir:  &corev1.EmptyDirVolumeSource{},
 					},
 				},
@@ -149,8 +149,8 @@ func fullTestTemplate() *devpilotv1alpha1.DevBoxTemplate {
 					},
 					RetentionExempt:    true,
 					DeletionProtection: true,
-					PostCreateCommand:  []string{"/bin/sh", "-c", "echo init"},
-					PostStartCommand:   []string{"/bin/sh", "-c", "echo start"},
+					PostCreateCommand:  []string{testShPath, "-c", "echo init"},
+					PostStartCommand:   []string{testShPath, "-c", "echo start"},
 				},
 				NodeSelector: map[string]string{
 					testTplLabelGPU: "h100",
@@ -158,7 +158,7 @@ func fullTestTemplate() *devpilotv1alpha1.DevBoxTemplate {
 				},
 				Tolerations: []corev1.Toleration{
 					{Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
-					{Key: "spot", Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoExecute, TolerationSeconds: new(int64(30))},
+					{Key: testQueueSpot, Operator: corev1.TolerationOpEqual, Value: testBoolTrue, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: new(int64(30))},
 				},
 				Scheduling: &devpilotv1alpha1.DevBoxScheduling{
 					StickyNodeAffinity: new(false),
@@ -202,16 +202,16 @@ func TestResolveEffectiveDevBoxNoTemplateAndErrors(t *testing.T) {
 	}
 
 	blankRef := box.DeepCopy()
-	blankRef.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "   "}
+	blankRef.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: testBlankSpaces}
 	got, err = ResolveEffectiveDevBox(t.Context(), nil, blankRef)
 	if err != nil || got != blankRef {
 		t.Fatalf("with blank templateRef got (%p, %v), want (%p, nil)", got, err, blankRef)
 	}
 
 	missingRef := box.DeepCopy()
-	missingRef.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "does-not-exist"}
+	missingRef.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: testMissingName}
 	_, err = ResolveEffectiveDevBox(t.Context(), c, missingRef)
-	if err == nil || !apierrors.IsNotFound(err) || !strings.Contains(err.Error(), "does-not-exist") {
+	if err == nil || !apierrors.IsNotFound(err) || !strings.Contains(err.Error(), testMissingName) {
 		t.Fatalf("missing template error = %v, want descriptive NotFound error", err)
 	}
 
@@ -243,6 +243,22 @@ func TestResolveEffectiveDevBoxInheritsAllDefaultsWithoutMutatingOriginal(t *tes
 		t.Fatal("expected DeepCopy, got same pointer")
 	}
 
+	assertInheritedCoreDefaults(t, eff)
+	assertInheritedAccessDockerLifecycle(t, eff)
+	assertInheritedSchedulingSecurityProbes(t, eff)
+
+	// Mutating eff must NOT touch original box.
+	const mutated = "mutated"
+	eff.Spec.NodeSelector[testTplLabelGPU] = mutated
+	eff.Spec.Env[0].Value = mutated
+	eff.Spec.Lifecycle.PostCreateCommand[0] = mutated
+	if !reflect.DeepEqual(orig, origSnapshot) {
+		t.Fatalf("original DevBox was mutated:\ngot  %+v\nwant %+v", orig, origSnapshot)
+	}
+}
+
+func assertInheritedCoreDefaults(t *testing.T, eff *devpilotv1alpha1.DevBox) {
+	t.Helper()
 	if eff.Spec.Image != testTplImage {
 		t.Errorf("Image = %q, want %q", eff.Spec.Image, testTplImage)
 	}
@@ -250,7 +266,7 @@ func TestResolveEffectiveDevBoxInheritsAllDefaultsWithoutMutatingOriginal(t *tes
 		t.Errorf("ImagePullSecrets = %+v, want 2 template pull secrets", eff.Spec.ImagePullSecrets)
 	}
 	if !reflect.DeepEqual(eff.Spec.Command, []string{"/usr/bin/python3"}) ||
-		!reflect.DeepEqual(eff.Spec.Args, []string{"-m", "http.server", "8080"}) {
+		!reflect.DeepEqual(eff.Spec.Args, []string{"-m", testHTTPServerModule, "8080"}) {
 		t.Errorf("Command/Args = %v / %v", eff.Spec.Command, eff.Spec.Args)
 	}
 	if eff.Spec.WorkingDir != testTplWorkDir {
@@ -273,6 +289,10 @@ func TestResolveEffectiveDevBoxInheritsAllDefaultsWithoutMutatingOriginal(t *tes
 	if len(eff.Spec.Volumes) != 2 {
 		t.Errorf("Volumes = %+v, want 2", eff.Spec.Volumes)
 	}
+}
+
+func assertInheritedAccessDockerLifecycle(t *testing.T, eff *devpilotv1alpha1.DevBox) {
+	t.Helper()
 	if eff.Spec.Access.SSH == nil || eff.Spec.Access.SSH.Shell != testTplShellBash ||
 		!eff.Spec.Access.SSH.AllowAgentForwarding || !eff.Spec.Access.SSH.AllowReversePortForwarding ||
 		!eff.Spec.Access.AutoWake || len(eff.Spec.Access.Ports) != 2 {
@@ -291,6 +311,10 @@ func TestResolveEffectiveDevBoxInheritsAllDefaultsWithoutMutatingOriginal(t *tes
 		len(eff.Spec.Lifecycle.PostCreateCommand) != 3 || len(eff.Spec.Lifecycle.PostStartCommand) != 3 {
 		t.Errorf("Lifecycle = %+v", eff.Spec.Lifecycle)
 	}
+}
+
+func assertInheritedSchedulingSecurityProbes(t *testing.T, eff *devpilotv1alpha1.DevBox) {
+	t.Helper()
 	if eff.Spec.NodeSelector[testTplLabelGPU] != "h100" || len(eff.Spec.Tolerations) != 2 {
 		t.Errorf("NodeSelector/Tolerations = %v / %+v", eff.Spec.NodeSelector, eff.Spec.Tolerations)
 	}
@@ -304,15 +328,6 @@ func TestResolveEffectiveDevBoxInheritsAllDefaultsWithoutMutatingOriginal(t *tes
 	}
 	if eff.Spec.ReadinessProbe == nil || eff.Spec.StartupProbe == nil {
 		t.Error("expected ReadinessProbe and StartupProbe to be inherited")
-	}
-
-	// Mutating eff must NOT touch original box.
-	const mutated = "mutated"
-	eff.Spec.NodeSelector[testTplLabelGPU] = mutated
-	eff.Spec.Env[0].Value = mutated
-	eff.Spec.Lifecycle.PostCreateCommand[0] = mutated
-	if !reflect.DeepEqual(orig, origSnapshot) {
-		t.Fatalf("original DevBox was mutated:\ngot  %+v\nwant %+v", orig, origSnapshot)
 	}
 }
 
@@ -390,7 +405,7 @@ func TestResolveEffectiveDevBoxOverridesAndConflictResolution(t *testing.T) {
 				"zone":          "az-1",
 			},
 			Tolerations: []corev1.Toleration{
-				{Key: "spot", Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoExecute, TolerationSeconds: new(int64(120))},
+				{Key: testQueueSpot, Operator: corev1.TolerationOpEqual, Value: testBoolTrue, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: new(int64(120))},
 				{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "ml", Effect: corev1.TaintEffectNoSchedule},
 			},
 			Security: &devpilotv1alpha1.DevBoxSecurity{
@@ -403,7 +418,12 @@ func TestResolveEffectiveDevBoxOverridesAndConflictResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveEffectiveDevBox() error = %v", err)
 	}
+	assertOverriddenCoreFields(t, eff)
+	assertOverriddenRuntimeAndSchedulingFields(t, eff)
+}
 
+func assertOverriddenCoreFields(t *testing.T, eff *devpilotv1alpha1.DevBox) {
+	t.Helper()
 	if eff.Spec.Image != testTplBoxImage {
 		t.Errorf("Image = %q, want %q", eff.Spec.Image, testTplBoxImage)
 	}
@@ -448,11 +468,14 @@ func TestResolveEffectiveDevBoxOverridesAndConflictResolution(t *testing.T) {
 	// Volumes: custom-data replaces datasets at /data, scratch inherited, models appended.
 	if len(eff.Spec.Volumes) != 3 ||
 		eff.Spec.Volumes[0].Name != "custom-data" ||
-		eff.Spec.Volumes[1].Name != "scratch" ||
+		eff.Spec.Volumes[1].Name != testScratchVolName ||
 		eff.Spec.Volumes[2].Name != "models" {
 		t.Errorf("Volumes = %+v", eff.Spec.Volumes)
 	}
+}
 
+func assertOverriddenRuntimeAndSchedulingFields(t *testing.T, eff *devpilotv1alpha1.DevBox) {
+	t.Helper()
 	// SSH: shell overridden to /bin/zsh, authorizedKeys inherited from template.
 	if eff.Spec.Access.SSH.Shell != testTplShellZsh || len(eff.Spec.Access.SSH.AuthorizedKeys) != 1 {
 		t.Errorf("SSH = %+v", eff.Spec.Access.SSH)

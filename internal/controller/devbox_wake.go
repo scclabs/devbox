@@ -270,7 +270,6 @@ func (s *WakeServer) executeWake(
 		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
 			Namespace: namespace,
 			Name:      name,
-			Phase:     box.Status.Phase,
 			Message:   "failed to resolve devbox template",
 		})
 		return
@@ -279,8 +278,6 @@ func (s *WakeServer) executeWake(
 		writeWakeJSON(w, http.StatusForbidden, WakeResponse{
 			Namespace: namespace,
 			Name:      name,
-			Phase:     box.Status.Phase,
-			Ready:     isDevBoxReady(box),
 			Message:   "auto-wake is disabled for this devbox",
 		})
 		return
@@ -331,7 +328,7 @@ func (s *WakeServer) executeWake(
 		return
 	}
 
-	s.waitForDevBoxReady(ctx, w, rdr, key, box, timeout)
+	s.waitForDevBoxReady(ctx, w, key, box, timeout)
 }
 
 func isAutoWakeAllowed(ctx context.Context, rdr client.Reader, box *devpilotv1alpha1.DevBox) (bool, error) {
@@ -351,7 +348,6 @@ func isAutoWakeAllowed(ctx context.Context, rdr client.Reader, box *devpilotv1al
 func (s *WakeServer) waitForDevBoxReady(
 	ctx context.Context,
 	w http.ResponseWriter,
-	rdr client.Reader,
 	key client.ObjectKey,
 	latest *devpilotv1alpha1.DevBox,
 	timeout time.Duration,
@@ -369,7 +365,7 @@ func (s *WakeServer) waitForDevBoxReady(
 			return
 		case <-ticker.C:
 			fresh := &devpilotv1alpha1.DevBox{}
-			if err := rdr.Get(waitCtx, key, fresh); err != nil {
+			if err := s.Client.Get(waitCtx, key, fresh); err != nil {
 				if apierrors.IsNotFound(err) {
 					writeWakeJSON(w, http.StatusNotFound, WakeResponse{
 						Namespace: key.Namespace,

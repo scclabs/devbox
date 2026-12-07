@@ -97,10 +97,10 @@ func TestStartCommand(t *testing.T) {
 		},
 		{
 			name:     "an explicit spec command wins over the image",
-			command:  []string{testPython, "-m", "http.server"},
+			command:  []string{testPython, "-m", testHTTPServerModule},
 			args:     []string{"8080"},
 			info:     ImageInfo{Cmd: []string{testShell}},
-			expected: []string{testPython, "-m", "http.server", "8080"},
+			expected: []string{testPython, "-m", testHTTPServerModule, "8080"},
 		},
 		{
 			name:     "an explicit shell command is not rewritten",
@@ -170,7 +170,7 @@ func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 				Image: testUbuntuImage,
 				RootDisk: devpilotv1alpha1.RootDiskSpec{
 					Size:             apiresource.MustParse("20Gi"),
-					StorageClassName: "block-nvme",
+					StorageClassName: testStorageClassNVMe,
 				},
 			},
 		}
@@ -220,7 +220,7 @@ func TestRootDiskMountsAndMetadataPropagation(t *testing.T) {
 
 	// Mutating unrelated dynamic labels/annotations does not alter specHash.
 	bMetaMutated := baseBox()
-	bMetaMutated.Labels[LabelKueueQueueName] = "spot"
+	bMetaMutated.Labels[LabelKueueQueueName] = testQueueSpot
 	bMetaMutated.Annotations["workspace.scclabs.dev/quota"] = "q2"
 	podMutated, err := r.buildPod(t.Context(), bMetaMutated, pvc, info, false)
 	if err != nil {
@@ -266,7 +266,7 @@ func TestContainerResourcesAndInstanceTypePropagation(t *testing.T) {
 
 	newBox := func() *devpilotv1alpha1.DevBox {
 		return &devpilotv1alpha1.DevBox{
-			ObjectMeta: metav1.ObjectMeta{Name: "box-res", Namespace: "team-a"},
+			ObjectMeta: metav1.ObjectMeta{Name: "box-res", Namespace: testNamespaceTeamA},
 			Spec: devpilotv1alpha1.DevBoxSpec{
 				Image: testUbuntuImage,
 				RootDisk: devpilotv1alpha1.RootDiskSpec{
@@ -480,7 +480,7 @@ func TestBuildPodArgsShmSizeAndAffinity(t *testing.T) {
 			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
 				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
 					MatchExpressions: []corev1.NodeSelectorRequirement{{
-						Key:      "nvidia.com/gpu.product",
+						Key:      testGPUNodeLabel,
 						Operator: corev1.NodeSelectorOpIn,
 						Values:   []string{"A100", "H100"},
 					}},
@@ -489,9 +489,9 @@ func TestBuildPodArgsShmSizeAndAffinity(t *testing.T) {
 		},
 	}
 	box := &devpilotv1alpha1.DevBox{
-		ObjectMeta: metav1.ObjectMeta{Name: "ai-box", Namespace: "team-a"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ai-box", Namespace: testNamespaceTeamA},
 		Spec: devpilotv1alpha1.DevBoxSpec{
-			Image:          "nvcr.io/nvidia/pytorch:25.08-py3",
+			Image:          testTplImage,
 			Args:           []string{"--bind", "0.0.0.0", "8888"},
 			ShmSizePercent: new(int32(25)),
 			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
@@ -690,9 +690,9 @@ func TestFindDevBoxPodLegacyAdoption(t *testing.T) {
 
 	// An unowned pod at the canonical name must be rejected rather than adopted.
 	unownedBox := &devpilotv1alpha1.DevBox{
-		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: testNS},
+		ObjectMeta: metav1.ObjectMeta{Name: testForeignName, Namespace: testNS},
 	}
-	unownedPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: testNS}}
+	unownedPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: testForeignName, Namespace: testNS}}
 	if err := c.Create(t.Context(), unownedPod); err != nil {
 		t.Fatal(err)
 	}
@@ -949,7 +949,7 @@ func TestBuildPodDockerIntegrationAndSpecHashInvariance(t *testing.T) {
 
 	dockerBox := plainBox.DeepCopy()
 	dockerBox.Spec.Docker = &devpilotv1alpha1.DockerSpec{Enabled: true}
-	dockerBox.Spec.NodeSelector = map[string]string{"gpu": testGPUModelVal}
+	dockerBox.Spec.NodeSelector = map[string]string{testTplLabelGPU: testGPUModelVal}
 
 	if _, err := rDisabled.buildPod(t.Context(), dockerBox, pvc, info, false); err == nil {
 		t.Fatal("buildPod(docker.enabled=true) succeeded with EnableDocker=false, want error")
@@ -988,7 +988,7 @@ func TestBuildPodDockerIntegrationAndSpecHashInvariance(t *testing.T) {
 	if !slices.Contains(podDocker.Spec.Containers[0].Command, "--docker") {
 		t.Fatalf("devbox container command %v missing --docker", podDocker.Spec.Containers[0].Command)
 	}
-	if podDocker.Spec.NodeSelector[testDockerLabelKey] != testDockerLabelVal || podDocker.Spec.NodeSelector["gpu"] != testGPUModelVal {
+	if podDocker.Spec.NodeSelector[testDockerLabelKey] != testDockerLabelVal || podDocker.Spec.NodeSelector[testTplLabelGPU] != testGPUModelVal {
 		t.Fatalf("pod NodeSelector = %v, want merged docker + spec selectors", podDocker.Spec.NodeSelector)
 	}
 	sc := podDocker.Spec.Containers[0].SecurityContext
@@ -1141,7 +1141,7 @@ func TestBuildPodVolumesConfigMapEmptyDirAndSubPath(t *testing.T) {
 				},
 				{
 					Name:      scratchVolName,
-					MountPath: "/scratch",
+					MountPath: CommitScratchMount,
 					EmptyDir:  &corev1.EmptyDirVolumeSource{SizeLimit: &scratchCap},
 				},
 				{
@@ -1176,7 +1176,7 @@ func TestBuildPodVolumesConfigMapEmptyDirAndSubPath(t *testing.T) {
 	if m := mountsByName[cfgVolName]; !m.ReadOnly || m.SubPath != cfgSubPath || m.MountPath != "/etc/app/app.yaml" {
 		t.Fatalf("ConfigMap mount = %+v, want ReadOnly=true SubPath=%s", m, cfgSubPath)
 	}
-	if m := mountsByName[scratchVolName]; m.ReadOnly || m.SubPath != "" || m.MountPath != "/scratch" {
+	if m := mountsByName[scratchVolName]; m.ReadOnly || m.SubPath != "" || m.MountPath != CommitScratchMount {
 		t.Fatalf("EmptyDir mount = %+v, want writable /scratch", m)
 	}
 	if m := mountsByName[weightsVolName]; m.SubPath != weightsSubPath {
@@ -1197,7 +1197,10 @@ func TestBuildPodEnvFromValidationAndInjection(t *testing.T) {
 	t.Parallel()
 
 	s := newPodTestScheme(t)
-	const envNS = "team-env"
+	const (
+		envNS          = "team-env"
+		userSecretName = "app-secrets"
+	)
 	managedSec := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "labeled-managed",
@@ -1206,7 +1209,7 @@ func TestBuildPodEnvFromValidationAndInjection(t *testing.T) {
 		},
 	}
 	userSec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "app-secrets", Namespace: envNS},
+		ObjectMeta: metav1.ObjectMeta{Name: userSecretName, Namespace: envNS},
 	}
 	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(managedSec, userSec).Build()
 	r := &DevBoxReconciler{
@@ -1223,7 +1226,7 @@ func TestBuildPodEnvFromValidationAndInjection(t *testing.T) {
 			Image: testUbuntuImage,
 			EnvFrom: []corev1.EnvFromSource{
 				{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-cfg"}}},
-				{Prefix: "APP_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-secrets"}}},
+				{Prefix: "APP_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: userSecretName}}},
 			},
 		},
 	}
@@ -1255,6 +1258,168 @@ func TestBuildPodEnvFromValidationAndInjection(t *testing.T) {
 			t.Fatalf("buildPod() accepted reserved envFrom prefix %q", prefix)
 		}
 	}
+
+	// spec.env[].valueFrom.secretKeyRef must enforce the same managed Secret barrier.
+	validEnvBox := box.DeepCopy()
+	validEnvBox.Spec.Env = []corev1.EnvVar{
+		{
+			Name: "APP_TOKEN",
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: userSecretName},
+					Key:                  "token",
+				},
+			},
+		},
+	}
+	if _, buildErr := r.buildPod(t.Context(), validEnvBox, pvc, info, false); buildErr != nil {
+		t.Fatalf("buildPod(valid env secretKeyRef) error = %v", buildErr)
+	}
+	for _, secName := range forbiddenSecrets {
+		badBox := box.DeepCopy()
+		badBox.Spec.Env = []corev1.EnvVar{
+			{
+				Name: "STOLEN",
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: secName},
+						Key:                  "key",
+					},
+				},
+			},
+		}
+		if _, buildErr := r.buildPod(t.Context(), badBox, pvc, info, false); buildErr == nil {
+			t.Fatalf("buildPod() accepted managed env secretKeyRef %q", secName)
+		}
+	}
+}
+
+func TestBuildPodEffectiveSecurityValidation(t *testing.T) {
+	t.Parallel()
+
+	s := newPodTestScheme(t)
+	r := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(s).Build(),
+		Scheme: s,
+		Config: Config{InitImage: testInitImage},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "guard-box-rootdisk", Namespace: "team-guard"}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	baseBox := func() *devpilotv1alpha1.DevBox {
+		return &devpilotv1alpha1.DevBox{
+			ObjectMeta: metav1.ObjectMeta{Name: "guard-box", Namespace: "team-guard"},
+			Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*devpilotv1alpha1.DevBox)
+	}{
+		{
+			name: "forbidden DEVBOX env",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Env = []corev1.EnvVar{{Name: "DEVBOX_OVERRIDE", Value: "1"}}
+			},
+		},
+		{
+			name: "forbidden NVIDIA env",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Env = []corev1.EnvVar{{Name: "NVIDIA_DRIVER_CAPABILITIES", Value: "all"}}
+			},
+		},
+		{
+			name: "forbidden LD_PRELOAD env",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Env = []corev1.EnvVar{{Name: envLDPreload, Value: "/evil.so"}}
+			},
+		},
+		{
+			name: "wildcard exists toleration",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Tolerations = []corev1.Toleration{{Operator: corev1.TolerationOpExists}}
+			},
+		},
+		{
+			name: "control-plane toleration",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Tolerations = []corev1.Toleration{{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.TolerationOpExists}}
+			},
+		},
+		{
+			name: "volume shadowing operator mount",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name: "shadow", MountPath: "/run", EmptyDir: &corev1.EmptyDirVolumeSource{},
+				}}
+			},
+		},
+		{
+			name: "volume under proc",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+					Name: "proc-vol", MountPath: "/proc/custom", EmptyDir: &corev1.EmptyDirVolumeSource{},
+				}}
+			},
+		},
+		{
+			name: "duplicate volume mountPath",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
+					{Name: "v1", MountPath: "/data", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					{Name: "v2", MountPath: "/data", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				}
+			},
+		},
+		{
+			name: "non-loopback readinessProbe host",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
+					HTTPGet: &corev1.HTTPGetAction{Host: "192.0.2.10", Path: "/", Port: intstr.FromInt32(80)},
+				}
+			},
+		},
+		{
+			name: "non-loopback startupProbe host",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
+					TCPSocket: &corev1.TCPSocketAction{Host: "10.0.0.1", Port: intstr.FromInt32(8080)},
+				}
+			},
+		},
+		{
+			name: "port 22 collision with SSH",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}}
+				b.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: "alt", Port: SSHPort}}
+			},
+		},
+		{
+			name: "reserved ssh port name",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{Name: SSHServicePortName, Port: 2222}}
+			},
+		},
+		{
+			name: "duplicate access port number",
+			mutate: func(b *devpilotv1alpha1.DevBox) {
+				b.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
+					{Name: testTplPortWeb, Port: 8080},
+					{Name: testPortAPI, Port: 8080},
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := baseBox()
+			tc.mutate(b)
+			if _, err := r.buildPod(t.Context(), b, pvc, info, false); err == nil {
+				t.Fatalf("buildPod(%s) succeeded, want validation error", tc.name)
+			}
+		})
+	}
 }
 
 func TestBuildPodWorkingDirSecurityLifecycleAndSSHExtensions(t *testing.T) {
@@ -1283,13 +1448,13 @@ func TestBuildPodWorkingDirSecurityLifecycleAndSSHExtensions(t *testing.T) {
 				SupplementalGroups: []int64{100, 200},
 			},
 			Lifecycle: devpilotv1alpha1.DevBoxLifecycle{
-				PostCreateCommand: []string{"/bin/sh", "-c", "touch /tmp/created"},
-				PostStartCommand:  []string{"/bin/sh", "-c", "echo started"},
+				PostCreateCommand: []string{testShPath, "-c", "touch /tmp/created"},
+				PostStartCommand:  []string{testShPath, "-c", "echo started"},
 			},
 			Access: devpilotv1alpha1.DevBoxAccess{
 				SSH: &devpilotv1alpha1.SSHAccess{
 					AuthorizedKeys:             []string{testUserKey},
-					Shell:                      "/bin/zsh",
+					Shell:                      testTplShellZsh,
 					AllowAgentForwarding:       true,
 					AllowReversePortForwarding: true,
 				},
@@ -1326,7 +1491,7 @@ func TestBuildPodWorkingDirSecurityLifecycleAndSSHExtensions(t *testing.T) {
 		"--workdir=" + workDir,
 		"--run-as-user=1000",
 		"--run-as-group=1001",
-		"--supplemental-groups=100,200",
+		"--supplemental-groups=100,200,2000",
 		`--post-create-cmd=["/bin/sh","-c","touch /tmp/created"]`,
 		`--post-start-cmd=["/bin/sh","-c","echo started"]`,
 		"--ssh-shell=/bin/zsh",
@@ -1336,6 +1501,34 @@ func TestBuildPodWorkingDirSecurityLifecycleAndSSHExtensions(t *testing.T) {
 		if !slices.Contains(flags, wantFlag) {
 			t.Fatalf("devbox-init flags %v missing %q", flags, wantFlag)
 		}
+	}
+
+	// FSGroup alone still passes --supplemental-groups=<fsGroup> to devbox-init.
+	fsOnly := box.DeepCopy()
+	fsOnly.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{
+		RunAsUser: new(int64(1000)),
+		FSGroup:   new(int64(2000)),
+	}
+	podFSOnly, err := r.buildPod(t.Context(), fsOnly, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(fsGroup only) error = %v", err)
+	}
+	if !slices.Contains(podFSOnly.Spec.Containers[0].Command, "--supplemental-groups=2000") {
+		t.Fatalf("FSGroup-only command %v missing --supplemental-groups=2000", podFSOnly.Spec.Containers[0].Command)
+	}
+
+	// Duplicate FSGroup already listed in SupplementalGroups is not emitted twice.
+	dedup := box.DeepCopy()
+	dedup.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{
+		FSGroup:            new(int64(200)),
+		SupplementalGroups: []int64{100, 200},
+	}
+	podDedup, err := r.buildPod(t.Context(), dedup, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(dedup fsGroup) error = %v", err)
+	}
+	if !slices.Contains(podDedup.Spec.Containers[0].Command, "--supplemental-groups=100,200") {
+		t.Fatalf("dedup FSGroup command %v missing --supplemental-groups=100,200", podDedup.Spec.Containers[0].Command)
 	}
 }
 
@@ -1424,9 +1617,9 @@ func TestBuildPodMultiAcceleratorGPU(t *testing.T) {
 	multiGPUCfg := Config{
 		InitImage: testInitImage,
 		GPUResources: map[corev1.ResourceName]string{
-			GPUResourceName:        testRuntimeNvidia,
-			"amd.com/gpu":          "",
-			"huawei.com/Ascend910": "ascend",
+			GPUResourceName: testRuntimeNvidia,
+			testAMDGPU:      "",
+			testAscendNPU:   testRuntimeAscend,
 		},
 	}
 	rMulti := &DevBoxReconciler{Client: fc, Scheme: s, Config: multiGPUCfg}
@@ -1440,7 +1633,7 @@ func TestBuildPodMultiAcceleratorGPU(t *testing.T) {
 				Limits: corev1.ResourceList{
 					corev1.ResourceCPU:    apiresource.MustParse("4"),
 					corev1.ResourceMemory: mem16,
-					"amd.com/gpu":         apiresource.MustParse("1"),
+					testAMDGPU:            apiresource.MustParse("1"),
 				},
 			},
 		},
@@ -1462,15 +1655,15 @@ func TestBuildPodMultiAcceleratorGPU(t *testing.T) {
 	// Ascend NPU sets configured RuntimeClassName="ascend".
 	ascendBox := amdBox.DeepCopy()
 	ascendBox.Spec.Resources.Limits = corev1.ResourceList{
-		corev1.ResourceCPU:     apiresource.MustParse("4"),
-		corev1.ResourceMemory:  mem16,
-		"huawei.com/Ascend910": apiresource.MustParse("1"),
+		corev1.ResourceCPU:    apiresource.MustParse("4"),
+		corev1.ResourceMemory: mem16,
+		testAscendNPU:         apiresource.MustParse("1"),
 	}
 	podAscend, err := rMulti.buildPod(t.Context(), ascendBox, pvc, info, false)
 	if err != nil {
 		t.Fatalf("buildPod(Ascend) error = %v", err)
 	}
-	if podAscend.Spec.RuntimeClassName == nil || *podAscend.Spec.RuntimeClassName != "ascend" {
+	if podAscend.Spec.RuntimeClassName == nil || *podAscend.Spec.RuntimeClassName != testRuntimeAscend {
 		t.Fatalf("Ascend RuntimeClassName = %v, want ascend", podAscend.Spec.RuntimeClassName)
 	}
 
@@ -1588,7 +1781,7 @@ func TestValidateImageAllowedAndSnapshotPinnedImage(t *testing.T) {
 	if err := validateImageAllowed(Config{}, "any.registry.local/img:v1"); err != nil {
 		t.Fatalf("empty allowlist rejected image: %v", err)
 	}
-	cfg := Config{AllowedImageRegistries: []string{"nvcr.io", "ghcr.io/scclabs/"}}
+	cfg := Config{AllowedImageRegistries: []string{testRegistryNVCR, "ghcr.io/scclabs/"}}
 	if err := validateImageAllowed(cfg, baseTag); err != nil {
 		t.Fatalf("allowed image rejected: %v", err)
 	}
@@ -1685,7 +1878,7 @@ func TestSpecHashV090FieldsMutateHash(t *testing.T) {
 	}
 
 	mutations := map[string]func(*devpilotv1alpha1.DevBox){
-		"workingDir": func(b *devpilotv1alpha1.DevBox) { b.Spec.WorkingDir = "/workspace" },
+		"workingDir": func(b *devpilotv1alpha1.DevBox) { b.Spec.WorkingDir = testTplWorkDir },
 		"envFrom": func(b *devpilotv1alpha1.DevBox) {
 			b.Spec.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cm"}}}}
 		},
@@ -1700,7 +1893,7 @@ func TestSpecHashV090FieldsMutateHash(t *testing.T) {
 		},
 		"postCreateCommand": func(b *devpilotv1alpha1.DevBox) { b.Spec.Lifecycle.PostCreateCommand = []string{"/bin/true"} },
 		"postStartCommand":  func(b *devpilotv1alpha1.DevBox) { b.Spec.Lifecycle.PostStartCommand = []string{"/bin/true"} },
-		"sshShell":          func(b *devpilotv1alpha1.DevBox) { b.Spec.Access.SSH.Shell = "/bin/zsh" },
+		"sshShell":          func(b *devpilotv1alpha1.DevBox) { b.Spec.Access.SSH.Shell = testTplShellZsh },
 		"sshAgentForward":   func(b *devpilotv1alpha1.DevBox) { b.Spec.Access.SSH.AllowAgentForwarding = true },
 		"sshReverseForward": func(b *devpilotv1alpha1.DevBox) { b.Spec.Access.SSH.AllowReversePortForwarding = true },
 	}

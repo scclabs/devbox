@@ -109,6 +109,7 @@ const (
 
 // DevBoxSpec defines the desired state of DevBox.
 // +kubebuilder:validation:XValidation:rule="(has(self.templateRef) && size(self.templateRef.name) > 0) || (has(self.image) && size(self.image) > 0)",message="either spec.image or spec.templateRef.name must be set"
+// +kubebuilder:validation:XValidation:rule="(has(self.templateRef) && size(self.templateRef.name) > 0) || !has(self.rootDisk) || !has(self.rootDisk.size) || quantity(self.rootDisk.size).compareTo(quantity('0')) > 0",message="rootDisk.size must be greater than zero when spec.templateRef is not set"
 // +kubebuilder:validation:XValidation:rule="!has(self.startupProbe) || !has(self.startupProbe.successThreshold) || self.startupProbe.successThreshold == 1",message="startupProbe.successThreshold must be 1"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.rootDisk) || !has(oldSelf.rootDisk.size) || !has(self.rootDisk) || !has(self.rootDisk.size) || quantity(self.rootDisk.size).compareTo(quantity(oldSelf.rootDisk.size)) >= 0",message="rootDisk.size may only grow"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.docker) || !has(oldSelf.docker.dataDisk) || !has(oldSelf.docker.dataDisk.size) || !has(self.docker) || !has(self.docker.dataDisk) || !has(self.docker.dataDisk.size) || quantity(self.docker.dataDisk.size).compareTo(quantity(oldSelf.docker.dataDisk.size)) >= 0",message="docker.dataDisk.size may only grow"
@@ -164,14 +165,16 @@ type DevBoxSpec struct {
 	// +kubebuilder:validation:XValidation:rule="size(self) == 0 || self == '/' || (self.startsWith('/') && !self.endsWith('/') && !self.contains('//') && !self.split('/').exists(seg, seg == '.' || seg == '..'))",message="workingDir must be a clean normalized absolute path"
 	WorkingDir string `json:"workingDir,omitempty"`
 
-	// env is appended to the container environment. DEVBOX_*, NVIDIA_*, and
-	// dynamic loader override variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)
+	// env is appended to the container environment. DEVBOX_*, NVIDIA_*,
+	// dynamic loader override variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH),
+	// and secretKeyRef references to managed DevBox Secrets (*-hostkey, *-registry)
 	// are forbidden.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))",message="spec.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || !has(e.valueFrom.secretKeyRef.name) || (!e.valueFrom.secretKeyRef.name.endsWith('-hostkey') && !e.valueFrom.secretKeyRef.name.endsWith('-registry')))",message="spec.env valueFrom.secretKeyRef must not reference managed DevBox hostkey or registry Secrets"
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
 	// envFrom loads environment variables from ConfigMaps or Secrets in the same
@@ -212,9 +215,8 @@ type DevBoxSpec struct {
 	Zone string `json:"zone,omitempty"`
 
 	// rootDisk configures the persistent overlay upperdir block volume.
-	// Defaults to 100Gi when omitted.
+	// Defaults to 100Gi when omitted and no DevBoxTemplate overrides it.
 	// +optional
-	// +kubebuilder:default={size: "100Gi"}
 	RootDisk RootDiskSpec `json:"rootDisk,omitempty"`
 
 	// volumes are extra shared data mounts; they are never captured by a commit.
@@ -282,8 +284,8 @@ type DevBoxScheduling struct {
 	// Always forces pre-pull on such GPU DevBoxes when not cached; Never
 	// disables it. GPUs injected at admission by an instance-type webhook are
 	// not visible in spec.resources, so those DevBoxes are not pre-pulled.
+	// Defaults to Auto when omitted and no DevBoxTemplate overrides it.
 	// +optional
-	// +kubebuilder:default=Auto
 	Prepull PrepullPolicy `json:"prepull,omitempty"`
 
 	// affinity specifies optional Kubernetes scheduling affinity (such as
@@ -305,12 +307,11 @@ const DefaultRootDiskSize = "100Gi"
 // Immutability of storageClassName while a root disk claim exists is enforced
 // by the validating webhook (which can inspect status.rootDiskPVC so
 // ResetRootDisk and default backfill remain possible).
-// +kubebuilder:validation:XValidation:rule="!has(self.size) || quantity(self.size).compareTo(quantity('0')) > 0",message="rootDisk.size must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.size) || quantity(self.size).compareTo(quantity('0')) >= 0",message="rootDisk.size must not be negative"
 type RootDiskSpec struct {
 	// size is the volume size; online expansion is supported, shrinking is not.
-	// Defaults to 100Gi when omitted.
+	// Defaults to 100Gi when omitted and no DevBoxTemplate overrides it.
 	// +optional
-	// +kubebuilder:default="100Gi"
 	// +kubebuilder:validation:XIntOrString
 	Size resource.Quantity `json:"size,omitempty"`
 

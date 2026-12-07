@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,7 +32,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -43,6 +46,8 @@ const (
 	testWakePathValid   = "/wake/team-a/dev-1"
 	testWakeSSHURI      = "ssh://dev-1-team-a@ssh.example.com:2222"
 	testWakeWebURL      = "https://web-dev-1-team-a.dev.example.com/"
+	testWakeReadyReason = "PodReady"
+	testWakeReadyMsg    = "ready"
 )
 
 func decodeWakeResponse(t *testing.T, rec *httptest.ResponseRecorder) WakeResponse {
@@ -185,6 +190,62 @@ func TestWakeServerStartAndShutdown(t *testing.T) {
 	}
 }
 
+type countingWakeReader struct {
+	client.Reader
+	gets atomic.Int32
+}
+
+func (c *countingWakeReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets.Add(1)
+	return c.Reader.Get(ctx, key, obj, opts...)
+}
+
+type countingWakeClient struct {
+	client.Client
+	gets atomic.Int32
+}
+
+func (c *countingWakeClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets.Add(1)
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestWakeServerWaitPollsCachedClient(t *testing.T) {
+	t.Parallel()
+
+	s := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "dev-1", Namespace: testNamespaceTeamA},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:        testUbuntuImage,
+			DesiredState: devpilotv1alpha1.DesiredStateRunning,
+			Access:       devpilotv1alpha1.DevBoxAccess{AutoWake: true},
+		},
+		Status: devpilotv1alpha1.DevBoxStatus{Phase: devpilotv1alpha1.PhaseStarting},
+	}
+	baseClient := fake.NewClientBuilder().WithScheme(s).WithObjects(box).Build()
+	cached := &countingWakeClient{Client: baseClient}
+	apiReader := &countingWakeReader{Reader: baseClient}
+
+	srv := NewWakeServer(cached, apiReader, testWakeAddr)
+	srv.PollInterval = 15 * time.Millisecond
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testWakePathValid+"?wait=true&timeout=80ms", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("wait timeout status = %d, want 503", rec.Code)
+	}
+	if got := apiReader.gets.Load(); got != 1 {
+		t.Fatalf("APIReader.Get calls = %d, want 1 (initial read only)", got)
+	}
+	if got := cached.gets.Load(); got < 2 {
+		t.Fatalf("cached Client.Get calls = %d, want >= 2 during wait loop", got)
+	}
+}
+
 var _ = Describe("DevBox WakeServer", func() {
 	var (
 		namespace string
@@ -224,14 +285,19 @@ var _ = Describe("DevBox WakeServer", func() {
 		Expect(resp.Message).To(ContainSubstring("not found"))
 	})
 
-	It("fails closed with 403 when spec.access.autoWake is false", func() {
+	It("fails closed with 403 without leaking state when spec.access.autoWake is false", func() {
 		box := newTestDevBox("no-wake", namespace)
 		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		box.Status.Phase = devpilotv1alpha1.PhaseRunning
+		upsertCondition(&box.Status.Conditions, ConditionReady, metav1.ConditionTrue, testWakeReadyReason, testWakeReadyMsg, box.Generation)
+		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
 		rec, resp := doWake(http.MethodPost, fmt.Sprintf(testWakePathFmt, namespace, box.Name))
 		Expect(rec.Code).To(Equal(http.StatusForbidden))
 		Expect(resp.Message).To(ContainSubstring("disabled"))
+		Expect(resp.Phase).To(BeEmpty(), "403 must not disclose phase of a DevBox without autoWake")
+		Expect(resp.Ready).To(BeFalse(), "403 must not disclose readiness of a DevBox without autoWake")
 
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(box), box)).To(Succeed())
 		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
@@ -245,9 +311,9 @@ var _ = Describe("DevBox WakeServer", func() {
 		box.Status.Phase = devpilotv1alpha1.PhaseRunning
 		box.Status.Endpoints = &devpilotv1alpha1.DevBoxEndpoints{
 			SSH:   testWakeSSHURI,
-			Ports: map[string]string{"web": testWakeWebURL},
+			Ports: map[string]string{testTplPortWeb: testWakeWebURL},
 		}
-		upsertCondition(&box.Status.Conditions, ConditionReady, metav1.ConditionTrue, "PodReady", "ready", box.Generation)
+		upsertCondition(&box.Status.Conditions, ConditionReady, metav1.ConditionTrue, testWakeReadyReason, testWakeReadyMsg, box.Generation)
 		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
 		rec, resp := doWake(http.MethodGet, fmt.Sprintf(testWakePathFmt, namespace, box.Name))
@@ -330,7 +396,7 @@ var _ = Describe("DevBox WakeServer", func() {
 			}
 			updated.Status.Phase = devpilotv1alpha1.PhaseRunning
 			updated.Status.Endpoints = &devpilotv1alpha1.DevBoxEndpoints{SSH: testWakeSSHURI}
-			upsertCondition(&updated.Status.Conditions, ConditionReady, metav1.ConditionTrue, "PodReady", "ready", updated.Generation)
+			upsertCondition(&updated.Status.Conditions, ConditionReady, metav1.ConditionTrue, testWakeReadyReason, testWakeReadyMsg, updated.Generation)
 			_ = k8sClient.Status().Update(ctx, updated)
 		}()
 

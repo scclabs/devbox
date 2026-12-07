@@ -120,7 +120,7 @@ func TestDevBoxStateCollector(t *testing.T) {
 					Resources: corev1.ResourceList{
 						corev1.ResourceCPU:    apiresource.MustParse("500m"),
 						corev1.ResourceMemory: apiresource.MustParse("2Gi"),
-						"amd.com/gpu":         apiresource.MustParse("1"),
+						testAMDGPU:            apiresource.MustParse("1"),
 					},
 				},
 			},

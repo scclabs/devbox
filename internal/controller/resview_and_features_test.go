@@ -50,7 +50,7 @@ func (f *fakeIdleChecker) CheckIdle(_ context.Context, _ *corev1.Pod, _ time.Dur
 }
 
 func TestExecIdleCheckerRefusesUnmanagedPod(t *testing.T) {
-	checker := &ExecIdleChecker{Config: &rest.Config{Host: "https://127.0.0.1:6443"}}
+	checker := &ExecIdleChecker{Config: &rest.Config{Host: testLoopbackAPIServer}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foreign-pod", Namespace: "sec-ns"}}
 	if _, err := checker.CheckIdle(context.Background(), pod, time.Minute); !errors.Is(err, errResourceNotOwned) {
 		t.Fatalf("expected errResourceNotOwned for unmanaged pod, got %v", err)
@@ -99,8 +99,8 @@ var _ = Describe("ResourceView, Secret Volumes, Snapshot Clone/Restore, and Idle
 		r.Config.EnableResourceView = true
 		podOn, err := r.buildPod(ctx, box, pvc, info, false)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(podOn.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationResViewEnable, "true"))
-		Expect(podOn.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationResViewSingleProcessOOM, "true"))
+		Expect(podOn.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationResViewEnable, testBoolTrue))
+		Expect(podOn.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationResViewSingleProcessOOM, testBoolTrue))
 		Expect(podOn.Annotations[AnnotationSpecHash]).To(Equal(podOff.Annotations[AnnotationSpecHash]))
 	})
 

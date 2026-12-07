@@ -71,11 +71,11 @@ func TestPodDiagnosticsCheckerOwnershipChecks(t *testing.T) {
 		t.Fatal("PodDiagnosticsChecker without rest.Config should return error")
 	}
 
-	checker := &PodDiagnosticsChecker{Config: &rest.Config{Host: "https://127.0.0.1:6443"}}
+	checker := &PodDiagnosticsChecker{Config: &rest.Config{Host: testLoopbackAPIServer}}
 
 	unownedCases := []*corev1.Pod{
 		nil,
-		{ObjectMeta: metav1.ObjectMeta{Name: "foreign"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: testForeignName}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "no-devbox-label", Labels: map[string]string{LabelManagedBy: ValueManagedBy}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "wrong-manager", Labels: map[string]string{LabelManagedBy: "other", LabelDevBoxName: "box"}}},
 	}
@@ -225,36 +225,23 @@ func TestReconcileDiagnosticsLifecycle(t *testing.T) {
 		},
 	}
 
-	// Disabled interval -> no-op.
-	if next, err := r.ReconcileDiagnostics(t.Context(), box, pod, checker, 0, now); err != nil || next != 0 || checker.calls != 0 {
-		t.Fatalf("interval=0 got (%v, %v, calls=%d), want (0, nil, 0)", next, err, checker.calls)
-	}
+	// Disabled interval, unowned pod, and non-running DevBox are no-ops.
+	assertDiagNoOp(t, r, box, pod, checker, 0, now, "interval=0")
 
-	// Unowned pod -> no-op.
 	foreignPod := pod.DeepCopy()
 	foreignPod.Labels[LabelDevBoxName] = "other-box"
-	if next, err := r.ReconcileDiagnostics(t.Context(), box, foreignPod, checker, interval, now); err != nil || next != 0 || checker.calls != 0 {
-		t.Fatalf("unowned pod got (%v, %v, calls=%d), want (0, nil, 0)", next, err, checker.calls)
-	}
+	assertDiagNoOp(t, r, box, foreignPod, checker, interval, now, "unowned pod")
 
-	// Non-running DevBox -> no-op.
 	stoppedBox := box.DeepCopy()
 	stoppedBox.Status.Phase = devpilotv1alpha1.PhaseStopped
-	if next, err := r.ReconcileDiagnostics(t.Context(), stoppedBox, pod, checker, interval, now); err != nil || next != 0 || checker.calls != 0 {
-		t.Fatalf("stopped box got (%v, %v, calls=%d), want (0, nil, 0)", next, err, checker.calls)
-	}
+	assertDiagNoOp(t, r, stoppedBox, pod, checker, interval, now, "stopped box")
 
 	// First sample collects full state and returns full interval.
 	next, err := r.ReconcileDiagnostics(t.Context(), box, pod, checker, interval, now)
 	if err != nil || next != interval || checker.calls != 1 {
 		t.Fatalf("first sample got (%v, %v, calls=%d), want (%v, nil, 1)", next, err, checker.calls, interval)
 	}
-	d := box.Status.Diagnostics
-	if d == nil || d.RootDiskPercent != 91 || d.RootDiskUsedBytes != 91<<30 || d.RootDiskTotalBytes != 100<<30 ||
-		d.OOMKills != 3 || !d.GPUActive || d.LastOOMAt == nil || !d.LastOOMAt.Time.Equal(oomAt) ||
-		d.SampledAt == nil || !d.SampledAt.Time.Equal(now) {
-		t.Fatalf("unexpected sampled diagnostics: %+v", d)
-	}
+	assertFirstDiagnosticsSample(t, box.Status.Diagnostics, oomAt, now)
 	if len(drainEvents(rec)) != 2 {
 		t.Fatal("expected DiskPressure and OOMKilled warning events on first sample")
 	}
@@ -265,11 +252,11 @@ func TestReconcileDiagnosticsLifecycle(t *testing.T) {
 		t.Fatalf("within interval got (%v, %v, calls=%d), want (3m, nil, 1)", next, err, checker.calls)
 	}
 
-	// Reconcile at interval boundary with checker error: preserves existing diagnostics and returns error + interval.
+	// Reconcile at interval boundary with checker error: preserves existing diagnostics and backs off for interval without failing reconcile.
 	checker.err = errors.New("spdy timeout")
 	next, err = r.ReconcileDiagnostics(t.Context(), box, pod, checker, interval, now.Add(interval))
-	if err == nil || next != interval || checker.calls != 2 {
-		t.Fatalf("error sample got (%v, %v, calls=%d), want (%v, err, 2)", next, err, checker.calls, interval)
+	if err != nil || next != interval || checker.calls != 2 {
+		t.Fatalf("error sample got (%v, %v, calls=%d), want (%v, nil, 2)", next, err, checker.calls, interval)
 	}
 	if box.Status.Diagnostics.RootDiskPercent != 91 {
 		t.Fatalf("existing diagnostics should be preserved on error, got %+v", box.Status.Diagnostics)
@@ -290,5 +277,38 @@ func TestReconcileDiagnosticsLifecycle(t *testing.T) {
 	}
 	if conditionOf(box, ConditionDiskPressure) != nil || conditionOf(box, ConditionOOMKilled) != nil {
 		t.Fatalf("conditions should clear after recovery: %+v", box.Status.Conditions)
+	}
+}
+
+func assertDiagNoOp(
+	t *testing.T,
+	r *DevBoxReconciler,
+	box *devpilotv1alpha1.DevBox,
+	pod *corev1.Pod,
+	checker *fakeDiagnosticsChecker,
+	interval time.Duration,
+	now time.Time,
+	label string,
+) {
+	t.Helper()
+	next, err := r.ReconcileDiagnostics(t.Context(), box, pod, checker, interval, now)
+	if err != nil || next != 0 || checker.calls != 0 {
+		t.Fatalf("%s got (%v, %v, calls=%d), want (0, nil, 0)", label, next, err, checker.calls)
+	}
+}
+
+func assertFirstDiagnosticsSample(t *testing.T, d *devpilotv1alpha1.DevBoxDiagnostics, oomAt, now time.Time) {
+	t.Helper()
+	if d == nil {
+		t.Fatal("sampled diagnostics is nil")
+	}
+	if d.RootDiskPercent != 91 || d.RootDiskUsedBytes != 91<<30 || d.RootDiskTotalBytes != 100<<30 {
+		t.Fatalf("unexpected sampled disk metrics: %+v", d)
+	}
+	if d.OOMKills != 3 || !d.GPUActive {
+		t.Fatalf("unexpected sampled OOM/GPU metrics: %+v", d)
+	}
+	if d.LastOOMAt == nil || !d.LastOOMAt.Time.Equal(oomAt) || d.SampledAt == nil || !d.SampledAt.Time.Equal(now) {
+		t.Fatalf("unexpected sampled timestamps: %+v", d)
 	}
 }

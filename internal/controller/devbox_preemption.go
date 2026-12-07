@@ -155,4 +155,5 @@ func (r *DevBoxReconciler) markPreempted(box *devpilotv1alpha1.DevBox, reason, m
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 	r.setCondition(box, ConditionPreempted, metav1ConditionTrue, reason, message)
 	r.eventf(box, corev1.EventTypeWarning, "Preempted", message)
+	RecordLifecycleEvent(lifecycleEventPreempted)
 }

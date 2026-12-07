@@ -559,7 +559,7 @@ func makeRealisticClusterPod(i int) *corev1.Pod {
 			}},
 			Containers: []corev1.Container{{
 				Name:  MainContainerName,
-				Image: "nvcr.io/nvidia/pytorch:25.08-py3",
+				Image: testTplImage,
 				Env:   env,
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{

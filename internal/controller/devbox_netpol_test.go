@@ -59,7 +59,7 @@ func TestTenantNetworkPolicyRules(t *testing.T) {
 			Access: devpilotv1alpha1.DevBoxAccess{
 				SSH: &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}},
 				Ports: []devpilotv1alpha1.DevBoxPort{
-					{Name: "web", Port: 8080, Protocol: ProtocolHTTP},
+					{Name: testTplPortWeb, Port: 8080, Protocol: ProtocolHTTP},
 					{Name: "db", Port: 5432, Protocol: ProtocolTCP},
 				},
 			},
@@ -115,8 +115,9 @@ func TestTenantNetworkPolicyRules(t *testing.T) {
 		t.Fatalf("Egress[1] should allow same-namespace pods, got %+v", np.Spec.Egress[1])
 	}
 	ipBlock := np.Spec.Egress[2].To[0].IPBlock
-	if ipBlock == nil || ipBlock.CIDR != "0.0.0.0/0" || !slices.Equal(ipBlock.Except, []string{cloudMetadataLinkLocalCIDR}) {
-		t.Fatalf("Egress[2] IPBlock = %+v, want 0.0.0.0/0 except %s", ipBlock, cloudMetadataLinkLocalCIDR)
+	wantExcept := []string{cloudMetadataLinkLocalCIDR, alibabaMetadataCIDR}
+	if ipBlock == nil || ipBlock.CIDR != "0.0.0.0/0" || !slices.Equal(ipBlock.Except, wantExcept) {
+		t.Fatalf("Egress[2] IPBlock = %+v, want 0.0.0.0/0 except %v", ipBlock, wantExcept)
 	}
 }
 

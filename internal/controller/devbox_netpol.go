@@ -40,8 +40,10 @@ const (
 
 	dnsServicePort int32 = 53
 	// cloudMetadataLinkLocalCIDR blocks link-local and cloud metadata IMDS
-	// endpoints (169.254.169.254/32 across AWS/GCP/Alibaba/OpenStack/Azure).
+	// endpoints (169.254.169.254/32 across AWS/GCP/OpenStack/Azure).
 	cloudMetadataLinkLocalCIDR = "169.254.0.0/16"
+	// alibabaMetadataCIDR blocks the Alibaba Cloud metadata service endpoint.
+	alibabaMetadataCIDR = "100.100.100.200/32"
 )
 
 // ensureTenantNetworkPolicy reconciles the optional tenant isolation
@@ -144,12 +146,12 @@ func tenantNetworkPolicy(box *devpilotv1alpha1.DevBox) *networkingv1.NetworkPoli
 			},
 		},
 		{
-			// Allow external egress while blocking link-local / cloud IMDS (169.254.0.0/16).
+			// Allow external egress while blocking link-local / cloud IMDS endpoints.
 			To: []networkingv1.NetworkPolicyPeer{
 				{
 					IPBlock: &networkingv1.IPBlock{
 						CIDR:   "0.0.0.0/0",
-						Except: []string{cloudMetadataLinkLocalCIDR},
+						Except: []string{cloudMetadataLinkLocalCIDR, alibabaMetadataCIDR},
 					},
 				},
 			},

@@ -35,6 +35,8 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
+const opFieldReason = "Reason"
+
 var opTestCounter int
 
 var _ = Describe("DevBoxOperation Controller", func() {
@@ -302,17 +304,14 @@ var _ = Describe("DevBoxOperation Controller", func() {
 	})
 
 	It("rejects Rebase onto a disallowed image registry without mutating the DevBox", func() {
-		const (
-			fieldReason        = "Reason"
-			allowedRebaseImage = "nvcr.io/nvidia/pytorch:25.11-py3"
-		)
+		const allowedRebaseImage = "nvcr.io/nvidia/pytorch:25.11-py3"
 		box := newTestDevBox("rebase-reg-guard", namespace)
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		boxKey := client.ObjectKeyFromObject(box)
 		_, err := reconcileOnce(boxRec, boxKey)
 		Expect(err).NotTo(HaveOccurred())
 
-		opRec.Config.AllowedImageRegistries = []string{"nvcr.io", "ghcr.io/scclabs/"}
+		opRec.Config.AllowedImageRegistries = []string{testRegistryNVCR, "ghcr.io/scclabs/"}
 
 		badOp := &devpilotv1alpha1.DevBoxOperation{
 			ObjectMeta: metav1.ObjectMeta{Name: "rebase-blocked", Namespace: namespace},
@@ -325,7 +324,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(k8sClient.Create(ctx, badOp)).To(Succeed())
 		got := reconcileOp(client.ObjectKeyFromObject(badOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(fieldReason, "ImageRegistryForbidden")))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, reasonImageRegistryForbidden)))
 
 		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
 		Expect(box.Status.PendingRebaseImage).To(BeEmpty())
@@ -401,6 +400,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(snap.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationSnapshotBaseImage, testDevBoxImage))
 		Expect(snap.Annotations).To(HaveKeyWithValue(devpilotv1alpha1.AnnotationSnapshotBaseDigest, testDigest))
 		Expect(snap.Annotations).To(HaveKeyWithValue(annotationSnapshotOperation, op.Name))
+		Expect(snap.Annotations).To(HaveKeyWithValue(annotationSnapshotOperationUID, string(got.UID)))
 		Expect(snap.Spec.VolumeSnapshotClassName).To(HaveValue(Equal(testSnapshotClass)))
 		Expect(snap.Spec.Source.PersistentVolumeClaimName).To(HaveValue(Equal(box.Name + RootDiskPVCSuffix)))
 
@@ -424,10 +424,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 	})
 
 	It("enforces Snapshot consistency modes, snapshot class mapping, collision detection, and error handling", func() {
-		const (
-			fieldReason     = "Reason"
-			offlineSnapName = "offline-snap"
-		)
+		const offlineSnapName = "offline-snap"
 		box := newTestDevBox("snap-err-box", namespace)
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		boxKey := client.ObjectKeyFromObject(box)
@@ -448,7 +445,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(k8sClient.Create(ctx, noClassOp)).To(Succeed())
 		got := reconcileOp(client.ObjectKeyFromObject(noClassOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(fieldReason, "SnapshotClassUnavailable")))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, "SnapshotClassUnavailable")))
 
 		opRec.Config.DefaultSnapshotClasses = map[string]string{testStorageClassNVMe: testSnapshotClass}
 
@@ -464,7 +461,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(k8sClient.Create(ctx, offlineFailOp)).To(Succeed())
 		got = reconcileOp(client.ObjectKeyFromObject(offlineFailOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(fieldReason, reasonDevBoxNotStopped)))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, reasonDevBoxNotStopped)))
 
 		By("failing Freeze on a non-freeze CSI driver")
 		freezeFailOp := &devpilotv1alpha1.DevBoxOperation{
@@ -478,7 +475,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(k8sClient.Create(ctx, freezeFailOp)).To(Succeed())
 		got = reconcileOp(client.ObjectKeyFromObject(freezeFailOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(fieldReason, "FreezeUnsupported")))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, "FreezeUnsupported")))
 
 		By("failing with FlushFailed when Sync flusher returns an error")
 		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
@@ -498,7 +495,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(k8sClient.Create(ctx, flushFailOp)).To(Succeed())
 		got = reconcileOp(client.ObjectKeyFromObject(flushFailOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(fieldReason, "FlushFailed")))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, "FlushFailed")))
 		opRec.Flusher = nil
 
 		By("failing with SnapshotAlreadyExists on name collision with an unrelated VolumeSnapshot")
@@ -520,7 +517,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(k8sClient.Create(ctx, collisionOp)).To(Succeed())
 		got = reconcileOp(client.ObjectKeyFromObject(collisionOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(fieldReason, "SnapshotAlreadyExists")))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, reasonSnapshotAlreadyExists)))
 
 		By("failing with SnapshotFailed when the CSI snapshot controller reports status.error")
 		errSnapOp := &devpilotv1alpha1.DevBoxOperation{
@@ -544,7 +541,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 
 		got = reconcileOp(client.ObjectKeyFromObject(errSnapOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(fieldReason, "SnapshotFailed")))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, "SnapshotFailed")))
 		Expect(got.Status.Message).To(ContainSubstring("backend pool full"))
 
 		By("succeeding with OfflineOnly once the pod is deleted")
@@ -613,5 +610,140 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		got = reconcileOp(client.ObjectKeyFromObject(freezeOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
 		Expect(got.Status.SnapshotName).To(Equal(freezeSnapName))
+	})
+
+	It("rejects reused Snapshot operation names, mismatched RestoreRootDisk digests, and resolves template image on Rebase", func() {
+		By("refusing to adopt a VolumeSnapshot whose operation UID or DevBox label does not match")
+		box := newTestDevBox("uid-guard-box", namespace)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		boxKey := client.ObjectKeyFromObject(box)
+		_, err := reconcileOnce(boxRec, boxKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		opRec.Config.DefaultSnapshotClasses = map[string]string{testStorageClassNVMe: testSnapshotClass}
+		staleSnap := &snapshotv1.VolumeSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "reused-snap",
+				Namespace: namespace,
+				Labels:    map[string]string{LabelDevBoxName: box.Name},
+				Annotations: map[string]string{
+					annotationSnapshotOperation:    "reused-op-name",
+					annotationSnapshotOperationUID: "old-operation-uid",
+				},
+			},
+			Spec: snapshotv1.VolumeSnapshotSpec{
+				VolumeSnapshotClassName: new(testSnapshotClass),
+				Source:                  snapshotv1.VolumeSnapshotSource{PersistentVolumeClaimName: new(box.Name + RootDiskPVCSuffix)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, staleSnap)).To(Succeed())
+		reusedOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "reused-op-name", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName:   box.Name,
+				Type:         devpilotv1alpha1.OperationTypeSnapshot,
+				SnapshotName: "reused-snap",
+			},
+		}
+		Expect(k8sClient.Create(ctx, reusedOp)).To(Succeed())
+		got := reconcileOp(client.ObjectKeyFromObject(reusedOp))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, reasonSnapshotAlreadyExists)))
+
+		By("failing RestoreRootDisk with SnapshotBaseImageMismatch when snapshot base-digest differs from activeImageDigest")
+		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
+		box.Status.Phase = devpilotv1alpha1.PhaseStopped
+		box.Status.ActiveImageDigest = testDigest
+		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
+
+		mismatchSnap := &snapshotv1.VolumeSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "mismatch-snap",
+				Namespace: namespace,
+				Annotations: map[string]string{
+					devpilotv1alpha1.AnnotationSnapshotBaseDigest: "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+				},
+			},
+			Spec: snapshotv1.VolumeSnapshotSpec{
+				VolumeSnapshotClassName: new(testSnapshotClass),
+				Source:                  snapshotv1.VolumeSnapshotSource{PersistentVolumeClaimName: new(box.Name + RootDiskPVCSuffix)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, mismatchSnap)).To(Succeed())
+		mismatchSnap.Status = &snapshotv1.VolumeSnapshotStatus{ReadyToUse: new(true)}
+		Expect(k8sClient.Status().Update(ctx, mismatchSnap)).To(Succeed())
+
+		restoreOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "restore-mismatch", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName:   box.Name,
+				Type:         devpilotv1alpha1.OperationTypeRestoreRootDisk,
+				SnapshotName: "mismatch-snap",
+			},
+		}
+		Expect(k8sClient.Create(ctx, restoreOp)).To(Succeed())
+		got = reconcileOp(client.ObjectKeyFromObject(restoreOp))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, "SnapshotBaseImageMismatch")))
+
+		By("resolving DevBoxTemplate defaults.image when Rebase omits targetImage on a templated DevBox")
+		tplName := fmt.Sprintf("op-rebase-tpl-%d", opTestCounter)
+		const tplImage = "nvcr.io/nvidia/pytorch:25.12-py3"
+		tpl := &devpilotv1alpha1.DevBoxTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: tplName},
+			Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+				Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{Image: tplImage},
+			},
+		}
+		Expect(k8sClient.Create(ctx, tpl)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, tpl))).To(Succeed())
+		})
+
+		tplBox := newTestDevBox("tpl-rebase-box", namespace)
+		tplBox.Spec.Image = ""
+		tplBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: tplName}
+		Expect(k8sClient.Create(ctx, tplBox)).To(Succeed())
+		tplBoxKey := client.ObjectKeyFromObject(tplBox)
+
+		tplRebaseOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "rebase-from-tpl", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: tplBox.Name,
+				Type:       devpilotv1alpha1.OperationTypeRebase,
+			},
+		}
+		Expect(k8sClient.Create(ctx, tplRebaseOp)).To(Succeed())
+		got = reconcileOp(client.ObjectKeyFromObject(tplRebaseOp))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
+		Expect(k8sClient.Get(ctx, tplBoxKey, tplBox)).To(Succeed())
+		Expect(tplBox.Status.PendingRebaseImage).To(Equal(tplImage))
+
+		By("failing with TargetImageRequired when neither targetImage, spec.image, template, nor activeImage is set")
+		emptyTplName := fmt.Sprintf("op-empty-tpl-%d", opTestCounter)
+		emptyTpl := &devpilotv1alpha1.DevBoxTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: emptyTplName},
+		}
+		Expect(k8sClient.Create(ctx, emptyTpl)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, emptyTpl))).To(Succeed())
+		})
+
+		noImgBox := newTestDevBox("no-img-rebase-box", namespace)
+		noImgBox.Spec.Image = ""
+		noImgBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: emptyTplName}
+		Expect(k8sClient.Create(ctx, noImgBox)).To(Succeed())
+
+		emptyRebaseOp := &devpilotv1alpha1.DevBoxOperation{
+			ObjectMeta: metav1.ObjectMeta{Name: "rebase-empty-img", Namespace: namespace},
+			Spec: devpilotv1alpha1.DevBoxOperationSpec{
+				DevBoxName: noImgBox.Name,
+				Type:       devpilotv1alpha1.OperationTypeRebase,
+			},
+		}
+		Expect(k8sClient.Create(ctx, emptyRebaseOp)).To(Succeed())
+		got = reconcileOp(client.ObjectKeyFromObject(emptyRebaseOp))
+		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, "TargetImageRequired")))
 	})
 })

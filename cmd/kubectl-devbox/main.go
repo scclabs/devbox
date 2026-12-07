@@ -159,8 +159,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 			return 0
 		}
 		_, _ = fmt.Fprintf(a.stderr, "error: %v\n", err)
-		var usageErr *usageError
-		if errors.As(err, &usageErr) {
+		if _, ok := errors.AsType[*usageError](err); ok {
 			return 2
 		}
 		return 1

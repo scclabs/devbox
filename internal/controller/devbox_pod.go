@@ -617,18 +617,50 @@ const (
 	reservedEnvPrefixDevBox     = "DEVBOX_"
 	reservedEnvPrefixNVIDIA     = "NVIDIA_"
 	reservedEnvPrefixLoader     = "LD_"
+	envLDPreload                = "LD_PRELOAD"
+	envLDAudit                  = "LD_AUDIT"
+	envLDLibraryPath            = "LD_LIBRARY_PATH"
+	shmMountPath                = "/dev/shm"
+	loopbackIPv4                = "127.0.0.1"
+	loopbackHostname            = "localhost"
 )
 
-// validateExtraVolumes rejects user volumes and envFrom entries that attempt to
-// mount a DevBox-managed root disk, Docker disk, commit clone PVC, or
-// operator-managed Secret, or that use an unsafe subPath or reserved env prefix.
+var (
+	forbiddenControllerEnvNames = map[string]struct{}{
+		envLDPreload:     {},
+		envLDAudit:       {},
+		envLDLibraryPath: {},
+	}
+	forbiddenControllerTolerationKeys = map[string]struct{}{
+		"node-role.kubernetes.io/control-plane": {},
+		"node-role.kubernetes.io/master":        {},
+	}
+	operatorOwnedMountPaths = []string{
+		RootDiskMountPath,
+		DockerDataMountPath,
+		InitMountPath,
+		SSHMountPath,
+		DockerMountPath,
+		shmMountPath,
+	}
+	kernelPseudoMountPaths = []string{"/proc", "/sys", "/dev"}
+)
+
+// validateExtraVolumes rejects user volumes, env/envFrom entries, tolerations,
+// probes, and access settings that violate operator security invariants
+// (including defaults merged from a DevBoxTemplate or submitted when admission
+// webhooks are disabled).
 func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
 	ownRoot := rootDiskClaimName(box)
 	ownDocker := dockerDiskClaimName(box)
+	seenMountPaths := make(map[string]string, len(box.Spec.Volumes))
 	for _, extra := range extraVolumes(box) {
 		if extra.SubPath != "" && !isCleanRelativeSubPath(extra.SubPath) {
 			return fmt.Errorf("volume %q has invalid subPath %q: must be a clean relative path without leading '/', '.', or '..'",
 				extra.Name, extra.SubPath)
+		}
+		if err := validateVolumeMountPath(extra.Name, extra.MountPath, seenMountPaths); err != nil {
+			return err
 		}
 		if extra.PersistentVolumeClaim != nil {
 			claim := strings.TrimSpace(extra.PersistentVolumeClaim.ClaimName)
@@ -661,7 +693,157 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 			}
 		}
 	}
-	return r.validateEnvFrom(ctx, box)
+	if err := r.validateEnv(ctx, box); err != nil {
+		return err
+	}
+	if err := r.validateEnvFrom(ctx, box); err != nil {
+		return err
+	}
+	return validateEffectivePodSecurity(box)
+}
+
+func (r *DevBoxReconciler) validateEnv(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	for i, entry := range box.Spec.Env {
+		switch {
+		case strings.HasPrefix(entry.Name, reservedEnvPrefixDevBox):
+			return fmt.Errorf("env[%d] name %q must not start with reserved prefix %s", i, entry.Name, reservedEnvPrefixDevBox)
+		case strings.HasPrefix(entry.Name, reservedEnvPrefixNVIDIA):
+			return fmt.Errorf("env[%d] name %q must not start with reserved prefix %s", i, entry.Name, reservedEnvPrefixNVIDIA)
+		default:
+			if _, blocked := forbiddenControllerEnvNames[entry.Name]; blocked {
+				return fmt.Errorf("env[%d] name %q is forbidden in spec.env", i, entry.Name)
+			}
+		}
+		if entry.ValueFrom == nil || entry.ValueFrom.SecretKeyRef == nil {
+			continue
+		}
+		secName := strings.TrimSpace(entry.ValueFrom.SecretKeyRef.Name)
+		if secName == "" {
+			continue
+		}
+		if err := r.validateManagedSecretRef(ctx, box.Namespace, secName, fmt.Sprintf("env[%d]", i), "spec.env"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateVolumeMountPath(volName, mountPath string, seen map[string]string) error {
+	if !isCleanAbsPath(mountPath, false) {
+		return fmt.Errorf("volume %q has invalid mountPath %q: must be a clean non-root absolute path", volName, mountPath)
+	}
+	for _, owned := range operatorOwnedMountPaths {
+		if mountPath == owned || strings.HasPrefix(mountPath, owned+"/") || strings.HasPrefix(owned, mountPath+"/") {
+			return fmt.Errorf("volume %q mountPath %q must not shadow or mount inside %s", volName, mountPath, owned)
+		}
+	}
+	for _, sys := range kernelPseudoMountPaths {
+		if mountPath == sys || strings.HasPrefix(mountPath, sys+"/") {
+			return fmt.Errorf("volume %q mountPath %q must not shadow or mount inside %s", volName, mountPath, sys)
+		}
+	}
+	if prev, dup := seen[mountPath]; dup {
+		return fmt.Errorf("volume %q mountPath %q is already used by volume %q", volName, mountPath, prev)
+	}
+	seen[mountPath] = volName
+	return nil
+}
+
+func validateEffectivePodSecurity(box *devpilotv1alpha1.DevBox) error {
+	if box.Spec.WorkingDir != "" && !isCleanAbsPath(box.Spec.WorkingDir, true) {
+		return fmt.Errorf("workingDir %q must be a clean normalized absolute path", box.Spec.WorkingDir)
+	}
+	for i, t := range box.Spec.Tolerations {
+		if t.Key == "" && t.Operator == corev1.TolerationOpExists {
+			return fmt.Errorf("tolerations[%d]: wildcard Exists toleration without a key is forbidden", i)
+		}
+		if _, blocked := forbiddenControllerTolerationKeys[t.Key]; blocked {
+			return fmt.Errorf("tolerations[%d]: tolerating %q is forbidden", i, t.Key)
+		}
+	}
+	if err := validateControllerProbeHost("readinessProbe", box.Spec.ReadinessProbe); err != nil {
+		return err
+	}
+	if err := validateControllerProbeHost("startupProbe", box.Spec.StartupProbe); err != nil {
+		return err
+	}
+	if box.Spec.Access.SSH != nil && box.Spec.Access.SSH.Shell != "" {
+		sh := box.Spec.Access.SSH.Shell
+		if !isCleanAbsPath(sh, false) || hasWhitespaceOrControl(sh) {
+			return fmt.Errorf("access.ssh.shell %q must be a clean non-root absolute path without whitespace", sh)
+		}
+	}
+	sshOn := sshEnabled(box)
+	seenPorts := make(map[int32]string, len(box.Spec.Access.Ports))
+	for i, p := range box.Spec.Access.Ports {
+		if p.Name == SSHServicePortName {
+			return fmt.Errorf("access.ports[%d] name %q is reserved for the operator's SSH port", i, p.Name)
+		}
+		if sshOn && p.Port == SSHPort {
+			return fmt.Errorf("access.ports[%d] port %d is reserved by the built-in SSH server", i, p.Port)
+		}
+		if prev, dup := seenPorts[p.Port]; dup {
+			return fmt.Errorf("access.ports[%d] port %d is already used by %q", i, p.Port, prev)
+		}
+		seenPorts[p.Port] = p.Name
+	}
+	return nil
+}
+
+func validateControllerProbeHost(fieldName string, p *devpilotv1alpha1.DevBoxProbe) error {
+	if p == nil {
+		return nil
+	}
+	check := func(host string) error {
+		h := strings.TrimSpace(host)
+		if h == "" || h == loopbackIPv4 || h == loopbackHostname {
+			return nil
+		}
+		return fmt.Errorf("%s host %q must be empty or loopback (%s/%s)", fieldName, host, loopbackIPv4, loopbackHostname)
+	}
+	if p.HTTPGet != nil {
+		if err := check(p.HTTPGet.Host); err != nil {
+			return err
+		}
+	}
+	if p.TCPSocket != nil {
+		if err := check(p.TCPSocket.Host); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isCleanAbsPath(p string, allowRoot bool) bool {
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	if p == "/" {
+		return allowRoot
+	}
+	if strings.HasSuffix(p, "/") || strings.Contains(p, "//") {
+		return false
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func hasWhitespaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *DevBoxReconciler) validateEnvFrom(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
@@ -931,7 +1113,7 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 	mounts := []corev1.VolumeMount{
 		{Name: InitVolumeName, MountPath: InitMountPath},
 		{Name: RootDiskVolumeName, MountPath: RootDiskMountPath},
-		{Name: ShmVolumeName, MountPath: "/dev/shm"},
+		{Name: ShmVolumeName, MountPath: shmMountPath},
 	}
 	if dockerPersistent(box) {
 		mounts = append(mounts, corev1.VolumeMount{
@@ -1021,9 +1203,9 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo) []string {
 		if sec.RunAsGroup != nil {
 			argv = append(argv, "--run-as-group="+strconv.FormatInt(*sec.RunAsGroup, 10))
 		}
-		if len(sec.SupplementalGroups) > 0 {
-			gids := make([]string, 0, len(sec.SupplementalGroups))
-			for _, gid := range sec.SupplementalGroups {
+		if supGroups := effectiveSupplementalGroups(sec); len(supGroups) > 0 {
+			gids := make([]string, 0, len(supGroups))
+			for _, gid := range supGroups {
 				gids = append(gids, strconv.FormatInt(gid, 10))
 			}
 			argv = append(argv, "--supplemental-groups="+strings.Join(gids, ","))
@@ -1056,6 +1238,25 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo) []string {
 	}
 	argv = append(argv, "--")
 	return append(argv, user...)
+}
+
+// effectiveSupplementalGroups merges spec.security.supplementalGroups with
+// spec.security.fsGroup (deduplicated, preserving order) so devbox-init retains
+// volume FSGroup membership when dropping privileges via setgroups.
+func effectiveSupplementalGroups(sec *devpilotv1alpha1.DevBoxSecurity) []int64 {
+	if sec == nil {
+		return nil
+	}
+	groups := make([]int64, 0, len(sec.SupplementalGroups)+1)
+	for _, gid := range sec.SupplementalGroups {
+		if !slices.Contains(groups, gid) {
+			groups = append(groups, gid)
+		}
+	}
+	if sec.FSGroup != nil && !slices.Contains(groups, *sec.FSGroup) {
+		groups = append(groups, *sec.FSGroup)
+	}
+	return groups
 }
 
 // volumes lists the pod volumes: the helper binary, the root disk and shared

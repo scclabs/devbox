@@ -36,27 +36,27 @@ func TestParseSSHEndpoint(t *testing.T) {
 		{
 			name: "gateway URI with custom port",
 			raw:  "ssh://pytorch-ml-1234abcd@gw.example.com:2222",
-			want: sshTarget{User: "pytorch-ml-1234abcd", Host: "gw.example.com", Port: "2222"},
+			want: sshTarget{User: "pytorch-ml-1234abcd", Host: testGWHost, Port: "2222"},
 		},
 		{
 			name: "gateway URI default port 22",
 			raw:  "ssh://alice@gw.example.com",
-			want: sshTarget{User: "alice", Host: "gw.example.com", Port: "22"},
+			want: sshTarget{User: "alice", Host: testGWHost, Port: "22"},
 		},
 		{
 			name: "gateway URI without user defaults to root",
 			raw:  "ssh://gw.example.com:2200",
-			want: sshTarget{User: defaultSSHUser, Host: "gw.example.com", Port: "2200"},
+			want: sshTarget{User: defaultSSHUser, Host: testGWHost, Port: "2200"},
 		},
 		{
 			name: "IPv6 host with port",
 			raw:  "ssh://dev@[::1]:2222",
-			want: sshTarget{User: "dev", Host: "::1", Port: "2222"},
+			want: sshTarget{User: testDevToken, Host: "::1", Port: "2222"},
 		},
 		{
 			name: "schemeless user@host:port",
 			raw:  "dev@10.0.0.5:2222",
-			want: sshTarget{User: "dev", Host: "10.0.0.5", Port: "2222"},
+			want: sshTarget{User: testDevToken, Host: "10.0.0.5", Port: "2222"},
 		},
 		{
 			name:    "empty endpoint",
@@ -86,6 +86,36 @@ func TestParseSSHEndpoint(t *testing.T) {
 		{
 			name:    "newline injection rejected",
 			raw:     "ssh://root@gw.example.com:22\nProxyCommand id",
+			wantErr: true,
+		},
+		{
+			name:    "url-encoded @ in user rejected",
+			raw:     "ssh://alice%40evil.com@gw.example.com:22",
+			wantErr: true,
+		},
+		{
+			name:    "url-encoded percent token expansion in user rejected",
+			raw:     "ssh://root%25h@gw.example.com:22",
+			wantErr: true,
+		},
+		{
+			name:    "url-encoded quote in user rejected",
+			raw:     "ssh://root%22x@gw.example.com:22",
+			wantErr: true,
+		},
+		{
+			name:    "url-encoded wildcard in host rejected",
+			raw:     "ssh://root@gw%2aexample.com:22",
+			wantErr: true,
+		},
+		{
+			name:    "non-ASCII user rejected",
+			raw:     "ssh://%c3%bcser@gw.example.com:22",
+			wantErr: true,
+		},
+		{
+			name:    "plus sign in port rejected",
+			raw:     "ssh://root@gw.example.com:+22",
 			wantErr: true,
 		},
 	}
@@ -124,13 +154,13 @@ func TestSplitSSHExtraArgs(t *testing.T) {
 		},
 		{
 			name:    "remote command only",
-			extra:   []string{"nvidia-smi", "-L"},
-			wantCmd: []string{"nvidia-smi", "-L"},
+			extra:   []string{testNvidiaSMI, "-L"},
+			wantCmd: []string{testNvidiaSMI, "-L"},
 		},
 		{
 			name:     "ssh flags only",
-			extra:    []string{"-v", "-L", "8080:127.0.0.1:8080", "-i", "/tmp/id_ed25519"},
-			wantOpts: []string{"-v", "-L", "8080:127.0.0.1:8080", "-i", "/tmp/id_ed25519"},
+			extra:    []string{"-v", "-L", testForwardSpec, "-i", "/tmp/id_ed25519"},
+			wantOpts: []string{"-v", "-L", testForwardSpec, "-i", "/tmp/id_ed25519"},
 		},
 		{
 			name:     "flags followed by remote command",
@@ -164,10 +194,10 @@ func TestSSHConfigBlockIdempotency(t *testing.T) {
 	t.Parallel()
 
 	cfgPath := filepath.Join(t.TempDir(), ".ssh", "config")
-	target1 := sshTarget{User: "ml-team-box-1234", Host: "gw.example.com", Port: "2222"}
+	target1 := sshTarget{User: "ml-team-box-1234", Host: testGWHost, Port: "2222"}
 
 	// First write creates directory + file with 0600 permissions.
-	if err := writeSSHConfigFile(cfgPath, "ml-team", "pytorch", target1); err != nil {
+	if err := writeSSHConfigFile(cfgPath, testNS, testBoxName, target1); err != nil {
 		t.Fatalf("first writeSSHConfigFile: %v", err)
 	}
 	firstBytes, err := os.ReadFile(cfgPath)
@@ -183,7 +213,7 @@ func TestSSHConfigBlockIdempotency(t *testing.T) {
 	}
 	content := string(firstBytes)
 	for _, want := range []string{
-		"# BEGIN DEVBOX ml-team/pytorch",
+		testBeginMarker,
 		"Host devbox-pytorch",
 		"HostName gw.example.com",
 		"Port 2222",
@@ -197,7 +227,7 @@ func TestSSHConfigBlockIdempotency(t *testing.T) {
 	}
 
 	// Second write with identical target must be byte-for-byte identical.
-	if err := writeSSHConfigFile(cfgPath, "ml-team", "pytorch", target1); err != nil {
+	if err := writeSSHConfigFile(cfgPath, testNS, testBoxName, target1); err != nil {
 		t.Fatalf("second writeSSHConfigFile: %v", err)
 	}
 	secondBytes, err := os.ReadFile(cfgPath)
@@ -220,7 +250,7 @@ func TestSSHConfigBlockIdempotency(t *testing.T) {
 	}
 
 	updatedTarget1 := sshTarget{User: "ml-team-box-9999", Host: "gw2.example.com", Port: "2200"}
-	if err := writeSSHConfigFile(cfgPath, "ml-team", "pytorch", updatedTarget1); err != nil {
+	if err := writeSSHConfigFile(cfgPath, testNS, testBoxName, updatedTarget1); err != nil {
 		t.Fatalf("update first devbox: %v", err)
 	}
 
@@ -229,7 +259,7 @@ func TestSSHConfigBlockIdempotency(t *testing.T) {
 		t.Fatalf("read final config: %v", err)
 	}
 	finalContent := string(finalRaw)
-	if strings.Count(finalContent, "# BEGIN DEVBOX ml-team/pytorch") != 1 {
+	if strings.Count(finalContent, testBeginMarker) != 1 {
 		t.Errorf("expected exactly 1 ml-team/pytorch block:\n%s", finalContent)
 	}
 	if !strings.Contains(finalContent, "Host github.com") {
@@ -238,7 +268,7 @@ func TestSSHConfigBlockIdempotency(t *testing.T) {
 	if !strings.Contains(finalContent, "HostName gw2.example.com") || !strings.Contains(finalContent, "Port 2200") {
 		t.Errorf("first devbox block not updated in place:\n%s", finalContent)
 	}
-	if strings.Contains(finalContent, "gw.example.com") {
+	if strings.Contains(finalContent, testGWHost) {
 		t.Errorf("stale host remained after update:\n%s", finalContent)
 	}
 	if !strings.Contains(finalContent, "# BEGIN DEVBOX team-b/trainer") ||
@@ -250,7 +280,7 @@ func TestSSHConfigBlockIdempotency(t *testing.T) {
 func TestSSHConfigRejectsMalformedMarkersAndInjection(t *testing.T) {
 	t.Parallel()
 
-	block, err := renderSSHConfigBlock("default", "demo", sshTarget{
+	block, err := renderSSHConfigBlock(defaultNamespace, testDemoBox, sshTarget{
 		User: defaultSSHUser, Host: loopbackAddr, Port: "2222",
 	})
 	if err != nil {
@@ -259,20 +289,74 @@ func TestSSHConfigRejectsMalformedMarkersAndInjection(t *testing.T) {
 
 	// Unclosed begin marker must error rather than corrupting user config.
 	unclosed := "Host foo\n# BEGIN DEVBOX default/demo\nHost devbox-demo\n"
-	if _, err := upsertSSHConfigContent(unclosed, "default", "demo", block); err == nil {
+	if _, err := upsertSSHConfigContent(unclosed, defaultNamespace, testDemoBox, block); err == nil {
 		t.Fatalf("expected error on unclosed marker")
 	}
 
 	// Orphan end marker must error.
 	orphanEnd := "# END DEVBOX default/demo\n"
-	if _, err := upsertSSHConfigContent(orphanEnd, "default", "demo", block); err == nil {
+	if _, err := upsertSSHConfigContent(orphanEnd, defaultNamespace, testDemoBox, block); err == nil {
 		t.Fatalf("expected error on orphan end marker")
 	}
 
 	// Directive injection via newline in host must be rejected.
-	if _, err := renderSSHConfigBlock("default", "demo", sshTarget{
+	if _, err := renderSSHConfigBlock(defaultNamespace, testDemoBox, sshTarget{
 		User: defaultSSHUser, Host: "gw.example.com\nProxyCommand evil", Port: "22",
 	}); err == nil {
 		t.Fatalf("expected error on newline injection in host")
+	}
+
+	// Strict allowlists must reject SSH metacharacters and non-ASCII in user/host.
+	for _, badUser := range []string{
+		"a@b", "a%h", `a"b`, "a'b", "a=b", "a*b", "a?b", `a\b`, "a:b", "üser",
+	} {
+		if _, err := renderSSHConfigBlock(defaultNamespace, testDemoBox, sshTarget{
+			User: badUser, Host: testGWHost, Port: "22",
+		}); err == nil {
+			t.Errorf("expected error for unsafe SSH user %q", badUser)
+		}
+	}
+	for _, badHost := range []string{
+		"a@b", "gw%h.com", `gw"x`, "gw'x", "gw=x", "gw*.com", "gw?.com", `gw\x`, "gw.exämple.com",
+	} {
+		if _, err := renderSSHConfigBlock(defaultNamespace, testDemoBox, sshTarget{
+			User: defaultSSHUser, Host: badHost, Port: "22",
+		}); err == nil {
+			t.Errorf("expected error for unsafe SSH host %q", badHost)
+		}
+	}
+
+	// Namespace and DevBox name must satisfy DNS-1123 validation.
+	for _, badNS := range []string{"Default", "ns/evil", "ns*", "-ns", "a.b"} {
+		if _, err := renderSSHConfigBlock(badNS, testDemoBox, sshTarget{
+			User: defaultSSHUser, Host: testGWHost, Port: "22",
+		}); err == nil {
+			t.Errorf("expected error for non-DNS-1123 namespace %q", badNS)
+		}
+	}
+	for _, badName := range []string{"Demo", "demo*", "demo%h", "-demo", "demo/bad"} {
+		if _, err := renderSSHConfigBlock(defaultNamespace, badName, sshTarget{
+			User: defaultSSHUser, Host: testGWHost, Port: "22",
+		}); err == nil {
+			t.Errorf("expected error for non-DNS-1123 devbox name %q", badName)
+		}
+	}
+}
+
+func TestValidatePortForwardSpec(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{"8080", "2222:22", "0:8080", "65535:65535"} {
+		if err := validatePortForwardSpec(valid); err != nil {
+			t.Errorf("validatePortForwardSpec(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"", ":80", "80:", "1:2:3", "--kubeconfig=/etc/shadow",
+		"-1:80", "+80:80", "70000:80", "80:0", "80:70000", "80:http",
+	} {
+		if err := validatePortForwardSpec(invalid); err == nil {
+			t.Errorf("validatePortForwardSpec(%q) = nil, want error", invalid)
+		}
 	}
 }

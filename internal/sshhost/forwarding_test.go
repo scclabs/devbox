@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -43,6 +44,11 @@ const (
 	testLoopbackListen = "127.0.0.1:0"
 	testHomeEnvKey     = "HOME"
 	testWorkDirPath    = "/workspace"
+	testHostLocalhost  = "localhost"
+	testLoopbackIPv6   = "::1"
+	testWildcardIPv4   = "0.0.0.0"
+	testPrivateIPv4    = "10.0.0.1"
+	testExampleHost    = "example.com"
 )
 
 func dialWithConfig(t *testing.T, cfg Config) *ssh.Client {
@@ -146,59 +152,17 @@ func TestServeAgentForwardingEndToEndAndCleanup(t *testing.T) {
 		t.Fatalf("read SSH_AUTH_SOCK: %v", err)
 	}
 	sockPath := strings.TrimSpace(line)
-	if !strings.HasPrefix(sockPath, shortBase+string(os.PathSeparator)) || filepath.Base(sockPath) != "agent.sock" {
+	if !strings.HasPrefix(sockPath, shortBase+string(os.PathSeparator)) ||
+		filepath.Base(sockPath) != agentSocketFileName {
 		t.Fatalf("unexpected SSH_AUTH_SOCK = %q (base %q)", sockPath, shortBase)
 	}
 	agentDir := filepath.Dir(sockPath)
-	if !strings.HasPrefix(filepath.Base(agentDir), "agent-") {
+	if !strings.HasPrefix(filepath.Base(agentDir), agentDirPrefix) {
 		t.Fatalf("unexpected agent dir name: %q", agentDir)
 	}
 
-	dirInfo, err := os.Stat(agentDir)
-	if err != nil {
-		t.Fatalf("stat agent dir: %v", err)
-	}
-	if dirInfo.Mode().Perm() != 0o700 {
-		t.Errorf("agent dir mode = %#o, want 0700", dirInfo.Mode().Perm())
-	}
-	sockInfo, err := os.Stat(sockPath)
-	if err != nil {
-		t.Fatalf("stat agent socket: %v", err)
-	}
-	if sockInfo.Mode()&os.ModeSocket == 0 || sockInfo.Mode().Perm() != 0o600 {
-		t.Errorf("agent socket mode = %s (%#o), want unix socket 0600", sockInfo.Mode(), sockInfo.Mode().Perm())
-	}
-
-	// Connect to the forwarded Unix socket and verify list + sign round-trip.
-	unixConn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
-	if err != nil {
-		t.Fatalf("dial agent socket: %v", err)
-	}
-	agClient := agent.NewClient(unixConn)
-	keys, err := agClient.List()
-	if err != nil {
-		_ = unixConn.Close()
-		t.Fatalf("agent List: %v", err)
-	}
-	if len(keys) != 1 || keys[0].Comment != "devbox-agent-test" {
-		_ = unixConn.Close()
-		t.Fatalf("agent keys = %+v, want 1 key with comment devbox-agent-test", keys)
-	}
-	challenge := []byte("devbox-agent-forwarding-challenge")
-	sig, err := agClient.Sign(keys[0], challenge)
-	if err != nil {
-		_ = unixConn.Close()
-		t.Fatalf("agent Sign: %v", err)
-	}
-	_ = unixConn.Close()
-
-	pubKey, err := ssh.ParsePublicKey(keys[0].Marshal())
-	if err != nil {
-		t.Fatalf("parse agent pubkey: %v", err)
-	}
-	if err := pubKey.Verify(challenge, sig); err != nil {
-		t.Fatalf("verify agent signature: %v", err)
-	}
+	assertAgentSocketPermissions(t, agentDir, sockPath)
+	verifyForwardedAgentRoundTrip(t, sockPath)
 
 	_ = stdin.Close()
 	if err := sess.Wait(); err != nil {
@@ -217,23 +181,74 @@ func TestServeAgentForwardingEndToEndAndCleanup(t *testing.T) {
 	}
 }
 
+func assertAgentSocketPermissions(t *testing.T, agentDir, sockPath string) {
+	t.Helper()
+	dirInfo, err := os.Stat(agentDir)
+	if err != nil {
+		t.Fatalf("stat agent dir: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("agent dir mode = %#o, want 0700", dirInfo.Mode().Perm())
+	}
+	sockInfo, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat agent socket: %v", err)
+	}
+	if sockInfo.Mode()&os.ModeSocket == 0 || sockInfo.Mode().Perm() != 0o600 {
+		t.Errorf("agent socket mode = %s (%#o), want unix socket 0600", sockInfo.Mode(), sockInfo.Mode().Perm())
+	}
+}
+
+func verifyForwardedAgentRoundTrip(t *testing.T, sockPath string) {
+	t.Helper()
+	// Connect to the forwarded Unix socket and verify list + sign round-trip.
+	unixConn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial agent socket: %v", err)
+	}
+	agClient := agent.NewClient(unixConn)
+	keys, err := agClient.List()
+	if err != nil {
+		_ = unixConn.Close()
+		t.Fatalf("agent List: %v", err)
+	}
+	if len(keys) != 1 || keys[0].Comment != "devbox-agent-test" {
+		_ = unixConn.Close()
+		t.Fatalf("agent keys = %+v, want 1 key with comment devbox-agent-test", keys)
+	}
+	challenge := []byte("devbox-agent-forwarding-challenge")
+	sig, err := agClient.Sign(keys[0], challenge)
+	_ = unixConn.Close()
+	if err != nil {
+		t.Fatalf("agent Sign: %v", err)
+	}
+
+	pubKey, err := ssh.ParsePublicKey(keys[0].Marshal())
+	if err != nil {
+		t.Fatalf("parse agent pubkey: %v", err)
+	}
+	if err := pubKey.Verify(challenge, sig); err != nil {
+		t.Fatalf("verify agent signature: %v", err)
+	}
+}
+
 func TestNormalizeReverseBindAddr(t *testing.T) {
 	cases := map[string]struct {
 		wantAddr string
 		wantOK   bool
 	}{
-		"":            {loopbackIPv4, true},
-		"localhost":   {loopbackIPv4, true},
-		"LOCALHOST":   {loopbackIPv4, true},
-		"127.0.0.1":   {loopbackIPv4, true},
-		"::1":         {"::1", true},
-		"0.0.0.0":     {"", false},
-		"::":          {"", false},
-		"*":           {"", false},
-		"10.0.0.1":    {"", false},
-		"127.0.0.2":   {"", false},
-		"example.com": {"", false},
-		"[::1]":       {"", false},
+		"":                {loopbackIPv4, true},
+		testHostLocalhost: {loopbackIPv4, true},
+		"LOCALHOST":       {loopbackIPv4, true},
+		loopbackIPv4:      {loopbackIPv4, true},
+		testLoopbackIPv6:  {testLoopbackIPv6, true},
+		testWildcardIPv4:  {"", false},
+		"::":              {"", false},
+		"*":               {"", false},
+		testPrivateIPv4:   {"", false},
+		"127.0.0.2":       {"", false},
+		testExampleHost:   {"", false},
+		"[::1]":           {"", false},
 	}
 	for input, tc := range cases {
 		got, ok := normalizeReverseBindAddr(input)
@@ -272,7 +287,7 @@ func TestServeReversePortForwardingLoopbackSecurityAndEcho(t *testing.T) {
 	})
 
 	// Non-loopback and wildcard bind addresses MUST always be rejected.
-	for _, badAddr := range []string{"0.0.0.0", "::", "*", "10.0.0.1", "192.168.1.5", "example.com"} {
+	for _, badAddr := range []string{testWildcardIPv4, "::", "*", testPrivateIPv4, "192.168.1.5", testExampleHost} {
 		ok, _, err := conn.SendRequest(tcpipForwardRequestType, true,
 			ssh.Marshal(tcpipForwardPayload{BindAddr: badAddr, BindPort: 0}))
 		if err != nil {
@@ -357,7 +372,7 @@ func TestServeReversePortForwardingNormalizesEmptyAndLocalhost(t *testing.T) {
 	defer func() { _ = cConn.Close() }()
 	go ssh.DiscardRequests(reqs)
 
-	for _, bindAddr := range []string{"", "localhost"} {
+	for _, bindAddr := range []string{"", testHostLocalhost} {
 		ok, reply, err := cConn.SendRequest(tcpipForwardRequestType, true,
 			ssh.Marshal(tcpipForwardPayload{BindAddr: bindAddr, BindPort: 0}))
 		if err != nil || !ok {
@@ -671,5 +686,83 @@ func TestServeSFTPStdio(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("ServeSFTPStdio did not return after client closed")
+	}
+}
+
+func TestCreateAgentSocketChownsSocketBeforeDirAndPropagatesError(t *testing.T) {
+	origChown := agentChownPath
+	t.Cleanup(func() { agentChownPath = origChown })
+
+	shortBase, err := os.MkdirTemp("/tmp", "dbx-ag-chown-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
+
+	// 1. Socket path must be chowned before its parent directory.
+	var calls []string
+	agentChownPath = func(target string, _, _ *int64) error {
+		calls = append(calls, target)
+		return nil
+	}
+	agentDir, sockPath, ln, err := createAgentSocket(Config{
+		AgentSocketBaseDir: shortBase,
+		RunAsUser:          new(int64(1000)),
+		RunAsGroup:         new(int64(1000)),
+	})
+	if err != nil {
+		t.Fatalf("createAgentSocket: %v", err)
+	}
+	_ = ln.Close()
+	_ = os.RemoveAll(agentDir)
+
+	if want := []string{sockPath, agentDir}; !slices.Equal(calls, want) {
+		t.Fatalf("chown order = %v, want %v (socket before dir)", calls, want)
+	}
+
+	// 2. Socket chown error must fail closed and clean up agentDir.
+	agentChownPath = func(target string, _, _ *int64) error {
+		if filepath.Base(target) == agentSocketFileName {
+			return errors.New("socket lchown denied")
+		}
+		return nil
+	}
+	if dir, sock, gotLn, createErr := createAgentSocket(Config{
+		AgentSocketBaseDir: shortBase,
+		RunAsUser:          new(int64(1000)),
+	}); createErr == nil || !strings.Contains(createErr.Error(), "socket lchown denied") {
+		if gotLn != nil {
+			_ = gotLn.Close()
+		}
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
+		t.Fatalf("createAgentSocket(sock chown err) = (%q, %q, %v), want socket lchown denied", dir, sock, createErr)
+	}
+	if entries, readErr := os.ReadDir(shortBase); readErr != nil || len(entries) != 0 {
+		t.Fatalf("leftover entries after socket chown failure: %v (err=%v)", entries, readErr)
+	}
+
+	// 3. Directory chown error must also fail closed and clean up agentDir.
+	agentChownPath = func(target string, _, _ *int64) error {
+		if strings.HasPrefix(filepath.Base(target), agentDirPrefix) {
+			return errors.New("dir lchown denied")
+		}
+		return nil
+	}
+	if dir, sock, gotLn, createErr := createAgentSocket(Config{
+		AgentSocketBaseDir: shortBase,
+		RunAsUser:          new(int64(1000)),
+	}); createErr == nil || !strings.Contains(createErr.Error(), "dir lchown denied") {
+		if gotLn != nil {
+			_ = gotLn.Close()
+		}
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
+		t.Fatalf("createAgentSocket(dir chown err) = (%q, %q, %v), want dir lchown denied", dir, sock, createErr)
+	}
+	if entries, readErr := os.ReadDir(shortBase); readErr != nil || len(entries) != 0 {
+		t.Fatalf("leftover entries after dir chown failure: %v (err=%v)", entries, readErr)
 	}
 }

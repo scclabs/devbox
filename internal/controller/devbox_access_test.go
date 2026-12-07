@@ -174,7 +174,7 @@ var _ = Describe("DevBox access hosting", func() {
 		}))
 
 		By("clearing auto-wake without removing unrelated Service annotations")
-		svc.Annotations["custom.example.com/keep"] = "yes"
+		svc.Annotations["custom.example.com/keep"] = testLabelYes
 		Expect(k8sClient.Update(ctx, svc)).To(Succeed())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
@@ -185,6 +185,6 @@ var _ = Describe("DevBox access hosting", func() {
 
 		Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
 		Expect(svc.Annotations).NotTo(HaveKey(AnnotationAutoWake))
-		Expect(svc.Annotations).To(HaveKeyWithValue("custom.example.com/keep", "yes"))
+		Expect(svc.Annotations).To(HaveKeyWithValue("custom.example.com/keep", testLabelYes))
 	})
 })

@@ -182,10 +182,10 @@ func (a *app) connectSSHGateway(
 		target.User = userOverride
 	}
 	sshOpts, remoteCmd := splitSSHExtraArgs(extraSSHArgs)
-	sshArgs := make([]string, 0, 3+len(sshOpts)+len(remoteCmd))
+	sshArgs := make([]string, 0, 4+len(sshOpts)+len(remoteCmd))
 	sshArgs = append(sshArgs, "-p", target.Port)
 	sshArgs = append(sshArgs, sshOpts...)
-	sshArgs = append(sshArgs, target.User+"@"+target.Host)
+	sshArgs = append(sshArgs, "--", target.User+"@"+target.Host)
 	sshArgs = append(sshArgs, remoteCmd...)
 	return a.execRunner.RunInteractive(ctx, sshBin, sshArgs, a.stdin, a.stdout, a.stderr)
 }
@@ -206,6 +206,19 @@ func (a *app) connectSSHPortForward(
 		}
 		user = userOverride
 	}
+	if err := validateDNS1123Label(flagNamespace, ns); err != nil {
+		return err
+	}
+	if err := validateDNS1123Subdomain(sshFieldDevBoxName, box.Name); err != nil {
+		return err
+	}
+	svcName := box.Status.ServiceName
+	if svcName == "" {
+		svcName = box.Name
+	}
+	if err := validateDNS1123Subdomain("service name", svcName); err != nil {
+		return err
+	}
 
 	lp := localPort
 	if lp == 0 {
@@ -215,16 +228,12 @@ func (a *app) connectSSHPortForward(
 			return err
 		}
 	}
-	svcName := box.Status.ServiceName
-	if svcName == "" {
-		svcName = box.Name
-	}
 
 	pfArgs := buildKubectlBaseArgs(opts, ns)
 	pfArgs = append(
 		pfArgs,
-		subcmdPortForward, "--address", loopbackAddr,
-		"svc/"+svcName, fmt.Sprintf("%d:22", lp),
+		subcmdPortForward, "--address="+loopbackAddr,
+		"--", "svc/"+svcName, fmt.Sprintf("%d:22", lp),
 	)
 	var pfStderr lockedBuffer
 	_, _ = fmt.Fprintf(a.stderr, "Forwarding %s:%d -> svc/%s:22 in namespace %s...\n", loopbackAddr, lp, svcName, ns)
@@ -268,13 +277,13 @@ func (a *app) connectSSHPortForward(
 	}
 
 	sshOpts, remoteCmd := splitSSHExtraArgs(extraSSHArgs)
-	sshArgs := make([]string, 0, 5+len(sshOpts)+len(remoteCmd))
+	sshArgs := make([]string, 0, 6+len(sshOpts)+len(remoteCmd))
 	sshArgs = append(sshArgs,
 		"-p", strconv.Itoa(lp),
 		"-o", "HostKeyAlias=devbox-"+ns+"-"+box.Name,
 	)
 	sshArgs = append(sshArgs, sshOpts...)
-	sshArgs = append(sshArgs, user+"@"+loopbackAddr)
+	sshArgs = append(sshArgs, "--", user+"@"+loopbackAddr)
 	sshArgs = append(sshArgs, remoteCmd...)
 	return a.execRunner.RunInteractive(ctx, sshBin, sshArgs, a.stdin, a.stdout, a.stderr)
 }
@@ -318,11 +327,38 @@ func (a *app) cmdPortForward(ctx context.Context, opts globalOptions, args []str
 	if len(ports) == 0 {
 		ports = defaultForwardPorts(box)
 	}
+	for _, p := range ports {
+		if err := validatePortForwardSpec(p); err != nil {
+			return err
+		}
+	}
 
 	kubectlArgs := buildKubectlBaseArgs(opts, ns)
-	kubectlArgs = append(kubectlArgs, subcmdPortForward, "--address", address, target)
+	kubectlArgs = append(kubectlArgs, subcmdPortForward, "--address="+address, "--", target)
 	kubectlArgs = append(kubectlArgs, ports...)
 	return a.execRunner.RunInteractive(ctx, kubectlBin, kubectlArgs, a.stdin, a.stdout, a.stderr)
+}
+
+func validatePortForwardSpec(spec string) error {
+	localStr, remoteStr, hasColon := strings.Cut(spec, ":")
+	if !hasColon {
+		remoteStr = localStr
+		localStr = ""
+	}
+	if !isAllASCIIDigits(remoteStr) || (hasColon && !isAllASCIIDigits(localStr)) {
+		return errUsage("invalid port-forward spec %q: must match ^([0-9]+:)?[0-9]+$", spec)
+	}
+	remotePort, err := strconv.Atoi(remoteStr)
+	if err != nil || remotePort < 1 || remotePort > 65535 {
+		return errUsage("invalid port-forward remote port in %q: must be 1-65535", spec)
+	}
+	if hasColon {
+		localPort, err := strconv.Atoi(localStr)
+		if err != nil || localPort < 0 || localPort > 65535 {
+			return errUsage("invalid port-forward local port in %q: must be 0-65535", spec)
+		}
+	}
+	return nil
 }
 
 func resolvePortForwardTarget(ns string, box *devpilotv1alpha1.DevBox, usePod bool) (string, error) {
@@ -334,11 +370,17 @@ func resolvePortForwardTarget(ns string, box *devpilotv1alpha1.DevBox, usePod bo
 			}
 			podName = box.Name
 		}
+		if err := validateDNS1123Subdomain("pod name", podName); err != nil {
+			return "", err
+		}
 		return "pod/" + podName, nil
 	}
 	svcName := box.Status.ServiceName
 	if svcName == "" {
 		svcName = box.Name
+	}
+	if err := validateDNS1123Subdomain("service name", svcName); err != nil {
+		return "", err
 	}
 	return "svc/" + svcName, nil
 }
@@ -409,11 +451,14 @@ func (a *app) cmdLogs(ctx context.Context, opts globalOptions, args []string) er
 		}
 		podName = box.Name
 	}
+	if err := validateDNS1123Subdomain("pod name", podName); err != nil {
+		return err
+	}
 
 	kubectlArgs := buildKubectlBaseArgs(opts, ns)
-	kubectlArgs = append(kubectlArgs, subcmdLogs, podName)
+	kubectlArgs = append(kubectlArgs, subcmdLogs)
 	if container != "" {
-		kubectlArgs = append(kubectlArgs, "-c", container)
+		kubectlArgs = append(kubectlArgs, "--container="+container)
 	}
 	if follow {
 		kubectlArgs = append(kubectlArgs, "-f")
@@ -430,5 +475,6 @@ func (a *app) cmdLogs(ctx context.Context, opts globalOptions, args []string) er
 	if since != "" {
 		kubectlArgs = append(kubectlArgs, "--since="+since)
 	}
+	kubectlArgs = append(kubectlArgs, "--", podName)
 	return a.execRunner.RunInteractive(ctx, kubectlBin, kubectlArgs, a.stdin, a.stdout, a.stderr)
 }

@@ -202,6 +202,9 @@ func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return result, statusErr
 	}
 	if isTerminalCommitPhase(commit.Status.Phase) {
+		if !isTerminalCommitPhase(original.Status.Phase) {
+			observeCommitCompletion(commit)
+		}
 		// Release the build Job, clone claim, and snapshot only AFTER the
 		// terminal status is persisted to etcd so delete watch events never
 		// outrun the status write itself.
@@ -215,6 +218,17 @@ func (r *DevBoxCommitReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 	return result, err
+}
+
+func observeCommitCompletion(commit *devpilotv1alpha1.DevBoxCommit) {
+	if commit == nil || commit.Status.CompletionTime == nil {
+		return
+	}
+	duration := time.Duration(-1)
+	if commit.Status.StartTime != nil {
+		duration = commit.Status.CompletionTime.Sub(commit.Status.StartTime.Time)
+	}
+	ObserveCommitResult(string(commit.Status.Mode), string(commit.Status.Phase), duration, commit.Status.LayerSize)
 }
 
 func (r *DevBoxCommitReconciler) reconcileCommitTTL(

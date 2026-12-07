@@ -90,6 +90,13 @@ const (
 	// one devbox, so an hourly cap bounds that cost while still re-deriving a
 	// two week window from the clock rather than trusting a timer set weeks ago.
 	automationRequeue = time.Hour
+
+	// scheduleTickGraceWindow bounds how old a missed recurring cron tick may
+	// be and still fire an automated start or stop. It is wide enough for the
+	// controller to catch up after a restart or leader failover, while keeping
+	// a newly attached schedule on a long-stopped or long-running DevBox from
+	// firing a stale tick from hours or days earlier.
+	scheduleTickGraceWindow = 15 * time.Minute
 )
 
 // ReconcileDeletionProtectionFinalizer keeps DeletionProtectionFinalizer aligned
@@ -101,8 +108,19 @@ func (r *DevBoxReconciler) ReconcileDeletionProtectionFinalizer(ctx context.Cont
 	if box == nil {
 		return nil
 	}
+	protected := box.Spec.Lifecycle.DeletionProtection
+	if !protected && box.Spec.TemplateRef != nil && strings.TrimSpace(box.Spec.TemplateRef.Name) != "" {
+		effective, err := ResolveEffectiveDevBox(ctx, r.reader(), box)
+		if err != nil {
+			if !isNotFound(err) {
+				return err
+			}
+		} else {
+			protected = effective.Spec.Lifecycle.DeletionProtection
+		}
+	}
 	hasFinalizer := controllerutil.ContainsFinalizer(box, DeletionProtectionFinalizer)
-	if box.Spec.Lifecycle.DeletionProtection {
+	if protected {
 		if hasFinalizer || !box.DeletionTimestamp.IsZero() {
 			return nil
 		}
@@ -267,7 +285,7 @@ func (r *DevBoxReconciler) shutdownIfAutoStopAt(ctx context.Context, box *devpil
 	if box.Spec.Lifecycle.AutoStopAt == nil || box.Spec.Lifecycle.AutoStopAt.IsZero() {
 		return false, nil
 	}
-	autoStop := box.Spec.Lifecycle.AutoStopAt.Time.UTC()
+	autoStop := box.Spec.Lifecycle.AutoStopAt.UTC()
 	if now.Before(autoStop) {
 		return false, nil
 	}
@@ -442,7 +460,7 @@ func (r *DevBoxReconciler) settleRetention(box *devpilotv1alpha1.DevBox, now tim
 		box.Status.NonRunningSince = new(metav1.NewTime(now.UTC()))
 	}
 	days := r.Config.RetentionDays()
-	if box.Spec.Lifecycle.RetentionExempt || days <= 0 {
+	if box.Spec.Lifecycle.RetentionExempt || box.Spec.Lifecycle.DeletionProtection || days <= 0 {
 		box.Status.ScheduledReleaseTime = nil
 		r.clearCondition(box, ConditionRetentionExpiring)
 		return false
@@ -503,8 +521,17 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	}
 	if !fresh.DeletionTimestamp.IsZero() ||
 		fresh.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped ||
-		fresh.Spec.Lifecycle.RetentionExempt ||
-		fresh.Spec.Lifecycle.DeletionProtection {
+		controllerutil.ContainsFinalizer(fresh, DeletionProtectionFinalizer) {
+		return nil
+	}
+	effectiveFresh, err := ResolveEffectiveDevBox(ctx, r.reader(), fresh)
+	if err != nil {
+		// Fail closed: never destroy or trash disks when template-backed
+		// retentionExempt or deletionProtection cannot be verified.
+		return fmt.Errorf("resolve effective devbox %s before retention release: %w", fresh.Name, err)
+	}
+	if effectiveFresh.Spec.Lifecycle.RetentionExempt ||
+		effectiveFresh.Spec.Lifecycle.DeletionProtection {
 		return nil
 	}
 
@@ -655,7 +682,7 @@ func considerRunningAutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, 
 		consider(seg.StartTime.Add(time.Duration(maxMins) * time.Minute).Sub(now))
 	}
 	if box.Spec.Lifecycle.AutoStopAt != nil && !box.Spec.Lifecycle.AutoStopAt.IsZero() {
-		autoStop := box.Spec.Lifecycle.AutoStopAt.Time.UTC()
+		autoStop := box.Spec.Lifecycle.AutoStopAt.UTC()
 		if seg != nil && seg.StartTime.Time.Before(autoStop) {
 			consider(autoStop.Sub(now))
 		}
@@ -670,7 +697,7 @@ func considerRunningAutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, 
 }
 
 func considerStoppedAutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, cfg Config, consider func(time.Duration)) {
-	if !box.Spec.Lifecycle.RetentionExempt {
+	if !box.Spec.Lifecycle.RetentionExempt && !box.Spec.Lifecycle.DeletionProtection {
 		if releaseAt, ok := releaseDeadline(box, cfg.RetentionDays()); ok {
 			remaining := releaseAt.Sub(now)
 			switch {
@@ -701,7 +728,7 @@ func automationWake(box *devpilotv1alpha1.DevBox, now time.Time, retentionDays i
 // releaseDeadline is when a stopped devbox is released, or false when retention
 // is disabled or exempted.
 func releaseDeadline(box *devpilotv1alpha1.DevBox, days int32) (time.Time, bool) {
-	if box.Spec.Lifecycle.RetentionExempt || days <= 0 || box.Status.NonRunningSince == nil {
+	if box.Spec.Lifecycle.RetentionExempt || box.Spec.Lifecycle.DeletionProtection || days <= 0 || box.Status.NonRunningSince == nil {
 		return time.Time{}, false
 	}
 	return box.Status.NonRunningSince.Add(time.Duration(days) * 24 * time.Hour), true
@@ -997,7 +1024,7 @@ func dueStopCronTick(box *devpilotv1alpha1.DevBox, startSched, stopSched *cronSc
 		return time.Time{}, false
 	}
 	lastStop, ok := stopSched.Prev(now)
-	if !ok {
+	if !ok || now.Sub(lastStop) > scheduleTickGraceWindow {
 		return time.Time{}, false
 	}
 	if startSched != nil {
@@ -1020,7 +1047,7 @@ func dueStartCronTick(box *devpilotv1alpha1.DevBox, startSched, stopSched *cronS
 		return time.Time{}, false
 	}
 	lastStart, ok := startSched.Prev(now)
-	if !ok {
+	if !ok || now.Sub(lastStart) > scheduleTickGraceWindow {
 		return time.Time{}, false
 	}
 	if stopSched != nil {
@@ -1040,13 +1067,13 @@ func dueStartCronTick(box *devpilotv1alpha1.DevBox, startSched, stopSched *cronS
 
 func stoppedReferenceTime(box *devpilotv1alpha1.DevBox) (time.Time, bool) {
 	if box.Status.StoppedAt != nil && !box.Status.StoppedAt.IsZero() {
-		return box.Status.StoppedAt.Time.UTC(), true
+		return box.Status.StoppedAt.UTC(), true
 	}
 	if box.Status.NonRunningSince != nil && !box.Status.NonRunningSince.IsZero() {
-		return box.Status.NonRunningSince.Time.UTC(), true
+		return box.Status.NonRunningSince.UTC(), true
 	}
 	if !box.CreationTimestamp.IsZero() {
-		return box.CreationTimestamp.Time.UTC(), true
+		return box.CreationTimestamp.UTC(), true
 	}
 	return time.Time{}, false
 }

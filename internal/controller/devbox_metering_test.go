@@ -188,7 +188,7 @@ var _ = Describe("DevBox metering ledger", func() {
 
 	preemptibleBox := func(name string) *devpilotv1alpha1.DevBox {
 		box := newTestDevBox(name, namespace)
-		box.Labels = map[string]string{LabelKueueQueueName: "spot"}
+		box.Labels = map[string]string{LabelKueueQueueName: testQueueSpot}
 		return box
 	}
 

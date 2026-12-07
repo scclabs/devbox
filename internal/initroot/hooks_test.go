@@ -35,57 +35,62 @@ import (
 )
 
 const (
-	testWorkDir         = "/workspace"
-	testShellBin        = "/bin/sh"
-	testTrueBin         = "/bin/true"
-	testHomeKey         = "HOME"
-	testLDPreloadPrefix = "LD_PRELOAD="
+	testWorkDir          = "/workspace"
+	testShellBin         = "/bin/sh"
+	testTrueBin          = "/bin/true"
+	testTrueCmd          = "true"
+	testPathEnv          = "PATH=/usr/bin"
+	testLDPreloadPrefix  = "LD_PRELOAD="
+	testLDAuditPrefix    = "LD_AUDIT="
+	testLDLibraryPathEnv = "LD_LIBRARY_PATH=/usr/local/cuda/lib64"
 )
 
 func TestSanitizeEnvAndNonRootHome(t *testing.T) {
 	in := []string{
-		"PATH=/usr/bin",
+		testPathEnv,
 		"LD_PRELOAD=/tmp/evil.so",
 		"LD_AUDIT=/tmp/audit.so",
-		"LD_LIBRARY_PATH=/tmp/lib",
+		testLDLibraryPathEnv,
 		"CUDA_VISIBLE_DEVICES=0",
 		"HOME=" + defaultRootHome,
 	}
 	sanitized := SanitizeEnv(in)
-	for _, forbidden := range []string{testLDPreloadPrefix, "LD_AUDIT=", "LD_LIBRARY_PATH="} {
+	for _, forbidden := range []string{testLDPreloadPrefix, testLDAuditPrefix} {
 		for _, entry := range sanitized {
 			if strings.HasPrefix(entry, forbidden) {
 				t.Fatalf("forbidden variable %q survived SanitizeEnv: %v", entry, sanitized)
 			}
 		}
 	}
-	if !slices.Contains(sanitized, "PATH=/usr/bin") || !slices.Contains(sanitized, "CUDA_VISIBLE_DEVICES=0") {
-		t.Fatalf("SanitizeEnv dropped safe variables: %v", sanitized)
+	for _, kept := range []string{testPathEnv, testLDLibraryPathEnv, "CUDA_VISIBLE_DEVICES=0"} {
+		if !slices.Contains(sanitized, kept) {
+			t.Fatalf("SanitizeEnv dropped safe variable %q: %v", kept, sanitized)
+		}
 	}
 
 	// Root or nil RunAsUser leaves HOME=/root untouched.
 	rootUID := int64(0)
-	if got := ApplyNonRootHomeEnv(sanitized, nil, testWorkDir); lastEnvValue(got, testHomeKey) != defaultRootHome {
+	if got := ApplyNonRootHomeEnv(sanitized, nil, testWorkDir); lastHomeEnv(got) != defaultRootHome {
 		t.Fatalf("nil RunAsUser changed HOME: %v", got)
 	}
-	if got := ApplyNonRootHomeEnv(sanitized, &rootUID, testWorkDir); lastEnvValue(got, testHomeKey) != defaultRootHome {
+	if got := ApplyNonRootHomeEnv(sanitized, &rootUID, testWorkDir); lastHomeEnv(got) != defaultRootHome {
 		t.Fatalf("UID 0 changed HOME: %v", got)
 	}
 
 	// Unknown non-root UID replaces /root with WorkDir, or /tmp when WorkDir is empty.
 	nonRoot := int64(999992)
 	withWD := ApplyNonRootHomeEnv(sanitized, &nonRoot, testWorkDir)
-	if got := lastEnvValue(withWD, testHomeKey); got != testWorkDir {
+	if got := lastHomeEnv(withWD); got != testWorkDir {
 		t.Fatalf("non-root HOME with WorkDir = %q, want %s", got, testWorkDir)
 	}
 	withoutWD := ApplyNonRootHomeEnv(sanitized, &nonRoot, "")
-	if got := lastEnvValue(withoutWD, testHomeKey); got != fallbackTmpHome {
+	if got := lastHomeEnv(withoutWD); got != fallbackTmpHome {
 		t.Fatalf("non-root HOME without WorkDir = %q, want %s", got, fallbackTmpHome)
 	}
 
 	// Explicit non-root HOME is preserved.
 	explicit := ApplyNonRootHomeEnv([]string{"HOME=/home/dev"}, &nonRoot, testWorkDir)
-	if got := lastEnvValue(explicit, testHomeKey); got != "/home/dev" {
+	if got := lastHomeEnv(explicit); got != "/home/dev" {
 		t.Fatalf("explicit non-root HOME = %q, want /home/dev", got)
 	}
 }
@@ -103,11 +108,11 @@ func TestBootLifecycleHooksOrderingMarkerAndEnvSanitization(t *testing.T) {
 		"PATH=" + os.Getenv("PATH"),
 		"LD_PRELOAD=/tmp/pwn.so",
 		"LD_AUDIT=/tmp/audit.so",
-		"LD_LIBRARY_PATH=/tmp/badlib",
+		testLDLibraryPathEnv,
 		"SAFE_FLAG=yes",
 	}
 
-	bootOnce := func() (int, error, Command) {
+	bootOnce := func() (int, Command, error) {
 		var gotCmd Command
 		code, err := Boot(BootOptions{
 			Root:             DefaultRootDisk,
@@ -121,7 +126,7 @@ func TestBootLifecycleHooksOrderingMarkerAndEnvSanitization(t *testing.T) {
 			},
 			PostStartCommand: []string{
 				testShellBin, "-c",
-				`printf "start:%s:%s\n" "${LD_LIBRARY_PATH:-clean}" "${LD_AUDIT:-clean}" >> "$1"`,
+				`printf "start:%s:%s\n" "${LD_PRELOAD:-clean}" "${LD_AUDIT:-clean}" >> "$1"`,
 				"sh", logFile,
 			},
 			Command:      Command{Path: testTrueBin, Env: baseEnv},
@@ -134,11 +139,11 @@ func TestBootLifecycleHooksOrderingMarkerAndEnvSanitization(t *testing.T) {
 			},
 			SyncFn: func() error { return nil },
 		})
-		return code, err, gotCmd
+		return code, gotCmd, err
 	}
 
 	// First boot runs postCreateCommand then postStartCommand, and writes marker.
-	code, err, cmd := bootOnce()
+	code, cmd, err := bootOnce()
 	if err != nil || code != 0 {
 		t.Fatalf("first Boot() = (%d, %v), want (0, nil)", code, err)
 	}
@@ -150,14 +155,16 @@ func TestBootLifecycleHooksOrderingMarkerAndEnvSanitization(t *testing.T) {
 	}
 	for _, entry := range cmd.Env {
 		if strings.HasPrefix(entry, testLDPreloadPrefix) ||
-			strings.HasPrefix(entry, "LD_AUDIT=") ||
-			strings.HasPrefix(entry, "LD_LIBRARY_PATH=") {
+			strings.HasPrefix(entry, testLDAuditPrefix) {
 			t.Fatalf("forbidden dynamic loader var leaked to managed command: %q", entry)
 		}
 	}
+	if !slices.Contains(cmd.Env, testLDLibraryPathEnv) {
+		t.Fatalf("LD_LIBRARY_PATH was stripped from managed command env: %v", cmd.Env)
+	}
 
 	// Second boot skips postCreateCommand (marker exists) but runs postStartCommand.
-	code, err, _ = bootOnce()
+	code, _, err = bootOnce()
 	if err != nil || code != 0 {
 		t.Fatalf("second Boot() = (%d, %v), want (0, nil)", code, err)
 	}
@@ -191,9 +198,9 @@ func TestBootPostCreateFailureIsFailVisibleWithoutMarker(t *testing.T) {
 		Root:              DefaultRootDisk,
 		PostCreateMarker:  marker,
 		PostCreateCommand: []string{testShellBin, "-c", "exit 42"},
-		PostStartCommand:  []string{testShellBin, "-c", "true"},
+		PostStartCommand:  []string{testShellBin, "-c", testTrueCmd},
 		HookRunner: func(ctx context.Context, cmd Command) error {
-			if len(cmd.Args) >= 2 && cmd.Args[1] == "true" {
+			if len(cmd.Args) >= 2 && cmd.Args[1] == testTrueCmd {
 				postStartRan = true
 				return nil
 			}
@@ -269,7 +276,8 @@ func TestBootPostStartFailureAndTimeout(t *testing.T) {
 	}
 }
 
-func TestBootPropagatesWorkDirCredentialsAndSSHFlags(t *testing.T) {
+func stageTestSSHKeys(t *testing.T) (string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -291,26 +299,68 @@ func TestBootPropagatesWorkDirCredentialsAndSSHFlags(t *testing.T) {
 	if err := os.WriteFile(authKeys, ssh.MarshalAuthorizedKey(sshPub), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return hostKey, authKeys
+}
 
+func assertPropagatedSSHConfig(t *testing.T, cfg sshhost.Config, want BootOptions) {
+	t.Helper()
+	if cfg.WorkDir != want.WorkDir || cfg.Shell != want.SSH.Shell ||
+		!cfg.AllowAgentForwarding || !cfg.AllowReversePortForwarding {
+		t.Fatalf("SSH config missing expected v0.9.0 fields: %+v", cfg)
+	}
+	if cfg.RunAsUser == nil || *cfg.RunAsUser != *want.RunAsUser ||
+		cfg.RunAsGroup == nil || *cfg.RunAsGroup != *want.RunAsGroup ||
+		!slices.Equal(cfg.SupplementalGroups, want.SupplementalGroups) {
+		t.Fatalf("SSH config missing credentials: %+v", cfg)
+	}
+	if len(cfg.SFTPCommand) == 0 || cfg.SFTPCommand[0] != "/proc/self/exe" {
+		t.Fatalf("SSH config SFTPCommand = %v, want /proc/self/exe helper for non-root SFTP", cfg.SFTPCommand)
+	}
+	for _, entry := range cfg.Env {
+		if strings.HasPrefix(entry, testLDPreloadPrefix) || strings.HasPrefix(entry, testLDAuditPrefix) {
+			t.Fatalf("forbidden dynamic loader var leaked to SSH env: %v", cfg.Env)
+		}
+	}
+	if !slices.Contains(cfg.Env, testLDLibraryPathEnv) {
+		t.Fatalf("LD_LIBRARY_PATH missing from SSH env: %v", cfg.Env)
+	}
+}
+
+func TestBootPropagatesWorkDirCredentialsAndSSHFlags(t *testing.T) {
+	hostKey, authKeys := stageTestSSHKeys(t)
 	uid := int64(1000)
 	gid := int64(1000)
 	groups := []int64{100, 200}
-	workDir := filepath.Join(dir, "workspace")
+	workDir := filepath.Join(t.TempDir(), "workspace")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	var gotCmd Command
+	var (
+		gotCmd  Command
+		hookEnv []string
+	)
 	served := make(chan sshhost.Config, 1)
-	code, err := Boot(BootOptions{
+	bootOpts := BootOptions{
 		Root:               DefaultRootDisk,
 		WorkDir:            workDir,
 		RunAsUser:          &uid,
 		RunAsGroup:         &gid,
 		SupplementalGroups: groups,
+		PostStartCommand:   []string{testTrueBin},
+		HookRunner: func(_ context.Context, cmd Command) error {
+			hookEnv = slices.Clone(cmd.Env)
+			return nil
+		},
 		Command: Command{
-			Path: "true",
-			Env:  []string{"PATH=/usr/bin", "HOME=" + defaultRootHome, "LD_PRELOAD=/bad.so"},
+			Path: testTrueCmd,
+			Env: []string{
+				testPathEnv,
+				"HOME=" + defaultRootHome,
+				"LD_PRELOAD=/bad.so",
+				"LD_AUDIT=/bad-audit.so",
+				testLDLibraryPathEnv,
+			},
 		},
 		VerifyRootFn: func(string) error { return nil },
 		Starter: func(cmd Command) (Process, error) {
@@ -336,7 +386,8 @@ func TestBootPropagatesWorkDirCredentialsAndSSHFlags(t *testing.T) {
 				return nil
 			},
 		},
-	})
+	}
+	code, err := Boot(bootOpts)
 	if err != nil || code != 0 {
 		t.Fatalf("Boot() = (%d, %v), want (0, nil)", code, err)
 	}
@@ -344,40 +395,31 @@ func TestBootPropagatesWorkDirCredentialsAndSSHFlags(t *testing.T) {
 		gotCmd.RunAsGroup == nil || *gotCmd.RunAsGroup != gid || !slices.Equal(gotCmd.SupplementalGroups, groups) {
 		t.Fatalf("managed Command did not receive WorkDir/credentials: %+v", gotCmd)
 	}
+	if !slices.Contains(hookEnv, testLDLibraryPathEnv) {
+		t.Fatalf("LD_LIBRARY_PATH missing from lifecycle hook env: %v", hookEnv)
+	}
+	if !slices.Contains(gotCmd.Env, testLDLibraryPathEnv) {
+		t.Fatalf("LD_LIBRARY_PATH missing from managed command env: %v", gotCmd.Env)
+	}
 
 	select {
 	case cfg := <-served:
-		if cfg.WorkDir != workDir || cfg.Shell != "/bin/zsh" ||
-			!cfg.AllowAgentForwarding || !cfg.AllowReversePortForwarding {
-			t.Fatalf("SSH config missing expected v0.9.0 fields: %+v", cfg)
-		}
-		if cfg.RunAsUser == nil || *cfg.RunAsUser != uid || cfg.RunAsGroup == nil || *cfg.RunAsGroup != gid ||
-			!slices.Equal(cfg.SupplementalGroups, groups) {
-			t.Fatalf("SSH config missing credentials: %+v", cfg)
-		}
-		if len(cfg.SFTPCommand) == 0 || cfg.SFTPCommand[0] != "/proc/self/exe" {
-			t.Fatalf("SSH config SFTPCommand = %v, want /proc/self/exe helper for non-root SFTP", cfg.SFTPCommand)
-		}
-		for _, entry := range cfg.Env {
-			if strings.HasPrefix(entry, testLDPreloadPrefix) {
-				t.Fatalf("LD_PRELOAD leaked to SSH env: %v", cfg.Env)
-			}
-		}
+		assertPropagatedSSHConfig(t, cfg, bootOpts)
 	case <-time.After(time.Second):
 		t.Fatal("SSH Serve was not called")
 	}
+}
 
+func TestBootRejectsInvalidCredentialBounds(t *testing.T) {
 	// Invalid credential bounds fail fast before starting anything.
-	neg := int64(-1)
 	if code, err := Boot(BootOptions{
 		Root:         DefaultRootDisk,
-		RunAsUser:    &neg,
+		RunAsUser:    new(int64(-1)),
 		VerifyRootFn: func(string) error { return nil },
 	}); err == nil || code != 1 {
 		t.Fatalf("Boot(negative RunAsUser) = (%d, %v), want (1, error)", code, err)
 	}
-	tooBig := int64(math.MaxUint32) + 1
-	if err := validateCredentialIDs(nil, &tooBig, nil); err == nil {
+	if err := validateCredentialIDs(nil, new(int64(math.MaxUint32)+1), nil); err == nil {
 		t.Fatal("expected error for runAsGroup > MaxUint32")
 	}
 }

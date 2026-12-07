@@ -36,8 +36,12 @@ const (
 	agentForwardRequestType   = "auth-agent-req@openssh.com"
 	agentForwardChannelType   = "auth-agent@openssh.com"
 	defaultAgentSocketBaseDir = "/run/devbox"
+	agentDirPrefix            = "agent-"
+	agentSocketFileName       = "agent.sock"
 	maxUnixSocketPathLen      = 100
 )
+
+var agentChownPath = chownPathIfRoot
 
 // agentForwarder owns one per-session Unix domain socket that bridges local
 // ssh-agent clients inside the DevBox back to the SSH client over
@@ -118,12 +122,12 @@ func createAgentSocket(cfg Config) (string, string, net.Listener, error) {
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", "", nil, fmt.Errorf("generate agent directory suffix: %w", err)
 	}
-	suffix := "agent-" + hex.EncodeToString(raw[:])
+	suffix := agentDirPrefix + hex.EncodeToString(raw[:])
 
 	var lastErr error
 	for _, base := range agentSocketBaseCandidates(cfg.AgentSocketBaseDir) {
 		agentDir := filepath.Join(base, suffix)
-		sockPath := filepath.Join(agentDir, "agent.sock")
+		sockPath := filepath.Join(agentDir, agentSocketFileName)
 		if len(sockPath) > maxUnixSocketPathLen {
 			lastErr = fmt.Errorf("agent socket path %q exceeds unix socket path limit", sockPath)
 			continue
@@ -153,8 +157,20 @@ func createAgentSocket(cfg Config) (string, string, net.Listener, error) {
 			lastErr = err
 			continue
 		}
-		chownPathIfRoot(agentDir, cfg.RunAsUser, cfg.RunAsGroup)
-		chownPathIfRoot(sockPath, cfg.RunAsUser, cfg.RunAsGroup)
+		// Chown sockPath before agentDir so the non-root user never owns the
+		// parent directory while UID 0 is still changing ownership of sockPath.
+		if err := agentChownPath(sockPath, cfg.RunAsUser, cfg.RunAsGroup); err != nil {
+			_ = ln.Close()
+			_ = os.RemoveAll(agentDir)
+			lastErr = err
+			continue
+		}
+		if err := agentChownPath(agentDir, cfg.RunAsUser, cfg.RunAsGroup); err != nil {
+			_ = ln.Close()
+			_ = os.RemoveAll(agentDir)
+			lastErr = err
+			continue
+		}
 		return agentDir, sockPath, ln, nil
 	}
 	if lastErr == nil {

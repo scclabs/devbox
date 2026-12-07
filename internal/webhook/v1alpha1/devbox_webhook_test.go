@@ -91,7 +91,7 @@ var _ = Describe("DevBox Webhook", func() {
 		It("defaults port protocol/visibility and cluster idle shutdown without overriding explicit or template-backed values", func() {
 			defaulter.DefaultIdleShutdownMinutes = 120
 			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
-				{Name: "web", Port: 8080},
+				{Name: crdTestPortWeb, Port: 8080},
 				{Name: "db", Port: 5432, Protocol: devpilotv1alpha1.PortProtocolTCP, Visibility: devpilotv1alpha1.PortVisibilityPublic},
 			}
 			Expect(defaulter.Default(ctx, obj)).To(Succeed())
@@ -102,9 +102,13 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(obj.Spec.Lifecycle.IdleShutdownMinutes).To(Equal(int32(120)))
 
 			tplBox := newDevBox()
+			tplBox.Spec.RootDisk.Size = apiresource.Quantity{}
+			tplBox.Spec.Scheduling.Prepull = ""
 			tplBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "gpu-pytorch"}
 			Expect(defaulter.Default(ctx, tplBox)).To(Succeed())
 			Expect(tplBox.Spec.Lifecycle.IdleShutdownMinutes).To(BeZero())
+			Expect(tplBox.Spec.RootDisk.Size.IsZero()).To(BeTrue(), "template-backed DevBox must inherit template rootDisk.size")
+			Expect(tplBox.Spec.Scheduling.Prepull).To(BeEmpty(), "template-backed DevBox must inherit template scheduling.prepull")
 		})
 	})
 
@@ -142,7 +146,7 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("rootDisk.size"))
 		})
 
-		It("rejects reserved and unsafe environment variables", func() {
+		It("rejects reserved and unsafe environment variables and managed secretKeyRef references", func() {
 			for _, name := range []string{
 				"DEVBOX_BASE_IMAGE_DIGEST",
 				"NVIDIA_VISIBLE_DEVICES",
@@ -154,6 +158,19 @@ var _ = Describe("DevBox Webhook", func() {
 				obj.Spec.Env = []corev1.EnvVar{{Name: name, Value: "evil"}}
 				_, err := validator.ValidateCreate(ctx, obj)
 				Expect(err).To(HaveOccurred(), "expected %s to be rejected", name)
+			}
+			for _, secName := range []string{"other-hostkey", "devbox-registry"} {
+				obj.Spec.Env = []corev1.EnvVar{{
+					Name: "STOLEN",
+					ValueFrom: &corev1.EnvVarSource{
+						SecretKeyRef: &corev1.SecretKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: secName},
+							Key:                  crdTestHostKeyDataKey,
+						},
+					},
+				}}
+				_, err := validator.ValidateCreate(ctx, obj)
+				Expect(err).To(HaveOccurred(), "expected secretKeyRef %q to be rejected", secName)
 			}
 		})
 
@@ -257,7 +274,7 @@ var _ = Describe("DevBox Webhook", func() {
 		It("rejects two ports on one number", func() {
 			obj.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
 				{Name: testPortName, Port: 3000},
-				{Name: "web", Port: 3000},
+				{Name: crdTestPortWeb, Port: 3000},
 			}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
@@ -302,8 +319,9 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("admits templateRef without image and enforces allowedImageRegistries", func() {
+		It("admits templateRef without image or rootDisk.size and enforces allowedImageRegistries", func() {
 			obj.Spec.Image = ""
+			obj.Spec.RootDisk.Size = apiresource.Quantity{}
 			obj.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "pytorch-h100"}
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).NotTo(HaveOccurred())
@@ -401,7 +419,7 @@ var _ = Describe("DevBox Webhook", func() {
 					ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "a"}},
 					SecretRef:    &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "b"}},
 				},
-				{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "box-hostkey"}}},
+				{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: crdTestHostKeySecret}}},
 				{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "box-registry"}}},
 				{Prefix: "DEVBOX_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cm"}}},
 				{Prefix: "NVIDIA_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cm"}}},

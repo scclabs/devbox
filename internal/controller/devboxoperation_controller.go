@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -45,11 +46,13 @@ const (
 	// OperationConditionReady summarizes whether a DevBoxOperation completed.
 	OperationConditionReady = devpilotv1alpha1.ConditionReady
 
-	annotationRestoredByOperation = "devbox.scclabs.dev/restored-by-operation"
-	annotationSnapshotOperation   = "devbox.scclabs.dev/snapshot-operation"
+	annotationRestoredByOperation  = "devbox.scclabs.dev/restored-by-operation"
+	annotationSnapshotOperation    = "devbox.scclabs.dev/snapshot-operation"
+	annotationSnapshotOperationUID = "devbox.scclabs.dev/snapshot-operation-uid"
 
-	reasonDevBoxNotStopped = "DevBoxNotStopped"
-	reasonResourceConflict = "ResourceConflict"
+	reasonDevBoxNotStopped      = "DevBoxNotStopped"
+	reasonResourceConflict      = "ResourceConflict"
+	reasonSnapshotAlreadyExists = "SnapshotAlreadyExists"
 
 	maxSnapshotNameLen        = 253
 	requeueWhileOperationBusy = 5 * time.Second
@@ -323,10 +326,23 @@ func (r *DevBoxOperationReconciler) executeRebase(
 ) (ctrl.Result, error) {
 	targetImage := strings.TrimSpace(op.Spec.TargetImage)
 	if targetImage == "" {
-		targetImage = box.Spec.Image
+		resolved, err := r.resolveEffectiveBoxImage(ctx, box)
+		if err != nil {
+			if isNotFound(err) {
+				r.failOperation(op, reasonTemplateNotFound, err.Error())
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		targetImage = resolved
+	}
+	if targetImage == "" {
+		r.failOperation(op, "TargetImageRequired",
+			fmt.Sprintf("Rebase requires spec.targetImage when devbox %s has no resolved base image", box.Name))
+		return ctrl.Result{}, nil
 	}
 	if err := validateImageAllowed(r.Config, targetImage); err != nil {
-		r.failOperation(op, "ImageRegistryForbidden", err.Error())
+		r.failOperation(op, reasonImageRegistryForbidden, err.Error())
 		return ctrl.Result{}, nil
 	}
 
@@ -372,6 +388,12 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 		r.failOperation(op, "SnapshotInvalid", err.Error())
 		return ctrl.Result{}, nil
 	}
+	if mismatch, err := validateRestoreSnapshotBaseDigest(ctx, r.reader(), op.Namespace, snapName, box.Status.ActiveImageDigest); err != nil {
+		return ctrl.Result{}, err
+	} else if mismatch != "" {
+		r.failOperation(op, "SnapshotBaseImageMismatch", mismatch)
+		return ctrl.Result{}, nil
+	}
 
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
@@ -393,60 +415,9 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 		storageClassOverride = strings.TrimSpace(box.Status.RootDisk.StorageClassName)
 	}
 
-	existing := &corev1.PersistentVolumeClaim{}
-	var restored *corev1.PersistentVolumeClaim
-	err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: pvcName}, existing)
-	if err == nil {
-		if !isOwnedByDevBox(existing, box) {
-			r.failOperation(op, reasonResourceConflict, fmt.Sprintf("%s: persistentvolumeclaim %s/%s", errResourceNotOwned, existing.Namespace, existing.Name))
-			return ctrl.Result{}, nil
-		}
-		if existing.Spec.StorageClassName != nil && *existing.Spec.StorageClassName != "" {
-			storageClassOverride = *existing.Spec.StorageClassName
-		}
-		if existing.Annotations[annotationRestoredByOperation] == op.Name && existing.DeletionTimestamp.IsZero() {
-			// A previous reconcile already created the restored PVC and is
-			// retrying only the DevBox/Operation status updates.
-			restored = existing
-		} else {
-			// If the old PVC is still present (either active or terminating), remove
-			// it and wait until it disappears before creating the restored PVC.
-			if existing.DeletionTimestamp.IsZero() {
-				if delErr := r.Delete(ctx, existing); delErr != nil && !isNotFound(delErr) {
-					return ctrl.Result{}, fmt.Errorf("delete root disk %s for restore: %w", pvcName, delErr)
-				}
-			}
-			// Re-check immediately in case deletion completed synchronously (envtest).
-			check := &corev1.PersistentVolumeClaim{}
-			if getErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: pvcName}, check); getErr == nil {
-				op.Status.Message = fmt.Sprintf("Waiting for previous root disk %s to terminate before restoring snapshot %s", pvcName, snapName)
-				r.setOperationCondition(op, metav1.ConditionFalse, "WaitingForPVCDelete", op.Status.Message)
-				return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
-			} else if !isNotFound(getErr) {
-				return ctrl.Result{}, fmt.Errorf("re-check deleted root disk %s: %w", pvcName, getErr)
-			}
-		}
-	} else if !isNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("get root disk %s for restore: %w", pvcName, err)
-	}
-
-	if restored == nil {
-		wanted, buildErr := buildRootDiskPVC(box, r.Scheme, r.Config, pvcName, storageClassOverride, snapName)
-		if buildErr != nil {
-			r.failOperation(op, "RootDiskBuildFailed", buildErr.Error())
-			return ctrl.Result{}, nil
-		}
-		if wanted.Annotations == nil {
-			wanted.Annotations = map[string]string{}
-		}
-		wanted.Annotations[annotationRestoredByOperation] = op.Name
-		if err := r.Create(ctx, wanted); err != nil {
-			if isAlreadyExists(err) {
-				return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
-			}
-			return ctrl.Result{}, fmt.Errorf("create restored root disk %s from snapshot %s: %w", pvcName, snapName, err)
-		}
-		restored = wanted
+	restored, res, done, err := r.replaceRootDiskPVC(ctx, op, box, pvcName, snapName, storageClassOverride)
+	if err != nil || done {
+		return res, err
 	}
 
 	before := box.DeepCopy()
@@ -471,6 +442,65 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 	r.succeedOperation(op, fmt.Sprintf("Restored root disk %s of devbox %s from snapshot %s", pvcName, box.Name, snapName))
 	logf.FromContext(ctx).Info("Restored DevBox root disk from snapshot", "operation", op.Name, "devbox", box.Name, "pvc", pvcName, "snapshot", snapName)
 	return ctrl.Result{}, nil
+}
+
+func (r *DevBoxOperationReconciler) replaceRootDiskPVC(
+	ctx context.Context,
+	op *devpilotv1alpha1.DevBoxOperation,
+	box *devpilotv1alpha1.DevBox,
+	pvcName, snapName, storageClassOverride string,
+) (*corev1.PersistentVolumeClaim, ctrl.Result, bool, error) {
+	existing := &corev1.PersistentVolumeClaim{}
+	err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: pvcName}, existing)
+	if err == nil {
+		if !isOwnedByDevBox(existing, box) {
+			r.failOperation(op, reasonResourceConflict, fmt.Sprintf("%s: persistentvolumeclaim %s/%s", errResourceNotOwned, existing.Namespace, existing.Name))
+			return nil, ctrl.Result{}, true, nil
+		}
+		if existing.Spec.StorageClassName != nil && *existing.Spec.StorageClassName != "" {
+			storageClassOverride = *existing.Spec.StorageClassName
+		}
+		if existing.Annotations[annotationRestoredByOperation] == op.Name && existing.DeletionTimestamp.IsZero() {
+			// A previous reconcile already created the restored PVC and is
+			// retrying only the DevBox/Operation status updates.
+			return existing, ctrl.Result{}, false, nil
+		}
+		// If the old PVC is still present (either active or terminating), remove
+		// it and wait until it disappears before creating the restored PVC.
+		if existing.DeletionTimestamp.IsZero() {
+			if delErr := r.Delete(ctx, existing); delErr != nil && !isNotFound(delErr) {
+				return nil, ctrl.Result{}, false, fmt.Errorf("delete root disk %s for restore: %w", pvcName, delErr)
+			}
+		}
+		// Re-check immediately in case deletion completed synchronously (envtest).
+		check := &corev1.PersistentVolumeClaim{}
+		if getErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: pvcName}, check); getErr == nil {
+			op.Status.Message = fmt.Sprintf("Waiting for previous root disk %s to terminate before restoring snapshot %s", pvcName, snapName)
+			r.setOperationCondition(op, metav1.ConditionFalse, "WaitingForPVCDelete", op.Status.Message)
+			return nil, ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, true, nil
+		} else if !isNotFound(getErr) {
+			return nil, ctrl.Result{}, false, fmt.Errorf("re-check deleted root disk %s: %w", pvcName, getErr)
+		}
+	} else if !isNotFound(err) {
+		return nil, ctrl.Result{}, false, fmt.Errorf("get root disk %s for restore: %w", pvcName, err)
+	}
+
+	wanted, buildErr := buildRootDiskPVC(box, r.Scheme, r.Config, pvcName, storageClassOverride, snapName)
+	if buildErr != nil {
+		r.failOperation(op, "RootDiskBuildFailed", buildErr.Error())
+		return nil, ctrl.Result{}, true, nil
+	}
+	if wanted.Annotations == nil {
+		wanted.Annotations = map[string]string{}
+	}
+	wanted.Annotations[annotationRestoredByOperation] = op.Name
+	if err := r.Create(ctx, wanted); err != nil {
+		if isAlreadyExists(err) {
+			return nil, ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, true, nil
+		}
+		return nil, ctrl.Result{}, false, fmt.Errorf("create restored root disk %s from snapshot %s: %w", pvcName, snapName, err)
+	}
+	return wanted, ctrl.Result{}, false, nil
 }
 
 func (r *DevBoxOperationReconciler) executeSnapshot(
@@ -517,10 +547,15 @@ func (r *DevBoxOperationReconciler) executeSnapshot(
 
 	baseImage := strings.TrimSpace(box.Status.ActiveImage)
 	if baseImage == "" {
-		baseImage = strings.TrimSpace(box.Spec.Image)
+		if resolved, resolveErr := r.resolveEffectiveBoxImage(ctx, box); resolveErr == nil {
+			baseImage = resolved
+		}
 	}
 	annotations := map[string]string{
 		annotationSnapshotOperation: op.Name,
+	}
+	if op.UID != "" {
+		annotations[annotationSnapshotOperationUID] = string(op.UID)
 	}
 	if baseImage != "" {
 		annotations[devpilotv1alpha1.AnnotationSnapshotBaseImage] = baseImage
@@ -549,6 +584,10 @@ func (r *DevBoxOperationReconciler) executeSnapshot(
 		if isAlreadyExists(err) {
 			return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
 		}
+		if apierrors.IsInvalid(err) {
+			r.failOperation(op, "SnapshotInvalid", err.Error())
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("create volume snapshot %s/%s: %w", op.Namespace, snapName, err)
 	}
 
@@ -566,8 +605,11 @@ func (r *DevBoxOperationReconciler) reconcileExistingSnapshot(
 	box *devpilotv1alpha1.DevBox,
 	existing *snapshotv1.VolumeSnapshot,
 ) (ctrl.Result, error) {
-	if existing.Annotations[annotationSnapshotOperation] != op.Name {
-		r.failOperation(op, "SnapshotAlreadyExists",
+	owned := existing.Annotations[annotationSnapshotOperation] == op.Name &&
+		existing.Labels[LabelDevBoxName] == box.Name &&
+		(op.UID == "" || existing.Annotations[annotationSnapshotOperationUID] == string(op.UID))
+	if !owned {
+		r.failOperation(op, reasonSnapshotAlreadyExists,
 			fmt.Sprintf("volume snapshot %s/%s already exists and was not created by operation %s",
 				existing.Namespace, existing.Name, op.Name))
 		return ctrl.Result{}, nil
@@ -590,6 +632,52 @@ func (r *DevBoxOperationReconciler) reconcileExistingSnapshot(
 	op.Status.Message = fmt.Sprintf("Waiting for volume snapshot %s to become ready", existing.Name)
 	r.setOperationCondition(op, metav1.ConditionFalse, "Snapshotting", op.Status.Message)
 	return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
+}
+
+func (r *DevBoxOperationReconciler) resolveEffectiveBoxImage(
+	ctx context.Context, box *devpilotv1alpha1.DevBox,
+) (string, error) {
+	if img := strings.TrimSpace(box.Spec.Image); img != "" {
+		return img, nil
+	}
+	if box.Spec.TemplateRef != nil && strings.TrimSpace(box.Spec.TemplateRef.Name) != "" {
+		effective, err := ResolveEffectiveDevBox(ctx, r.reader(), box)
+		if err != nil {
+			return "", err
+		}
+		if img := strings.TrimSpace(effective.Spec.Image); img != "" {
+			return img, nil
+		}
+	}
+	return strings.TrimSpace(box.Status.ActiveImage), nil
+}
+
+func validateRestoreSnapshotBaseDigest(
+	ctx context.Context, reader client.Reader, namespace, snapName, activeDigest string,
+) (string, error) {
+	active := normalizeDigestValue(activeDigest)
+	if active == "" || reader == nil {
+		return "", nil
+	}
+	snap := &snapshotv1.VolumeSnapshot{}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: snapName}, snap); err != nil {
+		return "", fmt.Errorf("get volume snapshot %s/%s: %w", namespace, snapName, err)
+	}
+	snapDigest := normalizeDigestValue(snap.Annotations[devpilotv1alpha1.AnnotationSnapshotBaseDigest])
+	if snapDigest != "" && snapDigest != active {
+		return fmt.Sprintf("volume snapshot %s/%s was created from base image digest %s, "+
+			"which does not match devbox activeImageDigest %s; run Rebase or create a new DevBox from the snapshot",
+			namespace, snapName, snapDigest, active), nil
+	}
+	return "", nil
+}
+
+func normalizeDigestValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if _, after, ok := strings.Cut(s, "@"); ok && after != "" {
+		return strings.TrimSpace(after)
+	}
+	return s
 }
 
 // prepareSnapshotConsistency enforces OfflineOnly, Freeze, or Sync consistency

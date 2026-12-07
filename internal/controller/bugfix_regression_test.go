@@ -84,7 +84,7 @@ func TestEnsureClonePVCReturnsErrorWhenCloneFails(t *testing.T) {
 	box := &devpilotv1alpha1.DevBox{
 		ObjectMeta: metav1.ObjectMeta{Name: "box-1", Namespace: testNS, UID: "uid-box"},
 		Spec: devpilotv1alpha1.DevBoxSpec{
-			Image:    "ubuntu:24.04",
+			Image:    testUbuntuImage,
 			RootDisk: devpilotv1alpha1.RootDiskSpec{Size: resource.MustParse("10Gi")},
 		},
 	}

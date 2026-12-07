@@ -60,8 +60,7 @@ func (f *opCommonFlags) ttlPtr() (*int32, error) {
 	if f.ttl < 0 {
 		return nil, nil
 	}
-	v := int32(f.ttl)
-	return &v, nil
+	return new(int32(f.ttl)), nil
 }
 
 func (a *app) cmdRestart(ctx context.Context, opts globalOptions, args []string) error {

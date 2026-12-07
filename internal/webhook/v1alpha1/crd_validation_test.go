@@ -51,6 +51,16 @@ const (
 	crdTestSSHPubKey        = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey test@host"
 	crdTestShPath           = "/bin/sh"
 	crdTestWeekdayStartCron = "0 9 * * 1-5"
+	crdTestHostKeySecret    = "box-hostkey"
+	crdTestHostKeyDataKey   = "ssh_host_ed25519_key"
+	crdTestFieldAPIVersion  = "apiVersion"
+	crdTestFieldKind        = "kind"
+	crdTestKindDevBox       = "DevBox"
+	crdTestFieldMetadata    = "metadata"
+	crdTestFieldName        = "name"
+	crdTestFieldNamespace   = "namespace"
+	crdTestFieldSpec        = "spec"
+	crdTestPortWeb          = "web"
 )
 
 var crdTestCounter int
@@ -144,13 +154,13 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 		It("populates CRD schema and webhook defaults for a minimal DevBox", func() {
 			raw := &unstructured.Unstructured{
 				Object: map[string]any{
-					"apiVersion": devpilotv1alpha1.GroupVersion.String(),
-					"kind":       "DevBox",
-					"metadata": map[string]any{
-						"name":      "defaults-box",
-						"namespace": namespace,
+					crdTestFieldAPIVersion: devpilotv1alpha1.GroupVersion.String(),
+					crdTestFieldKind:       crdTestKindDevBox,
+					crdTestFieldMetadata: map[string]any{
+						crdTestFieldName:      "defaults-box",
+						crdTestFieldNamespace: namespace,
 					},
-					"spec": map[string]any{
+					crdTestFieldSpec: map[string]any{
 						"image": crdTestImage,
 					},
 				},
@@ -168,13 +178,13 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			By("also defaulting rootDisk.size to 100Gi when only storageClassName is set")
 			rawSCOnly := &unstructured.Unstructured{
 				Object: map[string]any{
-					"apiVersion": devpilotv1alpha1.GroupVersion.String(),
-					"kind":       "DevBox",
-					"metadata": map[string]any{
-						"name":      "defaults-sc-only",
-						"namespace": namespace,
+					crdTestFieldAPIVersion: devpilotv1alpha1.GroupVersion.String(),
+					crdTestFieldKind:       crdTestKindDevBox,
+					crdTestFieldMetadata: map[string]any{
+						crdTestFieldName:      "defaults-sc-only",
+						crdTestFieldNamespace: namespace,
 					},
-					"spec": map[string]any{
+					crdTestFieldSpec: map[string]any{
 						"image": crdTestImage,
 						"rootDisk": map[string]any{
 							"storageClassName": crdTestStorageNVMe,
@@ -250,7 +260,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 
 			dupPortBox := newMinimalDevBox("dup-port-num", namespace)
 			dupPortBox.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
-				{Name: "web", Port: 8080},
+				{Name: crdTestPortWeb, Port: 8080},
 				{Name: "metrics", Port: 8080},
 			}
 			Expect(k8sClient.Create(ctx, dupPortBox)).NotTo(Succeed())
@@ -369,15 +379,15 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			By("admitting a template-backed DevBox without spec.image and rejecting one with neither")
 			tplBox := &unstructured.Unstructured{
 				Object: map[string]any{
-					"apiVersion": devpilotv1alpha1.GroupVersion.String(),
-					"kind":       "DevBox",
-					"metadata": map[string]any{
-						"name":      "from-template",
-						"namespace": namespace,
+					crdTestFieldAPIVersion: devpilotv1alpha1.GroupVersion.String(),
+					crdTestFieldKind:       crdTestKindDevBox,
+					crdTestFieldMetadata: map[string]any{
+						crdTestFieldName:      "from-template",
+						crdTestFieldNamespace: namespace,
 					},
-					"spec": map[string]any{
+					crdTestFieldSpec: map[string]any{
 						"templateRef": map[string]any{
-							"name": "pytorch-default",
+							crdTestFieldName: "pytorch-default",
 						},
 					},
 				},
@@ -386,13 +396,13 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 
 			neither := &unstructured.Unstructured{
 				Object: map[string]any{
-					"apiVersion": devpilotv1alpha1.GroupVersion.String(),
-					"kind":       "DevBox",
-					"metadata": map[string]any{
-						"name":      "no-image-or-tpl",
-						"namespace": namespace,
+					crdTestFieldAPIVersion: devpilotv1alpha1.GroupVersion.String(),
+					crdTestFieldKind:       crdTestKindDevBox,
+					crdTestFieldMetadata: map[string]any{
+						crdTestFieldName:      "no-image-or-tpl",
+						crdTestFieldNamespace: namespace,
 					},
-					"spec": map[string]any{},
+					crdTestFieldSpec: map[string]any{},
 				},
 			}
 			Expect(k8sClient.Create(ctx, neither)).NotTo(Succeed())
@@ -427,7 +437,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					AllowReversePortForwarding: true,
 				},
 				Ports: []devpilotv1alpha1.DevBoxPort{
-					{Name: "web", Port: 8080},
+					{Name: crdTestPortWeb, Port: 8080},
 					{Name: "tcp-app", Port: 9000, Protocol: devpilotv1alpha1.PortProtocolTCP, Visibility: devpilotv1alpha1.PortVisibilityPublic},
 				},
 			}
@@ -501,9 +511,21 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 
 			badEnvFrom := newMinimalDevBox("bad-envfrom", namespace)
 			badEnvFrom.Spec.EnvFrom = []corev1.EnvFromSource{{
-				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "box-hostkey"}},
+				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: crdTestHostKeySecret}},
 			}}
 			Expect(k8sClient.Create(ctx, badEnvFrom)).NotTo(Succeed())
+
+			badSecretKeyRef := newMinimalDevBox("bad-env-secretref", namespace)
+			badSecretKeyRef.Spec.Env = []corev1.EnvVar{{
+				Name: "STOLEN",
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: crdTestHostKeySecret},
+						Key:                  crdTestHostKeyDataKey,
+					},
+				},
+			}}
+			Expect(k8sClient.Create(ctx, badSecretKeyRef)).NotTo(Succeed())
 
 			badProbe := newMinimalDevBox("bad-probe", namespace)
 			badProbe.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
@@ -670,7 +692,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			got.Spec.Defaults.RootDisk.Size = apiresource.MustParse("100Gi")
 			Expect(k8sClient.Update(ctx, got)).To(Succeed())
 
-			By("rejecting reserved env variables in template defaults")
+			By("rejecting reserved env variables and managed secretKeyRef in template defaults")
 			badTpl := &devpilotv1alpha1.DevBoxTemplate{
 				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-%d", crdTestCounter)},
 				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
@@ -680,6 +702,24 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, badTpl)).NotTo(Succeed())
+
+			badTplSecret := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-sec-%d", crdTestCounter)},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Env: []corev1.EnvVar{{
+							Name: "LEAKED_KEY",
+							ValueFrom: &corev1.EnvVarSource{
+								SecretKeyRef: &corev1.SecretKeySelector{
+									LocalObjectReference: corev1.LocalObjectReference{Name: crdTestHostKeySecret},
+									Key:                  crdTestHostKeyDataKey,
+								},
+							},
+						}},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, badTplSecret)).NotTo(Succeed())
 		})
 	})
 

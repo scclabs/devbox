@@ -41,6 +41,7 @@ const (
 	lifecycleEventScheduledStart    = "scheduled_start"
 	lifecycleEventRetentionReleased = "retention_released"
 	lifecycleEventAutoWake          = "auto_wake"
+	lifecycleEventPreempted         = "preempted"
 
 	metricUnknownLabel    = "unknown"
 	metricsCollectTimeout = 10 * time.Second
@@ -120,8 +121,7 @@ func RegisterDevBoxMetrics(reader client.Reader) {
 func registerCollectors(reg prometheus.Registerer, collectors ...prometheus.Collector) {
 	for _, c := range collectors {
 		if err := reg.Register(c); err != nil {
-			var alreadyReg prometheus.AlreadyRegisteredError
-			if !errors.As(err, &alreadyReg) {
+			if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); !ok {
 				logf.Log.WithName("metrics").Error(err, "Failed to register Prometheus collector")
 			}
 		}

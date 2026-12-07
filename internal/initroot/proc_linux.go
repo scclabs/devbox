@@ -204,12 +204,27 @@ func (e reapedExitError) ExitStatus() int { return int(e) }
 // PrepareCommandWait starts cmd while holding reapMu and registers its PID in
 // reapWaiters so PID 1's wait4(-1) orphan reaper never steals the exit status
 // from built-in SSH sessions (avoiding spurious ECHILD errors).
+//
+// Because PrepareCommandWait reaps the child via wait4(-1) instead of calling
+// cmd.Wait, callers must construct cmd with exec.Command (not CommandContext)
+// and only attach nil or *os.File stdio descriptors so os/exec does not create
+// internal pipes or watchCtx goroutines that would never be drained.
 func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error) {
+	if cmd == nil {
+		return nil, errors.New("command is nil")
+	}
+	if !isNilOrOSFile(cmd.Stdin) || !isNilOrOSFile(cmd.Stdout) || !isNilOrOSFile(cmd.Stderr) {
+		return nil, errors.New("prepare command wait requires nil or *os.File stdio descriptors")
+	}
 	startReaper()
 	reapMu.Lock()
 	if err := start(); err != nil {
 		reapMu.Unlock()
 		return nil, err
+	}
+	if cmd.Process == nil {
+		reapMu.Unlock()
+		return nil, errors.New("started command has no process")
 	}
 	pid := cmd.Process.Pid
 	ch := make(chan unix.WaitStatus, 1)
@@ -228,6 +243,14 @@ func PrepareCommandWait(cmd *exec.Cmd, start func() error) (func() error, error)
 		}
 		return reapedExitError(code)
 	}, nil
+}
+
+func isNilOrOSFile(v any) bool {
+	if v == nil {
+		return true
+	}
+	_, ok := v.(*os.File)
+	return ok
 }
 
 // startReaper drains children reparented to PID 1 so the container never

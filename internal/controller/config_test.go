@@ -44,7 +44,7 @@ func TestParseSnapshotClassMapping(t *testing.T) {
 		},
 		{
 			name: "blank input yields empty map",
-			raw:  "   ",
+			raw:  testBlankSpaces,
 			want: map[string]string{},
 		},
 		{
@@ -293,7 +293,7 @@ func TestConfigPingGroupRange(t *testing.T) {
 		wantErr bool
 	}{
 		{raw: "", want: ""},
-		{raw: "   ", want: ""},
+		{raw: testBlankSpaces, want: ""},
 		{raw: testRootOnlyPingGroupRange, want: testRootOnlyPingGroupRange},
 		{raw: DisablePingGroupRange, want: DisablePingGroupRange},
 		{raw: "  1   0 ", want: DisablePingGroupRange},
@@ -359,11 +359,11 @@ func TestConfigDockerOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseNodeSelector() error = %v", err)
 	}
-	want := map[string]string{testDockerLabelKey: testDockerLabelVal, "gpu": testGPUModelVal}
+	want := map[string]string{testDockerLabelKey: testDockerLabelVal, testTplLabelGPU: testGPUModelVal}
 	if !reflect.DeepEqual(sel, want) {
 		t.Fatalf("ParseNodeSelector() = %v, want %v", sel, want)
 	}
-	if empty, err := ParseNodeSelector("   "); err != nil || empty != nil {
+	if empty, err := ParseNodeSelector(testBlankSpaces); err != nil || empty != nil {
 		t.Fatalf("ParseNodeSelector(blank) = (%v, %v), want (nil, nil)", empty, err)
 	}
 	for _, bad := range []string{"missing-equals", "=val", "key=", "a=1,a=2"} {
@@ -398,8 +398,8 @@ func TestParseGPUResourcesAndRuntimeClass(t *testing.T) {
 	}
 	want := map[corev1.ResourceName]string{
 		defaultGPUResourceName: defaultGPURuntimeClass,
-		"amd.com/gpu":          "",
-		"huawei.com/Ascend910": "ascend",
+		testAMDGPU:             "",
+		testAscendNPU:          testRuntimeAscend,
 	}
 	if !reflect.DeepEqual(parsed, want) {
 		t.Fatalf("ParseGPUResources() = %v, want %v", parsed, want)
@@ -414,13 +414,13 @@ func TestParseGPUResourcesAndRuntimeClass(t *testing.T) {
 	}
 
 	rc, hasGPU := cfg.GPURuntimeClass(corev1.ResourceRequirements{
-		Limits: corev1.ResourceList{"huawei.com/Ascend910": apiresource.MustParse("1")},
+		Limits: corev1.ResourceList{testAscendNPU: apiresource.MustParse("1")},
 	})
-	if !hasGPU || rc != "ascend" {
+	if !hasGPU || rc != testRuntimeAscend {
 		t.Fatalf("GPURuntimeClass(ascend) = (%q, %v), want (\"ascend\", true)", rc, hasGPU)
 	}
 	rc, hasGPU = cfg.GPURuntimeClass(corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{"amd.com/gpu": apiresource.MustParse("2")},
+		Requests: corev1.ResourceList{testAMDGPU: apiresource.MustParse("2")},
 	})
 	if !hasGPU || rc != "" {
 		t.Fatalf("GPURuntimeClass(amd) = (%q, %v), want (\"\", true)", rc, hasGPU)
@@ -530,14 +530,14 @@ func TestConfigImageRegistryAllowed(t *testing.T) {
 
 	cfg := Config{
 		AllowedImageRegistries: []string{
-			"nvcr.io",
+			testRegistryNVCR,
 			"https://ghcr.io/scclabs/",
 			"docker.io/library",
 			"cr.local:5000/team-a",
 		},
 	}
 	allowed := []string{
-		"nvcr.io/nvidia/pytorch:25.08-py3",
+		testTplImage,
 		"ghcr.io/scclabs/devbox:v0.9.0",
 		"ubuntu:24.04",
 		"docker.io/library/alpine:3.20",

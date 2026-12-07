@@ -34,6 +34,14 @@ const DefaultRootDisk = "/mnt/.devbox-rootdisk"
 // entrypoint of its own.
 var DefaultCommand = []string{"sleep", "infinity"}
 
+const devboxInitBinaryName = "devbox-init"
+
+var (
+	runtimeDirPath = "/run/devbox"
+	currentEUID    = os.Geteuid
+	lchownEntry    = os.Lchown
+)
+
 // BootOptions is the configuration for one unprivileged container start.
 type BootOptions struct {
 	// Context optionally bounds pre-supervision steps such as lifecycle hooks;
@@ -136,6 +144,7 @@ func Boot(opts BootOptions) (int, error) {
 	if err := opts.VerifyRootFn(opts.Root); err != nil {
 		return 1, err
 	}
+	hardenRuntimeDir(opts.logf)
 	if opts.Docker != nil {
 		if err := SetupDocker(*opts.Docker); err != nil {
 			return 1, err
@@ -192,4 +201,25 @@ func Boot(opts BootOptions) (int, error) {
 		Flush: opts.SyncFn,
 		Logf:  opts.Logf,
 	})
+}
+
+// hardenRuntimeDir resets /run/devbox and /run/devbox/devbox-init to 0:0 0755
+// when running as UID 0 so kubelet's fsGroup (2775) cannot leave the shared
+// emptyDir or installed init binary writable by non-root user processes.
+func hardenRuntimeDir(logf LogFunc) {
+	if currentEUID() != 0 || runtimeDirPath == "" {
+		return
+	}
+	for _, target := range []string{runtimeDirPath, filepath.Join(runtimeDirPath, devboxInitBinaryName)} {
+		info, err := os.Lstat(target)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := lchownEntry(target, 0, 0); err != nil && logf != nil {
+			logf("Could not chown runtime path", "path", target, "err", err.Error())
+		}
+		if err := os.Chmod(target, 0o755); err != nil && logf != nil {
+			logf("Could not chmod runtime path", "path", target, "err", err.Error())
+		}
+	}
 }

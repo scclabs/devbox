@@ -64,14 +64,16 @@ type DevBoxTemplateDefaults struct {
 	// +kubebuilder:validation:XValidation:rule="size(self) == 0 || self == '/' || (self.startsWith('/') && !self.endsWith('/') && !self.contains('//') && !self.split('/').exists(seg, seg == '.' || seg == '..'))",message="workingDir must be a clean normalized absolute path"
 	WorkingDir string `json:"workingDir,omitempty"`
 
-	// env is appended to the container environment. DEVBOX_*, NVIDIA_*, and
-	// dynamic loader override variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)
+	// env is appended to the container environment. DEVBOX_*, NVIDIA_*,
+	// dynamic loader override variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH),
+	// and secretKeyRef references to managed DevBox Secrets (*-hostkey, *-registry)
 	// are forbidden.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
 	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))",message="defaults.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || !has(e.valueFrom.secretKeyRef.name) || (!e.valueFrom.secretKeyRef.name.endsWith('-hostkey') && !e.valueFrom.secretKeyRef.name.endsWith('-registry')))",message="defaults.env valueFrom.secretKeyRef must not reference managed DevBox hostkey or registry Secrets"
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
 	// envFrom loads environment variables from ConfigMaps or Secrets in the

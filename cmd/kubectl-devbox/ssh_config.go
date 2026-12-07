@@ -24,11 +24,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
-	sshFieldUser = "user"
-	sshFieldHost = "host"
+	sshFieldUser       = "user"
+	sshFieldHost       = "host"
+	sshFieldDevBoxName = "devbox name"
 )
 
 type sshTarget struct {
@@ -78,15 +81,16 @@ func parseSSHEndpoint(raw string) (sshTarget, error) {
 }
 
 func validatePortString(port string) error {
-	p, err := strconv.Atoi(port)
-	if err != nil || p < 1 || p > 65535 {
-		return fmt.Errorf("invalid SSH port %q: must be 1-65535", port)
+	if isAllASCIIDigits(port) {
+		if p, err := strconv.Atoi(port); err == nil && p >= 1 && p <= 65535 {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("invalid SSH port %q: must be 1-65535", port)
 }
 
-// validateSSHToken rejects control characters, whitespace, comments, and
-// leading dashes to prevent OpenSSH option injection and ~/.ssh/config directive injection.
+// validateSSHToken enforces strict ASCII allowlists per field to prevent
+// OpenSSH option injection, token expansion, and ~/.ssh/config directive injection.
 func validateSSHToken(field, val string) error {
 	if val == "" {
 		return fmt.Errorf("SSH %s must not be empty", field)
@@ -94,11 +98,60 @@ func validateSSHToken(field, val string) error {
 	if strings.HasPrefix(val, "-") {
 		return fmt.Errorf("SSH %s %q must not start with '-'", field, val)
 	}
-	for i := range len(val) {
-		c := val[i]
-		if c <= 0x20 || c == 0x7f || c == '#' {
-			return fmt.Errorf("SSH %s %q contains invalid character", field, val)
+	switch field {
+	case flagNamespace:
+		return validateDNS1123Label(field, val)
+	case sshFieldDevBoxName:
+		return validateDNS1123Subdomain(field, val)
+	case sshFieldHost, sshFieldUser:
+		allow := isAllowedSSHUserChar
+		if field == sshFieldHost {
+			allow = isAllowedSSHHostChar
 		}
+		for i := range len(val) {
+			if !allow(val[i]) {
+				return fmt.Errorf("SSH %s %q contains invalid character", field, val)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported SSH field %q", field)
+	}
+}
+
+func isAllowedSSHUserChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '-'
+}
+
+func isAllowedSSHHostChar(c byte) bool {
+	return isAllowedSSHUserChar(c) || c == ':'
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDNS1123Label(field, val string) error {
+	if len(validation.IsDNS1123Label(val)) > 0 {
+		return fmt.Errorf("invalid %s %q: must be a valid DNS-1123 label", field, val)
+	}
+	return nil
+}
+
+func validateDNS1123Subdomain(field, val string) error {
+	if len(validation.IsDNS1123Subdomain(val)) > 0 {
+		return fmt.Errorf("invalid %s %q: must be a valid DNS-1123 subdomain", field, val)
 	}
 	return nil
 }
@@ -112,7 +165,7 @@ func renderSSHConfigBlock(namespace, name string, target sshTarget) (string, err
 	if err := validateSSHToken(flagNamespace, namespace); err != nil {
 		return "", err
 	}
-	if err := validateSSHToken("devbox name", name); err != nil {
+	if err := validateSSHToken(sshFieldDevBoxName, name); err != nil {
 		return "", err
 	}
 	if err := validateSSHToken(sshFieldHost, target.Host); err != nil {
@@ -156,13 +209,13 @@ func upsertSSHConfigContent(existing, namespace, name, block string) (string, er
 	beginIdx := -1
 	endIdx := -1
 	for i, line := range lines {
-		t := strings.TrimSpace(line)
-		if t == begin {
+		switch strings.TrimSpace(line) {
+		case begin:
 			if beginIdx != -1 {
 				return "", fmt.Errorf("duplicate SSH config marker %q", begin)
 			}
 			beginIdx = i
-		} else if t == end {
+		case end:
 			if beginIdx == -1 || endIdx != -1 {
 				return "", fmt.Errorf("unexpected SSH config marker %q without matching begin marker", end)
 			}

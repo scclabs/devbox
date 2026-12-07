@@ -46,15 +46,17 @@ var devboxlog = logf.Log.WithName("devbox-resource")
 // The CRD CEL rule enforces the same policy so admission stays consistent even
 // when webhooks are disabled.
 const (
-	reservedEnvPrefix    = "DEVBOX_"
-	nvidiaEnvPrefix      = "NVIDIA_"
-	loaderEnvPrefix      = "LD_"
-	loopbackIPv4         = "127.0.0.1"
-	loopbackHostname     = "localhost"
-	canonicalDockerHub   = "docker.io"
-	maxEnvFromEntries    = 16
-	maxLifecycleCmdItems = 64
-	maxSupplementalGrps  = 64
+	reservedEnvPrefix           = "DEVBOX_"
+	nvidiaEnvPrefix             = "NVIDIA_"
+	loaderEnvPrefix             = "LD_"
+	managedHostKeySecretSuffix  = "-hostkey"
+	managedRegistrySecretSuffix = "-registry"
+	loopbackIPv4                = "127.0.0.1"
+	loopbackHostname            = "localhost"
+	canonicalDockerHub          = "docker.io"
+	maxEnvFromEntries           = 16
+	maxLifecycleCmdItems        = 64
+	maxSupplementalGrps         = 64
 )
 
 var forbiddenEnvNames = map[string]struct{}{
@@ -117,14 +119,17 @@ type DevBoxDefaulter struct {
 
 // Default implements admission.Defaulter so a webhook will be registered for the Kind DevBox.
 func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBox) error {
+	hasTemplate := obj.Spec.TemplateRef != nil && strings.TrimSpace(obj.Spec.TemplateRef.Name) != ""
 	if obj.Spec.DesiredState == "" {
 		obj.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 	}
-	if obj.Spec.Scheduling.Prepull == "" {
-		obj.Spec.Scheduling.Prepull = devpilotv1alpha1.PrepullPolicyAuto
-	}
-	if obj.Spec.RootDisk.Size.IsZero() {
-		obj.Spec.RootDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)
+	if !hasTemplate {
+		if obj.Spec.Scheduling.Prepull == "" {
+			obj.Spec.Scheduling.Prepull = devpilotv1alpha1.PrepullPolicyAuto
+		}
+		if obj.Spec.RootDisk.Size.IsZero() {
+			obj.Spec.RootDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultRootDiskSize)
+		}
 	}
 	if obj.Spec.Docker != nil && obj.Spec.Docker.DataDisk != nil && obj.Spec.Docker.DataDisk.Size.IsZero() {
 		obj.Spec.Docker.DataDisk.Size = apiresource.MustParse(devpilotv1alpha1.DefaultDockerDiskSize)
@@ -137,7 +142,7 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 			obj.Spec.Access.Ports[i].Visibility = devpilotv1alpha1.PortVisibilityPrivate
 		}
 	}
-	if d.DefaultIdleShutdownMinutes > 0 && obj.Spec.TemplateRef == nil && obj.Spec.Lifecycle.IdleShutdownMinutes == 0 {
+	if d.DefaultIdleShutdownMinutes > 0 && !hasTemplate && obj.Spec.Lifecycle.IdleShutdownMinutes == 0 {
 		obj.Spec.Lifecycle.IdleShutdownMinutes = d.DefaultIdleShutdownMinutes
 	}
 	return nil
@@ -213,12 +218,13 @@ func (v *DevBoxValidator) validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field
 		errs = append(errs, field.Invalid(field.NewPath("spec", "workingDir"), spec.WorkingDir,
 			"workingDir must be a clean normalized absolute path"))
 	}
-	if spec.RootDisk.Size.IsZero() {
-		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
-			"a root disk size is required"))
-	} else if spec.RootDisk.Size.Sign() < 0 {
+	hasTemplate := spec.TemplateRef != nil && strings.TrimSpace(spec.TemplateRef.Name) != ""
+	if spec.RootDisk.Size.Sign() < 0 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "rootDisk", "size"),
 			spec.RootDisk.Size.String(), "rootDisk.size must be greater than zero"))
+	} else if spec.RootDisk.Size.IsZero() && !hasTemplate {
+		errs = append(errs, field.Required(field.NewPath("spec", "rootDisk", "size"),
+			"a root disk size is required"))
 	}
 	if spec.Docker != nil && spec.Docker.DataDisk != nil && spec.Docker.DataDisk.Size.Cmp(apiresource.Quantity{}) <= 0 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "docker", "dataDisk", "size"),
@@ -279,6 +285,14 @@ func validateEnv(env []corev1.EnvVar) field.ErrorList {
 					fmt.Sprintf("%s is forbidden in spec.env", entry.Name)))
 			}
 		}
+		if entry.ValueFrom != nil && entry.ValueFrom.SecretKeyRef != nil {
+			secName := strings.TrimSpace(entry.ValueFrom.SecretKeyRef.Name)
+			if strings.HasSuffix(secName, managedHostKeySecretSuffix) || strings.HasSuffix(secName, managedRegistrySecretSuffix) {
+				errs = append(errs, field.Forbidden(
+					base.Index(i).Child("valueFrom", "secretKeyRef", "name"),
+					fmt.Sprintf("secretKeyRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
+			}
+		}
 	}
 	return errs
 }
@@ -317,7 +331,7 @@ func validateEnvFrom(envFrom []corev1.EnvFromSource) field.ErrorList {
 			if secName == "" {
 				errs = append(errs, field.Required(idx.Child("secretRef", "name"),
 					"secretRef.name is required"))
-			} else if strings.HasSuffix(secName, "-hostkey") || strings.HasSuffix(secName, "-registry") {
+			} else if strings.HasSuffix(secName, managedHostKeySecretSuffix) || strings.HasSuffix(secName, managedRegistrySecretSuffix) {
 				errs = append(errs, field.Forbidden(idx.Child("secretRef", "name"),
 					fmt.Sprintf("secretRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
 			}
@@ -421,7 +435,7 @@ func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, idxPath *field.P
 		if secName == "" {
 			errs = append(errs, field.Required(idxPath.Child("secret", "secretName"),
 				"secretName is required"))
-		} else if strings.HasSuffix(secName, "-hostkey") || strings.HasSuffix(secName, "-registry") {
+		} else if strings.HasSuffix(secName, managedHostKeySecretSuffix) || strings.HasSuffix(secName, managedRegistrySecretSuffix) {
 			errs = append(errs, field.Forbidden(idxPath.Child("secret", "secretName"),
 				fmt.Sprintf("secretName %q must not reference a managed DevBox hostkey or registry Secret", secName)))
 		}

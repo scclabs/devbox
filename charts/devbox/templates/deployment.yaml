@@ -115,7 +115,7 @@ spec:
             - --docker-storage-limit={{ . }}
             {{- end }}
             {{- with $docker.nodeSelector }}
-            - --docker-node-selector={{ . | quote }}
+            - {{ printf "--docker-node-selector=%s" . | quote }}
             {{- end }}
             {{- $resView := .Values.resourceView | default dict }}
             - --enable-resource-view={{ ternary true false (eq (toString $resView.enabled) "true") }}

@@ -136,9 +136,9 @@ func startPTY(cmd *exec.Cmd, pc *processCred) (*os.File, error) {
 	return ptmx, nil
 }
 
-func chownPathIfRoot(target string, runAsUser, runAsGroup *int64) {
+func chownPathIfRoot(target string, runAsUser, runAsGroup *int64) error {
 	if os.Geteuid() != 0 || (runAsUser == nil && runAsGroup == nil) {
-		return
+		return nil
 	}
 	uid := -1
 	gid := -1
@@ -155,7 +155,10 @@ func chownPathIfRoot(target string, runAsUser, runAsGroup *int64) {
 	if runAsGroup != nil && *runAsGroup >= 0 && *runAsGroup <= math.MaxInt32 {
 		gid = int(*runAsGroup)
 	}
-	_ = os.Chown(target, uid, gid)
+	if uid == -1 && gid == -1 {
+		return nil
+	}
+	return os.Lchown(target, uid, gid)
 }
 
 func needsCredentialDrop(cfg Config) bool {

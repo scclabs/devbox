@@ -101,7 +101,7 @@ var _ = Describe("DevBox northbound routes", func() {
 	newRoutedBox := func(name string, keys ...string) *devpilotv1alpha1.DevBox {
 		box := newSSHDevBox(name, namespace, keys...)
 		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
-			{Name: "api", Port: 3000, Protocol: ProtocolHTTP},
+			{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
 			{Name: "infer", Port: 50051, Protocol: ProtocolGRPC},
 		}
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
@@ -127,7 +127,7 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(route.GetLabels()).To(HaveKeyWithValue(LabelDevBoxName, "demo"))
 		Expect(metav1.IsControlledBy(route, box)).To(BeTrue())
 		hosts, _, _ := unstructured.NestedStringSlice(route.Object, "spec", "hostnames")
-		expectedAPIHost := publishedHost(box, "api", testAccessDomain)
+		expectedAPIHost := publishedHost(box, testPortAPI, testAccessDomain)
 		expectedInferHost := publishedHost(box, "infer", testAccessDomain)
 		Expect(hosts).To(Equal([]string{expectedAPIHost}))
 		parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
@@ -152,7 +152,7 @@ var _ = Describe("DevBox northbound routes", func() {
 		By("publishing the addresses those routes serve")
 		Expect(box.Status.Endpoints).NotTo(BeNil())
 		Expect(box.Status.Endpoints.SSH).To(Equal("ssh://" + publishedSSHUsername(box) + "@" + testSSHHost))
-		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("api",
+		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue(testPortAPI,
 			"https://"+expectedAPIHost+":7443/"))
 		Expect(box.Status.Endpoints.Ports).To(HaveKeyWithValue("infer",
 			"grpcs://"+expectedInferHost+":7443/"))
@@ -240,7 +240,7 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(metav1.IsControlledBy(route, box)).To(BeTrue())
 		hosts, _, _ := unstructured.NestedStringSlice(route.Object, "spec", "hostnames")
-		Expect(hosts).To(Equal([]string{publishedHost(box, "api", testAccessDomain)}))
+		Expect(hosts).To(Equal([]string{publishedHost(box, testPortAPI, testAccessDomain)}))
 		parents, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
 		Expect(parents).To(HaveLen(1))
 		Expect(parents[0]).To(HaveKeyWithValue(fieldName, testHTTPGateway))

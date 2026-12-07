@@ -27,10 +27,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -126,7 +129,7 @@ func serve(t *testing.T, cfg Config) string {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	addr := make(chan string, 1)
-	cfg.Addr = "127.0.0.1:0"
+	cfg.Addr = testLoopbackListen
 	cfg.Ready = func(a string) { addr <- a }
 
 	var wg sync.WaitGroup
@@ -374,8 +377,8 @@ func TestServeRefusesAForwardOffTheDevBox(t *testing.T) {
 
 func TestLoopbackHost(t *testing.T) {
 	for host, want := range map[string]bool{
-		"localhost": true, "LOCALHOST": true, "127.0.0.1": true, "127.0.0.53": true, "::1": true,
-		"10.0.0.1": false, "example.com": false, "": false, "0.0.0.0": false,
+		testHostLocalhost: true, "LOCALHOST": true, loopbackIPv4: true, "127.0.0.53": true, testLoopbackIPv6: true,
+		testPrivateIPv4: false, testExampleHost: false, "": false, testWildcardIPv4: false,
 	} {
 		if got := loopbackHost(host); got != want {
 			t.Errorf("loopbackHost(%q) = %v, want %v", host, got, want)
@@ -631,5 +634,315 @@ func TestServeSFTPActivityAndInteractiveBanner(t *testing.T) {
 	_ = ptySess.Wait()
 	if !strings.Contains(outBuf.String(), "Kernel OOM killer terminated 1 process") {
 		t.Fatalf("interactive shell output missing diagnostic banner: %q", outBuf.String())
+	}
+}
+
+type testReapedExitError int
+
+func (e testReapedExitError) Error() string   { return fmt.Sprintf("exit status %d", int(e)) }
+func (e testReapedExitError) ExitStatus() int { return int(e) }
+
+// newDirectReapPrepareWait mimics initroot.PrepareCommandWait on both Linux
+// and macOS: it enforces that cmd only carries nil or *os.File stdio
+// descriptors, reaps the child directly via syscall.Wait4 + Process.Release,
+// and never calls cmd.Wait().
+func newDirectReapPrepareWait(
+	t *testing.T, calls *atomic.Int64,
+) func(*exec.Cmd, func() error) (func() error, error) {
+	t.Helper()
+	isNilOrFile := func(v any) bool {
+		if v == nil {
+			return true
+		}
+		_, ok := v.(*os.File)
+		return ok
+	}
+	return func(cmd *exec.Cmd, start func() error) (func() error, error) {
+		if !isNilOrFile(cmd.Stdin) || !isNilOrFile(cmd.Stdout) || !isNilOrFile(cmd.Stderr) {
+			return nil, errors.New("prepare wait received non-*os.File stdio descriptor")
+		}
+		if err := start(); err != nil {
+			return nil, err
+		}
+		calls.Add(1)
+		pid := cmd.Process.Pid
+		return func() error {
+			var ws syscall.WaitStatus
+			for {
+				_, err := syscall.Wait4(pid, &ws, 0, nil)
+				if errors.Is(err, syscall.EINTR) {
+					continue
+				}
+				_ = cmd.Process.Release()
+				if err != nil {
+					return err
+				}
+				if ws.Signaled() {
+					return testReapedExitError(128 + int(ws.Signal()))
+				}
+				if code := ws.ExitStatus(); code != 0 {
+					return testReapedExitError(code)
+				}
+				return nil
+			}
+		}, nil
+	}
+}
+
+func countOpenFDs() (int, bool) {
+	for _, dir := range []string{"/proc/self/fd", "/dev/fd"} {
+		entries, err := os.ReadDir(dir)
+		if err == nil {
+			return len(entries), true
+		}
+	}
+	return 0, false
+}
+
+func waitForResourceCount(t *testing.T, label string, maxAllowed int, sample func() int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var last int
+	for {
+		runtime.GC()
+		last = sample()
+		if last <= maxAllowed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s leaked: got %d, want <= %d", label, last, maxAllowed)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestServeNonPTYExecWithPrepareWaitCapturesOutputWithoutLeaks(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	var prepareCalls atomic.Int64
+
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+		PrepareWait:        newDirectReapPrepareWait(t, &prepareCalls),
+	})
+
+	dial := func() *ssh.Client {
+		conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+			User:            testUser,
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+			HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+			Timeout:         5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		return conn
+	}
+
+	conn := dial()
+	defer func() { _ = conn.Close() }()
+
+	// Warm up one session so one-time runtime allocations settle before snapshotting baselines.
+	warmSess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("warmup session: %v", err)
+	}
+	if out, runErr := warmSess.Output("echo warmup"); runErr != nil || strings.TrimSpace(string(out)) != "warmup" {
+		_ = warmSess.Close()
+		t.Fatalf("warmup exec = (%q, %v), want (warmup, nil)", string(out), runErr)
+	}
+	_ = warmSess.Close()
+
+	baseGoroutines := runtime.NumGoroutine()
+	baseFDs, hasFDs := countOpenFDs()
+
+	// Emit 163,840 bytes (> 64 KiB kernel pipe buffer) on stdout plus stderr to
+	// verify pipes drain completely before channel close with no FD/goroutine leaks.
+	const largeExecCmd = `s="0123456789abcdef0123456789abcdef"; ` +
+		`s="$s$s$s$s"; s="$s$s$s$s"; s="$s$s$s$s"; s="$s$s$s$s"; ` +
+		`i=0; while [ "$i" -lt 20 ]; do printf '%s' "$s"; i=$((i+1)); done; ` +
+		`printf 'stderr-tail-marker' >&2`
+	wantOut := bytes.Repeat([]byte("0123456789abcdef"), 10240)
+
+	for i := range 20 {
+		sess, sessErr := conn.NewSession()
+		if sessErr != nil {
+			t.Fatalf("iter %d new session: %v", i, sessErr)
+		}
+		var stderr bytes.Buffer
+		sess.Stderr = &stderr
+		out, runErr := sess.Output(largeExecCmd)
+		_ = sess.Close()
+		if runErr != nil {
+			t.Fatalf("iter %d run: %v (stderr=%q)", i, runErr, stderr.String())
+		}
+		if !bytes.Equal(out, wantOut) {
+			t.Fatalf("iter %d stdout len = %d, want %d (truncated or corrupted)", i, len(out), len(wantOut))
+		}
+		if stderr.String() != "stderr-tail-marker" {
+			t.Fatalf("iter %d stderr = %q, want stderr-tail-marker", i, stderr.String())
+		}
+	}
+
+	// Non-zero exit code must propagate cleanly through PrepareWait.
+	exitSess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("exit session: %v", err)
+	}
+	err = exitSess.Run("exit 11")
+	_ = exitSess.Close()
+	if exitErr, ok := errors.AsType[*ssh.ExitError](err); !ok || exitErr.ExitStatus() != 11 {
+		t.Fatalf("exit session err = %v, want exit status 11", err)
+	}
+
+	// Disconnecting an active exec session must terminate the child via AfterFunc.
+	cancelConn := dial()
+	cancelSess, err := cancelConn.NewSession()
+	if err != nil {
+		_ = cancelConn.Close()
+		t.Fatalf("cancel session: %v", err)
+	}
+	cancelStdout, err := cancelSess.StdoutPipe()
+	if err != nil {
+		_ = cancelSess.Close()
+		_ = cancelConn.Close()
+		t.Fatalf("cancel stdout pipe: %v", err)
+	}
+	if err := cancelSess.Start("echo ready; exec sleep 30"); err != nil {
+		_ = cancelSess.Close()
+		_ = cancelConn.Close()
+		t.Fatalf("start sleep: %v", err)
+	}
+	readyBuf := make([]byte, len("ready"))
+	if _, err := io.ReadFull(cancelStdout, readyBuf); err != nil {
+		_ = cancelSess.Close()
+		_ = cancelConn.Close()
+		t.Fatalf("wait for sleep readiness: %v", err)
+	}
+	_ = cancelSess.Close()
+	_ = cancelConn.Close()
+
+	if prepareCalls.Load() < 23 {
+		t.Fatalf("PrepareWait calls = %d, want >= 23", prepareCalls.Load())
+	}
+	waitForResourceCount(t, "goroutines", baseGoroutines+6, runtime.NumGoroutine)
+	if hasFDs {
+		waitForResourceCount(t, "open file descriptors", baseFDs+6, func() int {
+			n, _ := countOpenFDs()
+			return n
+		})
+	}
+}
+
+func TestHelperSFTPSubprocess(t *testing.T) {
+	if os.Getenv("DEVBOX_TEST_SFTP_HELPER") != "1" {
+		return
+	}
+	if err := ServeSFTPStdio(os.Stdin, os.Stdout, os.Getenv("DEVBOX_TEST_SFTP_DIR")); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestServeSFTPSubprocessWithPrepareWait(t *testing.T) {
+	origDrop := shouldDropCredentials
+	t.Cleanup(func() { shouldDropCredentials = origDrop })
+	shouldDropCredentials = func(Config) bool { return true }
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	workDir := t.TempDir()
+	host := newSigner(t)
+	client := newSigner(t)
+	var prepareCalls atomic.Int64
+
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+		WorkDir:            workDir,
+		SFTPCommand:        []string{exe, "-test.run=^TestHelperSFTPSubprocess$"},
+		Env: append(
+			os.Environ(),
+			"DEVBOX_TEST_SFTP_HELPER=1",
+			"DEVBOX_TEST_SFTP_DIR="+workDir,
+		),
+		PrepareWait: newDirectReapPrepareWait(t, &prepareCalls),
+	})
+
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	roundTrip := func(name string, payload []byte) {
+		t.Helper()
+		cli, cliErr := sftp.NewClient(conn)
+		if cliErr != nil {
+			t.Fatalf("sftp.NewClient(%s): %v", name, cliErr)
+		}
+		f, createErr := cli.Create(name)
+		if createErr != nil {
+			_ = cli.Close()
+			t.Fatalf("sftp create %s: %v", name, createErr)
+		}
+		if _, wErr := f.Write(payload); wErr != nil {
+			_ = f.Close()
+			_ = cli.Close()
+			t.Fatalf("sftp write %s: %v", name, wErr)
+		}
+		if cErr := f.Close(); cErr != nil {
+			_ = cli.Close()
+			t.Fatalf("sftp close %s: %v", name, cErr)
+		}
+		rf, openErr := cli.Open(name)
+		if openErr != nil {
+			_ = cli.Close()
+			t.Fatalf("sftp open %s: %v", name, openErr)
+		}
+		got, readErr := io.ReadAll(rf)
+		_ = rf.Close()
+		if readErr != nil || !bytes.Equal(got, payload) {
+			_ = cli.Close()
+			t.Fatalf("sftp read %s len=%d want=%d err=%v", name, len(got), len(payload), readErr)
+		}
+		if rmErr := cli.Remove(name); rmErr != nil {
+			_ = cli.Close()
+			t.Fatalf("sftp remove %s: %v", name, rmErr)
+		}
+		if closeErr := cli.Close(); closeErr != nil {
+			t.Fatalf("sftp client close %s: %v", name, closeErr)
+		}
+	}
+
+	// Warm up one subprocess session before taking resource baselines.
+	roundTrip("warmup.bin", []byte("warmup"))
+
+	baseGoroutines := runtime.NumGoroutine()
+	baseFDs, hasFDs := countOpenFDs()
+
+	payload := bytes.Repeat([]byte("sftp-piped-chunk-0123456789abcde"), 4096) // 131,072 bytes
+	for i := range 6 {
+		roundTrip(fmt.Sprintf("blob-%d.bin", i), payload)
+	}
+
+	if prepareCalls.Load() < 7 {
+		t.Fatalf("PrepareWait calls = %d, want >= 7", prepareCalls.Load())
+	}
+	waitForResourceCount(t, "goroutines", baseGoroutines+6, runtime.NumGoroutine)
+	if hasFDs {
+		waitForResourceCount(t, "open file descriptors", baseFDs+6, func() int {
+			n, _ := countOpenFDs()
+			return n
+		})
 	}
 }

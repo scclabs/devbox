@@ -490,12 +490,14 @@ func main() {
 		setupLog.Error(err, "Failed to register field indexes")
 		os.Exit(1)
 	}
+	controller.RegisterDevBoxMetrics(mgr.GetClient())
 
 	if err := (&controller.DevBoxReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
 		Config:                  operatorConfig,
 		IdleChecker:             &controller.ExecIdleChecker{Config: mgr.GetConfig()},
+		DiagnosticsChecker:      &controller.PodDiagnosticsChecker{Config: mgr.GetConfig()},
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devbox")
@@ -537,10 +539,21 @@ func main() {
 		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
 		Config:                  operatorConfig,
+		Flusher:                 &controller.ExecFlusher{Config: mgr.GetConfig()},
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "devboxoperation")
 		os.Exit(1)
+	}
+	if operatorConfig.WakeProxyEnabled() {
+		wakeServer := controller.NewWakeServer(
+			mgr.GetClient(), mgr.GetAPIReader(), operatorConfig.WakeBindAddress,
+		)
+		if err := mgr.Add(wakeServer); err != nil {
+			setupLog.Error(err, "Failed to register auto-wake server",
+				"wakeBindAddress", operatorConfig.WakeBindAddress)
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 

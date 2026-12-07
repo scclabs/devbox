@@ -282,7 +282,7 @@ var _ = Describe("DevBox automation", func() {
 			checker := &retentionFakeIdleChecker{
 				res: initroot.IdleCheckResult{
 					Active:          true,
-					Reason:          "gpu",
+					Reason:          testTplLabelGPU,
 					GPUActive:       true,
 					RootDiskPercent: 93,
 					OOMKills:        1,
@@ -503,6 +503,63 @@ var _ = Describe("DevBox automation", func() {
 			Eventually(func() bool {
 				return apierrors.IsNotFound(k8sClient.Get(ctx, key, &devpilotv1alpha1.DevBox{}))
 			}, "10s").Should(BeTrue())
+		})
+
+		It("never releases or trashes PVCs when DeletionProtectionFinalizer or template-inherited exemption applies", func() {
+			tplName := fmt.Sprintf("ret-exempt-tpl-%d", specCounter)
+			tpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: tplName},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Lifecycle: &devpilotv1alpha1.DevBoxLifecycle{RetentionExempt: true},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, tpl)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, tpl))).To(Succeed())
+			})
+
+			By("refusing releaseRetention when template sets retentionExempt")
+			tplBox := newTestDevBox("tpl-exempt", namespace)
+			tplBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: tplName}
+			tplKey := runBox(tplBox)
+			stopBox(tplKey)
+			rewindNonRunning(tplKey, 30*24*time.Hour)
+
+			Expect(k8sClient.Get(ctx, tplKey, tplBox)).To(Succeed())
+			Expect(r.releaseRetention(ctx, tplBox, timeNow())).To(Succeed())
+			Expect(k8sClient.Get(ctx, tplKey, tplBox)).To(Succeed())
+			pvc := &corev1.PersistentVolumeClaim{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Namespace: namespace, Name: tplBox.Name + RootDiskPVCSuffix,
+			}, pvc)).To(Succeed())
+			Expect(pvc.OwnerReferences).NotTo(BeEmpty(), "root disk must stay owned when template exempts retention")
+			Expect(pvc.Labels).NotTo(HaveKey(LabelExpireAt))
+
+			By("refusing releaseRetention when DeletionProtectionFinalizer is still present")
+			finBox := newTestDevBox("fin-guarded", namespace)
+			finKey := runBox(finBox)
+			stopBox(finKey)
+			Expect(k8sClient.Get(ctx, finKey, finBox)).To(Succeed())
+			controllerutil.AddFinalizer(finBox, DeletionProtectionFinalizer)
+			Expect(k8sClient.Update(ctx, finBox)).To(Succeed())
+			DeferCleanup(func() {
+				live := &devpilotv1alpha1.DevBox{}
+				if k8sClient.Get(ctx, finKey, live) == nil {
+					controllerutil.RemoveFinalizer(live, DeletionProtectionFinalizer)
+					_ = k8sClient.Update(ctx, live)
+				}
+			})
+
+			Expect(r.releaseRetention(ctx, finBox, timeNow())).To(Succeed())
+			Expect(k8sClient.Get(ctx, finKey, finBox)).To(Succeed())
+			finPVC := &corev1.PersistentVolumeClaim{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Namespace: namespace, Name: finBox.Name + RootDiskPVCSuffix,
+			}, finPVC)).To(Succeed())
+			Expect(finPVC.OwnerReferences).NotTo(BeEmpty(), "root disk must not be trashed while deletion protection finalizer is present")
+			Expect(finPVC.Labels).NotTo(HaveKey(LabelExpireAt))
 		})
 	})
 
@@ -831,12 +888,13 @@ func TestAutomationWakeFinOpsAndSchedule(t *testing.T) {
 	}
 
 	// StopCron in 15m wakes accurately while Running.
+	const cronNoon30 = "30 12 * * *"
 	cronBox := &devpilotv1alpha1.DevBox{
 		ObjectMeta: metav1.ObjectMeta{Name: "cron-wake"},
 		Spec: devpilotv1alpha1.DevBoxSpec{
 			Lifecycle: devpilotv1alpha1.DevBoxLifecycle{
 				Schedule: &devpilotv1alpha1.DevBoxSchedule{
-					StartCron: "30 12 * * *",
+					StartCron: cronNoon30,
 					StopCron:  "15 12 * * *",
 				},
 			},
@@ -870,8 +928,36 @@ func TestAutomationWakeFinOpsAndSchedule(t *testing.T) {
 	if got := AutomationWake(exemptBox, now, Config{}); got != 0 {
 		t.Fatalf("AutomationWake(retentionExempt, no schedule) = %v, want 0", got)
 	}
-	exemptBox.Spec.Lifecycle.Schedule = &devpilotv1alpha1.DevBoxSchedule{StartCron: "30 12 * * *"}
+	exemptBox.Spec.Lifecycle.Schedule = &devpilotv1alpha1.DevBoxSchedule{StartCron: cronNoon30}
 	if got := AutomationWake(exemptBox, now, Config{}); got != 30*time.Minute {
 		t.Fatalf("AutomationWake(retentionExempt + startCron) = %v, want 30m", got)
+	}
+
+	// Long-running DevBox with newly attached stopCron whose previous tick was >15m ago waits for next tick.
+	longRunning := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "long-running-stopcron"},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Lifecycle: devpilotv1alpha1.DevBoxLifecycle{
+				Schedule: &devpilotv1alpha1.DevBoxSchedule{StopCron: cronNoon30},
+			},
+		},
+		Status: devpilotv1alpha1.DevBoxStatus{
+			Phase: devpilotv1alpha1.PhaseRunning,
+			Segments: []devpilotv1alpha1.UsageSegment{
+				{ID: 1, StartTime: metav1.NewTime(now.Add(-48 * time.Hour))},
+			},
+		},
+	}
+	if got := AutomationWake(longRunning, now, Config{}); got != 30*time.Minute {
+		t.Fatalf("AutomationWake(long-running + stale stopCron) = %v, want 30m", got)
+	}
+
+	// DeletionProtection also exempts stopped DevBox from retention countdown wakeups.
+	protectedStopped := exemptBox.DeepCopy()
+	protectedStopped.Spec.Lifecycle.RetentionExempt = false
+	protectedStopped.Spec.Lifecycle.DeletionProtection = true
+	protectedStopped.Spec.Lifecycle.Schedule = nil
+	if got := AutomationWake(protectedStopped, now, Config{}); got != 0 {
+		t.Fatalf("AutomationWake(deletionProtection, no schedule) = %v, want 0", got)
 	}
 }

@@ -39,7 +39,7 @@ func endpointTestBox(namespace, name string) *devpilotv1alpha1.DevBox {
 			Access: devpilotv1alpha1.DevBoxAccess{
 				SSH: &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}},
 				Ports: []devpilotv1alpha1.DevBoxPort{
-					{Name: "api", Port: 3000, Protocol: ProtocolHTTP},
+					{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
 					{Name: "infer", Port: 50051, Protocol: ProtocolGRPC},
 				},
 			},
@@ -56,8 +56,8 @@ func TestPublishedURLs(t *testing.T) {
 	if httpScheme != AppProtocolHTTP || grpcScheme != "grpc" {
 		t.Fatalf("http schemes = %s/%s, want http/grpc", httpScheme, grpcScheme)
 	}
-	box := endpointTestBox("team-a", "demo")
-	host := publishedHost(box, "api", testAccessDomain)
+	box := endpointTestBox(testNamespaceTeamA, "demo")
+	host := publishedHost(box, testPortAPI, testAccessDomain)
 	if !strings.HasPrefix(host, "api-demo-team-a-") || !strings.HasSuffix(host, "."+testAccessDomain) {
 		t.Fatalf("host = %q, want api-demo-team-a-<hash>.%s", host, testAccessDomain)
 	}
@@ -87,10 +87,10 @@ func TestPublishedURLs(t *testing.T) {
 
 func TestPublishedNamesPreventCrossNamespaceCollisions(t *testing.T) {
 	boxA := endpointTestBox("alpha", "gpu-team")
-	boxB := endpointTestBox("team-alpha", "gpu")
+	boxB := endpointTestBox("team-alpha", testTplLabelGPU)
 
-	hostA := publishedHost(boxA, "web", testAccessDomain)
-	hostB := publishedHost(boxB, "web", testAccessDomain)
+	hostA := publishedHost(boxA, testTplPortWeb, testAccessDomain)
+	hostB := publishedHost(boxB, testTplPortWeb, testAccessDomain)
 	if hostA == hostB {
 		t.Fatalf("expected distinct hosts for alpha/gpu-team and team-alpha/gpu, both got %q", hostA)
 	}
@@ -113,7 +113,7 @@ func TestPublishedNamesAreBoundedAndStable(t *testing.T) {
 	if again := publishedSSHUsername(box); again != user {
 		t.Fatalf("ssh username is not deterministic: %q vs %q", user, again)
 	}
-	label, _, _ := strings.Cut(publishedHost(box, "api", testAccessDomain), ".")
+	label, _, _ := strings.Cut(publishedHost(box, testPortAPI, testAccessDomain), ".")
 	if len(label) > maxPublishedDNSLabelLen {
 		t.Fatalf("dns label %q exceeds %d characters", label, maxPublishedDNSLabelLen)
 	}
@@ -128,7 +128,7 @@ const (
 // authorized_keys; it must never become a client key on the SSHRoute, and a
 // copy an earlier integration wrote into the spec must not be listed twice.
 func TestGatewayKeysAreBackendOnly(t *testing.T) {
-	box := endpointTestBox("team-a", "demo")
+	box := endpointTestBox(testNamespaceTeamA, "demo")
 	box.Spec.Access.SSH.AuthorizedKeys = []string{testUserKey, testGatewayKey + " projected", testUserKey + " again"}
 
 	if got := userAuthorizedKeys(box, []string{testGatewayKey}); len(got) != 1 || got[0] != testUserKey {
@@ -157,7 +157,7 @@ func TestGatewayKeysAreBackendOnly(t *testing.T) {
 	if len(lines) != 2 || lines[0] != testUserKey || !strings.HasPrefix(lines[1], testGatewayKey) {
 		t.Fatalf("authorized_keys = %q, want the user key then the gateway key once", rendered)
 	}
-	emptyBox := endpointTestBox("team-a", "empty")
+	emptyBox := endpointTestBox(testNamespaceTeamA, "empty")
 	emptyBox.Spec.Access.SSH = nil
 	if authorizedKeysData(emptyBox, nil) != nil {
 		t.Fatal("authorized_keys rendered without any key")
@@ -174,7 +174,7 @@ func TestAuthorizedKeyLinesSkipsCommentsAndBlanks(t *testing.T) {
 func routeWithStatus(parents ...any) *unstructured.Unstructured {
 	route := &unstructured.Unstructured{Object: map[string]any{}}
 	route.SetGroupVersionKind(httpRouteGVK)
-	route.SetNamespace("team-a")
+	route.SetNamespace(testNamespaceTeamA)
 	route.SetName("demo-api")
 	if len(parents) > 0 {
 		route.Object["status"] = map[string]any{"parents": parents}
@@ -245,7 +245,7 @@ func TestConfigValidatesAccessFlags(t *testing.T) {
 	if err := base.Validate(); err == nil {
 		t.Fatal("access SSH host with scheme accepted")
 	}
-	base = Config{InitImage: testInit, AccessHTTPGateway: types.NamespacedName{Namespace: "gw", Name: "main"}}
+	base = Config{InitImage: testInit, AccessHTTPGateway: types.NamespacedName{Namespace: "gw", Name: testProfileMain}}
 	if err := base.Validate(); err == nil {
 		t.Fatal("HTTP gateway without a domain accepted")
 	}

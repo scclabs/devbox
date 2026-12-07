@@ -403,12 +403,10 @@ func buildDevBoxCommit(namespace string, o commitBuildOptions) *devpilotv1alpha1
 		RebaseDevBox: o.rebase,
 	}
 	if o.noCleanCache {
-		f := false
-		spec.CleanPackageCache = &f
+		spec.CleanPackageCache = new(false)
 	}
 	if o.ttl >= 0 {
-		v := int32(o.ttl)
-		spec.TTLSecondsAfterFinished = &v
+		spec.TTLSecondsAfterFinished = new(int32(o.ttl))
 	}
 	return &devpilotv1alpha1.DevBoxCommit{
 		TypeMeta: metav1.TypeMeta{

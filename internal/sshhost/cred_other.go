@@ -38,6 +38,6 @@ func startPTY(cmd *exec.Cmd, _ *processCred) (*os.File, error) {
 	return pty.Start(cmd)
 }
 
-func chownPathIfRoot(string, *int64, *int64) {}
+func chownPathIfRoot(string, *int64, *int64) error { return nil }
 
 func needsCredentialDrop(Config) bool { return false }

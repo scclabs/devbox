@@ -40,6 +40,8 @@ const (
 	activeCPUCoreThreshold = 0.20       // 20% of one core (above IDE heartbeat noise)
 	activeIOBytesPerSample = 256 * 1024 // 256 KiB per 15s (~1 MiB/min)
 	rootDiskWarnThreshold  = 90         // percentage
+	activeReasonGPU        = "gpu"
+	amdKFDDevicePath       = "/dev/kfd"
 )
 
 var defaultCPUThreadEnvKeys = []string{
@@ -172,6 +174,7 @@ type Monitor struct {
 	lastSSHNS atomic.Int64
 
 	mu           sync.RWMutex
+	writeMu      sync.Mutex
 	state        RuntimeState
 	prevCPUUsec  int64
 	prevIOBytes  uint64
@@ -243,6 +246,9 @@ func (m *Monitor) Start(ctx context.Context) {
 // SampleOnce refreshes all cgroup, GPU, OOM, and disk metrics and persists
 // them atomically to StatePath.
 func (m *Monitor) SampleOnce() {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
 	now := m.now()
 	cpuUsec := readCgroupField(m.CgroupDir, "cpu.stat", "usage_usec")
 	ioBytes := readCgroupIOBytes(m.CgroupDir)
@@ -281,7 +287,7 @@ func (m *Monitor) SampleOnce() {
 	m.state.GPUActive = gpuActive
 	if gpuActive {
 		m.state.LastActiveAt = now
-		m.state.LastActiveBy = "gpu"
+		m.state.LastActiveBy = activeReasonGPU
 	}
 	if oomKills > m.state.OOMKills {
 		m.state.LastOOMAt = now
@@ -361,7 +367,7 @@ func checkIdleWith(statePath, procDir string, window time.Duration, now time.Tim
 	}
 	if liveGPU {
 		res.Active = true
-		res.Reason = "gpu"
+		res.Reason = activeReasonGPU
 		res.LastActiveAt = now
 		return res
 	}
@@ -396,7 +402,7 @@ func readDiagnosticsWith(statePath, procDir string, now time.Time) RuntimeState 
 		st.GPUActive = true
 		if now.After(st.LastActiveAt) {
 			st.LastActiveAt = now
-			st.LastActiveBy = "gpu"
+			st.LastActiveBy = activeReasonGPU
 		}
 	}
 	return st
@@ -413,18 +419,41 @@ func writeRuntimeState(dst string, st RuntimeState) error {
 	if dst == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func readCgroupField(cgroupDir, file, key string) int64 {
@@ -514,7 +543,7 @@ func hasActiveGPUProcess(procDir string) bool {
 //   - AMD ROCm:    /dev/kfd and /dev/dri/renderD[0-9]+
 //   - Ascend NPU:  /dev/davinci[0-9]+ (excluding /dev/davinci_manager)
 func isAcceleratorDevicePath(target string) bool {
-	return target == "/dev/kfd" ||
+	return target == amdKFDDevicePath ||
 		hasNumericSuffix(target, "/dev/nvidia") ||
 		hasNumericSuffix(target, "/dev/dri/renderD") ||
 		hasNumericSuffix(target, "/dev/davinci")

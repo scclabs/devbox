@@ -44,8 +44,47 @@ import (
 )
 
 const (
-	testNS      = "ml-team"
-	testBoxName = "pytorch"
+	testNS                  = "ml-team"
+	testBoxName             = "pytorch"
+	testAlphaBox            = "alpha"
+	testBetaBox             = "beta"
+	testDemoBox             = "demo"
+	testBox1                = "box1"
+	testSrcBox              = "src-box"
+	testMyBox               = "mybox"
+	testDevToken            = "dev"
+	testGWHost              = "gw.example.com"
+	testInstanceType        = "gpu.a100.1x"
+	testPyTorchImage        = "nvcr.io/nvidia/pytorch:25.08-py3"
+	testPyTorchRepoAt       = "nvcr.io/nvidia/pytorch@"
+	testUbuntuImage         = "ubuntu:24.04"
+	testStorageClass        = "block-nvme"
+	testNodeName            = "gpu-node-01"
+	testSubcmdList          = "list"
+	testSubcmdStart         = "start"
+	testSubcmdResetRootDisk = "reset-rootdisk"
+	testSubcmdClone         = "clone"
+	testSubcmdHelp          = "help"
+	testSubcmdVersion       = "version"
+	testFlagHelp            = "--help"
+	testFlagWait            = "--wait"
+	testFlagTimeout         = "--timeout"
+	testFlagTTL             = "--ttl"
+	testFlagSnapshot        = "--snapshot"
+	testFlagConsistency     = "--consistency"
+	testFlagRepo            = "--repo"
+	testFlagTag             = "--tag"
+	testConsistencyFreeze   = "Freeze"
+	testConsistencySync     = "Sync"
+	testFieldSpec           = "spec"
+	testSnap1               = "snap-1"
+	testSnapCustom          = "snap-custom"
+	testCommitImageV1       = "ghcr.io/org/app:v1"
+	testForwardSpec         = "8080:127.0.0.1:8080"
+	testNvidiaSMI           = "nvidia-smi"
+	testBeginMarker         = "# BEGIN DEVBOX ml-team/pytorch"
+	testNSFlag              = "--namespace=" + testNS
+	testAddrFlag            = "--address=" + loopbackAddr
 )
 
 var testCreated = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
@@ -146,9 +185,13 @@ type testHarness struct {
 func newTestHarness(t *testing.T, objs ...ctrlclient.Object) *testHarness {
 	t.Helper()
 	sch := newScheme()
+	cloned := make([]ctrlclient.Object, len(objs))
+	for i, obj := range objs {
+		cloned[i] = obj.DeepCopyObject().(ctrlclient.Object)
+	}
 	cl := fake.NewClientBuilder().
 		WithScheme(sch).
-		WithObjects(objs...).
+		WithObjects(cloned...).
 		WithStatusSubresource(
 			&devpilotv1alpha1.DevBox{},
 			&devpilotv1alpha1.DevBoxOperation{},
@@ -205,16 +248,16 @@ func sampleRunningDevBox(ns, name string) *devpilotv1alpha1.DevBox {
 			CreationTimestamp: metav1.NewTime(testCreated),
 			Labels: map[string]string{
 				"team":                             "ml",
-				devpilotv1alpha1.LabelInstanceType: "gpu.a100.1x",
+				devpilotv1alpha1.LabelInstanceType: testInstanceType,
 			},
 			Annotations: map[string]string{
-				devpilotv1alpha1.LabelInstanceType: "gpu.a100.1x",
+				devpilotv1alpha1.LabelInstanceType: testInstanceType,
 			},
 		},
 		Spec: devpilotv1alpha1.DevBoxSpec{
 			DisplayName:    "PyTorch Trainer",
 			DesiredState:   devpilotv1alpha1.DesiredStateRunning,
-			Image:          "nvcr.io/nvidia/pytorch:25.08-py3",
+			Image:          testPyTorchImage,
 			Command:        []string{"sleep", "infinity"},
 			Env:            []corev1.EnvVar{{Name: "HF_HOME", Value: "/workspace/hf"}},
 			ShmSizePercent: &shm,
@@ -227,7 +270,7 @@ func sampleRunningDevBox(ns, name string) *devpilotv1alpha1.DevBox {
 			},
 			RootDisk: devpilotv1alpha1.RootDiskSpec{
 				Size:             resource.MustParse("100Gi"),
-				StorageClassName: "block-nvme",
+				StorageClassName: testStorageClass,
 			},
 			Access: devpilotv1alpha1.DevBoxAccess{
 				SSH: &devpilotv1alpha1.SSHAccess{
@@ -248,16 +291,16 @@ func sampleRunningDevBox(ns, name string) *devpilotv1alpha1.DevBox {
 		},
 		Status: devpilotv1alpha1.DevBoxStatus{
 			Phase:                devpilotv1alpha1.PhaseRunning,
-			ActiveImage:          "nvcr.io/nvidia/pytorch:25.08-py3",
+			ActiveImage:          testPyTorchImage,
 			ActiveImageDigest:    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			ImageCacheState:      devpilotv1alpha1.ImageCacheStateCacheHit,
 			ImageSizeBytes:       4 * 1024 * 1024 * 1024,
 			RootDiskPVC:          name + "-rootdisk",
-			RootDisk:             &devpilotv1alpha1.RootDiskStatus{StorageClassName: "block-nvme"},
+			RootDisk:             &devpilotv1alpha1.RootDiskStatus{StorageClassName: testStorageClass},
 			DockerDiskPVC:        name + "-docker",
-			DockerDisk:           &devpilotv1alpha1.RootDiskStatus{StorageClassName: "block-nvme"},
+			DockerDisk:           &devpilotv1alpha1.RootDiskStatus{StorageClassName: testStorageClass},
 			PodName:              name + "-pod-0",
-			NodeName:             "gpu-node-01",
+			NodeName:             testNodeName,
 			ServiceName:          name,
 			ArchivedUsageSeconds: 1800,
 			TotalUsageSeconds:    5400,
@@ -270,7 +313,7 @@ func sampleRunningDevBox(ns, name string) *devpilotv1alpha1.DevBox {
 			Segments: []devpilotv1alpha1.UsageSegment{
 				{
 					ID:        1,
-					NodeName:  "gpu-node-01",
+					NodeName:  testNodeName,
 					StartTime: metav1.NewTime(testCreated),
 				},
 			},
@@ -290,16 +333,16 @@ func sampleRunningDevBox(ns, name string) *devpilotv1alpha1.DevBox {
 func TestCmdListAndLS(t *testing.T) {
 	t.Parallel()
 
-	boxA := sampleRunningDevBox(testNS, "alpha")
+	boxA := sampleRunningDevBox(testNS, testAlphaBox)
 	boxB := &devpilotv1alpha1.DevBox{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:              "beta",
+			Name:              testBetaBox,
 			Namespace:         testNS,
 			CreationTimestamp: metav1.NewTime(testCreated.Add(time.Hour)),
 		},
 		Spec: devpilotv1alpha1.DevBoxSpec{
 			DesiredState: devpilotv1alpha1.DesiredStateStopped,
-			Image:        "ubuntu:24.04",
+			Image:        testUbuntuImage,
 		},
 		Status: devpilotv1alpha1.DevBoxStatus{
 			Phase:      devpilotv1alpha1.PhaseStopped,
@@ -318,8 +361,8 @@ func TestCmdListAndLS(t *testing.T) {
 		out := h.stdout.String()
 		for _, want := range []string{
 			"NAME", "PHASE", "READY", "STOP_REASON", "NODE", "SSH", "AGE",
-			"alpha", "Running", "True", "gpu-node-01", "2h",
-			"beta", "Stopped", "IdleTimeout", "1h",
+			testAlphaBox, "Running", "True", testNodeName, "2h",
+			testBetaBox, "Stopped", "IdleTimeout", "1h",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("ls output missing %q:\n%s", want, out)
@@ -328,7 +371,7 @@ func TestCmdListAndLS(t *testing.T) {
 		if strings.Contains(out, "gamma") {
 			t.Errorf("namespace-scoped ls leaked other namespace:\n%s", out)
 		}
-		if strings.Index(out, "alpha") > strings.Index(out, "beta") {
+		if strings.Index(out, testAlphaBox) > strings.Index(out, testBetaBox) {
 			t.Errorf("expected sorted order alpha before beta:\n%s", out)
 		}
 	})
@@ -336,15 +379,17 @@ func TestCmdListAndLS(t *testing.T) {
 	t.Run("all namespaces and label selector", func(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t, boxA, boxB, boxOther)
-		code := h.app.run(context.Background(), []string{"list", "-A", "-l", "team=ml"})
+		code := h.app.run(context.Background(), []string{testSubcmdList, "-A", "-l", "team=ml"})
 		if code != 0 {
 			t.Fatalf("list -A exit=%d stderr=%s", code, h.stderr.String())
 		}
 		out := h.stdout.String()
-		if !strings.Contains(out, "NAMESPACE") || !strings.Contains(out, "alpha") || !strings.Contains(out, "gamma") {
+		if !strings.Contains(out, "NAMESPACE") ||
+			!strings.Contains(out, testAlphaBox) ||
+			!strings.Contains(out, "gamma") {
 			t.Errorf("unexpected -A output:\n%s", out)
 		}
-		if strings.Contains(out, "beta") {
+		if strings.Contains(out, testBetaBox) {
 			t.Errorf("label selector failed to exclude beta:\n%s", out)
 		}
 	})
@@ -352,19 +397,19 @@ func TestCmdListAndLS(t *testing.T) {
 	t.Run("json and yaml output", func(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t, boxA)
-		if code := h.app.run(context.Background(), []string{"list", "-o", "json"}); code != 0 {
+		if code := h.app.run(context.Background(), []string{testSubcmdList, "-o", outputJSON}); code != 0 {
 			t.Fatalf("list -o json exit=%d stderr=%s", code, h.stderr.String())
 		}
 		var parsed devpilotv1alpha1.DevBoxList
 		if err := json.Unmarshal(h.stdout.Bytes(), &parsed); err != nil {
 			t.Fatalf("invalid json output: %v\n%s", err, h.stdout.String())
 		}
-		if len(parsed.Items) != 1 || parsed.Items[0].Name != "alpha" {
+		if len(parsed.Items) != 1 || parsed.Items[0].Name != testAlphaBox {
 			t.Errorf("unexpected json items: %+v", parsed.Items)
 		}
 
 		h.stdout.Reset()
-		if code := h.app.run(context.Background(), []string{"list", "-o", "yaml"}); code != 0 {
+		if code := h.app.run(context.Background(), []string{testSubcmdList, "-o", outputYAML}); code != 0 {
 			t.Fatalf("list -o yaml exit=%d stderr=%s", code, h.stderr.String())
 		}
 		if !strings.Contains(h.stdout.String(), "kind: DevBoxList") ||
@@ -408,14 +453,14 @@ func TestCmdStatus(t *testing.T) {
 func TestCmdStartStopAndWait(t *testing.T) {
 	t.Parallel()
 
-	box := sampleRunningDevBox(testNS, "demo")
+	box := sampleRunningDevBox(testNS, testDemoBox)
 	box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
 	box.Status.Phase = devpilotv1alpha1.PhaseStopped
 
 	t.Run("start patches desiredState and waits for Running", func(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t, box.DeepCopy())
-		key := types.NamespacedName{Namespace: testNS, Name: "demo"}
+		key := types.NamespacedName{Namespace: testNS, Name: testDemoBox}
 
 		done := make(chan struct{})
 		go func() {
@@ -428,7 +473,9 @@ func TestCmdStartStopAndWait(t *testing.T) {
 			}
 		}()
 
-		code := h.app.run(context.Background(), []string{"start", "demo", "--wait", "--timeout", "2s"})
+		code := h.app.run(context.Background(), []string{
+			testSubcmdStart, testDemoBox, testFlagWait, testFlagTimeout, "2s",
+		})
 		<-done
 		if code != 0 {
 			t.Fatalf("start --wait exit=%d stderr=%s", code, h.stderr.String())
@@ -448,13 +495,13 @@ func TestCmdStartStopAndWait(t *testing.T) {
 
 	t.Run("stop patches desiredState to Stopped", func(t *testing.T) {
 		t.Parallel()
-		running := sampleRunningDevBox(testNS, "demo")
+		running := sampleRunningDevBox(testNS, testDemoBox)
 		h := newTestHarness(t, running)
-		if code := h.app.run(context.Background(), []string{"stop", "demo"}); code != 0 {
+		if code := h.app.run(context.Background(), []string{"stop", testDemoBox}); code != 0 {
 			t.Fatalf("stop exit=%d stderr=%s", code, h.stderr.String())
 		}
 		got := &devpilotv1alpha1.DevBox{}
-		key := types.NamespacedName{Namespace: testNS, Name: "demo"}
+		key := types.NamespacedName{Namespace: testNS, Name: testDemoBox}
 		if err := h.cl.Get(context.Background(), key, got); err != nil {
 			t.Fatalf("get devbox: %v", err)
 		}
@@ -470,7 +517,9 @@ func TestCmdStartStopAndWait(t *testing.T) {
 		failedBox.Status.Message = "image pull failed"
 		h := newTestHarness(t, failedBox)
 
-		code := h.app.run(context.Background(), []string{"start", "demo", "--wait", "--timeout", "1s"})
+		code := h.app.run(context.Background(), []string{
+			testSubcmdStart, testDemoBox, testFlagWait, testFlagTimeout, "1s",
+		})
 		if code == 0 {
 			t.Fatalf("expected non-zero exit on Failed phase")
 		}
@@ -487,13 +536,19 @@ func TestCmdOperations(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t)
 
-		if code := h.app.run(context.Background(), []string{subcmdRestart, "box1", "--ttl", "600"}); code != 0 {
+		if code := h.app.run(context.Background(), []string{
+			subcmdRestart, testBox1, testFlagTTL, "600",
+		}); code != 0 {
 			t.Fatalf("restart exit=%d stderr=%s", code, h.stderr.String())
 		}
-		if code := h.app.run(context.Background(), []string{subcmdRebase, "box1", "--image", "repo/img:v2"}); code != 0 {
+		if code := h.app.run(context.Background(), []string{
+			subcmdRebase, testBox1, "--image", "repo/img:v2",
+		}); code != 0 {
 			t.Fatalf("rebase exit=%d stderr=%s", code, h.stderr.String())
 		}
-		if code := h.app.run(context.Background(), []string{subcmdRestore, "box1", "--snapshot", "snap-1"}); code != 0 {
+		if code := h.app.run(context.Background(), []string{
+			subcmdRestore, testBox1, testFlagSnapshot, testSnap1,
+		}); code != 0 {
 			t.Fatalf("restore exit=%d stderr=%s", code, h.stderr.String())
 		}
 
@@ -509,7 +564,7 @@ func TestCmdOperations(t *testing.T) {
 			byType[ops.Items[i].Spec.Type] = ops.Items[i]
 		}
 		restartOp := byType[devpilotv1alpha1.OperationTypeRestart]
-		if restartOp.Spec.DevBoxName != "box1" ||
+		if restartOp.Spec.DevBoxName != testBox1 ||
 			restartOp.Spec.TTLSecondsAfterFinished == nil ||
 			*restartOp.Spec.TTLSecondsAfterFinished != 600 {
 			t.Errorf("unexpected restart op: %+v", restartOp.Spec)
@@ -519,7 +574,7 @@ func TestCmdOperations(t *testing.T) {
 			t.Errorf("unexpected rebase op: %+v", rebaseOp.Spec)
 		}
 		restoreOp := byType[devpilotv1alpha1.OperationTypeRestoreRootDisk]
-		if restoreOp.Spec.SnapshotName != "snap-1" {
+		if restoreOp.Spec.SnapshotName != testSnap1 {
 			t.Errorf("unexpected restore op: %+v", restoreOp.Spec)
 		}
 	})
@@ -545,7 +600,9 @@ func TestCmdOperations(t *testing.T) {
 			}
 		}()
 
-		code := h.app.run(context.Background(), []string{subcmdRestart, "box1", "--wait", "--timeout", "2s"})
+		code := h.app.run(context.Background(), []string{
+			subcmdRestart, testBox1, testFlagWait, testFlagTimeout, "2s",
+		})
 		<-done
 		if code != 0 {
 			t.Fatalf("restart --wait exit=%d stderr=%s", code, h.stderr.String())
@@ -559,7 +616,7 @@ func TestCmdOperations(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t)
 		h.app.stdin = strings.NewReader("no\n")
-		if code := h.app.run(context.Background(), []string{"reset-rootdisk", "box1"}); code == 0 {
+		if code := h.app.run(context.Background(), []string{testSubcmdResetRootDisk, testBox1}); code == 0 {
 			t.Fatalf("expected abort when confirmation denied")
 		}
 		ops := &devpilotv1alpha1.DevBoxOperationList{}
@@ -570,7 +627,7 @@ func TestCmdOperations(t *testing.T) {
 			t.Fatalf("expected 0 ops after abort, got %d", len(ops.Items))
 		}
 
-		if code := h.app.run(context.Background(), []string{"reset-rootdisk", "box1", "--yes"}); code != 0 {
+		if code := h.app.run(context.Background(), []string{testSubcmdResetRootDisk, testBox1, "--yes"}); code != 0 {
 			t.Fatalf("reset-rootdisk --yes exit=%d stderr=%s", code, h.stderr.String())
 		}
 		if err := h.cl.List(context.Background(), ops); err != nil {
@@ -580,6 +637,18 @@ func TestCmdOperations(t *testing.T) {
 			t.Errorf("unexpected reset op: %+v", ops.Items)
 		}
 	})
+
+	t.Run("restore missing --snapshot fails with usage error", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		if code := h.app.run(context.Background(), []string{subcmdRestore, testBox1}); code != 2 {
+			t.Fatalf("expected exit 2, got %d", code)
+		}
+	})
+}
+
+func TestCmdSnapshotOperation(t *testing.T) {
+	t.Parallel()
 
 	t.Run("snapshot unstructured object construction and wait", func(t *testing.T) {
 		t.Parallel()
@@ -614,7 +683,7 @@ func TestCmdOperations(t *testing.T) {
 				if err := baseFake.Get(context.Background(), key, cur); err == nil {
 					_ = unstructured.SetNestedMap(cur.Object, map[string]any{
 						"phase":        opPhaseSucceeded,
-						"snapshotName": "snap-custom",
+						"snapshotName": testSnapCustom,
 					}, fieldStatus)
 					_ = baseFake.Update(context.Background(), cur)
 					return
@@ -623,8 +692,9 @@ func TestCmdOperations(t *testing.T) {
 		}()
 
 		code := h.app.run(context.Background(), []string{
-			subcmdSnapshot, "box1", "--name", "snap-custom", "--consistency", "Freeze", "--ttl", "300",
-			"--wait", "--timeout", "2s",
+			subcmdSnapshot, testBox1, "--name", testSnapCustom,
+			testFlagConsistency, testConsistencyFreeze, testFlagTTL, "300",
+			testFlagWait, testFlagTimeout, "2s",
 		})
 		<-done
 		if code != 0 {
@@ -643,32 +713,26 @@ func TestCmdOperations(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected *unstructured.Unstructured, got %T", rec.created[0])
 		}
-		gotType, _, _ := unstructured.NestedString(u.Object, "spec", "type")
-		gotConsistency, _, _ := unstructured.NestedString(u.Object, "spec", flagConsistency)
-		gotSnap, _, _ := unstructured.NestedString(u.Object, "spec", fieldSnapshotName)
-		gotTTL, _, _ := unstructured.NestedInt64(u.Object, "spec", "ttlSecondsAfterFinished")
+		gotType, _, _ := unstructured.NestedString(u.Object, testFieldSpec, "type")
+		gotConsistency, _, _ := unstructured.NestedString(u.Object, testFieldSpec, flagConsistency)
+		gotSnap, _, _ := unstructured.NestedString(u.Object, testFieldSpec, fieldSnapshotName)
+		gotTTL, _, _ := unstructured.NestedInt64(u.Object, testFieldSpec, "ttlSecondsAfterFinished")
 		if gotType != operationTypeSnapshot ||
-			gotConsistency != "Freeze" ||
-			gotSnap != "snap-custom" ||
+			gotConsistency != testConsistencyFreeze ||
+			gotSnap != testSnapCustom ||
 			gotTTL != 300 {
-			t.Errorf("unexpected snapshot spec: %#v", u.Object["spec"])
+			t.Errorf("unexpected snapshot spec: %#v", u.Object[testFieldSpec])
 		}
 	})
 
 	t.Run("snapshot compiles and creates against full typed scheme", func(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t)
-		code := h.app.run(context.Background(), []string{subcmdSnapshot, "box1", "--consistency", "Sync"})
+		code := h.app.run(context.Background(), []string{
+			subcmdSnapshot, testBox1, testFlagConsistency, testConsistencySync,
+		})
 		if code != 0 {
 			t.Fatalf("snapshot against full scheme exit=%d stderr=%s", code, h.stderr.String())
-		}
-	})
-
-	t.Run("restore missing --snapshot fails with usage error", func(t *testing.T) {
-		t.Parallel()
-		h := newTestHarness(t)
-		if code := h.app.run(context.Background(), []string{subcmdRestore, "box1"}); code != 2 {
-			t.Fatalf("expected exit 2, got %d", code)
 		}
 	})
 }
@@ -685,9 +749,9 @@ func TestPinImageDigestAndClone(t *testing.T) {
 	}{
 		{
 			name:   "tagged image gets digest pinned",
-			base:   "nvcr.io/nvidia/pytorch:25.08-py3",
+			base:   testPyTorchImage,
 			digest: digest,
-			want:   "nvcr.io/nvidia/pytorch@" + digest,
+			want:   testPyTorchRepoAt + digest,
 		},
 		{
 			name:   "registry port preserved while stripping tag",
@@ -703,15 +767,15 @@ func TestPinImageDigestAndClone(t *testing.T) {
 		},
 		{
 			name:   "full repo@digest passed through verbatim",
-			base:   "nvcr.io/nvidia/pytorch:25.08-py3",
-			digest: "nvcr.io/nvidia/pytorch@" + digest,
-			want:   "nvcr.io/nvidia/pytorch@" + digest,
+			base:   testPyTorchImage,
+			digest: testPyTorchRepoAt + digest,
+			want:   testPyTorchRepoAt + digest,
 		},
 		{
 			name:   "empty digest keeps base image",
-			base:   "ubuntu:24.04",
+			base:   testUbuntuImage,
 			digest: "",
-			want:   "ubuntu:24.04",
+			want:   testUbuntuImage,
 		},
 	}
 	for _, tc := range cases {
@@ -725,12 +789,12 @@ func TestPinImageDigestAndClone(t *testing.T) {
 
 	t.Run("clone inherits spec and pins activeImageDigest", func(t *testing.T) {
 		t.Parallel()
-		src := sampleRunningDevBox(testNS, "src-box")
+		src := sampleRunningDevBox(testNS, testSrcBox)
 		src.Spec.RootDisk.StorageClassName = "" // verify backfill from status.rootDisk
 		h := newTestHarness(t, src)
 
 		code := h.app.run(context.Background(), []string{
-			"clone", "src-box", "dst-box", "--snapshot", "snap-golden",
+			testSubcmdClone, testSrcBox, "dst-box", testFlagSnapshot, "snap-golden",
 		})
 		if code != 0 {
 			t.Fatalf("clone exit=%d stderr=%s", code, h.stderr.String())
@@ -741,20 +805,20 @@ func TestPinImageDigestAndClone(t *testing.T) {
 		if err := h.cl.Get(context.Background(), dstKey, dst); err != nil {
 			t.Fatalf("get cloned devbox: %v", err)
 		}
-		wantImage := "nvcr.io/nvidia/pytorch@" + src.Status.ActiveImageDigest
+		wantImage := testPyTorchRepoAt + src.Status.ActiveImageDigest
 		if dst.Spec.Image != wantImage {
 			t.Errorf("cloned image = %q, want %q", dst.Spec.Image, wantImage)
 		}
 		if dst.Spec.RootDisk.FromSnapshot != "snap-golden" {
 			t.Errorf("fromSnapshot = %q, want snap-golden", dst.Spec.RootDisk.FromSnapshot)
 		}
-		if dst.Spec.RootDisk.StorageClassName != "block-nvme" {
+		if dst.Spec.RootDisk.StorageClassName != testStorageClass {
 			t.Errorf("storageClassName = %q, want block-nvme", dst.Spec.RootDisk.StorageClassName)
 		}
 		if dst.Spec.DisplayName != "" {
 			t.Errorf("displayName should be cleared on clone, got %q", dst.Spec.DisplayName)
 		}
-		if dst.Labels[devpilotv1alpha1.LabelInstanceType] != "gpu.a100.1x" {
+		if dst.Labels[devpilotv1alpha1.LabelInstanceType] != testInstanceType {
 			t.Errorf("instance-type label not propagated: %+v", dst.Labels)
 		}
 		if len(dst.Spec.Env) != 1 || dst.Spec.Env[0].Name != "HF_HOME" {
@@ -764,11 +828,11 @@ func TestPinImageDigestAndClone(t *testing.T) {
 
 	t.Run("clone with explicit --image overrides digest pin", func(t *testing.T) {
 		t.Parallel()
-		src := sampleRunningDevBox(testNS, "src-box")
+		src := sampleRunningDevBox(testNS, testSrcBox)
 		h := newTestHarness(t, src)
 
 		code := h.app.run(context.Background(), []string{
-			"clone", "src-box", "dst-custom", "--snapshot", "snap-1",
+			testSubcmdClone, testSrcBox, "dst-custom", testFlagSnapshot, testSnap1,
 			"--image", "custom/img:v9", "--stopped",
 		})
 		if code != 0 {
@@ -795,13 +859,13 @@ func TestCmdCommitAndValidation(t *testing.T) {
 		t.Parallel()
 		h := newTestHarness(t)
 		if code := h.app.run(context.Background(), []string{
-			subcmdCommit, "box1", "--repo", "ghcr.io/org/app", "--tag", "v1",
-			"--consistency", "Freeze", "--rebase",
+			subcmdCommit, testBox1, testFlagRepo, "ghcr.io/org/app", testFlagTag, "v1",
+			testFlagConsistency, testConsistencyFreeze, "--rebase",
 		}); code != 2 {
 			t.Fatalf("expected usage exit 2 for --rebase + Freeze, got %d", code)
 		}
 		if code := h.app.run(context.Background(), []string{
-			subcmdCommit, "box1", "--repo", "ghcr.io/org/app:v1", "--tag", "v1",
+			subcmdCommit, testBox1, testFlagRepo, testCommitImageV1, testFlagTag, "v1",
 		}); code != 2 {
 			t.Fatalf("expected usage exit 2 for tagged --repo, got %d", code)
 		}
@@ -824,7 +888,7 @@ func TestCmdCommitAndValidation(t *testing.T) {
 					c.Status.Mode = devpilotv1alpha1.CommitModeOnlineSnapshot
 					c.Status.Digest = "sha256:deadbeef"
 					c.Status.LayerSize = 128 * 1024 * 1024
-					c.Status.Images = []string{"ghcr.io/org/app:v1", "ghcr.io/org/app:latest"}
+					c.Status.Images = []string{testCommitImageV1, "ghcr.io/org/app:latest"}
 					_ = h.cl.Status().Update(context.Background(), c)
 					return
 				}
@@ -832,21 +896,21 @@ func TestCmdCommitAndValidation(t *testing.T) {
 		}()
 
 		code := h.app.run(context.Background(), []string{
-			subcmdCommit, "box1",
-			"--repo", "ghcr.io/org/app",
-			"--tag", "v1,latest",
-			"--tag", "v1",
-			"--consistency", "Sync",
+			subcmdCommit, testBox1,
+			testFlagRepo, "ghcr.io/org/app",
+			testFlagTag, "v1,latest",
+			testFlagTag, "v1",
+			testFlagConsistency, testConsistencySync,
 			"--no-clean-package-cache",
-			"--ttl", "1800",
-			"--wait", "--timeout", "2s",
+			testFlagTTL, "1800",
+			testFlagWait, testFlagTimeout, "2s",
 		})
 		<-done
 		if code != 0 {
 			t.Fatalf("commit --wait exit=%d stderr=%s", code, h.stderr.String())
 		}
 		out := h.stdout.String()
-		wants := []string{"sha256:deadbeef", "ghcr.io/org/app:v1", "ghcr.io/org/app:latest", "128.00MiB"}
+		wants := []string{"sha256:deadbeef", testCommitImageV1, "ghcr.io/org/app:latest", "128.00MiB"}
 		for _, want := range wants {
 			if !strings.Contains(out, want) {
 				t.Errorf("commit output missing %q:\n%s", want, out)
@@ -870,7 +934,7 @@ func TestCmdCommitAndValidation(t *testing.T) {
 	})
 }
 
-func TestCmdSSHPortForwardAndLogs(t *testing.T) {
+func TestCmdSSH(t *testing.T) {
 	t.Parallel()
 
 	t.Run("ssh uses gateway endpoint when present", func(t *testing.T) {
@@ -879,7 +943,7 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 		h := newTestHarness(t, box)
 
 		code := h.app.run(context.Background(), []string{
-			sshBin, testBoxName, "--", "-L", "8080:127.0.0.1:8080", "nvidia-smi",
+			sshBin, testBoxName, "--", "-L", testForwardSpec, testNvidiaSMI,
 		})
 		if code != 0 {
 			t.Fatalf("ssh exit=%d stderr=%s", code, h.stderr.String())
@@ -890,9 +954,9 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 		got := h.runner.interactive[0]
 		wantArgs := []string{
 			"-p", "2222",
-			"-L", "8080:127.0.0.1:8080",
-			"pytorch-ml-team-a1b2c3d4@gw.example.com",
-			"nvidia-smi",
+			"-L", testForwardSpec,
+			"--", "pytorch-ml-team-a1b2c3d4@gw.example.com",
+			testNvidiaSMI,
 		}
 		if got.name != sshBin || !slices.Equal(got.args, wantArgs) {
 			t.Errorf("ssh call = %s %v, want ssh %v", got.name, got.args, wantArgs)
@@ -913,7 +977,7 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 			t.Fatalf("expected 1 background port-forward, got %d", len(h.runner.background))
 		}
 		wantPF := []string{
-			"-n", testNS, subcmdPortForward, "--address", loopbackAddr, "svc/pytorch", "34567:22",
+			testNSFlag, subcmdPortForward, testAddrFlag, "--", "svc/pytorch", "34567:22",
 		}
 		if !slices.Equal(h.runner.background[0].args, wantPF) {
 			t.Errorf("port-forward args = %v, want %v", h.runner.background[0].args, wantPF)
@@ -924,7 +988,7 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 		wantSSH := []string{
 			"-p", "34567",
 			"-o", "HostKeyAlias=devbox-ml-team-pytorch",
-			"root@127.0.0.1",
+			"--", "root@127.0.0.1",
 			"hostname",
 		}
 		if len(h.runner.interactive) != 1 || !slices.Equal(h.runner.interactive[0].args, wantSSH) {
@@ -951,11 +1015,15 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read written ssh config: %v", err)
 		}
-		if !strings.Contains(string(raw), "# BEGIN DEVBOX ml-team/pytorch") ||
+		if !strings.Contains(string(raw), testBeginMarker) ||
 			!strings.Contains(string(raw), "Host devbox-pytorch") {
 			t.Errorf("unexpected ssh config:\n%s", string(raw))
 		}
 	})
+}
+
+func TestCmdPortForwardAndLogs(t *testing.T) {
+	t.Parallel()
 
 	t.Run("port-forward derives defaults and supports explicit ports + --pod", func(t *testing.T) {
 		t.Parallel()
@@ -966,8 +1034,7 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 			t.Fatalf("port-forward exit=%d stderr=%s", code, h.stderr.String())
 		}
 		wantDefault := []string{
-			"-n", testNS, subcmdPortForward, "--address", loopbackAddr,
-			"svc/pytorch", "2222:22", "6006:6006",
+			testNSFlag, subcmdPortForward, testAddrFlag, "--", "svc/pytorch", "2222:22", "6006:6006",
 		}
 		if !slices.Equal(h.runner.interactive[0].args, wantDefault) {
 			t.Errorf("default port-forward args = %v, want %v", h.runner.interactive[0].args, wantDefault)
@@ -977,8 +1044,7 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 			t.Fatalf("pf --pod exit=%d stderr=%s", code, h.stderr.String())
 		}
 		wantPod := []string{
-			"-n", testNS, subcmdPortForward, "--address", loopbackAddr,
-			"pod/pytorch-pod-0", "8888:8888",
+			testNSFlag, subcmdPortForward, testAddrFlag, "--", "pod/pytorch-pod-0", "8888:8888",
 		}
 		if !slices.Equal(h.runner.interactive[1].args, wantPod) {
 			t.Errorf("pod port-forward args = %v, want %v", h.runner.interactive[1].args, wantPod)
@@ -996,7 +1062,9 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("logs exit=%d stderr=%s", code, h.stderr.String())
 		}
-		wantLogs := []string{"-n", testNS, subcmdLogs, "pytorch-pod-0", "-c", "devbox", "-f", "--tail=50"}
+		wantLogs := []string{
+			testNSFlag, subcmdLogs, "--container=devbox", "-f", "--tail=50", "--", "pytorch-pod-0",
+		}
 		if len(h.runner.interactive) != 1 || !slices.Equal(h.runner.interactive[0].args, wantLogs) {
 			t.Errorf("logs args = %+v, want %v", h.runner.interactive, wantLogs)
 		}
@@ -1006,7 +1074,7 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 		t.Parallel()
 		box := &devpilotv1alpha1.DevBox{
 			ObjectMeta: metav1.ObjectMeta{Name: "sleeping", Namespace: testNS},
-			Spec:       devpilotv1alpha1.DevBoxSpec{Image: "ubuntu:24.04"},
+			Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
 			Status:     devpilotv1alpha1.DevBoxStatus{Phase: devpilotv1alpha1.PhaseStopped},
 		}
 		h := newTestHarness(t, box)
@@ -1017,6 +1085,63 @@ func TestCmdSSHPortForwardAndLogs(t *testing.T) {
 		}
 		if !strings.Contains(h.stderr.String(), "is Stopped and has no Pod") {
 			t.Errorf("unexpected stderr: %s", h.stderr.String())
+		}
+	})
+
+	t.Run("rejects injected kubectl flags and untrusted status fields", func(t *testing.T) {
+		t.Parallel()
+
+		const badFlag = "--kubeconfig=/tmp/evil"
+
+		// Malicious status.podName must not reach kubectl logs.
+		badPodBox := sampleRunningDevBox(testNS, testBoxName)
+		badPodBox.Status.PodName = badFlag
+		hLogs := newTestHarness(t, badPodBox)
+		if code := hLogs.app.run(context.Background(), []string{subcmdLogs, testBoxName}); code == 0 {
+			t.Fatal("expected logs to reject non-DNS-1123 status.podName")
+		}
+		if len(hLogs.runner.interactive) != 0 {
+			t.Fatalf("kubectl logs was invoked with invalid podName: %+v", hLogs.runner.interactive)
+		}
+
+		// Malicious status.serviceName must not reach kubectl port-forward or ssh --port-forward.
+		badSvcBox := sampleRunningDevBox(testNS, testBoxName)
+		badSvcBox.Status.ServiceName = "--server=https://evil"
+		badSvcBox.Status.Endpoints = nil
+		hPF := newTestHarness(t, badSvcBox)
+		if code := hPF.app.run(context.Background(), []string{subcmdPortForward, testBoxName}); code == 0 {
+			t.Fatal("expected port-forward to reject non-DNS-1123 status.serviceName")
+		}
+		if code := hPF.app.run(context.Background(), []string{sshBin, testBoxName}); code == 0 {
+			t.Fatal("expected ssh --port-forward to reject non-DNS-1123 status.serviceName")
+		}
+		if len(hPF.runner.interactive) != 0 || len(hPF.runner.background) != 0 {
+			t.Fatalf("kubectl invoked with invalid serviceName: inter=%+v bg=%+v",
+				hPF.runner.interactive, hPF.runner.background)
+		}
+
+		// Extra flags smuggled after "--" into port-forward ports must be rejected.
+		cleanBox := sampleRunningDevBox(testNS, testBoxName)
+		hDash := newTestHarness(t, cleanBox)
+		if code := hDash.app.run(context.Background(), []string{
+			subcmdPortForward, testBoxName, "--", badFlag,
+		}); code != 2 {
+			t.Fatalf("expected exit 2 for injected port-forward flag, got %d (stderr=%s)",
+				code, hDash.stderr.String())
+		}
+		if len(hDash.runner.interactive) != 0 {
+			t.Fatalf("kubectl port-forward was invoked with injected flag: %+v", hDash.runner.interactive)
+		}
+
+		// Untrusted URL-encoded metacharacters in status.endpoints.ssh must be rejected.
+		badSSHBox := sampleRunningDevBox(testNS, testBoxName)
+		badSSHBox.Status.Endpoints.SSH = "ssh://alice%40evil.com@gw.example.com:22"
+		hSSH := newTestHarness(t, badSSHBox)
+		if code := hSSH.app.run(context.Background(), []string{sshBin, testBoxName}); code == 0 {
+			t.Fatal("expected ssh to reject URL-encoded '@' in status.endpoints.ssh")
+		}
+		if len(hSSH.runner.interactive) != 0 {
+			t.Fatalf("ssh was invoked with unsafe endpoint: %+v", hSSH.runner.interactive)
 		}
 	})
 }

@@ -30,17 +30,18 @@ const (
 	fallbackTmpHome = "/tmp"
 )
 
-// forbiddenDynamicLoaderEnvKeys are dynamic linker override variables that
+// forbiddenDynamicLoaderEnvKeys are dynamic linker preload/audit hooks that
 // DevBox forbids so untrusted envFrom ConfigMaps/Secrets cannot inject shared
-// objects into managed processes, hooks, or SSH sessions.
+// objects into managed processes, hooks, or SSH sessions. LD_LIBRARY_PATH is
+// preserved because official GPU/accelerator images (CUDA, PyTorch, ROCm,
+// Ascend) rely on image-defined library search paths.
 var forbiddenDynamicLoaderEnvKeys = map[string]struct{}{
-	"LD_PRELOAD":      {},
-	"LD_AUDIT":        {},
-	"LD_LIBRARY_PATH": {},
+	"LD_PRELOAD": {},
+	"LD_AUDIT":   {},
 }
 
 // SanitizeEnv returns a copy of env with forbidden dynamic loader variables
-// (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH) removed.
+// (LD_PRELOAD, LD_AUDIT) removed while preserving LD_LIBRARY_PATH.
 func SanitizeEnv(env []string) []string {
 	if len(env) == 0 {
 		return nil
@@ -66,7 +67,7 @@ func ApplyNonRootHomeEnv(env []string, runAsUser *int64, workDir string) []strin
 	if runAsUser == nil || *runAsUser <= 0 {
 		return env
 	}
-	currentHome := lastEnvValue(env, "HOME")
+	currentHome := lastHomeEnv(env)
 	if currentHome != "" && currentHome != defaultRootHome {
 		return env
 	}
@@ -87,11 +88,10 @@ func ApplyNonRootHomeEnv(env []string, runAsUser *int64, workDir string) []strin
 	return append(out, "HOME="+home)
 }
 
-func lastEnvValue(env []string, key string) string {
-	prefix := key + "="
+func lastHomeEnv(env []string) string {
 	var val string
 	for _, entry := range env {
-		if after, found := strings.CutPrefix(entry, prefix); found {
+		if after, found := strings.CutPrefix(entry, "HOME="); found {
 			val = after
 		}
 	}

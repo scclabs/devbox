@@ -730,6 +730,8 @@ func ParsePrepullThreshold(raw string) (int64, error) {
 	return q.Value(), nil
 }
 
+const defaultGPUResourceName corev1.ResourceName = "nvidia.com/gpu"
+
 // Default GPU and RDMA flag values.
 const (
 	// DefaultGPUResourcesFlag is the CLI default for --gpu-resources.
@@ -737,10 +739,9 @@ const (
 	// DefaultRDMAResourcesFlag is the CLI default for --rdma-resources.
 	DefaultRDMAResourcesFlag = "rdma/hca"
 
-	defaultGPUResourceName corev1.ResourceName = "nvidia.com/gpu"
-	defaultGPURuntimeClass                     = "nvidia"
-	canonicalDockerIO                          = "docker.io"
-	whitespaceChars                            = " \t\r\n"
+	defaultGPURuntimeClass = "nvidia"
+	canonicalDockerIO      = "docker.io"
+	whitespaceChars        = " \t\r\n"
 )
 
 // DefaultRDMAResources is the default set of extended resource names treated as

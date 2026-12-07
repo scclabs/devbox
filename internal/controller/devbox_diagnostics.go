@@ -162,7 +162,7 @@ func (r *DevBoxReconciler) ReconcileDiagnostics(
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("Failed to sample DevBox runtime diagnostics",
 			"devbox", box.Name, "pod", pod.Name, "err", err.Error())
-		return interval, err
+		return interval, nil
 	}
 	r.applyRuntimeDiagnostics(box, st, now)
 	return interval, nil

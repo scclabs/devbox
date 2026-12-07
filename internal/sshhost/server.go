@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -49,6 +50,8 @@ const (
 	// defaultMaxAuthTries caps authentication attempts per connection.
 	defaultMaxAuthTries = 6
 )
+
+var shouldDropCredentials = needsCredentialDrop
 
 // Config describes the built-in server. It exists because a devbox image may
 // carry no sshd at all (the NVIDIA PyTorch images ship none), and the user must
@@ -456,7 +459,7 @@ func runShell(
 		shell, args = "/bin/sh", []string{"-c", spec.command}
 	}
 
-	cmd := sessionCommand(ctx, cfg.Wrapper, shell, args)
+	cmd := sessionCommand(ctx, cfg, shell, args)
 	cmd.Env = resolveSessionEnv(cfg.Env, spec, cfg)
 	// Sessions start in configured WorkDir when it exists, falling back to the
 	// user's home. A missing directory (a distroless image, or the test host)
@@ -470,16 +473,12 @@ func runShell(
 
 	if !spec.pty && spec.command != "" {
 		// No PTY: a plain command run, where stderr stays separate from stdout.
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = wrapActivityReader(channel, cfg), channel, channel.Stderr()
-		waitFn, err := prepareCommandWait(cfg, cmd, cmd.Start)
-		if err != nil {
-			return exitCode(err, logf, spec)
-		}
-		return exitCode(waitFn(), logf, spec)
+		err := runPipedCommand(ctx, cmd, cfg, wrapActivityReader(channel, cfg), channel, channel.Stderr())
+		return exitCode(err, logf, spec)
 	}
 
 	var ptmx *os.File
-	waitFn, err := prepareCommandWait(cfg, cmd, func() error {
+	waitFn, err := prepareCommandWait(ctx, cfg, cmd, func() error {
 		var startErr error
 		ptmx, startErr = startPTY(cmd, cred)
 		return startErr
@@ -529,7 +528,7 @@ func runShell(
 func runSFTP(ctx context.Context, channel ssh.Channel, user string, cfg Config, logf func(string, ...any)) int {
 	sftpEnv := resolveSessionEnv(cfg.Env, sessionSpec{user: user}, cfg)
 	dir := resolveWorkDir(cfg.WorkDir, sftpEnv)
-	if needsCredentialDrop(cfg) {
+	if shouldDropCredentials(cfg) {
 		return runSFTPSubprocess(ctx, channel, user, dir, sftpEnv, cfg, logf)
 	}
 	var opts []sftp.ServerOption
@@ -565,23 +564,22 @@ func runSFTPSubprocess(
 		logf("Refusing in-process SFTP with dropped credentials and no SFTPCommand configured", "user", user)
 		return 1
 	}
-	cmd := exec.CommandContext(ctx, cfg.SFTPCommand[0], cfg.SFTPCommand[1:]...)
+	cmd := commandForConfig(ctx, cfg, cfg.SFTPCommand[0], cfg.SFTPCommand[1:]...)
 	cmd.Env = env
 	cmd.Dir = dir
 	if _, err := applyCredential(cmd, cfg); err != nil {
 		logf("Could not configure SFTP credentials", "user", user, "err", err.Error())
 		return 1
 	}
-	cmd.Stdin = wrapActivityReader(channel, cfg)
-	cmd.Stdout = &activityWriter{w: channel, onActivity: cfg.OnActivity}
-	cmd.Stderr = channel.Stderr()
-
-	waitFn, err := prepareCommandWait(cfg, cmd, cmd.Start)
-	if err != nil {
-		logf("Could not start SFTP helper", "user", user, "err", err.Error())
-		return 1
-	}
-	return exitCode(waitFn(), logf, sessionSpec{user: user, command: "sftp"})
+	err := runPipedCommand(
+		ctx,
+		cmd,
+		cfg,
+		wrapActivityReader(channel, cfg),
+		&activityWriter{w: channel, onActivity: cfg.OnActivity},
+		channel.Stderr(),
+	)
+	return exitCode(err, logf, sessionSpec{user: user, command: "sftp"})
 }
 
 type stdioReadWriteCloser struct {
@@ -667,28 +665,156 @@ func (a *activityReadWriteCloser) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func prepareCommandWait(cfg Config, cmd *exec.Cmd, start func() error) (func() error, error) {
-	if cfg.PrepareWait != nil {
-		return cfg.PrepareWait(cmd, start)
+// runPipedCommand connects cmd's stdio through explicit os.Pipe pairs so
+// os/exec never allocates internal pipes or copy goroutines that would leak
+// when cfg.PrepareWait reaps the child without calling cmd.Wait. Both stdout
+// and stderr pipes are drained completely before waitFn returns.
+func runPipedCommand(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	cfg Config,
+	stdin io.Reader,
+	stdout io.Writer,
+	stderr io.Writer,
+) error {
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return err
 	}
-	if err := start(); err != nil {
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return err
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return err
+	}
+
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+
+	waitFn, err := prepareCommandWait(ctx, cfg, cmd, cmd.Start)
+	// Close the child ends in the parent immediately so EOF propagates as soon
+	// as the child exits (or clean up all ends on start failure).
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if err != nil {
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return err
+	}
+
+	var closeStdinOnce, closeStdoutOnce, closeStderrOnce sync.Once
+	closeStdin := func() { closeStdinOnce.Do(func() { _ = stdinW.Close() }) }
+	closeStdout := func() { closeStdoutOnce.Do(func() { _ = stdoutR.Close() }) }
+	closeStderr := func() { closeStderrOnce.Do(func() { _ = stderrR.Close() }) }
+	defer closeStdin()
+	defer closeStdout()
+	defer closeStderr()
+
+	stopIO := context.AfterFunc(ctx, func() {
+		closeStdin()
+		closeStdout()
+		closeStderr()
+	})
+	defer stopIO()
+
+	go func() {
+		_, _ = io.Copy(stdinW, stdin)
+		closeStdin()
+	}()
+
+	var outWG sync.WaitGroup
+	outWG.Go(func() {
+		defer closeStdout()
+		_, _ = io.Copy(stdout, stdoutR)
+	})
+	outWG.Go(func() {
+		defer closeStderr()
+		_, _ = io.Copy(stderr, stderrR)
+	})
+
+	outWG.Wait()
+	return waitFn()
+}
+
+func commandForConfig(ctx context.Context, cfg Config, name string, args ...string) *exec.Cmd {
+	if cfg.PrepareWait != nil {
+		// PrepareWait bypasses cmd.Wait; avoid exec.CommandContext so os/exec
+		// does not start a watchCtx goroutine that only cmd.Wait cleans up.
+		return exec.Command(name, args...)
+	}
+	return exec.CommandContext(ctx, name, args...)
+}
+
+func prepareCommandWait(
+	ctx context.Context, cfg Config, cmd *exec.Cmd, start func() error,
+) (func() error, error) {
+	if cfg.PrepareWait == nil {
+		if err := start(); err != nil {
+			return nil, err
+		}
+		return cmd.Wait, nil
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return cmd.Wait, nil
+	waitFn, err := cfg.PrepareWait(cmd, start)
+	if err != nil {
+		return nil, err
+	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	var (
+		killMu sync.Mutex
+		exited bool
+	)
+	killDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(killDone)
+		killMu.Lock()
+		defer killMu.Unlock()
+		if !exited && pid > 0 {
+			// Signal by captured PID rather than cmd.Process.Kill so this
+			// never races with cmd.Process.Release inside PrepareWait's waitFn.
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	return func() error {
+		waitErr := waitFn()
+		killMu.Lock()
+		exited = true
+		killMu.Unlock()
+		if !stopCancel() {
+			<-killDone
+		}
+		return waitErr
+	}, nil
 }
 
 // sessionCommand constructs the session's exec.Cmd, allocating a fresh slice
 // when Wrapper is configured so concurrent sessions never mutate shared
 // backing arrays.
-func sessionCommand(ctx context.Context, wrapper []string, shell string, args []string) *exec.Cmd {
-	if len(wrapper) == 0 {
-		return exec.CommandContext(ctx, shell, args...)
+func sessionCommand(ctx context.Context, cfg Config, shell string, args []string) *exec.Cmd {
+	if len(cfg.Wrapper) == 0 {
+		return commandForConfig(ctx, cfg, shell, args...)
 	}
-	wrappedArgs := make([]string, 0, len(wrapper)+len(args))
-	wrappedArgs = append(wrappedArgs, wrapper[1:]...)
+	wrappedArgs := make([]string, 0, len(cfg.Wrapper)+len(args))
+	wrappedArgs = append(wrappedArgs, cfg.Wrapper[1:]...)
 	wrappedArgs = append(wrappedArgs, shell)
 	wrappedArgs = append(wrappedArgs, args...)
-	return exec.CommandContext(ctx, wrapper[0], wrappedArgs...)
+	return commandForConfig(ctx, cfg, cfg.Wrapper[0], wrappedArgs...)
 }
 
 // terminal owns the PTY of a running session so a window-change that arrives
