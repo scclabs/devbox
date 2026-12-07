@@ -1,0 +1,52 @@
+{{- $metrics := .Values.metrics | default dict }}
+{{- $sm := $metrics.serviceMonitor | default dict }}
+{{- if and (eq (toString $metrics.enabled) "true") (eq (toString $sm.enabled) "true") }}
+{{- $ns := include "devbox.namespace" . }}
+{{- $insecure := true }}
+{{- if hasKey $sm "insecureSkipVerify" }}
+{{- $insecure = $sm.insecureSkipVerify }}
+{{- end }}
+{{- $extraTLS := $sm.tlsConfig | default dict }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "devbox.fullname" . }}-metrics
+  namespace: {{ default $ns $sm.namespace }}
+  labels:
+    control-plane: controller-manager
+    {{- include "devbox.labels" . | nindent 4 }}
+    {{- with $sm.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $ns }}
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+      {{- include "devbox.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - path: /metrics
+      port: https
+      scheme: https
+      {{- with $sm.interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with $sm.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+      {{- with $sm.bearerTokenFile }}
+      bearerTokenFile: {{ . }}
+      {{- end }}
+      tlsConfig:
+        {{- if not (hasKey $extraTLS "insecureSkipVerify") }}
+        insecureSkipVerify: {{ $insecure }}
+        {{- end }}
+        {{- if and $sm.serverName (not (hasKey $extraTLS "serverName")) }}
+        serverName: {{ $sm.serverName }}
+        {{- end }}
+        {{- with $sm.tlsConfig }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

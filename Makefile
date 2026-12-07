@@ -4,6 +4,8 @@ IMG ?= controller:latest
 IMG_INIT ?= devbox-init:latest
 # IMG_COMMIT is the streaming image builder the DevBoxCommit reconciler runs.
 IMG_COMMIT ?= devbox-commit:latest
+# VERSION defines the default release version used for CLI ldflags and Helm installs.
+VERSION ?= 0.9.0
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -158,6 +160,10 @@ docker-build-commit: ## Build the devbox-commit image (IMG_COMMIT).
 docker-push-commit: ## Push the devbox-commit image.
 	$(CONTAINER_TOOL) push ${IMG_COMMIT}
 
+.PHONY: build-cli
+build-cli: ## Build the kubectl-devbox CLI plugin binary.
+	go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/kubectl-devbox ./cmd/kubectl-devbox
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/main.go
@@ -175,22 +181,39 @@ docker-build: ## Build docker image with the manager.
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}
 
-# PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
-# architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:
-# - be able to use docker buildx. More info: https://docs.docker.com/build/buildx/
-# - have enabled BuildKit. More info: https://docs.docker.com/develop/develop-images/build_enhancements/
-# - be able to push the image to your registry (i.e. if you do not set a valid value via IMG=<myregistry/image:<tag>> then the export will fail)
-# To adequately provide solutions that are compatible with multiple platforms, you should consider using this option.
-PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
+# PLATFORMS defines the target platforms for multi-arch images built via docker buildx.
+# All three Dockerfiles already specify `FROM --platform=$BUILDPLATFORM` and cross-compile
+# using TARGETOS/TARGETARCH, so no Dockerfile rewriting is needed.
+# Example:
+#   make docker-buildx-all IMG=ghcr.io/scclabs/devbox:0.9.0 \
+#     IMG_INIT=ghcr.io/scclabs/devbox-init:0.9.0 \
+#     IMG_COMMIT=ghcr.io/scclabs/devbox-commit:0.9.0
+PLATFORMS ?= linux/amd64,linux/arm64
+BUILDX_BUILDER ?= devbox-builder
+
+define buildx-push
+@if ! $(CONTAINER_TOOL) buildx inspect $(BUILDX_BUILDER) >/dev/null 2>&1; then \
+	$(CONTAINER_TOOL) buildx create --name $(BUILDX_BUILDER) >/dev/null; \
+fi
+	$(CONTAINER_TOOL) buildx build --builder $(BUILDX_BUILDER) --push --platform=$(PLATFORMS) \
+		$(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) \
+		--tag $(2) -f $(1) .
+endef
+
 .PHONY: docker-buildx
-docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name devbox-builder
-	$(CONTAINER_TOOL) buildx use devbox-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm devbox-builder
-	rm Dockerfile.cross
+docker-buildx: ## Build and push multi-arch manager image (IMG).
+	$(call buildx-push,Dockerfile,${IMG})
+
+.PHONY: docker-buildx-init
+docker-buildx-init: ## Build and push multi-arch devbox-init image (IMG_INIT).
+	$(call buildx-push,Dockerfile.init,${IMG_INIT})
+
+.PHONY: docker-buildx-commit
+docker-buildx-commit: ## Build and push multi-arch devbox-commit image (IMG_COMMIT).
+	$(call buildx-push,Dockerfile.commit,${IMG_COMMIT})
+
+.PHONY: docker-buildx-all
+docker-buildx-all: docker-buildx docker-buildx-init docker-buildx-commit ## Build and push multi-arch images for devbox, devbox-init, and devbox-commit.
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.

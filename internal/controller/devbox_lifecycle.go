@@ -155,6 +155,13 @@ const (
 	GPUResourceName corev1.ResourceName = "nvidia.com/gpu"
 	// RDMAResourceName is the RDMA extended resource.
 	RDMAResourceName corev1.ResourceName = "rdma/hca"
+	// AnnotationMultusNetworks is the Multus CNI secondary network attachment
+	// annotation propagated to DevBox pods only when --enable-rdma is enabled.
+	AnnotationMultusNetworks = "k8s.v1.cni.cncf.io/networks"
+
+	// nvidiaMIGResourcePrefix matches NVIDIA Multi-Instance GPU extended
+	// resources (e.g. nvidia.com/mig-1g.5gb).
+	nvidiaMIGResourcePrefix = "nvidia.com/mig-"
 
 	// ConditionReady summarises whether the DevBox is usable.
 	ConditionReady = devpilotv1alpha1.ConditionReady
@@ -170,6 +177,9 @@ const (
 	// is not), and the only object the commit Job writes is the separate output
 	// volume, so the source claim stays read-only.
 	capabilityDACOverride corev1.Capability = "DAC_OVERRIDE"
+	// capabilityIPCLock permits RDMA memory registration (ibv_reg_mr) when
+	// --enable-rdma is active and a DevBox requests an RDMA device.
+	capabilityIPCLock corev1.Capability = "IPC_LOCK"
 )
 
 // canReset reports whether the lifecycle allows wiping the root disk.
@@ -196,15 +206,42 @@ func instanceTypeHint(box *devpilotv1alpha1.DevBox) string {
 	return strings.TrimSpace(box.Annotations[LabelInstanceType])
 }
 
-// hasGPURequest reports whether the ResourceRequirements request a positive GPU count.
-func hasGPURequest(res corev1.ResourceRequirements) bool {
-	if q, ok := res.Limits[GPUResourceName]; ok && q.Sign() > 0 {
-		return true
-	}
-	if q, ok := res.Requests[GPUResourceName]; ok && q.Sign() > 0 {
-		return true
+// hasNVIDIAMIGRequest reports whether res requests any positive NVIDIA MIG
+// slice resource matching the nvidia.com/mig-* prefix.
+func hasNVIDIAMIGRequest(res corev1.ResourceRequirements) bool {
+	for _, list := range []corev1.ResourceList{res.Limits, res.Requests} {
+		for rn, q := range list {
+			if strings.HasPrefix(string(rn), nvidiaMIGResourcePrefix) && q.Sign() > 0 {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+// gpuRuntimeClass resolves the RuntimeClassName and GPU presence for res using
+// EffectiveGPUResources plus nvidia.com/mig-* prefix matching.
+func (c Config) gpuRuntimeClass(res corev1.ResourceRequirements) (string, bool) {
+	if rc, hasGPU := c.GPURuntimeClass(res); hasGPU {
+		return rc, true
+	}
+	if hasNVIDIAMIGRequest(res) {
+		return c.EffectiveGPUResources()[GPUResourceName], true
+	}
+	return "", false
+}
+
+// HasGPURequest reports whether res requests any configured GPU/accelerator
+// resource (or an NVIDIA MIG slice matching nvidia.com/mig-*).
+func (c Config) HasGPURequest(res corev1.ResourceRequirements) bool {
+	_, hasGPU := c.gpuRuntimeClass(res)
+	return hasGPU
+}
+
+// hasGPURequest reports whether the ResourceRequirements request a positive GPU
+// or NVIDIA MIG count under the default GPU resource mapping.
+func hasGPURequest(res corev1.ResourceRequirements) bool {
+	return (Config{}).HasGPURequest(res)
 }
 
 // podReady reports the PodReady condition.
@@ -409,12 +446,23 @@ func podHasRebaseFlag(pod *corev1.Pod) bool {
 	return false
 }
 
+// podSpecHash fingerprints the rendered Pod template using the reconciler's
+// Config (for Config-gated Pod attributes such as EnableRDMA).
+func (r *DevBoxReconciler) podSpecHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (string, error) {
+	return specHashWithConfig(r.Config, box, pvcName, info)
+}
+
 // specHash fingerprints everything the pod template depends on. A change that
 // cannot be applied in place replaces the pod; the root disk survives. Dynamic
 // labels and annotations are excluded intentionally except for
-// workspace.scclabs.dev/instance-type, whose change must rebuild the pod so a
-// Pod-level mutating webhook can inject the new flavor.
+// workspace.scclabs.dev/instance-type (and k8s.v1.cni.cncf.io/networks when
+// RDMA is enabled), whose change must rebuild the pod.
 func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (string, error) {
+	return specHashWithConfig(Config{}, box, pvcName, info)
+}
+
+func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (string, error) {
+	sshOn := sshEnabled(box)
 	payload := struct {
 		Image       string
 		Digest      string
@@ -425,8 +473,9 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		Env         []corev1.EnvVar
 		PullSecrets []corev1.LocalObjectReference
 		Resources   corev1.ResourceRequirements
-		// ShmSizePercent and Affinity are omitted when unset so adding them does
-		// not change the hash of, and therefore restart, every existing DevBox pod.
+		// ShmSizePercent, Affinity, and all v0.9.0 Pod-affecting fields are
+		// omitted when unset so adding them never changes the hash of, and
+		// therefore never restarts, existing DevBox pods on operator upgrade.
 		ShmSizePercent *int32 `json:",omitempty"`
 		InstanceType   string
 		Volumes        []devpilotv1alpha1.DevBoxVolume
@@ -439,33 +488,57 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 		// SSH only records whether the server runs, never the keys themselves:
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
-		SSH       bool
-		Docker    bool   `json:",omitempty"`
-		DockerPVC string `json:",omitempty"`
+		SSH                  bool
+		Docker               bool                             `json:",omitempty"`
+		DockerPVC            string                           `json:",omitempty"`
+		WorkingDir           string                           `json:",omitempty"`
+		EnvFrom              []corev1.EnvFromSource           `json:",omitempty"`
+		ReadinessProbe       *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
+		StartupProbe         *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
+		Security             *devpilotv1alpha1.DevBoxSecurity `json:",omitempty"`
+		PostCreateCommand    []string                         `json:",omitempty"`
+		PostStartCommand     []string                         `json:",omitempty"`
+		SSHShell             string                           `json:",omitempty"`
+		SSHAgentForwarding   bool                             `json:",omitempty"`
+		SSHReverseForwarding bool                             `json:",omitempty"`
+		EnableRDMA           bool                             `json:",omitempty"`
+		MultusNetworks       string                           `json:",omitempty"`
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
-		Image:          info.ImageRef,
-		Digest:         info.Digest,
-		Entrypoint:     info.Entrypoint,
-		Cmd:            info.Cmd,
-		Command:        box.Spec.Command,
-		Args:           box.Spec.Args,
-		Env:            box.Spec.Env,
-		PullSecrets:    box.Spec.ImagePullSecrets,
-		Resources:      box.Spec.Resources,
-		ShmSizePercent: box.Spec.ShmSizePercent,
-		InstanceType:   instanceTypeHint(box),
-		Volumes:        box.Spec.Volumes,
-		NodeSelect:     box.Spec.NodeSelector,
-		Zone:           box.Spec.Zone,
-		Tolerations:    box.Spec.Tolerations,
-		Affinity:       box.Spec.Scheduling.Affinity,
-		InitImage:      "",
-		PVC:            pvcName,
-		SSH:            sshEnabled(box),
-		Docker:         dockerEnabled(box),
-		DockerPVC:      specHashDockerPVC(box),
+		Image:                info.ImageRef,
+		Digest:               info.Digest,
+		Entrypoint:           info.Entrypoint,
+		Cmd:                  info.Cmd,
+		Command:              box.Spec.Command,
+		Args:                 box.Spec.Args,
+		Env:                  box.Spec.Env,
+		PullSecrets:          box.Spec.ImagePullSecrets,
+		Resources:            box.Spec.Resources,
+		ShmSizePercent:       box.Spec.ShmSizePercent,
+		InstanceType:         instanceTypeHint(box),
+		Volumes:              box.Spec.Volumes,
+		NodeSelect:           box.Spec.NodeSelector,
+		Zone:                 box.Spec.Zone,
+		Tolerations:          box.Spec.Tolerations,
+		Affinity:             box.Spec.Scheduling.Affinity,
+		InitImage:            "",
+		PVC:                  pvcName,
+		SSH:                  sshOn,
+		Docker:               dockerEnabled(box),
+		DockerPVC:            specHashDockerPVC(box),
+		WorkingDir:           strings.TrimSpace(box.Spec.WorkingDir),
+		EnvFrom:              box.Spec.EnvFrom,
+		ReadinessProbe:       box.Spec.ReadinessProbe,
+		StartupProbe:         box.Spec.StartupProbe,
+		Security:             box.Spec.Security,
+		PostCreateCommand:    box.Spec.Lifecycle.PostCreateCommand,
+		PostStartCommand:     box.Spec.Lifecycle.PostStartCommand,
+		SSHShell:             specHashSSHShell(box, sshOn),
+		SSHAgentForwarding:   sshOn && box.Spec.Access.SSH.AllowAgentForwarding,
+		SSHReverseForwarding: sshOn && box.Spec.Access.SSH.AllowReversePortForwarding,
+		EnableRDMA:           cfg.EnableRDMA && cfg.HasRDMARequest(containerResources(box)),
+		MultusNetworks:       specHashMultusNetworks(cfg, box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -473,6 +546,20 @@ func specHash(box *devpilotv1alpha1.DevBox, pvcName string, info ImageInfo) (str
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:8]), nil
+}
+
+func specHashSSHShell(box *devpilotv1alpha1.DevBox, sshOn bool) string {
+	if !sshOn || box.Spec.Access.SSH == nil {
+		return ""
+	}
+	return strings.TrimSpace(box.Spec.Access.SSH.Shell)
+}
+
+func specHashMultusNetworks(cfg Config, box *devpilotv1alpha1.DevBox) string {
+	if !cfg.EnableRDMA || box == nil {
+		return ""
+	}
+	return strings.TrimSpace(box.Annotations[AnnotationMultusNetworks])
 }
 
 func specHashDockerPVC(box *devpilotv1alpha1.DevBox) string {

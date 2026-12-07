@@ -113,6 +113,14 @@ rules:
 - apiGroups:
   - devbox.scclabs.dev
   resources:
+  - devboxtemplates
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
   - imageprewarms
   verbs:
   - create
@@ -127,6 +135,19 @@ rules:
   resources:
   - grpcroutes
   - httproutes
+  - tcproutes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -165,4 +186,12 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  verbs:
+  - get
+  - list
   - watch

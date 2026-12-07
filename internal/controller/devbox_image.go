@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,8 +34,10 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -479,4 +482,93 @@ func resolveWithKeychain(ctx context.Context, resolver ImageResolver, image stri
 	default:
 		return resolver.Resolve(ctx, image)
 	}
+}
+
+// errImageRegistryForbidden is returned when a DevBox or Rebase target image
+// is outside Config.AllowedImageRegistries.
+var errImageRegistryForbidden = errors.New("image registry is not allowed")
+
+// validateImageAllowed verifies image against Config.AllowedImageRegistries and
+// returns a clear error wrapping errImageRegistryForbidden when disallowed.
+func validateImageAllowed(cfg Config, image string) error {
+	trimmed := strings.TrimSpace(image)
+	if trimmed == "" || len(cfg.AllowedImageRegistries) == 0 {
+		return nil
+	}
+	if !cfg.ImageRegistryAllowed(trimmed) {
+		return fmt.Errorf("%w: image %q is not permitted by allowed image registries (%s)",
+			errImageRegistryForbidden, trimmed, strings.Join(cfg.AllowedImageRegistries, ", "))
+	}
+	return nil
+}
+
+// resolveSnapshotPinnedImage pins the base image reference on the first boot of
+// a DevBox cloned from spec.rootDisk.fromSnapshot when the VolumeSnapshot
+// records devbox.scclabs.dev/base-digest. That keeps an unpinned tag from
+// drifting to a newer digest than .meta/base-image.json on the cloned root disk,
+// while failing loudly if spec.image explicitly names a conflicting digest or
+// repository.
+func resolveSnapshotPinnedImage(
+	ctx context.Context, reader client.Reader, box *devpilotv1alpha1.DevBox,
+) (string, error) {
+	if box == nil {
+		return "", nil
+	}
+	specImage := strings.TrimSpace(box.Spec.Image)
+	fromSnap := strings.TrimSpace(box.Spec.RootDisk.FromSnapshot)
+	if fromSnap == "" || box.Status.ActiveImageDigest != "" || reader == nil {
+		return specImage, nil
+	}
+
+	snap := &snapshotv1.VolumeSnapshot{}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: fromSnap}, snap); err != nil {
+		if isNotFound(err) {
+			return specImage, nil
+		}
+		return "", fmt.Errorf("get volume snapshot %s/%s: %w", box.Namespace, fromSnap, err)
+	}
+
+	snapDigest := strings.TrimSpace(snap.Annotations[devpilotv1alpha1.AnnotationSnapshotBaseDigest])
+	if snapDigest == "" {
+		return specImage, nil
+	}
+	wantDigest := snapDigest
+	if _, after, ok := strings.Cut(snapDigest, "@"); ok && after != "" {
+		wantDigest = after
+	}
+	snapBaseImage := strings.TrimSpace(snap.Annotations[devpilotv1alpha1.AnnotationSnapshotBaseImage])
+
+	if specImage == "" {
+		if snapBaseImage != "" {
+			return pinnedImageRef(snapBaseImage, wantDigest), nil
+		}
+		if strings.Contains(snapDigest, "@") {
+			return snapDigest, nil
+		}
+		return "", nil
+	}
+
+	specRef, err := name.ParseReference(specImage)
+	if err != nil {
+		return "", fmt.Errorf("parse spec.image %q: %w", specImage, err)
+	}
+	if d, isDigest := specRef.(name.Digest); isDigest {
+		if d.DigestStr() != wantDigest {
+			return "", fmt.Errorf("%w: spec.image %q specifies digest %s, but rootDisk.fromSnapshot %q was created from base image digest %s; "+
+				"use the snapshot's base image digest or remove rootDisk.fromSnapshot",
+				errImageDigestMismatch, specImage, d.DigestStr(), fromSnap, wantDigest)
+		}
+		return specImage, nil
+	}
+
+	if snapBaseImage != "" {
+		if snapRef, snapErr := name.ParseReference(snapBaseImage); snapErr == nil {
+			if specRef.Context().Name() != snapRef.Context().Name() {
+				return "", fmt.Errorf("%w: spec.image %q does not match rootDisk.fromSnapshot %q base image %q (%s); "+
+					"use the snapshot's base image repository or specify a matching digest",
+					errImageDigestMismatch, specImage, fromSnap, snapBaseImage, wantDigest)
+			}
+		}
+	}
+	return pinnedImageRef(specImage, wantDigest), nil
 }

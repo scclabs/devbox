@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -31,6 +32,8 @@ const (
 	DefaultAccessScheme = "https"
 	// accessSchemeHTTP switches published endpoints to the plaintext variants.
 	accessSchemeHTTP = "http"
+	// tcpEndpointPrefix is the URI prefix for published raw TCP access ports.
+	tcpEndpointPrefix = "tcp://"
 	// maxPublishedSSHUsernameLen is the SSHRoute username limit. Longer
 	// names are truncated with a stable hash suffix.
 	maxPublishedSSHUsernameLen = 32
@@ -71,6 +74,25 @@ func publishedURL(host string, publicPort int, scheme string) string {
 		return scheme + "://" + host + "/"
 	}
 	return fmt.Sprintf("%s://%s:%d/", scheme, host, publicPort)
+}
+
+// publishedTCPEndpoint formats a tcp:// URI for a raw TCP access port,
+// omitting the port when publicPort is unset or host already carries one.
+func publishedTCPEndpoint(host string, publicPort int) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return tcpEndpointPrefix + host
+	}
+	if publicPort <= 0 {
+		if strings.Contains(host, ":") {
+			return fmt.Sprintf("%s[%s]", tcpEndpointPrefix, host)
+		}
+		return tcpEndpointPrefix + host
+	}
+	return tcpEndpointPrefix + net.JoinHostPort(host, strconv.Itoa(publicPort))
 }
 
 // publishedSSHEndpoint formats a standard ssh:// URI for the gateway address,

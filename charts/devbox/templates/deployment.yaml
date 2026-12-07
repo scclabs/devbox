@@ -87,8 +87,21 @@ spec:
             {{- if hasKey .Values.defaults "freezeCSIDrivers" }}
             - {{ printf "--freeze-csi-drivers=%s" (join "," .Values.defaults.freezeCSIDrivers) | quote }}
             {{- end }}
-            {{- $pingRange := (.Values.defaults).pingGroupRange }}
+            {{- $defaults := .Values.defaults | default dict }}
+            {{- $pingRange := $defaults.pingGroupRange }}
             - {{ printf "--devbox-ping-group-range=%s" (ternary "" (toString $pingRange) (kindIs "invalid" $pingRange)) | quote }}
+            - --default-idle-shutdown-minutes={{ $defaults.idleShutdownMinutes | default 0 }}
+            - --max-idle-shutdown-minutes={{ $defaults.maxIdleShutdownMinutes | default 0 }}
+            {{- with $defaults.allowedImageRegistries }}
+            {{- if kindIs "slice" . }}
+            - {{ printf "--allowed-image-registries=%s" (join "," .) | quote }}
+            {{- else }}
+            - {{ printf "--allowed-image-registries=%s" (toString .) | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if hasKey $defaults "gpuResources" }}
+            - {{ printf "--gpu-resources=%s" (include "devbox.gpuResources" .) | quote }}
+            {{- end }}
             - --retention-reclaim={{ .Values.retention.reclaim }}
             - --retention-days-after-stop={{ .Values.retention.daysAfterStop }}
             - {{ printf "--build-namespace-suffix=%s" .Values.build.namespaceSuffix | quote }}
@@ -106,6 +119,21 @@ spec:
             {{- end }}
             {{- $resView := .Values.resourceView | default dict }}
             - --enable-resource-view={{ ternary true false (eq (toString $resView.enabled) "true") }}
+            {{- $rdma := .Values.rdma | default dict }}
+            - --enable-rdma={{ ternary true false (eq (toString $rdma.enabled) "true") }}
+            {{- if hasKey $rdma "resources" }}
+            {{- if kindIs "slice" $rdma.resources }}
+            - {{ printf "--rdma-resources=%s" (join "," $rdma.resources) | quote }}
+            {{- else if not (kindIs "invalid" $rdma.resources) }}
+            - {{ printf "--rdma-resources=%s" (toString $rdma.resources) | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with (.Values.diagnostics).interval }}
+            - --diagnostics-interval={{ . }}
+            {{- end }}
+            {{- $netPol := .Values.networkPolicy | default dict }}
+            {{- $tenantNetPol := $netPol.tenant | default dict }}
+            - --enable-tenant-network-policy={{ ternary true false (eq (toString $tenantNetPol.enabled) "true") }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
             {{- with $httpGateway }}
             - --access-http-gateway={{ . }}
@@ -113,6 +141,12 @@ spec:
             {{- $httpSection := include "devbox.httpSection" . }}
             {{- with $httpSection }}
             - --access-http-section={{ . }}
+            {{- end }}
+            {{- with .Values.access.tcpGateway }}
+            - --access-tcp-gateway={{ . }}
+            {{- end }}
+            {{- with .Values.access.tcpSection }}
+            - --access-tcp-section={{ . }}
             {{- end }}
             {{- with .Values.access.sshGateway }}
             - --access-ssh-gateway={{ . }}
@@ -133,6 +167,10 @@ spec:
             {{- end }}
             {{- with .Values.access.sshHost }}
             - --access-ssh-host={{ . }}
+            {{- end }}
+            {{- $wake := .Values.wake | default dict }}
+            {{- if eq (toString $wake.enabled) "true" }}
+            - --wake-bind-address=:{{ $wake.port | default 8082 }}
             {{- end }}
             {{- if .Values.webhook.enabled }}
             - --webhook-port={{ .Values.webhook.port }}
@@ -160,6 +198,11 @@ spec:
             {{- if .Values.metrics.enabled }}
             - containerPort: 8443
               name: metrics
+              protocol: TCP
+            {{- end }}
+            {{- if eq (toString $wake.enabled) "true" }}
+            - containerPort: {{ $wake.port | default 8082 }}
+              name: wake
               protocol: TCP
             {{- end }}
             {{- if .Values.webhook.enabled }}

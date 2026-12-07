@@ -147,4 +147,44 @@ var _ = Describe("DevBox access hosting", func() {
 		Expect(k8sClient.Get(ctx, key, stored)).To(Succeed())
 		Expect(stored.Status.ServiceName).To(BeEmpty())
 	})
+
+	It("advertises appProtocol=tcp for TCP ports and projects auto-wake onto the access Service", func() {
+		box := newSSHDevBox("access-tcp-wake", namespace, testClientKey())
+		box.Spec.Access.AutoWake = true
+		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{
+			{Name: testPortAPI, Port: 3000, Protocol: ProtocolHTTP},
+			{Name: "db", Port: 5432, Protocol: ProtocolTCP, Visibility: devpilotv1alpha1.PortVisibilityPublic},
+		}
+		key := createBound(box)
+
+		svcKey := types.NamespacedName{Namespace: namespace, Name: box.Name}
+		svc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+		Expect(svc.Annotations).To(HaveKeyWithValue(AnnotationAutoWake, annotationValueTrue))
+
+		appProtocols := map[string]string{}
+		for _, port := range svc.Spec.Ports {
+			Expect(port.AppProtocol).NotTo(BeNil())
+			appProtocols[port.Name] = *port.AppProtocol
+		}
+		Expect(appProtocols).To(Equal(map[string]string{
+			SSHServicePortName: AppProtocolSSH,
+			testPortAPI:        AppProtocolHTTP,
+			"db":               AppProtocolTCP,
+		}))
+
+		By("clearing auto-wake without removing unrelated Service annotations")
+		svc.Annotations["custom.example.com/keep"] = "yes"
+		Expect(k8sClient.Update(ctx, svc)).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		box.Spec.Access.AutoWake = false
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+		_, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+		Expect(svc.Annotations).NotTo(HaveKey(AnnotationAutoWake))
+		Expect(svc.Annotations).To(HaveKeyWithValue("custom.example.com/keep", "yes"))
+	})
 })

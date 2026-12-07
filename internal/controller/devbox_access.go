@@ -32,9 +32,10 @@ import (
 )
 
 const (
-	// ProtocolHTTP and ProtocolGRPC mirror the DevBoxPort enum.
-	ProtocolHTTP = "HTTP"
-	ProtocolGRPC = "GRPC"
+	// ProtocolHTTP, ProtocolGRPC, and ProtocolTCP mirror the DevBoxPort enum.
+	ProtocolHTTP = devpilotv1alpha1.PortProtocolHTTP
+	ProtocolGRPC = devpilotv1alpha1.PortProtocolGRPC
+	ProtocolTCP  = devpilotv1alpha1.PortProtocolTCP
 
 	// AppProtocol* are the standard appProtocol values advertised on the shared
 	// access Service. A northbound gateway builds its routes from them instead
@@ -42,11 +43,22 @@ const (
 	AppProtocolSSH  = "ssh"
 	AppProtocolHTTP = "http"
 	AppProtocolGRPC = "grpc"
+	AppProtocolTCP  = "tcp"
+
+	// AnnotationVisibility projects a port's access visibility ("private" or
+	// "public") onto northbound routes for gateway auth policy matching.
+	AnnotationVisibility = "devbox.scclabs.dev/visibility"
+	// AnnotationAutoWake marks the access Service and northbound routes of a
+	// DevBox that opts into scale-to-zero auto-wake on incoming traffic.
+	AnnotationAutoWake = "devbox.scclabs.dev/auto-wake"
+
+	visibilityPrivate = "private"
+	visibilityPublic  = "public"
 )
 
 // accessServicePorts lists every port the access Service carries: SSH and the
 // user's extra ports, in that order. The Service is shared so every northbound
-// route (SSH, HTTP or gRPC) resolves the same name.
+// route (SSH, HTTP, gRPC, or TCP) resolves the same name.
 func accessServicePorts(box *devpilotv1alpha1.DevBox) []corev1.ServicePort {
 	ports := make([]corev1.ServicePort, 0, 1+len(box.Spec.Access.Ports))
 	if sshEnabled(box) {
@@ -60,8 +72,11 @@ func accessServicePorts(box *devpilotv1alpha1.DevBox) []corev1.ServicePort {
 	}
 	for _, extra := range box.Spec.Access.Ports {
 		protocol := AppProtocolHTTP
-		if extra.Protocol == ProtocolGRPC {
+		switch extra.Protocol {
+		case ProtocolGRPC:
 			protocol = AppProtocolGRPC
+		case ProtocolTCP:
+			protocol = AppProtocolTCP
 		}
 		ports = append(ports, corev1.ServicePort{
 			Name:        extra.Name,
@@ -82,11 +97,16 @@ func accessServiceSelector(box *devpilotv1alpha1.DevBox) map[string]string {
 
 // accessService is the Service that fronts every access path into the devbox.
 func accessService(box *devpilotv1alpha1.DevBox) *corev1.Service {
+	var annotations map[string]string
+	if box.Spec.Access.AutoWake {
+		annotations = map[string]string{AnnotationAutoWake: annotationValueTrue}
+	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      box.Name,
-			Namespace: box.Namespace,
-			Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name},
+			Name:        box.Name,
+			Namespace:   box.Namespace,
+			Labels:      map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name},
+			Annotations: annotations,
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: accessServiceSelector(box),
@@ -127,13 +147,26 @@ func (r *DevBoxReconciler) ensureAccessService(ctx context.Context, box *devpilo
 		// must never be overwritten.
 		return nil
 	}
+	wantAutoWake := ""
+	if box.Spec.Access.AutoWake {
+		wantAutoWake = annotationValueTrue
+	}
 	if equality.Semantic.DeepEqual(existing.Spec.Selector, wanted.Spec.Selector) &&
-		equality.Semantic.DeepEqual(existing.Spec.Ports, wanted.Spec.Ports) {
+		equality.Semantic.DeepEqual(existing.Spec.Ports, wanted.Spec.Ports) &&
+		existing.Annotations[AnnotationAutoWake] == wantAutoWake {
 		return nil
 	}
 	before := existing.DeepCopy()
 	existing.Spec.Selector = wanted.Spec.Selector
 	existing.Spec.Ports = wanted.Spec.Ports
+	if wantAutoWake != "" {
+		if existing.Annotations == nil {
+			existing.Annotations = map[string]string{}
+		}
+		existing.Annotations[AnnotationAutoWake] = wantAutoWake
+	} else if existing.Annotations != nil {
+		delete(existing.Annotations, AnnotationAutoWake)
+	}
 	if patchErr := r.Patch(ctx, existing, client.MergeFrom(before)); patchErr != nil {
 		return fmt.Errorf("update service %s: %w", wanted.Name, patchErr)
 	}

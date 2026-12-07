@@ -1,0 +1,32 @@
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxTemplate
+metadata:
+  labels:
+    app.kubernetes.io/name: devbox
+    app.kubernetes.io/managed-by: kustomize
+  name: devboxtemplate-sample
+spec:
+  displayName: "PyTorch GPU Standard"
+  description: "Standard single-GPU PyTorch development template with 100Gi persistent root disk and 4h idle shutdown."
+  defaults:
+    image: nvcr.io/nvidia/pytorch:25.08-py3
+    workingDir: /workspace
+    resources:
+      limits:
+        cpu: "8"
+        memory: 32Gi
+        nvidia.com/gpu: "1"
+    shmSizePercent: 50
+    rootDisk:
+      size: 100Gi
+      storageClassName: block-nvme
+    access:
+      ssh:
+        shell: /bin/bash
+      ports:
+        - name: tensorboard
+          port: 6006
+          protocol: HTTP
+          visibility: Private
+    lifecycle:
+      idleShutdownMinutes: 240

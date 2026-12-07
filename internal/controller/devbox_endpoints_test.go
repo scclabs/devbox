@@ -254,3 +254,37 @@ func TestConfigValidatesAccessFlags(t *testing.T) {
 		t.Fatalf("HTTP gateway with a domain rejected: %v", err)
 	}
 }
+
+func TestPublishedTCPEndpointAndRouteVisibility(t *testing.T) {
+	t.Parallel()
+
+	const host = "db-demo-team-a-01234567.dev.example.com"
+	if got := publishedTCPEndpoint(host, 9443); got != tcpEndpointPrefix+host+":9443" {
+		t.Fatalf("publishedTCPEndpoint(with port) = %q, want %s%s:9443", got, tcpEndpointPrefix, host)
+	}
+	if got := publishedTCPEndpoint(host, 0); got != tcpEndpointPrefix+host {
+		t.Fatalf("publishedTCPEndpoint(no port) = %q, want %s%s", got, tcpEndpointPrefix, host)
+	}
+	if got := publishedTCPEndpoint(host+":5432", 9443); got != tcpEndpointPrefix+host+":5432" {
+		t.Fatalf("publishedTCPEndpoint(host:port) = %q, want %s%s:5432", got, tcpEndpointPrefix, host)
+	}
+	if got := publishedTCPEndpoint("2001:db8::1", 5432); got != tcpEndpointPrefix+"[2001:db8::1]:5432" {
+		t.Fatalf("publishedTCPEndpoint(ipv6 with port) = %q", got)
+	}
+	if got := publishedTCPEndpoint("2001:db8::1", 0); got != tcpEndpointPrefix+"[2001:db8::1]" {
+		t.Fatalf("publishedTCPEndpoint(ipv6 no port) = %q", got)
+	}
+	if got := publishedTCPEndpoint(" ", 5432); got != "" {
+		t.Fatalf("publishedTCPEndpoint(blank) = %q, want empty", got)
+	}
+
+	if got := routeVisibility(""); got != visibilityPrivate {
+		t.Fatalf("routeVisibility(\"\") = %q, want %q", got, visibilityPrivate)
+	}
+	if got := routeVisibility(devpilotv1alpha1.PortVisibilityPrivate); got != visibilityPrivate {
+		t.Fatalf("routeVisibility(Private) = %q, want %q", got, visibilityPrivate)
+	}
+	if got := routeVisibility(devpilotv1alpha1.PortVisibilityPublic); got != visibilityPublic {
+		t.Fatalf("routeVisibility(Public) = %q, want %q", got, visibilityPublic)
+	}
+}

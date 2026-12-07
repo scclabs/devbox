@@ -86,6 +86,34 @@ docker:
 resourceView:
   enabled: false
 
+# Optional RDMA support for DevBoxes requesting configured extended resources.
+# Grants IPC_LOCK and propagates k8s.v1.cni.cncf.io/networks on matching Pods.
+rdma:
+  enabled: false
+  # Comma-separated extended Kubernetes resource names treated as RDMA devices.
+  resources: "rdma/hca"
+
+# Periodic in-container runtime diagnostics sampling (root disk utilization,
+# OOM kills, GPU activity) surfaced into status.diagnostics and Conditions.
+# Set to a Go duration (e.g. "5m") to enable; "" or "0" disables.
+diagnostics:
+  interval: ""
+
+# Optional operator-managed tenant isolation NetworkPolicy per DevBox workload
+# Pod (blocks cloud metadata IMDS 169.254.0.0/16 while permitting DNS,
+# same-namespace traffic, and configured access ports).
+networkPolicy:
+  tenant:
+    enabled: false
+
+# Scale-to-Zero auto-wake HTTP proxy for DevBoxes with spec.access.autoWake=true.
+# Serves /healthz and /wake/{namespace}/{name} when enabled.
+wake:
+  enabled: false
+  port: 8082
+  service:
+    port: 8082
+
 # Northbound access. With a gateway set, the operator owns the routes for
 # every DevBox and is the only writer of status.endpoints; with none set,
 # routing and status.endpoints are left to another component. Off by default.
@@ -98,6 +126,11 @@ access:
   # Listener (sectionName) on httpGateway to bind to; empty binds to all (or
   # to access.gateway's listener when access.gateway.create is true).
   httpSection: ""
+  # Gateway API Gateway for protocol=TCP access ports, <namespace>/<name>.
+  # The operator creates one TCPRoute per TCP port. Empty disables TCP routing.
+  tcpGateway: ""
+  # Listener (sectionName) on tcpGateway to bind TCPRoutes to; empty binds to all.
+  tcpSection: ""
   # sshgw SSHGateway for SSH, <namespace>/<name>. The operator creates one
   # SSHRoute per DevBox with at least one authorized key.
   sshGateway: ""
@@ -188,13 +221,52 @@ metrics:
   enabled: true
   service:
     port: 8443
+  # Optional Prometheus Operator ServiceMonitor (monitoring.coreos.com/v1)
+  # targeting the controller metrics Service above.
+  serviceMonitor:
+    enabled: false
+    # Optional namespace override for the ServiceMonitor; defaults to the chart
+    # target namespace.
+    namespace: ""
+    # Extra labels added to the ServiceMonitor (e.g. release: kube-prometheus-stack).
+    labels: {}
+    interval: 30s
+    scrapeTimeout: ""
+    # Bearer token file presented to the HTTPS metrics endpoint (protected by
+    # controller-runtime authn/authz filter). Set to "" to omit.
+    bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    # Set to false with serverName and tlsConfig (ca/cert/keySecret) in
+    # production when metrics TLS certificates are managed by cert-manager.
+    insecureSkipVerify: true
+    serverName: ""
+    # Additional Prometheus Operator tlsConfig fields (e.g. ca, cert, keySecret).
+    tlsConfig: {}
+
 webhook:
-  # Admission webhook for spec validation and defaults. When enabled the
-  # manager serves it on port with the certificate from secretName, which must
-  # hold tls.crt and tls.key (cert-manager issues one for the webhook Service).
+  # Admission webhook for spec validation, defaults, deletionProtection, and
+  # image registry allowlist enforcement. When enabled, the chart renders the
+  # webhook Service, MutatingWebhookConfiguration, and ValidatingWebhookConfiguration,
+  # and mounts secretName (containing tls.crt and tls.key) into the manager.
   enabled: false
   port: 9443
   secretName: webhook-server-cert
+  # Failure policy for Mutating/ValidatingWebhookConfiguration: Fail or Ignore.
+  failurePolicy: Fail
+  # Optional base64-encoded PEM CA bundle when not using cert-manager injection.
+  caBundle: ""
+  # Optional cert-manager integration. When enabled, adds
+  # cert-manager.io/inject-ca-from to both WebhookConfigurations and, if
+  # issuerRef.name is set, also creates the serving Certificate resource.
+  certManager:
+    enabled: false
+    # Certificate name used in cert-manager.io/inject-ca-from (defaults to
+    # "<fullname>-serving-cert").
+    certificateName: ""
+    issuerRef:
+      # Issuer or ClusterIssuer.
+      kind: Issuer
+      name: ""
+    annotations: {}
 
 # Namespace where the operator runs. Empty means the release namespace.
 namespaceOverride: ""
@@ -255,3 +327,15 @@ defaults:
   # Applies to newly created or restarted DevBox pods; running pods keep their
   # existing sysctl until restarted.
   pingGroupRange: "0 2147483647"
+  # Cluster-wide default idle shutdown threshold in minutes applied when
+  # spec.lifecycle.idleShutdownMinutes is omitted or 0. Set to 0 to disable.
+  idleShutdownMinutes: 0
+  # Cluster-wide maximum allowed spec.lifecycle.idleShutdownMinutes.
+  # Set to 0 to disable the cap.
+  maxIdleShutdownMinutes: 0
+  # Optional list of allowed registry hosts or repository prefixes for DevBox
+  # base images (e.g. ["nvcr.io", "ghcr.io/scclabs/"]). Empty permits any registry.
+  allowedImageRegistries: []
+  # Comma-separated GPU/accelerator resource to RuntimeClass mappings
+  # (resourceName[=runtimeClass], e.g. "nvidia.com/gpu=nvidia,amd.com/gpu").
+  gpuResources: "nvidia.com/gpu=nvidia"

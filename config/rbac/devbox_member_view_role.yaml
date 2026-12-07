@@ -16,6 +16,7 @@ rules:
   - devboxes
   - devboxcommits
   - devboxoperations
+  - devboxtemplates
   verbs:
   - get
   - list

@@ -29,10 +29,12 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -1084,5 +1086,633 @@ func TestBuildPodPersistentDockerDataDisk(t *testing.T) {
 		return m.Name == DockerDiskVolumeName && m.MountPath == DockerDataMountPath
 	}) {
 		t.Fatalf("missing %s mount in %+v", DockerDataMountPath, podPersist.Spec.Containers[0].VolumeMounts)
+	}
+}
+
+func newPodTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+	if err := snapshotv1.AddToScheme(s); err != nil {
+		t.Fatalf("add snapshot scheme: %v", err)
+	}
+	return s
+}
+
+func TestBuildPodVolumesConfigMapEmptyDirAndSubPath(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cfgVolName     = "cfg"
+		scratchVolName = "scratch"
+		weightsVolName = "weights"
+		cfgSubPath     = "conf/app.yaml"
+		weightsSubPath = "models/llama"
+	)
+
+	s := newPodTestScheme(t)
+	r := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(s).Build(),
+		Scheme: s,
+		Config: Config{InitImage: testInitImage},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "vol-box-rootdisk", Namespace: "team-v"}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+	scratchCap := apiresource.MustParse("4Gi")
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "vol-box", Namespace: "team-v"},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image: testUbuntuImage,
+			Volumes: []devpilotv1alpha1.DevBoxVolume{
+				{
+					Name:      cfgVolName,
+					MountPath: "/etc/app/app.yaml",
+					SubPath:   cfgSubPath,
+					ReadOnly:  false, // ConfigMap must always be mounted ReadOnly.
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "app-config"},
+					},
+				},
+				{
+					Name:      scratchVolName,
+					MountPath: "/scratch",
+					EmptyDir:  &corev1.EmptyDirVolumeSource{SizeLimit: &scratchCap},
+				},
+				{
+					Name:                  weightsVolName,
+					MountPath:             "/models/llama",
+					SubPath:               weightsSubPath,
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "shared-models"},
+				},
+			},
+		},
+	}
+
+	pod, err := r.buildPod(t.Context(), box, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod() error = %v", err)
+	}
+	volsByName := map[string]corev1.Volume{}
+	for _, v := range pod.Spec.Volumes {
+		volsByName[v.Name] = v
+	}
+	if cmVol, ok := volsByName[cfgVolName]; !ok || cmVol.ConfigMap == nil || cmVol.ConfigMap.Name != "app-config" {
+		t.Fatalf("missing ConfigMap volume: %+v", volsByName[cfgVolName])
+	}
+	if edVol, ok := volsByName[scratchVolName]; !ok || edVol.EmptyDir == nil || edVol.EmptyDir.SizeLimit == nil || edVol.EmptyDir.SizeLimit.Cmp(scratchCap) != 0 {
+		t.Fatalf("missing EmptyDir volume: %+v", volsByName[scratchVolName])
+	}
+
+	mountsByName := map[string]corev1.VolumeMount{}
+	for _, m := range pod.Spec.Containers[0].VolumeMounts {
+		mountsByName[m.Name] = m
+	}
+	if m := mountsByName[cfgVolName]; !m.ReadOnly || m.SubPath != cfgSubPath || m.MountPath != "/etc/app/app.yaml" {
+		t.Fatalf("ConfigMap mount = %+v, want ReadOnly=true SubPath=%s", m, cfgSubPath)
+	}
+	if m := mountsByName[scratchVolName]; m.ReadOnly || m.SubPath != "" || m.MountPath != "/scratch" {
+		t.Fatalf("EmptyDir mount = %+v, want writable /scratch", m)
+	}
+	if m := mountsByName[weightsVolName]; m.SubPath != weightsSubPath {
+		t.Fatalf("PVC mount = %+v, want SubPath=%s", m, weightsSubPath)
+	}
+
+	// Unsafe subPath values must be rejected.
+	for _, bad := range []string{"../escape", "/abs/path", "a//b", "a/./b", "trail/"} {
+		badBox := box.DeepCopy()
+		badBox.Spec.Volumes[0].SubPath = bad
+		if _, buildErr := r.buildPod(t.Context(), badBox, pvc, info, false); buildErr == nil {
+			t.Fatalf("buildPod() accepted invalid subPath %q", bad)
+		}
+	}
+}
+
+func TestBuildPodEnvFromValidationAndInjection(t *testing.T) {
+	t.Parallel()
+
+	s := newPodTestScheme(t)
+	const envNS = "team-env"
+	managedSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "labeled-managed",
+			Namespace: envNS,
+			Labels:    map[string]string{LabelManagedBy: ValueManagedBy},
+		},
+	}
+	userSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-secrets", Namespace: envNS},
+	}
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(managedSec, userSec).Build()
+	r := &DevBoxReconciler{
+		Client: fc,
+		Scheme: s,
+		Config: Config{InitImage: testInitImage, RegistrySecret: "custom-reg-pull"},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "env-box-rootdisk", Namespace: envNS}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "env-box", Namespace: envNS},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image: testUbuntuImage,
+			EnvFrom: []corev1.EnvFromSource{
+				{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-cfg"}}},
+				{Prefix: "APP_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-secrets"}}},
+			},
+		},
+	}
+	pod, err := r.buildPod(t.Context(), box, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(valid envFrom) error = %v", err)
+	}
+	if len(pod.Spec.Containers[0].EnvFrom) != 2 || pod.Spec.Containers[0].EnvFrom[1].Prefix != "APP_" {
+		t.Fatalf("unexpected container EnvFrom: %+v", pod.Spec.Containers[0].EnvFrom)
+	}
+
+	forbiddenSecrets := []string{"other-hostkey", "team-registry", "custom-reg-pull", "labeled-managed"}
+	for _, secName := range forbiddenSecrets {
+		badBox := box.DeepCopy()
+		badBox.Spec.EnvFrom = []corev1.EnvFromSource{
+			{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: secName}}},
+		}
+		if _, buildErr := r.buildPod(t.Context(), badBox, pvc, info, false); buildErr == nil {
+			t.Fatalf("buildPod() accepted managed envFrom secret %q", secName)
+		}
+	}
+
+	for _, prefix := range []string{"DEVBOX_", "NVIDIA_", "LD_"} {
+		badBox := box.DeepCopy()
+		badBox.Spec.EnvFrom = []corev1.EnvFromSource{
+			{Prefix: prefix, ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-cfg"}}},
+		}
+		if _, buildErr := r.buildPod(t.Context(), badBox, pvc, info, false); buildErr == nil {
+			t.Fatalf("buildPod() accepted reserved envFrom prefix %q", prefix)
+		}
+	}
+}
+
+func TestBuildPodWorkingDirSecurityLifecycleAndSSHExtensions(t *testing.T) {
+	t.Parallel()
+
+	const workDir = "/workspace/app"
+
+	s := newPodTestScheme(t)
+	r := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(s).Build(),
+		Scheme: s,
+		Config: Config{InitImage: testInitImage},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "sec-box-rootdisk", Namespace: "team-s"}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sec-box", Namespace: "team-s"},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:      testUbuntuImage,
+			WorkingDir: workDir,
+			Security: &devpilotv1alpha1.DevBoxSecurity{
+				RunAsUser:          new(int64(1000)),
+				RunAsGroup:         new(int64(1001)),
+				FSGroup:            new(int64(2000)),
+				SupplementalGroups: []int64{100, 200},
+			},
+			Lifecycle: devpilotv1alpha1.DevBoxLifecycle{
+				PostCreateCommand: []string{"/bin/sh", "-c", "touch /tmp/created"},
+				PostStartCommand:  []string{"/bin/sh", "-c", "echo started"},
+			},
+			Access: devpilotv1alpha1.DevBoxAccess{
+				SSH: &devpilotv1alpha1.SSHAccess{
+					AuthorizedKeys:             []string{testUserKey},
+					Shell:                      "/bin/zsh",
+					AllowAgentForwarding:       true,
+					AllowReversePortForwarding: true,
+				},
+			},
+		},
+	}
+
+	pod, err := r.buildPod(t.Context(), box, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod() error = %v", err)
+	}
+
+	if pod.Spec.SecurityContext.FSGroup == nil || *pod.Spec.SecurityContext.FSGroup != 2000 {
+		t.Fatalf("Pod FSGroup = %v, want 2000", pod.Spec.SecurityContext.FSGroup)
+	}
+	if !slices.Equal(pod.Spec.SecurityContext.SupplementalGroups, []int64{100, 200}) {
+		t.Fatalf("Pod SupplementalGroups = %v, want [100 200]", pod.Spec.SecurityContext.SupplementalGroups)
+	}
+
+	main := pod.Spec.Containers[0]
+	if main.WorkingDir != workDir {
+		t.Fatalf("main.WorkingDir = %q, want %s", main.WorkingDir, workDir)
+	}
+	if main.SecurityContext == nil || main.SecurityContext.RunAsUser == nil || *main.SecurityContext.RunAsUser != 0 {
+		t.Fatalf("container RunAsUser must stay 0 for SSH :22 & hostkey, got %+v", main.SecurityContext)
+	}
+
+	sepIdx := slices.Index(main.Command, "--")
+	if sepIdx < 0 {
+		t.Fatalf("command missing '--' separator: %v", main.Command)
+	}
+	flags := main.Command[:sepIdx]
+	for _, wantFlag := range []string{
+		"--workdir=" + workDir,
+		"--run-as-user=1000",
+		"--run-as-group=1001",
+		"--supplemental-groups=100,200",
+		`--post-create-cmd=["/bin/sh","-c","touch /tmp/created"]`,
+		`--post-start-cmd=["/bin/sh","-c","echo started"]`,
+		"--ssh-shell=/bin/zsh",
+		"--ssh-allow-agent-forwarding",
+		"--ssh-allow-reverse-port-forwarding",
+	} {
+		if !slices.Contains(flags, wantFlag) {
+			t.Fatalf("devbox-init flags %v missing %q", flags, wantFlag)
+		}
+	}
+}
+
+func TestBuildPodProbesAndAutoSSHReadinessProbe(t *testing.T) {
+	t.Parallel()
+
+	s := newPodTestScheme(t)
+	r := &DevBoxReconciler{
+		Client: fake.NewClientBuilder().WithScheme(s).Build(),
+		Scheme: s,
+		Config: Config{InitImage: testInitImage},
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "probe-box-rootdisk", Namespace: "team-p"}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	// Plain box without SSH or probes has nil ReadinessProbe & StartupProbe.
+	plain := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "probe-box", Namespace: "team-p"},
+		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+	}
+	podPlain, err := r.buildPod(t.Context(), plain, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(plain) error = %v", err)
+	}
+	if podPlain.Spec.Containers[0].ReadinessProbe != nil || podPlain.Spec.Containers[0].StartupProbe != nil {
+		t.Fatalf("expected nil probes on plain DevBox, got readiness=%+v startup=%+v",
+			podPlain.Spec.Containers[0].ReadinessProbe, podPlain.Spec.Containers[0].StartupProbe)
+	}
+
+	// SSH enabled without explicit ReadinessProbe automatically attaches TCP :22 probe.
+	sshBox := plain.DeepCopy()
+	sshBox.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}}
+	podSSH, err := r.buildPod(t.Context(), sshBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(ssh) error = %v", err)
+	}
+	rp := podSSH.Spec.Containers[0].ReadinessProbe
+	if rp == nil || rp.TCPSocket == nil || rp.TCPSocket.Port != intstr.FromInt32(SSHPort) ||
+		rp.InitialDelaySeconds != 1 || rp.PeriodSeconds != 3 || rp.TimeoutSeconds != 2 || rp.FailureThreshold != 3 {
+		t.Fatalf("auto SSH ReadinessProbe = %+v, want TCP :22 (1/3/2/3)", rp)
+	}
+
+	// Explicit ReadinessProbe and StartupProbe override defaults.
+	customBox := sshBox.DeepCopy()
+	customBox.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
+		HTTPGet:             &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
+		InitialDelaySeconds: 5,
+		PeriodSeconds:       10,
+		TimeoutSeconds:      4,
+		SuccessThreshold:    1,
+		FailureThreshold:    5,
+	}
+	customBox.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
+		TCPSocket:        &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
+		PeriodSeconds:    5,
+		FailureThreshold: 30,
+	}
+	podCustom, err := r.buildPod(t.Context(), customBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(custom probes) error = %v", err)
+	}
+	crp := podCustom.Spec.Containers[0].ReadinessProbe
+	if crp == nil || crp.HTTPGet == nil || crp.HTTPGet.Path != "/healthz" || crp.PeriodSeconds != 10 {
+		t.Fatalf("custom ReadinessProbe = %+v", crp)
+	}
+	csp := podCustom.Spec.Containers[0].StartupProbe
+	if csp == nil || csp.TCPSocket == nil || csp.TCPSocket.Port != intstr.FromInt32(8080) || csp.FailureThreshold != 30 {
+		t.Fatalf("custom StartupProbe = %+v", csp)
+	}
+}
+
+func TestBuildPodMultiAcceleratorGPU(t *testing.T) {
+	t.Parallel()
+
+	const (
+		accelNS      = "team-accel"
+		accelBoxName = "accel-box"
+	)
+	mem16 := apiresource.MustParse("16Gi")
+
+	s := newPodTestScheme(t)
+	fc := fake.NewClientBuilder().WithScheme(s).Build()
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: accelBoxName + RootDiskPVCSuffix, Namespace: accelNS}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	multiGPUCfg := Config{
+		InitImage: testInitImage,
+		GPUResources: map[corev1.ResourceName]string{
+			GPUResourceName:        testRuntimeNvidia,
+			"amd.com/gpu":          "",
+			"huawei.com/Ascend910": "ascend",
+		},
+	}
+	rMulti := &DevBoxReconciler{Client: fc, Scheme: s, Config: multiGPUCfg}
+
+	// AMD GPU with empty runtimeClass omits RuntimeClassName and NVIDIA_VISIBLE_DEVICES=void.
+	amdBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: accelBoxName, Namespace: accelNS},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image: testUbuntuImage,
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    apiresource.MustParse("4"),
+					corev1.ResourceMemory: mem16,
+					"amd.com/gpu":         apiresource.MustParse("1"),
+				},
+			},
+		},
+	}
+	if !multiGPUCfg.HasGPURequest(amdBox.Spec.Resources) {
+		t.Fatal("HasGPURequest(amd.com/gpu) = false, want true")
+	}
+	podAMD, err := rMulti.buildPod(t.Context(), amdBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(AMD) error = %v", err)
+	}
+	if podAMD.Spec.RuntimeClassName != nil {
+		t.Fatalf("AMD RuntimeClassName = %q, want nil", *podAMD.Spec.RuntimeClassName)
+	}
+	if slices.Contains(podAMD.Spec.Containers[0].Env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}) {
+		t.Fatal("AMD GPU pod must not set NVIDIA_VISIBLE_DEVICES=void")
+	}
+
+	// Ascend NPU sets configured RuntimeClassName="ascend".
+	ascendBox := amdBox.DeepCopy()
+	ascendBox.Spec.Resources.Limits = corev1.ResourceList{
+		corev1.ResourceCPU:     apiresource.MustParse("4"),
+		corev1.ResourceMemory:  mem16,
+		"huawei.com/Ascend910": apiresource.MustParse("1"),
+	}
+	podAscend, err := rMulti.buildPod(t.Context(), ascendBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(Ascend) error = %v", err)
+	}
+	if podAscend.Spec.RuntimeClassName == nil || *podAscend.Spec.RuntimeClassName != "ascend" {
+		t.Fatalf("Ascend RuntimeClassName = %v, want ascend", podAscend.Spec.RuntimeClassName)
+	}
+
+	// NVIDIA MIG prefix matches HasGPURequest and standalone hasGPURequest and uses nvidia RuntimeClass.
+	migBox := amdBox.DeepCopy()
+	migBox.Spec.Resources.Limits = corev1.ResourceList{
+		corev1.ResourceCPU:      apiresource.MustParse("4"),
+		corev1.ResourceMemory:   mem16,
+		"nvidia.com/mig-1g.5gb": apiresource.MustParse("1"),
+	}
+	if !hasGPURequest(migBox.Spec.Resources) || !(Config{}).HasGPURequest(migBox.Spec.Resources) {
+		t.Fatal("expected nvidia.com/mig-1g.5gb to be recognized as a GPU request")
+	}
+	podMIG, err := rMulti.buildPod(t.Context(), migBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(MIG) error = %v", err)
+	}
+	if podMIG.Spec.RuntimeClassName == nil || *podMIG.Spec.RuntimeClassName != testRuntimeNvidia {
+		t.Fatalf("MIG RuntimeClassName = %v, want %s", podMIG.Spec.RuntimeClassName, testRuntimeNvidia)
+	}
+}
+
+func TestBuildPodRDMAAndMultusPropagation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rdmaNS      = "team-rdma"
+		rdmaBoxName = "rdma-box"
+	)
+
+	s := newPodTestScheme(t)
+	fc := fake.NewClientBuilder().WithScheme(s).Build()
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: rdmaBoxName + RootDiskPVCSuffix, Namespace: rdmaNS}}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+
+	rDisabled := &DevBoxReconciler{Client: fc, Scheme: s, Config: Config{InitImage: testInitImage}}
+	rEnabled := &DevBoxReconciler{Client: fc, Scheme: s, Config: Config{InitImage: testInitImage, EnableRDMA: true}}
+
+	// RDMA disabled must neither add IPC_LOCK nor propagate k8s.v1.cni.cncf.io/networks.
+	rdmaBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        rdmaBoxName,
+			Namespace:   rdmaNS,
+			Annotations: map[string]string{AnnotationMultusNetworks: "rdma-sriov-net"},
+		},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image: testUbuntuImage,
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    apiresource.MustParse("8"),
+					corev1.ResourceMemory: apiresource.MustParse("32Gi"),
+					RDMAResourceName:      apiresource.MustParse("1"),
+				},
+			},
+		},
+	}
+	podRDMADisabled, err := rDisabled.buildPod(t.Context(), rdmaBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(RDMA disabled) error = %v", err)
+	}
+	if slices.Contains(podRDMADisabled.Spec.Containers[0].SecurityContext.Capabilities.Add, capabilityIPCLock) {
+		t.Fatal("IPC_LOCK must not be added when EnableRDMA is false")
+	}
+	if _, leaked := podRDMADisabled.Annotations[AnnotationMultusNetworks]; leaked {
+		t.Fatal("Multus network annotation must not propagate when EnableRDMA is false")
+	}
+
+	// RDMA enabled adds IPC_LOCK, propagates Multus annotation, and changes specHash.
+	podRDMAEnabled, err := rEnabled.buildPod(t.Context(), rdmaBox, pvc, info, false)
+	if err != nil {
+		t.Fatalf("buildPod(RDMA enabled) error = %v", err)
+	}
+	if !slices.Contains(podRDMAEnabled.Spec.Containers[0].SecurityContext.Capabilities.Add, capabilityIPCLock) {
+		t.Fatalf("expected IPC_LOCK capability when EnableRDMA=true, got %v",
+			podRDMAEnabled.Spec.Containers[0].SecurityContext.Capabilities.Add)
+	}
+	if got := podRDMAEnabled.Annotations[AnnotationMultusNetworks]; got != "rdma-sriov-net" {
+		t.Fatalf("Multus network annotation = %q, want rdma-sriov-net", got)
+	}
+	if podRDMAEnabled.Annotations[AnnotationSpecHash] == podRDMADisabled.Annotations[AnnotationSpecHash] {
+		t.Fatal("enabling RDMA on an RDMA DevBox must update specHash")
+	}
+
+	// Enabling RDMA globally must not alter specHash for a non-RDMA DevBox.
+	plainBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: rdmaBoxName, Namespace: rdmaNS},
+		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+	}
+	plainOff, err := rDisabled.buildPod(t.Context(), plainBox, pvc, info, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainOn, err := rEnabled.buildPod(t.Context(), plainBox, pvc, info, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plainOff.Annotations[AnnotationSpecHash] != plainOn.Annotations[AnnotationSpecHash] {
+		t.Fatalf("non-RDMA DevBox specHash drifted when EnableRDMA flipped on: %s vs %s",
+			plainOff.Annotations[AnnotationSpecHash], plainOn.Annotations[AnnotationSpecHash])
+	}
+}
+
+func TestValidateImageAllowedAndSnapshotPinnedImage(t *testing.T) {
+	t.Parallel()
+
+	const (
+		snapNS       = "team-clone"
+		snapName     = "snap-base"
+		baseTag      = "nvcr.io/nvidia/pytorch:25.09-py3"
+		snapDigest   = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+		otherDigest  = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+		pinnedTarget = "nvcr.io/nvidia/pytorch@" + snapDigest
+	)
+
+	if err := validateImageAllowed(Config{}, "any.registry.local/img:v1"); err != nil {
+		t.Fatalf("empty allowlist rejected image: %v", err)
+	}
+	cfg := Config{AllowedImageRegistries: []string{"nvcr.io", "ghcr.io/scclabs/"}}
+	if err := validateImageAllowed(cfg, baseTag); err != nil {
+		t.Fatalf("allowed image rejected: %v", err)
+	}
+	if err := validateImageAllowed(cfg, "docker.io/library/ubuntu:24.04"); !errors.Is(err, errImageRegistryForbidden) {
+		t.Fatalf("disallowed image error = %v, want errImageRegistryForbidden", err)
+	}
+
+	s := newPodTestScheme(t)
+	snap := &snapshotv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      snapName,
+			Namespace: snapNS,
+			Annotations: map[string]string{
+				devpilotv1alpha1.AnnotationSnapshotBaseImage:  baseTag,
+				devpilotv1alpha1.AnnotationSnapshotBaseDigest: snapDigest,
+			},
+		},
+	}
+	unannotatedSnap := &snapshotv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-plain", Namespace: snapNS},
+	}
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(snap, unannotatedSnap).Build()
+
+	// Unpinned matching tag is pinned to snapshot's exact digest.
+	cloneBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "clone-1", Namespace: snapNS},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:    baseTag,
+			RootDisk: devpilotv1alpha1.RootDiskSpec{FromSnapshot: snapName},
+		},
+	}
+	got, err := resolveSnapshotPinnedImage(t.Context(), fc, cloneBox)
+	if err != nil || got != pinnedTarget {
+		t.Fatalf("resolveSnapshotPinnedImage(unpinned tag) = (%q, %v), want (%q, nil)", got, err, pinnedTarget)
+	}
+
+	// Explicit matching digest passes unchanged.
+	matchingDigestBox := cloneBox.DeepCopy()
+	matchingDigestBox.Spec.Image = pinnedTarget
+	got, err = resolveSnapshotPinnedImage(t.Context(), fc, matchingDigestBox)
+	if err != nil || got != pinnedTarget {
+		t.Fatalf("resolveSnapshotPinnedImage(matching digest) = (%q, %v), want (%q, nil)", got, err, pinnedTarget)
+	}
+
+	// Explicit conflicting digest fails with errImageDigestMismatch.
+	badDigestBox := cloneBox.DeepCopy()
+	badDigestBox.Spec.Image = "nvcr.io/nvidia/pytorch@" + otherDigest
+	if _, err := resolveSnapshotPinnedImage(t.Context(), fc, badDigestBox); !errors.Is(err, errImageDigestMismatch) {
+		t.Fatalf("resolveSnapshotPinnedImage(mismatched digest) error = %v, want errImageDigestMismatch", err)
+	}
+
+	// Unpinned tag for a completely different repo fails with errImageDigestMismatch.
+	wrongRepoBox := cloneBox.DeepCopy()
+	wrongRepoBox.Spec.Image = testUbuntuImage
+	if _, err := resolveSnapshotPinnedImage(t.Context(), fc, wrongRepoBox); !errors.Is(err, errImageDigestMismatch) {
+		t.Fatalf("resolveSnapshotPinnedImage(mismatched repo) error = %v, want errImageDigestMismatch", err)
+	}
+
+	// Already-pinned DevBox (ActiveImageDigest set) is untouched.
+	alreadyPinned := cloneBox.DeepCopy()
+	alreadyPinned.Status.ActiveImageDigest = snapDigest
+	got, err = resolveSnapshotPinnedImage(t.Context(), fc, alreadyPinned)
+	if err != nil || got != baseTag {
+		t.Fatalf("resolveSnapshotPinnedImage(already pinned) = (%q, %v), want (%q, nil)", got, err, baseTag)
+	}
+
+	// Snapshot without base-digest annotation falls back to spec.image.
+	plainSnapBox := cloneBox.DeepCopy()
+	plainSnapBox.Spec.RootDisk.FromSnapshot = "snap-plain"
+	got, err = resolveSnapshotPinnedImage(t.Context(), fc, plainSnapBox)
+	if err != nil || got != baseTag {
+		t.Fatalf("resolveSnapshotPinnedImage(unannotated snap) = (%q, %v), want (%q, nil)", got, err, baseTag)
+	}
+}
+
+func TestSpecHashV090FieldsMutateHash(t *testing.T) {
+	t.Parallel()
+
+	const hashPVC = "pvc-v090"
+
+	base := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "hash-v090", Namespace: "team-h"},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image: testUbuntuImage,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				SSH: &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}},
+			},
+		},
+	}
+	info := ImageInfo{ImageRef: testUbuntuImage, Digest: testPodDigest}
+	baseHash, err := specHash(base, hashPVC, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mutations := map[string]func(*devpilotv1alpha1.DevBox){
+		"workingDir": func(b *devpilotv1alpha1.DevBox) { b.Spec.WorkingDir = "/workspace" },
+		"envFrom": func(b *devpilotv1alpha1.DevBox) {
+			b.Spec.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "cm"}}}}
+		},
+		"readinessProbe": func(b *devpilotv1alpha1.DevBox) {
+			b.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)}}
+		},
+		"startupProbe": func(b *devpilotv1alpha1.DevBox) {
+			b.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)}}
+		},
+		"security": func(b *devpilotv1alpha1.DevBox) {
+			b.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{RunAsUser: new(int64(1000))}
+		},
+		"postCreateCommand": func(b *devpilotv1alpha1.DevBox) { b.Spec.Lifecycle.PostCreateCommand = []string{"/bin/true"} },
+		"postStartCommand":  func(b *devpilotv1alpha1.DevBox) { b.Spec.Lifecycle.PostStartCommand = []string{"/bin/true"} },
+		"sshShell":          func(b *devpilotv1alpha1.DevBox) { b.Spec.Access.SSH.Shell = "/bin/zsh" },
+		"sshAgentForward":   func(b *devpilotv1alpha1.DevBox) { b.Spec.Access.SSH.AllowAgentForwarding = true },
+		"sshReverseForward": func(b *devpilotv1alpha1.DevBox) { b.Spec.Access.SSH.AllowReversePortForwarding = true },
+	}
+	for label, mutate := range mutations {
+		mutated := base.DeepCopy()
+		mutate(mutated)
+		got, hashErr := specHash(mutated, hashPVC, info)
+		if hashErr != nil {
+			t.Fatalf("%s: specHash error = %v", label, hashErr)
+		}
+		if got == baseHash {
+			t.Fatalf("%s: specHash did not change from %s", label, baseHash)
+		}
 	}
 }

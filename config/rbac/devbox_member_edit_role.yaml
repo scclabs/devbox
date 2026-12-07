@@ -37,3 +37,11 @@ rules:
   - devboxoperations/status
   verbs:
   - get
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxtemplates
+  verbs:
+  - get
+  - list
+  - watch
