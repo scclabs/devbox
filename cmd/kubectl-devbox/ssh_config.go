@@ -1,0 +1,270 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	neturl "net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	sshFieldUser = "user"
+	sshFieldHost = "host"
+)
+
+type sshTarget struct {
+	User string
+	Host string
+	Port string
+}
+
+// parseSSHEndpoint parses status.endpoints.ssh (for example
+// "ssh://demo-default-1234abcd@gw.example.com:2222" or "ssh://gw.example.com")
+// into validated user, host, and numeric port components.
+func parseSSHEndpoint(raw string) (sshTarget, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return sshTarget{}, errors.New("empty SSH endpoint")
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "ssh://" + trimmed
+	}
+	parsed, err := neturl.Parse(trimmed)
+	if err != nil {
+		return sshTarget{}, fmt.Errorf("parse SSH endpoint %q: %w", raw, err)
+	}
+	if parsed.Scheme != sshBin {
+		return sshTarget{}, fmt.Errorf("unsupported SSH endpoint scheme %q", parsed.Scheme)
+	}
+
+	host := parsed.Hostname()
+	if err := validateSSHToken(sshFieldHost, host); err != nil {
+		return sshTarget{}, err
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = "22"
+	}
+	if err := validatePortString(port); err != nil {
+		return sshTarget{}, err
+	}
+	user := defaultSSHUser
+	if parsed.User != nil && parsed.User.Username() != "" {
+		user = parsed.User.Username()
+	}
+	if err := validateSSHToken(sshFieldUser, user); err != nil {
+		return sshTarget{}, err
+	}
+	return sshTarget{User: user, Host: host, Port: port}, nil
+}
+
+func validatePortString(port string) error {
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("invalid SSH port %q: must be 1-65535", port)
+	}
+	return nil
+}
+
+// validateSSHToken rejects control characters, whitespace, comments, and
+// leading dashes to prevent OpenSSH option injection and ~/.ssh/config directive injection.
+func validateSSHToken(field, val string) error {
+	if val == "" {
+		return fmt.Errorf("SSH %s must not be empty", field)
+	}
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("SSH %s %q must not start with '-'", field, val)
+	}
+	for i := range len(val) {
+		c := val[i]
+		if c <= 0x20 || c == 0x7f || c == '#' {
+			return fmt.Errorf("SSH %s %q contains invalid character", field, val)
+		}
+	}
+	return nil
+}
+
+func sshConfigMarkers(namespace, name string) (string, string) {
+	id := namespace + "/" + name
+	return "# BEGIN DEVBOX " + id, "# END DEVBOX " + id
+}
+
+func renderSSHConfigBlock(namespace, name string, target sshTarget) (string, error) {
+	if err := validateSSHToken(flagNamespace, namespace); err != nil {
+		return "", err
+	}
+	if err := validateSSHToken("devbox name", name); err != nil {
+		return "", err
+	}
+	if err := validateSSHToken(sshFieldHost, target.Host); err != nil {
+		return "", err
+	}
+	if err := validateSSHToken(sshFieldUser, target.User); err != nil {
+		return "", err
+	}
+	if err := validatePortString(target.Port); err != nil {
+		return "", err
+	}
+
+	begin, end := sshConfigMarkers(namespace, name)
+	lines := []string{
+		begin,
+		"Host devbox-" + name,
+		"  HostName " + target.Host,
+		"  Port " + target.Port,
+		"  User " + target.User,
+		"  HostKeyAlias devbox-" + namespace + "-" + name,
+		"  ServerAliveInterval 30",
+		"  ServerAliveCountMax 3",
+		end,
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// upsertSSHConfigContent idempotently inserts or replaces the managed block
+// delimited by "# BEGIN DEVBOX <ns>/<name>" ... "# END DEVBOX <ns>/<name>".
+func upsertSSHConfigContent(existing, namespace, name, block string) (string, error) {
+	begin, end := sshConfigMarkers(namespace, name)
+	normalized := strings.ReplaceAll(existing, "\r\n", "\n")
+
+	if strings.TrimSpace(normalized) == "" {
+		return block + "\n", nil
+	}
+
+	trimmed := strings.TrimSuffix(normalized, "\n")
+	lines := strings.Split(trimmed, "\n")
+
+	beginIdx := -1
+	endIdx := -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == begin {
+			if beginIdx != -1 {
+				return "", fmt.Errorf("duplicate SSH config marker %q", begin)
+			}
+			beginIdx = i
+		} else if t == end {
+			if beginIdx == -1 || endIdx != -1 {
+				return "", fmt.Errorf("unexpected SSH config marker %q without matching begin marker", end)
+			}
+			endIdx = i
+		}
+	}
+	if beginIdx != -1 && endIdx == -1 {
+		return "", fmt.Errorf("unclosed SSH config marker %q (missing %q)", begin, end)
+	}
+
+	blockLines := strings.Split(block, "\n")
+	var outLines []string
+	if beginIdx != -1 {
+		outLines = make([]string, 0, len(lines)-(endIdx-beginIdx+1)+len(blockLines))
+		outLines = append(outLines, lines[:beginIdx]...)
+		outLines = append(outLines, blockLines...)
+		outLines = append(outLines, lines[endIdx+1:]...)
+	} else {
+		outLines = make([]string, 0, len(lines)+len(blockLines)+1)
+		outLines = append(outLines, lines...)
+		if len(outLines) > 0 && strings.TrimSpace(outLines[len(outLines)-1]) != "" {
+			outLines = append(outLines, "")
+		}
+		outLines = append(outLines, blockLines...)
+	}
+	return strings.Join(outLines, "\n") + "\n", nil
+}
+
+func writeSSHConfigFile(cfgPath, namespace, name string, target sshTarget) error {
+	block, err := renderSSHConfigBlock(namespace, name, target)
+	if err != nil {
+		return err
+	}
+
+	var existing string
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read SSH config %s: %w", cfgPath, err)
+	}
+	if err == nil {
+		existing = string(raw)
+	}
+
+	updated, err := upsertSSHConfigContent(existing, namespace, name, block)
+	if err != nil {
+		return fmt.Errorf("update SSH config %s: %w", cfgPath, err)
+	}
+
+	dir := filepath.Dir(cfgPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create SSH config directory %s: %w", dir, err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".devbox-ssh-config-*")
+	if err != nil {
+		return fmt.Errorf("create temporary SSH config in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temporary SSH config: %w", err)
+	}
+	if _, err := tmp.WriteString(updated); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temporary SSH config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary SSH config: %w", err)
+	}
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		return fmt.Errorf("replace SSH config %s: %w", cfgPath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// splitSSHExtraArgs separates leading OpenSSH flags (such as -L, -i, -v) from
+// a remote command so options are positioned before the user@host destination.
+func splitSSHExtraArgs(extra []string) ([]string, []string) {
+	const valueFlags = "BbcDEeFIiJLlmOopQRSWw"
+	var opts []string
+	for i := 0; i < len(extra); i++ {
+		arg := extra[i]
+		if arg == "--" {
+			return opts, extra[i+1:]
+		}
+		if !strings.HasPrefix(arg, "-") || len(arg) < 2 {
+			return opts, extra[i:]
+		}
+		opts = append(opts, arg)
+		// Single-flag form taking a separate argument (for example "-i /path").
+		if len(arg) == 2 && strings.ContainsRune(valueFlags, rune(arg[1])) && i+1 < len(extra) {
+			i++
+			opts = append(opts, extra[i])
+		}
+	}
+	return opts, nil
+}

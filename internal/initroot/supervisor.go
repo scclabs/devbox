@@ -49,9 +49,13 @@ func FormatMessage(msg string, kv ...any) string {
 
 // Command describes the process devbox-init supervises after pivot_root.
 type Command struct {
-	Path string
-	Args []string
-	Env  []string
+	Path               string
+	Args               []string
+	Env                []string
+	Dir                string
+	RunAsUser          *int64
+	RunAsGroup         *int64
+	SupplementalGroups []int64
 }
 
 // Process is one child process. The interface exists so the supervisor's

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -28,6 +29,7 @@ import (
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -35,17 +37,20 @@ import (
 )
 
 const (
-	crdTestStorageNVMe   = "block-nvme"
-	crdTestStorageVast   = "block-vast-cs"
-	crdTestBoxName       = "some-box"
-	crdTestImage         = "nvcr.io/nvidia/pytorch:25.08-py3"
-	crdTestRepo          = "registry.example.com/team/devbox"
-	crdTestDataMount     = "/data"
-	crdTestPVC           = "pvc-1"
-	crdTestGPUTaintKey   = "nvidia.com/gpu"
-	crdTestLDPreload     = "LD_PRELOAD"
-	crdTestLDLibraryPath = "LD_LIBRARY_PATH"
-	crdTestSSHMountPath  = "/run/devbox-ssh"
+	crdTestStorageNVMe      = "block-nvme"
+	crdTestStorageVast      = "block-vast-cs"
+	crdTestBoxName          = "some-box"
+	crdTestImage            = "nvcr.io/nvidia/pytorch:25.08-py3"
+	crdTestRepo             = "registry.example.com/team/devbox"
+	crdTestDataMount        = "/data"
+	crdTestPVC              = "pvc-1"
+	crdTestGPUTaintKey      = "nvidia.com/gpu"
+	crdTestLDPreload        = "LD_PRELOAD"
+	crdTestLDLibraryPath    = "LD_LIBRARY_PATH"
+	crdTestSSHMountPath     = "/run/devbox-ssh"
+	crdTestSSHPubKey        = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey test@host"
+	crdTestShPath           = "/bin/sh"
+	crdTestWeekdayStartCron = "0 9 * * 1-5"
 )
 
 var crdTestCounter int
@@ -119,8 +124,8 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 					Expect(decodeErr).NotTo(HaveOccurred(), "decode %s", path)
 					Expect(obj.GetAPIVersion()).To(Equal(devpilotv1alpha1.GroupVersion.String()), "apiVersion in %s", path)
 
-					// ImagePrewarm is cluster-scoped; DevBox and DevBoxCommit live in a namespace.
-					if obj.GetKind() != "ImagePrewarm" {
+					// ImagePrewarm and DevBoxTemplate are cluster-scoped; other resources live in a namespace.
+					if obj.GetKind() != "ImagePrewarm" && obj.GetKind() != "DevBoxTemplate" {
 						obj.SetNamespace(namespace)
 					} else {
 						obj.SetName(fmt.Sprintf("%s-%d", obj.GetName(), crdTestCounter))
@@ -359,10 +364,166 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			dockerPersistBox.Spec.Docker.DataDisk.Size = apiresource.MustParse("80Gi")
 			Expect(k8sClient.Update(ctx, dockerPersistBox)).To(Succeed())
 		})
+
+		It("admits v0.9.0 DevBox fields, enforces deletionProtection on DELETE, and rejects invalid CEL inputs", func() {
+			By("admitting a template-backed DevBox without spec.image and rejecting one with neither")
+			tplBox := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": devpilotv1alpha1.GroupVersion.String(),
+					"kind":       "DevBox",
+					"metadata": map[string]any{
+						"name":      "from-template",
+						"namespace": namespace,
+					},
+					"spec": map[string]any{
+						"templateRef": map[string]any{
+							"name": "pytorch-default",
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, tplBox)).To(Succeed())
+
+			neither := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": devpilotv1alpha1.GroupVersion.String(),
+					"kind":       "DevBox",
+					"metadata": map[string]any{
+						"name":      "no-image-or-tpl",
+						"namespace": namespace,
+					},
+					"spec": map[string]any{},
+				},
+			}
+			Expect(k8sClient.Create(ctx, neither)).NotTo(Succeed())
+
+			By("admitting full v0.9.0 spec fields, status.diagnostics, and deletionProtection")
+			now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+			autoStop := metav1.NewTime(now.Add(2 * time.Hour))
+			fullBox := newMinimalDevBox("v090-full", namespace)
+			fullBox.Spec.WorkingDir = "/workspace"
+			fullBox.Spec.EnvFrom = []corev1.EnvFromSource{
+				{Prefix: "APP_", ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-cfg"}}},
+			}
+			fullBox.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{
+				{
+					Name:      "cfg",
+					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "my-cfg"}},
+					MountPath: "/etc/my-cfg",
+					SubPath:   "conf/app.yaml",
+				},
+				{
+					Name:      "tmp-scratch",
+					EmptyDir:  &corev1.EmptyDirVolumeSource{SizeLimit: new(apiresource.MustParse("1Gi"))},
+					MountPath: "/tmp/scratch",
+				},
+			}
+			fullBox.Spec.Access = devpilotv1alpha1.DevBoxAccess{
+				AutoWake: true,
+				SSH: &devpilotv1alpha1.SSHAccess{
+					AuthorizedKeys:             []string{crdTestSSHPubKey},
+					Shell:                      "/bin/zsh",
+					AllowAgentForwarding:       true,
+					AllowReversePortForwarding: true,
+				},
+				Ports: []devpilotv1alpha1.DevBoxPort{
+					{Name: "web", Port: 8080},
+					{Name: "tcp-app", Port: 9000, Protocol: devpilotv1alpha1.PortProtocolTCP, Visibility: devpilotv1alpha1.PortVisibilityPublic},
+				},
+			}
+			fullBox.Spec.Lifecycle = devpilotv1alpha1.DevBoxLifecycle{
+				IdleShutdownMinutes:   30,
+				MaxRunDurationMinutes: 240,
+				AutoStopAt:            &autoStop,
+				Schedule: &devpilotv1alpha1.DevBoxSchedule{
+					StartCron: crdTestWeekdayStartCron,
+					StopCron:  "0 21 * * 1-5",
+					TimeZone:  "UTC",
+				},
+				RetentionExempt:    true,
+				DeletionProtection: true,
+				PostCreateCommand:  []string{crdTestShPath, "-c", "echo init"},
+				PostStartCommand:   []string{crdTestShPath, "-c", "echo start"},
+			}
+			fullBox.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{
+				RunAsUser:          new(int64(1000)),
+				RunAsGroup:         new(int64(1000)),
+				FSGroup:            new(int64(1000)),
+				SupplementalGroups: []int64{44},
+			}
+			fullBox.Spec.ReadinessProbe = &devpilotv1alpha1.DevBoxProbe{
+				HTTPGet:       &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
+				PeriodSeconds: 10,
+			}
+			fullBox.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
+				TCPSocket:        &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
+				SuccessThreshold: 1,
+				FailureThreshold: 30,
+			}
+			Expect(k8sClient.Create(ctx, fullBox)).To(Succeed())
+
+			key := client.ObjectKeyFromObject(fullBox)
+			got := &devpilotv1alpha1.DevBox{}
+			Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+			Expect(got.Spec.Access.Ports[0].Protocol).To(Equal(devpilotv1alpha1.PortProtocolHTTP))
+			Expect(got.Spec.Access.Ports[0].Visibility).To(Equal(devpilotv1alpha1.PortVisibilityPrivate))
+			Expect(got.Spec.Access.Ports[1].Protocol).To(Equal(devpilotv1alpha1.PortProtocolTCP))
+			Expect(got.Spec.Access.Ports[1].Visibility).To(Equal(devpilotv1alpha1.PortVisibilityPublic))
+
+			got.Status.StopReason = devpilotv1alpha1.StopReasonMaxRunDuration
+			got.Status.Diagnostics = &devpilotv1alpha1.DevBoxDiagnostics{
+				RootDiskPercent:    72,
+				RootDiskUsedBytes:  72 << 30,
+				RootDiskTotalBytes: 100 << 30,
+				OOMKills:           1,
+				LastOOMAt:          &now,
+				GPUActive:          true,
+				SampledAt:          &now,
+			}
+			Expect(k8sClient.Status().Update(ctx, got)).To(Succeed())
+
+			By("blocking DELETE via webhook while deletionProtection is true, then allowing once cleared")
+			Expect(k8sClient.Delete(ctx, got)).NotTo(Succeed())
+			Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+			got.Spec.Lifecycle.DeletionProtection = false
+			Expect(k8sClient.Update(ctx, got)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, got)).To(Succeed())
+
+			By("rejecting invalid v0.9.0 fields via CEL and webhook")
+			badSub := newMinimalDevBox("bad-subpath", namespace)
+			badSub.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+				Name:      "s",
+				EmptyDir:  &corev1.EmptyDirVolumeSource{},
+				MountPath: crdTestDataMount,
+				SubPath:   "../escape",
+			}}
+			Expect(k8sClient.Create(ctx, badSub)).NotTo(Succeed())
+
+			badEnvFrom := newMinimalDevBox("bad-envfrom", namespace)
+			badEnvFrom.Spec.EnvFrom = []corev1.EnvFromSource{{
+				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "box-hostkey"}},
+			}}
+			Expect(k8sClient.Create(ctx, badEnvFrom)).NotTo(Succeed())
+
+			badProbe := newMinimalDevBox("bad-probe", namespace)
+			badProbe.Spec.StartupProbe = &devpilotv1alpha1.DevBoxProbe{
+				TCPSocket:        &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)},
+				SuccessThreshold: 2,
+			}
+			Expect(k8sClient.Create(ctx, badProbe)).NotTo(Succeed())
+
+			badSec := newMinimalDevBox("bad-sec", namespace)
+			badSec.Spec.Security = &devpilotv1alpha1.DevBoxSecurity{RunAsUser: new(int64(-1))}
+			Expect(k8sClient.Create(ctx, badSec)).NotTo(Succeed())
+
+			badWorkdir := newMinimalDevBox("bad-wd", namespace)
+			badWorkdir.Spec.WorkingDir = "relative/path"
+			Expect(k8sClient.Create(ctx, badWorkdir)).NotTo(Succeed())
+		})
 	})
 
 	Context("DevBoxOperation CRD validation", func() {
-		It("enforces immutability and targetImage rules", func() {
+		It("enforces immutability, targetImage, snapshotName, and consistency rules", func() {
 			op := &devpilotv1alpha1.DevBoxOperation{
 				ObjectMeta: metav1.ObjectMeta{Name: "reset-op", Namespace: namespace},
 				Spec: devpilotv1alpha1.DevBoxOperationSpec{
@@ -417,6 +578,108 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 				},
 			}
 			Expect(k8sClient.Create(ctx, badRestart)).NotTo(Succeed())
+
+			By("supporting Snapshot operations with optional snapshotName and consistency")
+			snapAuto := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "snap-auto-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName: crdTestBoxName,
+					Type:       devpilotv1alpha1.OperationTypeSnapshot,
+				},
+			}
+			Expect(k8sClient.Create(ctx, snapAuto)).To(Succeed())
+
+			snapNamed := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "snap-named-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName:   crdTestBoxName,
+					Type:         devpilotv1alpha1.OperationTypeSnapshot,
+					SnapshotName: "checkpoint-1",
+					Consistency:  devpilotv1alpha1.ConsistencyFreeze,
+				},
+			}
+			Expect(k8sClient.Create(ctx, snapNamed)).To(Succeed())
+			snapNamed.Status.SnapshotName = "checkpoint-1"
+			Expect(k8sClient.Status().Update(ctx, snapNamed)).To(Succeed())
+
+			badConsistency := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-consistency-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName:  crdTestBoxName,
+					Type:        devpilotv1alpha1.OperationTypeRestart,
+					Consistency: devpilotv1alpha1.ConsistencySync,
+				},
+			}
+			Expect(k8sClient.Create(ctx, badConsistency)).NotTo(Succeed())
+
+			badRestoreMissingSnap := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-restore-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName: crdTestBoxName,
+					Type:       devpilotv1alpha1.OperationTypeRestoreRootDisk,
+				},
+			}
+			Expect(k8sClient.Create(ctx, badRestoreMissingSnap)).NotTo(Succeed())
+
+			badRestartWithSnap := &devpilotv1alpha1.DevBoxOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-restart-snap-op", Namespace: namespace},
+				Spec: devpilotv1alpha1.DevBoxOperationSpec{
+					DevBoxName:   crdTestBoxName,
+					Type:         devpilotv1alpha1.OperationTypeRestart,
+					SnapshotName: "unexpected",
+				},
+			}
+			Expect(k8sClient.Create(ctx, badRestartWithSnap)).NotTo(Succeed())
+		})
+	})
+
+	Context("DevBoxTemplate CRD validation", func() {
+		It("admits cluster-scoped templates, allows updating defaults.rootDisk.size, and enforces CEL rules", func() {
+			tplName := fmt.Sprintf("tpl-pytorch-%d", crdTestCounter)
+			tpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: tplName},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					DisplayName: "PyTorch GPU",
+					Description: "Standard PyTorch training image with 200Gi root disk",
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Image:      crdTestImage,
+						WorkingDir: "/workspace",
+						RootDisk: &devpilotv1alpha1.RootDiskSpec{
+							Size:             apiresource.MustParse("200Gi"),
+							StorageClassName: crdTestStorageNVMe,
+						},
+						Security: &devpilotv1alpha1.DevBoxSecurity{
+							RunAsUser: new(int64(1000)),
+						},
+						ReadinessProbe: &devpilotv1alpha1.DevBoxProbe{
+							TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8888)},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, tpl)).To(Succeed())
+			DeferCleanup(func() {
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, tpl))
+			})
+
+			got := &devpilotv1alpha1.DevBoxTemplate{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(tpl), got)).To(Succeed())
+			Expect(got.Spec.Defaults.Image).To(Equal(crdTestImage))
+
+			By("allowing admins to lower defaults.rootDisk.size on an existing template")
+			got.Spec.Defaults.RootDisk.Size = apiresource.MustParse("100Gi")
+			Expect(k8sClient.Update(ctx, got)).To(Succeed())
+
+			By("rejecting reserved env variables in template defaults")
+			badTpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("tpl-bad-%d", crdTestCounter)},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						Env: []corev1.EnvVar{{Name: "DEVBOX_ROOT_DISK", Value: "/evil"}},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, badTpl)).NotTo(Succeed())
 		})
 	})
 

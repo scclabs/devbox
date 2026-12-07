@@ -6,6 +6,7 @@ resources:
 - bases/devbox.scclabs.dev_devboxcommits.yaml
 - bases/devbox.scclabs.dev_imageprewarms.yaml
 - bases/devbox.scclabs.dev_devboxoperations.yaml
+- bases/devbox.scclabs.dev_devboxtemplates.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

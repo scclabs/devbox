@@ -20,12 +20,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	ociref "github.com/google/go-containerregistry/pkg/name"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
@@ -110,6 +112,52 @@ type Config struct {
 	// the public keys the SSH gateway logs in to backends with.
 	SSHGatewayTrustedKeys types.NamespacedName
 
+	// AccessTCPGateway is the Gateway API Gateway that protocol=TCP access ports
+	// attach to via TCPRoute. Empty leaves TCP routing unconfigured.
+	AccessTCPGateway types.NamespacedName
+	// AccessTCPSection is the listener (sectionName) on AccessTCPGateway that
+	// TCPRoutes bind to. Empty binds to every compatible listener.
+	AccessTCPSection string
+
+	// WakeBindAddress is the HTTP listen address (e.g. ":8090") for the
+	// auto-wake proxy serving DevBoxes with spec.access.autoWake=true. Empty or
+	// "0" disables the wake proxy.
+	WakeBindAddress string
+
+	// DefaultIdleShutdownMinutes is the cluster-wide default idle shutdown
+	// duration applied when spec.lifecycle.idleShutdownMinutes is omitted or 0.
+	// Zero disables the cluster default.
+	DefaultIdleShutdownMinutes int32
+	// MaxIdleShutdownMinutes caps spec.lifecycle.idleShutdownMinutes cluster-wide.
+	// Zero disables the cap.
+	MaxIdleShutdownMinutes int32
+
+	// AllowedImageRegistries optionally restricts DevBox spec.image values to
+	// matching registry hosts or repository prefixes (e.g. "nvcr.io",
+	// "ghcr.io/scclabs/"). Empty permits any registry.
+	AllowedImageRegistries []string
+
+	// EnableTenantNetworkPolicy enables operator-managed NetworkPolicy isolation
+	// for DevBox workload Pods.
+	EnableTenantNetworkPolicy bool
+
+	// GPUResources maps extended GPU/accelerator resource names to optional
+	// Kubernetes RuntimeClass names (empty string omits RuntimeClassName).
+	// Nil defaults to {"nvidia.com/gpu": "nvidia"}.
+	GPUResources map[corev1.ResourceName]string
+
+	// EnableRDMA enables RDMA device support (IPC_LOCK capability and RDMA
+	// scheduling annotations) for DevBoxes requesting configured RDMAResources.
+	EnableRDMA bool
+	// RDMAResources lists extended Kubernetes resource names treated as RDMA
+	// devices. Nil defaults to ["rdma/hca"].
+	RDMAResources []corev1.ResourceName
+
+	// DiagnosticsInterval controls how often the controller samples in-container
+	// runtime diagnostics (root disk utilization, OOM kills, GPU activity) into
+	// status.diagnostics. Zero disables periodic sampling.
+	DiagnosticsInterval time.Duration
+
 	// PingGroupRange configures the pod-level net.ipv4.ping_group_range safe
 	// sysctl for DevBox pods so unprivileged ICMP ping works without
 	// CAP_NET_RAW. Nil defaults to DefaultPingGroupRange; pointing to "1 0"
@@ -158,7 +206,7 @@ type Config struct {
 // NorthboundEnabled reports whether the operator owns any northbound route.
 // When it does not, status.endpoints is left alone for whoever does.
 func (c Config) NorthboundEnabled() bool {
-	return c.AccessHTTPGateway.Name != "" || c.AccessSSHGateway.Name != ""
+	return c.AccessHTTPGateway.Name != "" || c.AccessSSHGateway.Name != "" || c.AccessTCPGateway.Name != ""
 }
 
 // RetentionDays returns the effective stop retention window in days.
@@ -488,6 +536,44 @@ func (c Config) Validate() error {
 			}
 		}
 	}
+	if err := c.validateV090Config(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (c Config) validateV090Config() error {
+	var errs []error
+	if c.DefaultIdleShutdownMinutes < 0 {
+		errs = append(errs, fmt.Errorf("default idle shutdown minutes %d must not be negative", c.DefaultIdleShutdownMinutes))
+	}
+	if c.MaxIdleShutdownMinutes < 0 {
+		errs = append(errs, fmt.Errorf("max idle shutdown minutes %d must not be negative", c.MaxIdleShutdownMinutes))
+	}
+	if c.MaxIdleShutdownMinutes > 0 && c.DefaultIdleShutdownMinutes > c.MaxIdleShutdownMinutes {
+		errs = append(errs, fmt.Errorf("default idle shutdown minutes %d exceeds max idle shutdown minutes %d",
+			c.DefaultIdleShutdownMinutes, c.MaxIdleShutdownMinutes))
+	}
+	if c.DiagnosticsInterval < 0 {
+		errs = append(errs, fmt.Errorf("diagnostics interval %s must not be negative", c.DiagnosticsInterval))
+	}
+	if addr := strings.TrimSpace(c.WakeBindAddress); addr != "" && addr != "0" {
+		_, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid wake bind address %q: %w", c.WakeBindAddress, err))
+		} else if port, pErr := strconv.Atoi(portStr); pErr != nil || port < 1 || port > 65535 {
+			errs = append(errs, fmt.Errorf("invalid wake bind address %q: port must be between 1 and 65535", c.WakeBindAddress))
+		}
+	}
+	for resName, runtimeClass := range c.GPUResources {
+		rName := string(resName)
+		if strings.TrimSpace(rName) == "" || strings.ContainsAny(rName, whitespaceChars) {
+			errs = append(errs, fmt.Errorf("invalid GPU resource name %q", rName))
+		}
+		if strings.ContainsAny(runtimeClass, whitespaceChars) {
+			errs = append(errs, fmt.Errorf("invalid GPU runtimeClass %q for resource %q", runtimeClass, rName))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -642,4 +728,234 @@ func ParsePrepullThreshold(raw string) (int64, error) {
 		return 0, fmt.Errorf("prepull threshold %q must be non-negative", raw)
 	}
 	return q.Value(), nil
+}
+
+// Default GPU and RDMA flag values.
+const (
+	// DefaultGPUResourcesFlag is the CLI default for --gpu-resources.
+	DefaultGPUResourcesFlag = "nvidia.com/gpu=nvidia"
+	// DefaultRDMAResourcesFlag is the CLI default for --rdma-resources.
+	DefaultRDMAResourcesFlag = "rdma/hca"
+
+	defaultGPUResourceName corev1.ResourceName = "nvidia.com/gpu"
+	defaultGPURuntimeClass                     = "nvidia"
+	canonicalDockerIO                          = "docker.io"
+	whitespaceChars                            = " \t\r\n"
+)
+
+// DefaultRDMAResources is the default set of extended resource names treated as
+// RDMA devices when --rdma-resources is not explicitly overridden.
+var DefaultRDMAResources = []corev1.ResourceName{corev1.ResourceName(DefaultRDMAResourcesFlag)}
+
+// ParseGPUResources parses "resourceName[=runtimeClass][,...]" into a map.
+// Entries without "=" or with an empty value map the resource to an empty
+// RuntimeClassName. An empty input yields an empty, non-nil map.
+func ParseGPUResources(raw string) (map[corev1.ResourceName]string, error) {
+	out := map[corev1.ResourceName]string{}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return out, nil
+	}
+	for entry := range strings.SplitSeq(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		resRaw, rcRaw, _ := strings.Cut(entry, "=")
+		resRaw = strings.TrimSpace(resRaw)
+		rcRaw = strings.TrimSpace(rcRaw)
+		if resRaw == "" {
+			return nil, fmt.Errorf("invalid GPU resource mapping %q: resource name is empty", entry)
+		}
+		if strings.ContainsAny(resRaw, whitespaceChars) || strings.ContainsAny(rcRaw, whitespaceChars) {
+			return nil, fmt.Errorf("invalid GPU resource mapping %q: whitespace is not allowed", entry)
+		}
+		key := corev1.ResourceName(resRaw)
+		if existing, dup := out[key]; dup && existing != rcRaw {
+			return nil, fmt.Errorf("conflicting runtimeClass for GPU resource %q: %q and %q", resRaw, existing, rcRaw)
+		}
+		out[key] = rcRaw
+	}
+	return out, nil
+}
+
+// ParseResourceNameList parses a comma-separated list of Kubernetes resource
+// names into trimmed unique entries. An empty input yields a non-nil empty slice.
+func ParseResourceNameList(raw string) []corev1.ResourceName {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []corev1.ResourceName{}
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]corev1.ResourceName, 0, len(parts))
+	for _, p := range parts {
+		if v := corev1.ResourceName(strings.TrimSpace(p)); v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// EffectiveGPUResources returns the configured GPU/accelerator resource map,
+// defaulting to {"nvidia.com/gpu": "nvidia"} when GPUResources is nil.
+func (c Config) EffectiveGPUResources() map[corev1.ResourceName]string {
+	if c.GPUResources == nil {
+		return map[corev1.ResourceName]string{defaultGPUResourceName: defaultGPURuntimeClass}
+	}
+	return c.GPUResources
+}
+
+// GPUResourcesMapping renders EffectiveGPUResources into a stable, sorted flag
+// string suitable for startup logs.
+func (c Config) GPUResourcesMapping() string {
+	eff := c.EffectiveGPUResources()
+	keys := make([]string, 0, len(eff))
+	for k := range eff {
+		keys = append(keys, string(k))
+	}
+	slices.Sort(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		rc := eff[corev1.ResourceName(k)]
+		if rc == "" {
+			pairs = append(pairs, k)
+		} else {
+			pairs = append(pairs, k+"="+rc)
+		}
+	}
+	return strings.Join(pairs, ",")
+}
+
+// GPURuntimeClass inspects res against EffectiveGPUResources and reports whether
+// any GPU/accelerator resource is requested along with its configured RuntimeClass.
+func (c Config) GPURuntimeClass(res corev1.ResourceRequirements) (runtimeClass string, hasGPU bool) {
+	eff := c.EffectiveGPUResources()
+	if len(eff) == 0 {
+		return "", false
+	}
+	keys := make([]string, 0, len(eff))
+	for k := range eff {
+		keys = append(keys, string(k))
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		rn := corev1.ResourceName(k)
+		if hasPositiveResource(res, rn) {
+			if !hasGPU {
+				hasGPU = true
+				runtimeClass = eff[rn]
+			} else if runtimeClass == "" && eff[rn] != "" {
+				runtimeClass = eff[rn]
+			}
+		}
+	}
+	return runtimeClass, hasGPU
+}
+
+// EffectiveRDMAResources returns the configured RDMA resource names, defaulting
+// to DefaultRDMAResources when RDMAResources is nil.
+func (c Config) EffectiveRDMAResources() []corev1.ResourceName {
+	if c.RDMAResources == nil {
+		return DefaultRDMAResources
+	}
+	return c.RDMAResources
+}
+
+// HasRDMARequest reports whether res requests any configured RDMA device resource.
+func (c Config) HasRDMARequest(res corev1.ResourceRequirements) bool {
+	for _, rn := range c.EffectiveRDMAResources() {
+		if hasPositiveResource(res, rn) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPositiveResource(res corev1.ResourceRequirements, rn corev1.ResourceName) bool {
+	if q, ok := res.Limits[rn]; ok && q.Sign() > 0 {
+		return true
+	}
+	if q, ok := res.Requests[rn]; ok && q.Sign() > 0 {
+		return true
+	}
+	return false
+}
+
+// EffectiveIdleShutdownMinutes returns the effective idle shutdown threshold in
+// minutes after applying DefaultIdleShutdownMinutes and MaxIdleShutdownMinutes.
+func (c Config) EffectiveIdleShutdownMinutes(specMinutes int32) int32 {
+	eff := specMinutes
+	if eff <= 0 {
+		eff = c.DefaultIdleShutdownMinutes
+	}
+	if c.MaxIdleShutdownMinutes > 0 && eff > c.MaxIdleShutdownMinutes {
+		eff = c.MaxIdleShutdownMinutes
+	}
+	if eff < 0 {
+		return 0
+	}
+	return eff
+}
+
+// WakeProxyEnabled reports whether the auto-wake proxy listener is enabled.
+func (c Config) WakeProxyEnabled() bool {
+	addr := strings.TrimSpace(c.WakeBindAddress)
+	return addr != "" && addr != "0"
+}
+
+// ImageRegistryAllowed reports whether image is allowed by Config.AllowedImageRegistries.
+func (c Config) ImageRegistryAllowed(image string) bool {
+	return ImageRegistryAllowed(image, c.AllowedImageRegistries)
+}
+
+// ImageRegistryAllowed reports whether image matches at least one allowed
+// registry host or repository prefix (empty allowlist permits all images).
+// Docker Hub aliases (docker.io, index.docker.io, registry-1.docker.io, and
+// bare official images such as "ubuntu:24.04") normalize to "docker.io".
+func ImageRegistryAllowed(image string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	ref, err := ociref.ParseReference(strings.TrimSpace(image))
+	if err != nil {
+		return false
+	}
+	reg := canonicalRegistryHost(ref.Context().RegistryStr())
+	repo := strings.ToLower(ref.Context().RepositoryStr())
+
+	for _, rawPattern := range allowed {
+		pat := strings.TrimSpace(rawPattern)
+		if _, after, ok := strings.Cut(pat, "://"); ok {
+			pat = after
+		}
+		pat = strings.TrimRight(strings.ToLower(strings.TrimSpace(pat)), "/")
+		if pat == "" {
+			continue
+		}
+		patHost, patPath, hasPath := strings.Cut(pat, "/")
+		patHost = canonicalRegistryHost(patHost)
+		if reg != patHost {
+			continue
+		}
+		if !hasPath {
+			return true
+		}
+		if repo == patPath || strings.HasPrefix(repo, patPath+"/") {
+			return true
+		}
+		if patHost == canonicalDockerIO && !strings.Contains(patPath, "/") && repo == "library/"+patPath {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalRegistryHost(raw string) string {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	switch host {
+	case "", canonicalDockerIO, "index.docker.io", "registry-1.docker.io":
+		return canonicalDockerIO
+	default:
+		return host
+	}
 }

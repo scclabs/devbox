@@ -378,6 +378,30 @@ func checkIdleWith(statePath, procDir string, window time.Duration, now time.Tim
 	return res
 }
 
+// ReadDiagnostics loads the persisted RuntimeState snapshot from statePath and
+// augments it with a live accelerator device FD check.
+func ReadDiagnostics(statePath string) RuntimeState {
+	return readDiagnosticsWith(statePath, "/proc", time.Now().UTC())
+}
+
+func readDiagnosticsWith(statePath, procDir string, now time.Time) RuntimeState {
+	if statePath == "" {
+		statePath = DefaultRuntimeStatePath
+	}
+	var st RuntimeState
+	if raw, err := os.ReadFile(statePath); err == nil {
+		_ = json.Unmarshal(raw, &st)
+	}
+	if hasActiveGPUProcess(procDir) {
+		st.GPUActive = true
+		if now.After(st.LastActiveAt) {
+			st.LastActiveAt = now
+			st.LastActiveBy = "gpu"
+		}
+	}
+	return st
+}
+
 func (m *Monitor) now() time.Time {
 	if m.Now != nil {
 		return m.Now()
@@ -476,7 +500,7 @@ func hasActiveGPUProcess(procDir string) bool {
 			if err != nil {
 				continue
 			}
-			if isNVIDIAGPUDevicePath(target) {
+			if isAcceleratorDevicePath(target) {
 				return true
 			}
 		}
@@ -484,15 +508,24 @@ func hasActiveGPUProcess(procDir string) bool {
 	return false
 }
 
-// isNVIDIAGPUDevicePath matches /dev/nvidia0, /dev/nvidia1, etc. (actual GPU
-// compute device nodes held open by active CUDA contexts, excluding control
-// nodes like /dev/nvidiactl).
-func isNVIDIAGPUDevicePath(target string) bool {
-	rest, ok := strings.CutPrefix(target, "/dev/nvidia")
+// isAcceleratorDevicePath matches compute accelerator device nodes held open
+// by active GPU or NPU workloads across vendors:
+//   - NVIDIA CUDA: /dev/nvidia[0-9]+ (excluding control nodes like /dev/nvidiactl)
+//   - AMD ROCm:    /dev/kfd and /dev/dri/renderD[0-9]+
+//   - Ascend NPU:  /dev/davinci[0-9]+ (excluding /dev/davinci_manager)
+func isAcceleratorDevicePath(target string) bool {
+	return target == "/dev/kfd" ||
+		hasNumericSuffix(target, "/dev/nvidia") ||
+		hasNumericSuffix(target, "/dev/dri/renderD") ||
+		hasNumericSuffix(target, "/dev/davinci")
+}
+
+func hasNumericSuffix(target, prefix string) bool {
+	rest, ok := strings.CutPrefix(target, prefix)
 	if !ok || len(rest) == 0 {
 		return false
 	}
-	for i := 0; i < len(rest); i++ {
+	for i := range len(rest) {
 		if rest[i] < '0' || rest[i] > '9' {
 			return false
 		}

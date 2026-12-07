@@ -26,6 +26,10 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
+    - jsonPath: .status.snapshotName
+      name: Snapshot
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -54,6 +58,16 @@ spec:
           spec:
             description: spec defines the desired state of DevBoxOperation
             properties:
+              consistency:
+                description: |-
+                  consistency selects the snapshot consistency strategy (Sync, Freeze, or
+                  OfflineOnly) when type is Snapshot. Defaults to Sync in the controller
+                  when omitted.
+                enum:
+                - Sync
+                - Freeze
+                - OfflineOnly
+                type: string
               devBoxName:
                 description: devBoxName is the target DevBox in this namespace.
                 minLength: 1
@@ -61,7 +75,8 @@ spec:
               snapshotName:
                 description: |-
                   snapshotName is the same-namespace VolumeSnapshot to restore when type is
-                  RestoreRootDisk.
+                  RestoreRootDisk, or an optional explicit name for the created VolumeSnapshot
+                  when type is Snapshot.
                 maxLength: 253
                 type: string
               targetImage:
@@ -84,12 +99,14 @@ spec:
                   root disk claim of a Stopped or Failed DevBox; Rebase clears upper/ onto
                   targetImage on the next start, restarting a running DevBox right away;
                   RestoreRootDisk replaces the root disk of a Stopped or Failed DevBox with
-                  a new PVC provisioned from snapshotName.
+                  a new PVC provisioned from snapshotName; Snapshot creates a named
+                  VolumeSnapshot of the DevBox root disk for backup or CoW cloning.
                 enum:
                 - Restart
                 - ResetRootDisk
                 - Rebase
                 - RestoreRootDisk
+                - Snapshot
                 type: string
             required:
             - devBoxName
@@ -101,11 +118,14 @@ spec:
             - message: targetImage is only allowed when type is Rebase
               rule: self.type == 'Rebase' || !has(self.targetImage) || size(self.targetImage)
                 == 0
-            - message: snapshotName is required when type is RestoreRootDisk and forbidden
-                otherwise
+            - message: snapshotName is required when type is RestoreRootDisk, optional
+                when type is Snapshot, and forbidden otherwise
               rule: 'self.type == ''RestoreRootDisk'' ? (has(self.snapshotName) &&
-                size(self.snapshotName) > 0) : (!has(self.snapshotName) || size(self.snapshotName)
-                == 0)'
+                size(self.snapshotName) > 0) : (self.type == ''Snapshot'' || !has(self.snapshotName)
+                || size(self.snapshotName) == 0)'
+            - message: consistency is only allowed when type is Snapshot
+              rule: self.type == 'Snapshot' || !has(self.consistency) || size(self.consistency)
+                == 0
           status:
             description: status defines the observed state of DevBoxOperation
             properties:
@@ -190,6 +210,10 @@ spec:
                 - Running
                 - Succeeded
                 - Failed
+                type: string
+              snapshotName:
+                description: snapshotName records the created VolumeSnapshot name
+                  when type is Snapshot.
                 type: string
               startTime:
                 description: startTime is when the controller began executing the

@@ -54,6 +54,12 @@ const (
 	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.
 	AnnotationPrewarmNode = "devbox.scclabs.dev/prewarm-node"
+	// AnnotationSnapshotBaseImage records the DevBox base image reference on a
+	// managed VolumeSnapshot so clones can detect base-image compatibility.
+	AnnotationSnapshotBaseImage = "devbox.scclabs.dev/base-image"
+	// AnnotationSnapshotBaseDigest records the immutable base image digest on a
+	// managed VolumeSnapshot so clones can pin the exact lower layer.
+	AnnotationSnapshotBaseDigest = "devbox.scclabs.dev/base-digest"
 
 	// AnnotationOverlayMount opts the devbox container into the host-side
 	// overlay-nri plugin, naming the mountPath carrying the persistent root disk.
@@ -101,6 +107,21 @@ const (
 	ConditionPreempted = "Preempted"
 	// ConditionRetentionExpiring warns that a stopped DevBox is approaching automatic release.
 	ConditionRetentionExpiring = "RetentionExpiring"
-	// ConditionAccessReady tracks whether northbound HTTP/gRPC/SSH routes are accepted.
+	// ConditionAccessReady tracks whether northbound HTTP/gRPC/SSH/TCP routes are accepted.
 	ConditionAccessReady = "AccessReady"
+	// ConditionDiskPressure indicates the persistent root disk is approaching full capacity.
+	ConditionDiskPressure = "DiskPressure"
+	// ConditionOOMKilled indicates a process inside the DevBox container was killed by the OOM killer.
+	ConditionOOMKilled = "OOMKilled"
+
+	// PortProtocolHTTP, PortProtocolGRPC, and PortProtocolTCP are the valid
+	// DevBoxPort.Protocol values.
+	PortProtocolHTTP = "HTTP"
+	PortProtocolGRPC = "GRPC"
+	PortProtocolTCP  = "TCP"
+
+	// PortVisibilityPrivate and PortVisibilityPublic are the valid
+	// DevBoxPort.Visibility values.
+	PortVisibilityPrivate = "Private"
+	PortVisibilityPublic  = "Public"
 )

@@ -36,6 +36,9 @@ var DefaultCommand = []string{"sleep", "infinity"}
 
 // BootOptions is the configuration for one unprivileged container start.
 type BootOptions struct {
+	// Context optionally bounds pre-supervision steps such as lifecycle hooks;
+	// nil defaults to context.Background().
+	Context context.Context
 	// Root is the raw root disk mountPath used for the fail-closed check
 	// (defaults to DefaultRootDisk).
 	Root string
@@ -43,6 +46,25 @@ type BootOptions struct {
 	GracePeriod time.Duration
 	// Command is the user process to supervise.
 	Command Command
+	// WorkDir is the preferred working directory for hooks, the managed command,
+	// and built-in SSH/SFTP sessions.
+	WorkDir string
+	// RunAsUser, RunAsGroup, and SupplementalGroups optionally switch the
+	// credentials of hooks, the managed command, and SSH/SFTP sessions on Linux.
+	RunAsUser          *int64
+	RunAsGroup         *int64
+	SupplementalGroups []int64
+	// PostCreateCommand executes once per persistent root disk (guarded by
+	// PostCreateMarker) before the managed command starts.
+	PostCreateCommand []string
+	// PostStartCommand executes on every boot after PostCreateCommand and before
+	// the managed command starts.
+	PostStartCommand []string
+	// PostCreateMarker overrides the persistent marker path written after
+	// PostCreateCommand exits 0 (defaults to DefaultPostCreateMarker).
+	PostCreateMarker string
+	// HookTimeout bounds each lifecycle hook execution (defaults to 5m).
+	HookTimeout time.Duration
 	// SSH serves interactive sessions once the container is up. Nil leaves
 	// the container without a built-in server.
 	SSH *SSHOptions
@@ -55,10 +77,11 @@ type BootOptions struct {
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
-	// VerifyRootFn, Starter, and SyncFn are injectable for tests.
+	// VerifyRootFn, Starter, SyncFn, and HookRunner are injectable for tests.
 	VerifyRootFn func(root string) error
 	Starter      Starter
 	SyncFn       func() error
+	HookRunner   HookRunner
 }
 
 func (o BootOptions) logf(msg string, kv ...any) {
@@ -68,15 +91,18 @@ func (o BootOptions) logf(msg string, kv ...any) {
 }
 
 // Boot verifies that host-side overlay-nri intercepted the container (failing
-// closed if the raw rootdisk mount is still exposed), starts the built-in SSH
-// server if configured, supervises the user command, and syncs dirty pages on
-// shutdown.
+// closed if the raw rootdisk mount is still exposed), runs optional lifecycle
+// hooks, starts the built-in SSH server if configured, supervises the user
+// command, and syncs dirty pages on shutdown.
 func Boot(opts BootOptions) (int, error) {
 	if opts.Root == "" {
 		opts.Root = DefaultRootDisk
 	}
 	if !filepath.IsAbs(opts.Root) {
 		return 1, fmt.Errorf("root disk path %q must be absolute", opts.Root)
+	}
+	if err := validateCredentialIDs(opts.RunAsUser, opts.RunAsGroup, opts.SupplementalGroups); err != nil {
+		return 1, err
 	}
 	if opts.VerifyRootFn == nil {
 		opts.VerifyRootFn = VerifyOverlayRoot
@@ -90,7 +116,22 @@ func Boot(opts BootOptions) (int, error) {
 	if opts.Command.Env == nil {
 		opts.Command.Env = os.Environ()
 	}
+	opts.Command.Env = SanitizeEnv(opts.Command.Env)
+	opts.Command.Env = ApplyNonRootHomeEnv(opts.Command.Env, opts.RunAsUser, opts.WorkDir)
 	opts.Command.Env = ApplyCPUThreadEnvDefaults(opts.Command.Env, "")
+
+	if opts.Command.Dir == "" {
+		opts.Command.Dir = opts.WorkDir
+	}
+	if opts.Command.RunAsUser == nil {
+		opts.Command.RunAsUser = opts.RunAsUser
+	}
+	if opts.Command.RunAsGroup == nil {
+		opts.Command.RunAsGroup = opts.RunAsGroup
+	}
+	if len(opts.Command.SupplementalGroups) == 0 && len(opts.SupplementalGroups) > 0 {
+		opts.Command.SupplementalGroups = opts.SupplementalGroups
+	}
 
 	if err := opts.VerifyRootFn(opts.Root); err != nil {
 		return 1, err
@@ -101,7 +142,15 @@ func Boot(opts BootOptions) (int, error) {
 		}
 	}
 
-	accessCtx, stopAccess := context.WithCancel(context.Background())
+	bootCtx := opts.Context
+	if bootCtx == nil {
+		bootCtx = context.Background()
+	}
+	if err := runLifecycleHooks(bootCtx, opts); err != nil {
+		return 1, err
+	}
+
+	accessCtx, stopAccess := context.WithCancel(bootCtx)
 	defer stopAccess()
 
 	monitor := NewMonitor(opts.StatePath)
@@ -111,6 +160,18 @@ func Boot(opts BootOptions) (int, error) {
 		sshOpts := *opts.SSH
 		if sshOpts.Env == nil {
 			sshOpts.Env = opts.Command.Env
+		}
+		if sshOpts.WorkDir == "" {
+			sshOpts.WorkDir = opts.WorkDir
+		}
+		if sshOpts.RunAsUser == nil {
+			sshOpts.RunAsUser = opts.RunAsUser
+		}
+		if sshOpts.RunAsGroup == nil {
+			sshOpts.RunAsGroup = opts.RunAsGroup
+		}
+		if len(sshOpts.SupplementalGroups) == 0 && len(opts.SupplementalGroups) > 0 {
+			sshOpts.SupplementalGroups = opts.SupplementalGroups
 		}
 		if sshOpts.OnActivity == nil {
 			sshOpts.OnActivity = monitor.RecordSSHActivity

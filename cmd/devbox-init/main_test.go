@@ -18,12 +18,37 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scclabs/devbox/internal/initroot"
 )
+
+func captureStdio(t *testing.T, args []string) (int, string, string) {
+	t.Helper()
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := runWithIO(context.Background(), args, outW, errW)
+	_ = outW.Close()
+	_ = errW.Close()
+	outBytes, _ := io.ReadAll(outR)
+	errBytes, _ := io.ReadAll(errR)
+	_ = outR.Close()
+	_ = errR.Close()
+	return code, string(outBytes), string(errBytes)
+}
 
 func captureStderr(t *testing.T, args []string) (int, string) {
 	t.Helper()
@@ -118,5 +143,170 @@ func TestRunDockerFailsClosedWhenSocketMissing(t *testing.T) {
 	}
 	if !strings.Contains(out, "docker-nri") {
 		t.Fatalf("expected docker-nri error in stderr, got: %s", out)
+	}
+}
+
+const (
+	testTrueCmd         = "true"
+	statePathFlagPrefix = "--state-path="
+	testActiveBySSH     = "ssh"
+)
+
+func TestRunDiagnosticsAndCheckIdle(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	st := initroot.RuntimeState{
+		StartedAt:        now.Add(-10 * time.Minute),
+		LastActiveAt:     now.Add(-30 * time.Second),
+		LastActiveBy:     testActiveBySSH,
+		GPUActive:        true,
+		OOMKills:         3,
+		MemoryLimitBytes: 16 * 1024 * 1024 * 1024,
+		RootDiskPercent:  72,
+		RootDiskUsed:     36 * 1024 * 1024 * 1024,
+		RootDiskTotal:    50 * 1024 * 1024 * 1024,
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// --diagnostics prints full RuntimeState JSON to stdout and exits 0.
+	code, stdout, stderr := captureStdio(t, []string{"--diagnostics", statePathFlagPrefix + statePath})
+	if code != 0 {
+		t.Fatalf("run(--diagnostics) = %d, want 0; stderr=%s", code, stderr)
+	}
+	var gotDiag initroot.RuntimeState
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &gotDiag); err != nil {
+		t.Fatalf("unmarshal diagnostics output %q: %v", stdout, err)
+	}
+	if gotDiag.OOMKills != 3 || gotDiag.RootDiskPercent != 72 || !gotDiag.GPUActive ||
+		gotDiag.LastActiveBy != testActiveBySSH || gotDiag.RootDiskUsed != st.RootDiskUsed {
+		t.Fatalf("diagnostics mismatch: got=%+v want=%+v", gotDiag, st)
+	}
+
+	// Missing state file still succeeds with zero-value RuntimeState JSON.
+	missingPath := filepath.Join(dir, "missing.json")
+	code, stdout, stderr = captureStdio(t, []string{"--diagnostics", statePathFlagPrefix + missingPath})
+	if code != 0 {
+		t.Fatalf("run(--diagnostics missing) = %d, want 0; stderr=%s", code, stderr)
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &gotDiag); err != nil {
+		t.Fatalf("unmarshal missing diagnostics output %q: %v", stdout, err)
+	}
+
+	// --check-idle stays 100% backwards-compatible.
+	code, stdout, stderr = captureStdio(t, []string{"--check-idle=5m", statePathFlagPrefix + statePath})
+	if code != 0 {
+		t.Fatalf("run(--check-idle) = %d, want 0; stderr=%s", code, stderr)
+	}
+	var idle initroot.IdleCheckResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &idle); err != nil {
+		t.Fatalf("unmarshal check-idle output %q: %v", stdout, err)
+	}
+	if !idle.Active || idle.Reason != testActiveBySSH || idle.OOMKills != 3 || idle.RootDiskPercent != 72 {
+		t.Fatalf("check-idle mismatch: %+v", idle)
+	}
+}
+
+func TestParseFlagsAndBuildBootOptions(t *testing.T) {
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = errR.Close()
+		_ = errW.Close()
+	}()
+
+	args := []string{
+		"--workdir=/workspace",
+		"--run-as-user=1000",
+		"--run-as-group=2000",
+		"--supplemental-groups=100, 200, 100",
+		"--ssh-listen=:2222",
+		"--ssh-shell=/bin/zsh",
+		"--ssh-allow-agent-forwarding",
+		"--ssh-allow-reverse-port-forwarding",
+		`--post-create-cmd=["/bin/sh","-c","echo create"]`,
+		`--post-start-cmd=["/bin/sh","-c","echo start"]`,
+		"--post-create-marker=/tmp/marker",
+		"--hook-timeout=45s",
+		"--",
+		"sleep", "infinity",
+	}
+	opts, argv, err := parseFlags(args, errW)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	bootOpts, err := buildBootOptions(context.Background(), opts, argv, nil)
+	if err != nil {
+		t.Fatalf("buildBootOptions: %v", err)
+	}
+	if bootOpts.WorkDir != "/workspace" {
+		t.Errorf("WorkDir = %q, want /workspace", bootOpts.WorkDir)
+	}
+	if bootOpts.RunAsUser == nil || *bootOpts.RunAsUser != 1000 {
+		t.Errorf("RunAsUser = %v, want 1000", bootOpts.RunAsUser)
+	}
+	if bootOpts.RunAsGroup == nil || *bootOpts.RunAsGroup != 2000 {
+		t.Errorf("RunAsGroup = %v, want 2000", bootOpts.RunAsGroup)
+	}
+	if !slices.Equal(bootOpts.SupplementalGroups, []int64{100, 200}) {
+		t.Errorf("SupplementalGroups = %v, want [100 200]", bootOpts.SupplementalGroups)
+	}
+	if !slices.Equal(bootOpts.PostCreateCommand, []string{"/bin/sh", "-c", "echo create"}) {
+		t.Errorf("PostCreateCommand = %v", bootOpts.PostCreateCommand)
+	}
+	if !slices.Equal(bootOpts.PostStartCommand, []string{"/bin/sh", "-c", "echo start"}) {
+		t.Errorf("PostStartCommand = %v", bootOpts.PostStartCommand)
+	}
+	if bootOpts.PostCreateMarker != "/tmp/marker" || bootOpts.HookTimeout != 45*time.Second {
+		t.Errorf("marker=%q timeout=%s", bootOpts.PostCreateMarker, bootOpts.HookTimeout)
+	}
+	if bootOpts.SSH == nil || !bootOpts.SSH.AllowAgentForwarding ||
+		!bootOpts.SSH.AllowReversePortForwarding || bootOpts.SSH.Shell != "/bin/zsh" ||
+		bootOpts.SSH.WorkDir != "/workspace" {
+		t.Fatalf("SSH options mismatch: %+v", bootOpts.SSH)
+	}
+
+	// Explicit --run-as-user=0 must be distinguished from omitted (nil).
+	zeroOpts, zeroArgv, err := parseFlags([]string{"--run-as-user=0", "--", testTrueCmd}, errW)
+	if err != nil {
+		t.Fatalf("parseFlags(0): %v", err)
+	}
+	zeroBoot, err := buildBootOptions(context.Background(), zeroOpts, zeroArgv, nil)
+	if err != nil {
+		t.Fatalf("buildBootOptions(0): %v", err)
+	}
+	if zeroBoot.RunAsUser == nil || *zeroBoot.RunAsUser != 0 {
+		t.Fatalf("RunAsUser(0) = %v, want non-nil 0", zeroBoot.RunAsUser)
+	}
+	if zeroBoot.RunAsGroup != nil {
+		t.Fatalf("omitted RunAsGroup = %v, want nil", zeroBoot.RunAsGroup)
+	}
+}
+
+func TestRunRejectsInvalidV09Flags(t *testing.T) {
+	badInvocations := [][]string{
+		{"--run-as-user=-1", "--", testTrueCmd},
+		{"--run-as-group=4294967296", "--", testTrueCmd},
+		{"--run-as-user=abc", "--", testTrueCmd},
+		{"--supplemental-groups=100,abc", "--", testTrueCmd},
+		{"--supplemental-groups=-5", "--", testTrueCmd},
+		{"--supplemental-groups=100,,200", "--", testTrueCmd},
+		{"--post-create-cmd=not-json", "--", testTrueCmd},
+		{"--post-create-cmd=[]", "--", testTrueCmd},
+		{`--post-start-cmd=[""]`, "--", testTrueCmd},
+	}
+	for _, args := range badInvocations {
+		code, _, _ := captureStdio(t, args)
+		if code != 1 {
+			t.Errorf("run(%v) = %d, want 1", args, code)
+		}
 	}
 }

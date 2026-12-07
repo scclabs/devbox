@@ -17,8 +17,9 @@ limitations under the License.
 // Command devbox-init is the unprivileged PID 1 supervisor of a DevBox pod.
 // Persistent OverlayFS root assembly is handled on the host by overlay-nri
 // before the container starts; devbox-init verifies fail-closed isolation,
-// optionally starts the built-in SSH server, supervises the user command,
-// reaps orphans, and syncs dirty pages on shutdown or when invoked with --sync.
+// runs optional lifecycle hooks, optionally starts the built-in SSH server,
+// supervises the user command, reaps orphans, and syncs dirty pages on
+// shutdown or when invoked with --sync.
 package main
 
 import (
@@ -26,12 +27,17 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/scclabs/devbox/internal/initroot"
+	"github.com/scclabs/devbox/internal/sshhost"
 )
 
 func main() {
@@ -45,138 +51,310 @@ func run(args []string, stderr *os.File) int {
 }
 
 func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
+	return runWithIO(ctx, args, os.Stdout, stderr)
+}
+
+type cliOptions struct {
+	root                   string
+	installPath            string
+	gracePeriod            time.Duration
+	syncOnly               bool
+	flushAlias             bool
+	noop                   bool
+	hold                   bool
+	sftpServer             bool
+	sshListen              string
+	sshHostKey             string
+	sshAuthKeys            string
+	sshShell               string
+	sshAllowAgentForward   bool
+	sshAllowReverseForward bool
+	workDir                string
+	runAsUser              optionalIDFlag
+	runAsGroup             optionalIDFlag
+	supplementalGroupsRaw  string
+	postCreateCmdRaw       string
+	postStartCmdRaw        string
+	postCreateMarker       string
+	hookTimeout            time.Duration
+	docker                 bool
+	dockerMount            string
+	checkIdle              time.Duration
+	diagnostics            bool
+	statePath              string
+}
+
+type optionalIDFlag struct {
+	val *int64
+}
+
+func (f *optionalIDFlag) String() string {
+	if f == nil || f.val == nil {
+		return ""
+	}
+	return strconv.FormatInt(*f.val, 10)
+}
+
+func (f *optionalIDFlag) Set(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		f.val = nil
+		return nil
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 || v > math.MaxUint32 {
+		return fmt.Errorf("invalid ID %q: must be an integer in [0, %d]", s, uint64(math.MaxUint32))
+	}
+	f.val = &v
+	return nil
+}
+
+func parseFlags(args []string, stderr *os.File) (cliOptions, []string, error) {
+	fs := flag.NewFlagSet("devbox-init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var opts cliOptions
+	fs.StringVar(&opts.installPath, "install", "",
+		"Copy this binary to the given path and exit; used by the init container.")
+	fs.StringVar(&opts.root, "root", initroot.DefaultRootDisk,
+		"Mount path of the raw root disk volume checked for fail-closed overlay-nri interception.")
+	fs.DurationVar(&opts.gracePeriod, "grace-period", initroot.DefaultGracePeriod,
+		"How long the managed command gets to exit after SIGTERM before its process group is killed.")
+	fs.BoolVar(&opts.syncOnly, "sync", false,
+		"Flush dirty filesystem pages with sync(2) and exit; used before an online commit snapshot.")
+	fs.BoolVar(&opts.flushAlias, "flush", false,
+		"Deprecated alias for --sync.")
+	fs.BoolVar(&opts.noop, "noop", false,
+		"Exit 0 immediately; used by one-shot image pre-pull and pre-warm Pods.")
+	fs.BoolVar(&opts.hold, "hold", false,
+		"Sleep until SIGTERM/SIGINT; used by pinned ImagePrewarm sentinel Pods.")
+	fs.BoolVar(&opts.sftpServer, "sftp-server", false,
+		"Serve SFTP over stdio in --workdir and exit; internal helper for non-root SFTP.")
+	fs.StringVar(&opts.sshListen, "ssh-listen", "",
+		"Address the built-in SSH server binds, e.g. \":22\"; empty disables it.")
+	fs.StringVar(&opts.sshHostKey, "ssh-host-key", "",
+		"Path to the OpenSSH private host key; defaults to <ssh-dir>/ssh_host_ed25519_key.")
+	fs.StringVar(&opts.sshAuthKeys, "ssh-authorized-keys", "",
+		"Path to the authorized_keys file; defaults to <ssh-dir>/authorized_keys.")
+	fs.StringVar(&opts.sshShell, "ssh-shell", "",
+		"Login shell for SSH sessions; empty means /bin/bash.")
+	fs.BoolVar(&opts.sshAllowAgentForward, "ssh-allow-agent-forwarding", false,
+		"Enable SSH agent forwarding (auth-agent-req@openssh.com) on the built-in SSH server.")
+	fs.BoolVar(&opts.sshAllowReverseForward, "ssh-allow-reverse-port-forwarding", false,
+		"Enable loopback-only SSH reverse port forwarding (tcpip-forward) on the built-in SSH server.")
+	fs.StringVar(&opts.workDir, "workdir", "",
+		"Preferred working directory for lifecycle hooks, the managed command, and SSH/SFTP sessions.")
+	fs.Var(&opts.runAsUser, "run-as-user",
+		"Optional non-negative UID for managed processes, hooks, and SSH/SFTP sessions on Linux.")
+	fs.Var(&opts.runAsGroup, "run-as-group",
+		"Optional non-negative GID for managed processes, hooks, and SSH/SFTP sessions on Linux.")
+	fs.StringVar(&opts.supplementalGroupsRaw, "supplemental-groups", "",
+		"Optional comma-separated supplemental GIDs for managed processes, hooks, and SSH sessions.")
+	fs.StringVar(&opts.postCreateCmdRaw, "post-create-cmd", "",
+		"Optional JSON string array executed once per persistent root disk before the managed command.")
+	fs.StringVar(&opts.postStartCmdRaw, "post-start-cmd", "",
+		"Optional JSON string array executed on every boot after post-create and before the managed command.")
+	fs.StringVar(&opts.postCreateMarker, "post-create-marker", initroot.DefaultPostCreateMarker,
+		"Marker file created atomically after --post-create-cmd succeeds.")
+	fs.DurationVar(&opts.hookTimeout, "hook-timeout", initroot.DefaultHookTimeout,
+		"Maximum execution duration for each lifecycle hook (--post-create-cmd / --post-start-cmd).")
+	fs.BoolVar(&opts.docker, "docker", false,
+		"Verify host-side docker-nri socket mount and configure Docker CLI login-shell paths.")
+	fs.StringVar(&opts.dockerMount, "docker-mount", initroot.DefaultDockerMount,
+		"Mount path populated by host-side docker-nri when --docker is set.")
+	fs.DurationVar(&opts.checkIdle, "check-idle", 0,
+		"Inspect in-container activity within this duration, emit JSON on stdout, and exit 0.")
+	fs.BoolVar(&opts.diagnostics, "diagnostics", false,
+		"Read tmpfs diagnostics state plus live accelerator activity, emit JSON on stdout, and exit 0.")
+	fs.StringVar(&opts.statePath, "state-path", initroot.DefaultRuntimeStatePath,
+		"Path to the tmpfs activity/diagnostics state file.")
+
+	if err := fs.Parse(args); err != nil {
+		return opts, nil, err
+	}
+	return opts, fs.Args(), nil
+}
+
+func runWithIO(ctx context.Context, args []string, stdout, stderr *os.File) int {
 	logf := func(msg string, kv ...any) {
 		_, _ = fmt.Fprintf(stderr, "devbox-init: %s\n", initroot.FormatMessage(msg, kv...))
 	}
 
-	fs := flag.NewFlagSet("devbox-init", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	var (
-		root        string
-		installPath string
-		gracePeriod time.Duration
-		syncOnly    bool
-		flushAlias  bool
-		noop        bool
-		hold        bool
-		sshListen   string
-		sshHostKey  string
-		sshAuthKeys string
-		sshShell    string
-		docker      bool
-		dockerMount string
-		checkIdle   time.Duration
-		statePath   string
-	)
-	fs.StringVar(&installPath, "install", "",
-		"Copy this binary to the given path and exit; used by the init container that populates the shared volume.")
-	fs.StringVar(&root, "root", initroot.DefaultRootDisk,
-		"Mount path of the raw root disk volume checked for fail-closed overlay-nri interception.")
-	fs.DurationVar(&gracePeriod, "grace-period", initroot.DefaultGracePeriod,
-		"How long the managed command gets to exit after SIGTERM before its process group is killed.")
-	fs.BoolVar(&syncOnly, "sync", false,
-		"Flush dirty filesystem pages with sync(2) and exit; used before an online commit snapshot.")
-	fs.BoolVar(&flushAlias, "flush", false,
-		"Deprecated alias for --sync.")
-	fs.BoolVar(&noop, "noop", false,
-		"Exit 0 immediately; used by one-shot image pre-pull and pre-warm Pods after the kubelet pulls the image.")
-	fs.BoolVar(&hold, "hold", false,
-		"Sleep until SIGTERM/SIGINT; used by pinned ImagePrewarm sentinel Pods to prevent kubelet image GC.")
-	fs.StringVar(&sshListen, "ssh-listen", "",
-		"Address the built-in SSH server binds, e.g. \":22\"; empty disables it.")
-	fs.StringVar(&sshHostKey, "ssh-host-key", "",
-		"Path to the OpenSSH private host key; defaults to <ssh-dir>/ssh_host_ed25519_key.")
-	fs.StringVar(&sshAuthKeys, "ssh-authorized-keys", "",
-		"Path to the authorized_keys file; defaults to <ssh-dir>/authorized_keys.")
-	fs.StringVar(&sshShell, "ssh-shell", "",
-		"Login shell for SSH sessions; empty means /bin/bash.")
-	fs.BoolVar(&docker, "docker", false,
-		"Verify host-side docker-nri socket mount and configure Docker CLI login-shell paths.")
-	fs.StringVar(&dockerMount, "docker-mount", initroot.DefaultDockerMount,
-		"Mount path populated by host-side docker-nri when --docker is set.")
-	fs.DurationVar(&checkIdle, "check-idle", 0,
-		"Inspect in-container activity within this duration, emit JSON on stdout, and exit 0.")
-	fs.StringVar(&statePath, "state-path", initroot.DefaultRuntimeStatePath,
-		"Path to the tmpfs activity/diagnostics state file.")
-	if err := fs.Parse(args); err != nil {
+	opts, argv, err := parseFlags(args, stderr)
+	if err != nil {
 		return 1
 	}
 
-	if checkIdle > 0 {
-		res := initroot.CheckIdle(statePath, checkIdle)
-		raw, err := json.Marshal(res)
-		if err != nil {
-			logf("Could not encode idle status", "err", err.Error())
-			return 1
-		}
-		_, _ = fmt.Fprintln(os.Stdout, string(raw))
-		return 0
+	if code, handled := handleUtilityMode(ctx, opts, stdout, logf); handled {
+		return code
 	}
 
-	if noop {
-		logf("Noop complete")
-		return 0
+	bootOpts, err := buildBootOptions(ctx, opts, argv, logf)
+	if err != nil {
+		logf("Invalid startup configuration", "err", err.Error())
+		return 1
 	}
 
-	if hold {
-		logf("Holding sentinel pod until signal")
-		<-ctx.Done()
-		logf("Released sentinel hold")
-		return 0
-	}
-
-	if syncOnly || flushAlias {
-		if err := initroot.Sync(); err != nil {
-			logf("Could not sync filesystem", "err", err.Error())
-			return 1
-		}
-		logf("Synced filesystem")
-		return 0
-	}
-
-	if installPath != "" {
-		if err := initroot.Install(installPath); err != nil {
-			logf("Could not install devbox-init", "err", err.Error())
-			return 1
-		}
-		logf("Installed devbox-init", "path", installPath)
-		return 0
-	}
-
-	argv := fs.Args()
-	if len(argv) == 0 {
-		argv = initroot.DefaultCommand
-	}
-
-	var sshOptions *initroot.SSHOptions
-	if sshListen != "" {
-		sshOptions = &initroot.SSHOptions{
-			Listen:             sshListen,
-			HostKeyPath:        sshHostKey,
-			AuthorizedKeysPath: sshAuthKeys,
-			Shell:              sshShell,
-		}
-	}
-
-	var dockerOptions *initroot.DockerOptions
-	if docker {
-		dockerOptions = &initroot.DockerOptions{
-			MountDir: dockerMount,
-		}
-	}
-
-	code, err := initroot.Boot(initroot.BootOptions{
-		Root:        root,
-		GracePeriod: gracePeriod,
-		Command:     initroot.Command{Path: argv[0], Args: argv[1:]},
-		SSH:         sshOptions,
-		Docker:      dockerOptions,
-		StatePath:   statePath,
-		Logf:        logf,
-	})
+	code, err := initroot.Boot(bootOpts)
 	if err != nil {
 		logf("Startup failed", "err", err.Error())
 		return 1
 	}
 	return code
+}
+
+func handleUtilityMode(
+	ctx context.Context,
+	opts cliOptions,
+	stdout *os.File,
+	logf initroot.LogFunc,
+) (int, bool) {
+	if opts.diagnostics {
+		return writeJSONLine(stdout, initroot.ReadDiagnostics(opts.statePath), "diagnostics", logf), true
+	}
+	if opts.checkIdle > 0 {
+		return writeJSONLine(stdout, initroot.CheckIdle(opts.statePath, opts.checkIdle), "idle status", logf), true
+	}
+	if opts.sftpServer {
+		if err := sshhost.ServeSFTPStdio(os.Stdin, stdout, opts.workDir); err != nil {
+			logf("SFTP server failed", "err", err.Error())
+			return 1, true
+		}
+		return 0, true
+	}
+	if opts.noop {
+		logf("Noop complete")
+		return 0, true
+	}
+	if opts.hold {
+		logf("Holding sentinel pod until signal")
+		<-ctx.Done()
+		logf("Released sentinel hold")
+		return 0, true
+	}
+	if opts.syncOnly || opts.flushAlias {
+		if err := initroot.Sync(); err != nil {
+			logf("Could not sync filesystem", "err", err.Error())
+			return 1, true
+		}
+		logf("Synced filesystem")
+		return 0, true
+	}
+	if opts.installPath != "" {
+		if err := initroot.Install(opts.installPath); err != nil {
+			logf("Could not install devbox-init", "err", err.Error())
+			return 1, true
+		}
+		logf("Installed devbox-init", "path", opts.installPath)
+		return 0, true
+	}
+	return 0, false
+}
+
+func writeJSONLine(stdout *os.File, value any, label string, logf initroot.LogFunc) int {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		logf("Could not encode "+label, "err", err.Error())
+		return 1
+	}
+	_, _ = fmt.Fprintln(stdout, string(raw))
+	return 0
+}
+
+func buildBootOptions(
+	ctx context.Context,
+	opts cliOptions,
+	argv []string,
+	logf initroot.LogFunc,
+) (initroot.BootOptions, error) {
+	suppGroups, err := parseSupplementalGroups(opts.supplementalGroupsRaw)
+	if err != nil {
+		return initroot.BootOptions{}, err
+	}
+	postCreateCmd, err := parseJSONStringArray(opts.postCreateCmdRaw, "--post-create-cmd")
+	if err != nil {
+		return initroot.BootOptions{}, err
+	}
+	postStartCmd, err := parseJSONStringArray(opts.postStartCmdRaw, "--post-start-cmd")
+	if err != nil {
+		return initroot.BootOptions{}, err
+	}
+	if len(argv) == 0 {
+		argv = initroot.DefaultCommand
+	}
+
+	var sshOptions *initroot.SSHOptions
+	if opts.sshListen != "" {
+		sshOptions = &initroot.SSHOptions{
+			Listen:                     opts.sshListen,
+			HostKeyPath:                opts.sshHostKey,
+			AuthorizedKeysPath:         opts.sshAuthKeys,
+			Shell:                      opts.sshShell,
+			WorkDir:                    opts.workDir,
+			AllowAgentForwarding:       opts.sshAllowAgentForward,
+			AllowReversePortForwarding: opts.sshAllowReverseForward,
+			RunAsUser:                  opts.runAsUser.val,
+			RunAsGroup:                 opts.runAsGroup.val,
+			SupplementalGroups:         suppGroups,
+		}
+	}
+
+	var dockerOptions *initroot.DockerOptions
+	if opts.docker {
+		dockerOptions = &initroot.DockerOptions{
+			MountDir: opts.dockerMount,
+		}
+	}
+
+	return initroot.BootOptions{
+		Context:            ctx,
+		Root:               opts.root,
+		GracePeriod:        opts.gracePeriod,
+		Command:            initroot.Command{Path: argv[0], Args: argv[1:]},
+		WorkDir:            opts.workDir,
+		RunAsUser:          opts.runAsUser.val,
+		RunAsGroup:         opts.runAsGroup.val,
+		SupplementalGroups: suppGroups,
+		PostCreateCommand:  postCreateCmd,
+		PostStartCommand:   postStartCmd,
+		PostCreateMarker:   opts.postCreateMarker,
+		HookTimeout:        opts.hookTimeout,
+		SSH:                sshOptions,
+		Docker:             dockerOptions,
+		StatePath:          opts.statePath,
+		Logf:               logf,
+	}, nil
+}
+
+func parseJSONStringArray(raw, flagName string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", flagName, err)
+	}
+	if len(out) == 0 || out[0] == "" {
+		return nil, fmt.Errorf("%s must be a non-empty JSON string array", flagName)
+	}
+	return out, nil
+}
+
+func parseSupplementalGroups(raw string) ([]int64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	groups := make([]int64, 0, strings.Count(raw, ",")+1)
+	for part := range strings.SplitSeq(raw, ",") {
+		tok := strings.TrimSpace(part)
+		v, err := strconv.ParseInt(tok, 10, 64)
+		if err != nil || v < 0 || v > math.MaxUint32 {
+			return nil, fmt.Errorf("invalid supplemental group %q: must be an integer in [0, %d]",
+				tok, uint64(math.MaxUint32))
+		}
+		if !slices.Contains(groups, v) {
+			groups = append(groups, v)
+		}
+	}
+	return groups, nil
 }
