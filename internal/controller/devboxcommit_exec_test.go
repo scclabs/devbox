@@ -19,6 +19,7 @@ package controller
 import (
 	"slices"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,7 +27,15 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-func TestFlushCommandUsesSyncOnOverlayNRIPodsAndFlushOnLegacyPods(t *testing.T) {
+const (
+	testExecCaseNRI    = "nriPod"
+	testExecCaseLegacy = "legacyPod"
+	testExecCaseNil    = "nil"
+)
+
+func TestDevBoxExecBinary(t *testing.T) {
+	t.Parallel()
+
 	nriPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Annotations: map[string]string{
@@ -34,15 +43,85 @@ func TestFlushCommandUsesSyncOnOverlayNRIPodsAndFlushOnLegacyPods(t *testing.T) 
 			},
 		},
 	}
-	if got, want := flushCommand(nriPod), []string{selfExePath, "--sync"}; !slices.Equal(got, want) {
-		t.Fatalf("flushCommand(nriPod) = %v, want %v", got, want)
+	if got := devboxExecBinary(nriPod); got != InitBinaryPath {
+		t.Fatalf("devboxExecBinary(%s) = %q, want %q", testExecCaseNRI, got, InitBinaryPath)
 	}
 
-	legacyPod := &corev1.Pod{}
-	if got, want := flushCommand(legacyPod), []string{selfExePath, "--flush"}; !slices.Equal(got, want) {
-		t.Fatalf("flushCommand(legacyPod) = %v, want %v", got, want)
+	emptyAnnotationPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				devpilotv1alpha1.AnnotationOverlayMount: "",
+			},
+		},
 	}
-	if got, want := flushCommand(nil), []string{selfExePath, "--flush"}; !slices.Equal(got, want) {
-		t.Fatalf("flushCommand(nil) = %v, want %v", got, want)
+	for _, tc := range []struct {
+		name string
+		pod  *corev1.Pod
+	}{
+		{name: testExecCaseLegacy, pod: &corev1.Pod{}},
+		{name: "emptyAnnotationPod", pod: emptyAnnotationPod},
+		{name: testExecCaseNil, pod: nil},
+	} {
+		if got := devboxExecBinary(tc.pod); got != legacySelfExePath {
+			t.Fatalf("devboxExecBinary(%s) = %q, want %q", tc.name, got, legacySelfExePath)
+		}
+	}
+}
+
+func TestFlushCommandUsesSyncOnOverlayNRIPodsAndFlushOnLegacyPods(t *testing.T) {
+	t.Parallel()
+
+	nriPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				devpilotv1alpha1.AnnotationOverlayMount: RootDiskMountPath,
+			},
+		},
+	}
+	if got, want := flushCommand(nriPod), []string{InitBinaryPath, "--sync"}; !slices.Equal(got, want) {
+		t.Fatalf("flushCommand(%s) = %v, want %v", testExecCaseNRI, got, want)
+	}
+
+	wantLegacy := []string{legacySelfExePath, "--flush"}
+	for _, tc := range []struct {
+		name string
+		pod  *corev1.Pod
+	}{
+		{name: testExecCaseLegacy, pod: &corev1.Pod{}},
+		{name: testExecCaseNil, pod: nil},
+	} {
+		if got := flushCommand(tc.pod); !slices.Equal(got, wantLegacy) {
+			t.Fatalf("flushCommand(%s) = %v, want %v", tc.name, got, wantLegacy)
+		}
+	}
+}
+
+func TestIdleCheckAndDiagnosticsCommandsUsePodExecBinary(t *testing.T) {
+	t.Parallel()
+
+	nriPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				devpilotv1alpha1.AnnotationOverlayMount: RootDiskMountPath,
+			},
+		},
+	}
+	legacyPod := &corev1.Pod{}
+
+	for _, tc := range []struct {
+		name   string
+		pod    *corev1.Pod
+		binary string
+	}{
+		{name: testExecCaseNRI, pod: nriPod, binary: InitBinaryPath},
+		{name: testExecCaseLegacy, pod: legacyPod, binary: legacySelfExePath},
+		{name: testExecCaseNil, pod: nil, binary: legacySelfExePath},
+	} {
+		if got, want := idleCheckCommand(tc.pod, 15*time.Minute), []string{tc.binary, "--check-idle=15m0s"}; !slices.Equal(got, want) {
+			t.Fatalf("idleCheckCommand(%s) = %v, want %v", tc.name, got, want)
+		}
+		if got, want := diagnosticsCommand(tc.pod), []string{tc.binary, "--diagnostics"}; !slices.Equal(got, want) {
+			t.Fatalf("diagnosticsCommand(%s) = %v, want %v", tc.name, got, want)
+		}
 	}
 }

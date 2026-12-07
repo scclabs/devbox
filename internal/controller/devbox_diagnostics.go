@@ -58,13 +58,18 @@ type DiagnosticsChecker interface {
 
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 
-// PodDiagnosticsChecker invokes `/proc/1/exe --diagnostics` inside a running
+// PodDiagnosticsChecker invokes `devbox-init --diagnostics` (via InitBinaryPath
+// on overlay-nri pods, or /proc/1/exe on legacy pre-NRI pods) inside a running
 // DevBox container over pods/exec after strictly verifying DevBox ownership.
 type PodDiagnosticsChecker struct {
 	Config  *rest.Config
 	Timeout time.Duration
 
 	clients execClientCache
+}
+
+func diagnosticsCommand(pod *corev1.Pod) []string {
+	return []string{devboxExecBinary(pod), "--diagnostics"}
 }
 
 // CheckDiagnostics executes `devbox-init --diagnostics` inside pod and decodes
@@ -83,7 +88,7 @@ func (c *PodDiagnosticsChecker) CheckDiagnostics(ctx context.Context, pod *corev
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	argv := []string{selfExePath, "--diagnostics"}
+	argv := diagnosticsCommand(pod)
 	exec, err := c.clients.executor(c.Config, pod, argv, false)
 	if err != nil {
 		return initroot.RuntimeState{}, fmt.Errorf("open diagnostics exec: %w", err)
