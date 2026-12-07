@@ -18,9 +18,12 @@ package initroot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -40,6 +43,7 @@ var (
 	runtimeDirPath = "/run/devbox"
 	currentEUID    = os.Geteuid
 	lchownEntry    = os.Lchown
+	fileOwnerUID   = statOwnerUID
 )
 
 // BootOptions is the configuration for one unprivileged container start.
@@ -145,6 +149,9 @@ func Boot(opts BootOptions) (int, error) {
 		return 1, err
 	}
 	hardenRuntimeDir(opts.logf)
+	if err := ensureNonRootWorkDir(opts.WorkDir, opts.RunAsUser, opts.RunAsGroup); err != nil {
+		opts.logf("Could not prepare non-root working directory", "path", opts.WorkDir, "err", err.Error())
+	}
 	if opts.Docker != nil {
 		if err := SetupDocker(*opts.Docker); err != nil {
 			return 1, err
@@ -222,4 +229,106 @@ func hardenRuntimeDir(logf LogFunc) {
 			logf("Could not chmod runtime path", "path", target, "err", err.Error())
 		}
 	}
+}
+
+// protectedWorkDirPaths lists system directories that ensureNonRootWorkDir
+// must never chown. Entries mapped to true also protect every nested path
+// beneath them.
+var protectedWorkDirPaths = map[string]bool{
+	"/":             false,
+	"/bin":          false,
+	"/sbin":         false,
+	"/lib":          false,
+	"/lib64":        false,
+	"/usr":          false,
+	"/etc":          false,
+	"/var":          false,
+	"/proc":         true,
+	"/sys":          true,
+	"/dev":          true,
+	"/run":          true,
+	fallbackTmpHome: false,
+	defaultRootHome: false,
+	"/boot":         false,
+	"/opt":          false,
+}
+
+func isProtectedWorkDir(clean string) bool {
+	if _, exact := protectedWorkDirPaths[clean]; exact {
+		return true
+	}
+	for prefix, recursive := range protectedWorkDirPaths {
+		if recursive && strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureNonRootWorkDir ensures a non-root user's working directory exists and
+// is owned by runAsUser when containerd auto-created an empty root-owned
+// WorkingDir. System directories, symlinks, non-empty directories, and
+// non-root-owned directories are never chowned.
+func ensureNonRootWorkDir(workDir string, runAsUser, runAsGroup *int64) error {
+	if currentEUID() != 0 || workDir == "" || runAsUser == nil || *runAsUser <= 0 {
+		return nil
+	}
+	clean := filepath.Clean(workDir)
+	if !filepath.IsAbs(clean) || isProtectedWorkDir(clean) {
+		return nil
+	}
+
+	uid := int(*runAsUser)
+	gid := uid
+	if runAsGroup != nil && *runAsGroup >= 0 {
+		gid = int(*runAsGroup)
+	}
+
+	info, err := os.Lstat(clean)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(clean, 0o755); mkErr != nil {
+			return fmt.Errorf("create working directory %s: %w", clean, mkErr)
+		}
+		if chownErr := lchownEntry(clean, uid, gid); chownErr != nil {
+			return fmt.Errorf("chown working directory %s: %w", clean, chownErr)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lstat working directory %s: %w", clean, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	ownerUID, ok := fileOwnerUID(info)
+	if !ok || ownerUID != 0 {
+		return nil
+	}
+	empty, err := isDirEmpty(clean)
+	if err != nil {
+		return fmt.Errorf("read working directory %s: %w", clean, err)
+	}
+	if !empty {
+		return nil
+	}
+	if err := lchownEntry(clean, uid, gid); err != nil {
+		return fmt.Errorf("chown working directory %s: %w", clean, err)
+	}
+	return nil
+}
+
+func isDirEmpty(dir string) (bool, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	names, err := f.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(names) == 0, nil
 }

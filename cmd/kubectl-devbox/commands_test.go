@@ -85,6 +85,8 @@ const (
 	testBeginMarker         = "# BEGIN DEVBOX ml-team/pytorch"
 	testNSFlag              = "--namespace=" + testNS
 	testAddrFlag            = "--address=" + loopbackAddr
+	testLabelRootDisk       = "Root Disk:"
+	testLabelDockerDisk     = "Docker Disk:"
 )
 
 var testCreated = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
@@ -437,8 +439,8 @@ func TestCmdStatus(t *testing.T) {
 		"Phase:", "Running",
 		"Starting Step:", "StartingContainers",
 		"Active Digest:", "sha256:0123456789abcdef",
-		"Root Disk:", "pvc=pytorch-rootdisk", "storageClass=block-nvme",
-		"Docker Disk:", "pvc=pytorch-docker",
+		testLabelRootDisk, "pvc=pytorch-rootdisk", "storageClass=block-nvme",
+		testLabelDockerDisk, "pvc=pytorch-docker",
 		"Metering Total:", "1h30m0s", "archived=30m0s",
 		"Endpoints:", "ssh://pytorch-ml-team-a1b2c3d4@gw.example.com:2222",
 		"Port tensorboard:", "https://tensorboard-pytorch.dev.example.com/",
@@ -448,6 +450,138 @@ func TestCmdStatus(t *testing.T) {
 			t.Errorf("status output missing %q:\n%s", want, out)
 		}
 	}
+}
+
+func TestCmdStatusTemplateAndDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	t.Run("templateRef with PVCs shows Template, PVC capacity, and Diagnostics", func(t *testing.T) {
+		t.Parallel()
+
+		lastOOM := time.Date(2026, 12, 7, 11, 50, 0, 0, time.UTC)
+		sampledAt := time.Date(2026, 12, 7, 11, 59, 0, 0, time.UTC)
+		box := &devpilotv1alpha1.DevBox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "tpl-box",
+				Namespace:         testNS,
+				CreationTimestamp: metav1.NewTime(testCreated),
+			},
+			Spec: devpilotv1alpha1.DevBoxSpec{
+				TemplateRef: &devpilotv1alpha1.DevBoxTemplateRef{Name: "gpu-small"},
+			},
+			Status: devpilotv1alpha1.DevBoxStatus{
+				Phase:         devpilotv1alpha1.PhaseRunning,
+				ActiveImage:   testPyTorchImage,
+				RootDiskPVC:   "tpl-box-rootdisk",
+				RootDisk:      &devpilotv1alpha1.RootDiskStatus{StorageClassName: testStorageClass},
+				DockerDiskPVC: "tpl-box-docker",
+				DockerDisk:    &devpilotv1alpha1.RootDiskStatus{StorageClassName: testStorageClass},
+				Diagnostics: &devpilotv1alpha1.DevBoxDiagnostics{
+					RootDiskPercent:    64,
+					RootDiskUsedBytes:  3 * 1024 * 1024 * 1024,
+					RootDiskTotalBytes: 5 * 1024 * 1024 * 1024,
+					OOMKills:           2,
+					LastOOMAt:          new(metav1.NewTime(lastOOM)),
+					GPUActive:          true,
+					SampledAt:          new(metav1.NewTime(sampledAt)),
+				},
+			},
+		}
+		rootPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "tpl-box-rootdisk", Namespace: testNS},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceStorage: resource.MustParse("5Gi"),
+					},
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Capacity: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse("5Gi"),
+				},
+			},
+		}
+		dockerPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "tpl-box-docker", Namespace: testNS},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceStorage: resource.MustParse("10Gi"),
+					},
+				},
+			},
+		}
+
+		h := newTestHarness(t, box, rootPVC, dockerPVC)
+		if code := h.app.run(context.Background(), []string{subcmdStatus, "tpl-box"}); code != 0 {
+			t.Fatalf("status(tpl-box) exit=%d stderr=%s", code, h.stderr.String())
+		}
+		out := h.stdout.String()
+		for _, want := range []string{
+			"Template:", "gpu-small",
+			testLabelRootDisk, "pvc=tpl-box-rootdisk", "size=5Gi", "storageClass=block-nvme",
+			testLabelDockerDisk, "pvc=tpl-box-docker", "size=10Gi",
+			"Diagnostics:", "disk=64% (3.00GiB/5.00GiB)", "oomKills=2", "gpuActive=true",
+			"lastOOM=2026-12-07T11:50:00Z", "sampledAt=2026-12-07T11:59:00Z",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("status(tpl-box) output missing %q:\n%s", want, out)
+			}
+		}
+		for _, forbidden := range []string{"size=100Gi", "size=50Gi"} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("status output must not fall back to %q:\n%s", forbidden, out)
+			}
+		}
+	})
+
+	t.Run("templateRef without accessible PVC omits default disk size", func(t *testing.T) {
+		t.Parallel()
+
+		box := &devpilotv1alpha1.DevBox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "tpl-pending",
+				Namespace:         testNS,
+				CreationTimestamp: metav1.NewTime(testCreated),
+			},
+			Spec: devpilotv1alpha1.DevBoxSpec{
+				TemplateRef: &devpilotv1alpha1.DevBoxTemplateRef{Name: "cpu-mini"},
+			},
+			Status: devpilotv1alpha1.DevBoxStatus{
+				Phase:         devpilotv1alpha1.PhasePending,
+				RootDiskPVC:   "tpl-pending-rootdisk",
+				DockerDiskPVC: "tpl-pending-docker",
+				Diagnostics: &devpilotv1alpha1.DevBoxDiagnostics{
+					RootDiskPercent: 12,
+					OOMKills:        0,
+					GPUActive:       false,
+				},
+			},
+		}
+
+		h := newTestHarness(t, box)
+		if code := h.app.run(context.Background(), []string{subcmdStatus, "tpl-pending"}); code != 0 {
+			t.Fatalf("status(tpl-pending) exit=%d stderr=%s", code, h.stderr.String())
+		}
+		out := h.stdout.String()
+		for _, want := range []string{
+			"Template:", "cpu-mini",
+			testLabelRootDisk, "pvc=tpl-pending-rootdisk",
+			testLabelDockerDisk, "pvc=tpl-pending-docker",
+			"Diagnostics:", "disk=12%", "oomKills=0", "gpuActive=false",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("status(tpl-pending) output missing %q:\n%s", want, out)
+			}
+		}
+		for _, forbidden := range []string{"size=100Gi", "size=50Gi", "size="} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("status output must omit disk size (%q) when template PVC is absent:\n%s",
+					forbidden, out)
+			}
+		}
+	})
 }
 
 func TestCmdStartStopAndWait(t *testing.T) {

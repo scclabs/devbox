@@ -26,7 +26,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -152,10 +155,10 @@ func (a *app) cmdStatus(ctx context.Context, opts globalOptions, args []string) 
 	if opts.output == outputJSON || opts.output == outputYAML {
 		return writeFormattedObject(a.stdout, opts.output, box)
 	}
-	return a.renderDevBoxStatus(box)
+	return a.renderDevBoxStatus(ctx, cl, box)
 }
 
-func (a *app) renderDevBoxStatus(box *devpilotv1alpha1.DevBox) error {
+func (a *app) renderDevBoxStatus(ctx context.Context, cl ctrlclient.Client, box *devpilotv1alpha1.DevBox) error {
 	now := a.now()
 	w := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
 
@@ -167,6 +170,9 @@ func (a *app) renderDevBoxStatus(box *devpilotv1alpha1.DevBox) error {
 	writeKV("Namespace", box.Namespace)
 	if box.Spec.DisplayName != "" {
 		writeKV("Display Name", box.Spec.DisplayName)
+	}
+	if hasTemplateRef(box) {
+		writeKV("Template", box.Spec.TemplateRef.Name)
 	}
 	desired := string(box.Spec.DesiredState)
 	if desired == "" {
@@ -187,8 +193,9 @@ func (a *app) renderDevBoxStatus(box *devpilotv1alpha1.DevBox) error {
 	writeKV("Age", formatAge(box.CreationTimestamp.Time, now))
 
 	renderImageSection(writeKV, box)
-	renderStorageSection(writeKV, box)
+	renderStorageSection(ctx, cl, writeKV, box)
 	renderRuntimeSection(writeKV, box)
+	renderDiagnosticsSection(writeKV, box)
 	renderMeteringSection(writeKV, box)
 	renderRetentionSection(writeKV, box)
 	if err := w.Flush(); err != nil {
@@ -222,40 +229,95 @@ func renderImageSection(writeKV func(k, v string), box *devpilotv1alpha1.DevBox)
 	}
 }
 
-func renderStorageSection(writeKV func(k, v string), box *devpilotv1alpha1.DevBox) {
+func renderStorageSection(
+	ctx context.Context, cl ctrlclient.Client, writeKV func(k, v string), box *devpilotv1alpha1.DevBox,
+) {
+	hasTemplate := hasTemplateRef(box)
 	sc := box.Spec.RootDisk.StorageClassName
 	if box.Status.RootDisk != nil && box.Status.RootDisk.StorageClassName != "" {
 		sc = box.Status.RootDisk.StorageClassName
 	}
-	sizeStr := devpilotv1alpha1.DefaultRootDiskSize
-	if !box.Spec.RootDisk.Size.IsZero() {
-		sizeStr = box.Spec.RootDisk.Size.String()
-	}
-	parts := []string{
-		"pvc=" + dashIfEmpty(box.Status.RootDiskPVC),
-		"size=" + sizeStr,
-		"storageClass=" + dashIfEmpty(sc),
-	}
+	sizeStr := resolveDiskSize(
+		ctx, cl, box.Namespace, box.Status.RootDiskPVC,
+		box.Spec.RootDisk.Size, hasTemplate, devpilotv1alpha1.DefaultRootDiskSize,
+	)
+	extra := ""
 	if box.Spec.RootDisk.FromSnapshot != "" {
-		parts = append(parts, "fromSnapshot="+box.Spec.RootDisk.FromSnapshot)
+		extra = "fromSnapshot=" + box.Spec.RootDisk.FromSnapshot
 	}
-	writeKV("Root Disk", strings.Join(parts, " "))
+	writeKV("Root Disk", formatDiskSummary(box.Status.RootDiskPVC, sizeStr, sc, extra))
 
 	if box.Status.DockerDiskPVC != "" || (box.Spec.Docker != nil && box.Spec.Docker.DataDisk != nil) {
 		dsc := ""
-		dsize := devpilotv1alpha1.DefaultDockerDiskSize
+		var dSpecSize resource.Quantity
 		if box.Spec.Docker != nil && box.Spec.Docker.DataDisk != nil {
 			dsc = box.Spec.Docker.DataDisk.StorageClassName
-			if !box.Spec.Docker.DataDisk.Size.IsZero() {
-				dsize = box.Spec.Docker.DataDisk.Size.String()
-			}
+			dSpecSize = box.Spec.Docker.DataDisk.Size
 		}
 		if box.Status.DockerDisk != nil && box.Status.DockerDisk.StorageClassName != "" {
 			dsc = box.Status.DockerDisk.StorageClassName
 		}
-		writeKV("Docker Disk", fmt.Sprintf("pvc=%s size=%s storageClass=%s",
-			dashIfEmpty(box.Status.DockerDiskPVC), dsize, dashIfEmpty(dsc)))
+		dsize := resolveDiskSize(
+			ctx, cl, box.Namespace, box.Status.DockerDiskPVC,
+			dSpecSize, hasTemplate, devpilotv1alpha1.DefaultDockerDiskSize,
+		)
+		writeKV("Docker Disk", formatDiskSummary(box.Status.DockerDiskPVC, dsize, dsc, ""))
 	}
+}
+
+func hasTemplateRef(box *devpilotv1alpha1.DevBox) bool {
+	return box != nil && box.Spec.TemplateRef != nil && box.Spec.TemplateRef.Name != ""
+}
+
+func resolveDiskSize(
+	ctx context.Context,
+	cl ctrlclient.Client,
+	namespace, pvcName string,
+	specSize resource.Quantity,
+	hasTemplate bool,
+	defaultSize string,
+) string {
+	if !specSize.IsZero() {
+		return specSize.String()
+	}
+	if pvcSize := resolvePVCSize(ctx, cl, namespace, pvcName); pvcSize != "" {
+		return pvcSize
+	}
+	if hasTemplate {
+		return ""
+	}
+	return defaultSize
+}
+
+func resolvePVCSize(ctx context.Context, cl ctrlclient.Client, namespace, pvcName string) string {
+	if cl == nil || namespace == "" || pvcName == "" {
+		return ""
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	key := types.NamespacedName{Namespace: namespace, Name: pvcName}
+	if err := cl.Get(ctx, key, pvc); err != nil {
+		return ""
+	}
+	if capQty, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && !capQty.IsZero() {
+		return capQty.String()
+	}
+	if reqQty, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && !reqQty.IsZero() {
+		return reqQty.String()
+	}
+	return ""
+}
+
+func formatDiskSummary(pvcName, sizeStr, storageClass, extra string) string {
+	parts := make([]string, 0, 4)
+	parts = append(parts, "pvc="+dashIfEmpty(pvcName))
+	if sizeStr != "" {
+		parts = append(parts, "size="+sizeStr)
+	}
+	parts = append(parts, "storageClass="+dashIfEmpty(storageClass))
+	if extra != "" {
+		parts = append(parts, extra)
+	}
+	return strings.Join(parts, " ")
 }
 
 func renderRuntimeSection(writeKV func(k, v string), box *devpilotv1alpha1.DevBox) {
@@ -267,6 +329,36 @@ func renderRuntimeSection(writeKV func(k, v string), box *devpilotv1alpha1.DevBo
 	if box.Status.ServiceName != "" {
 		writeKV("Service", box.Status.ServiceName)
 	}
+}
+
+func renderDiagnosticsSection(writeKV func(k, v string), box *devpilotv1alpha1.DevBox) {
+	d := box.Status.Diagnostics
+	if d == nil {
+		return
+	}
+	diskPart := fmt.Sprintf("disk=%d%%", d.RootDiskPercent)
+	if d.RootDiskTotalBytes > 0 {
+		diskPart = fmt.Sprintf(
+			"disk=%d%% (%s/%s)",
+			d.RootDiskPercent,
+			formatBytes(d.RootDiskUsedBytes),
+			formatBytes(d.RootDiskTotalBytes),
+		)
+	}
+	parts := make([]string, 0, 5)
+	parts = append(
+		parts,
+		diskPart,
+		fmt.Sprintf("oomKills=%d", d.OOMKills),
+		fmt.Sprintf("gpuActive=%t", d.GPUActive),
+	)
+	if d.LastOOMAt != nil && !d.LastOOMAt.IsZero() {
+		parts = append(parts, "lastOOM="+d.LastOOMAt.UTC().Format(time.RFC3339))
+	}
+	if d.SampledAt != nil && !d.SampledAt.IsZero() {
+		parts = append(parts, "sampledAt="+d.SampledAt.UTC().Format(time.RFC3339))
+	}
+	writeKV("Diagnostics", strings.Join(parts, " "))
 }
 
 func renderMeteringSection(writeKV func(k, v string), box *devpilotv1alpha1.DevBox) {
