@@ -21,6 +21,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"slices"
 	"strings"
@@ -654,7 +655,7 @@ func TestValidateProbeHost(t *testing.T) {
 func TestValidateSSHAuthorizedKey(t *testing.T) {
 	t.Parallel()
 
-	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -663,6 +664,10 @@ func TestValidateSSHAuthorizedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	edLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshEdPub)))
+	edSigner, err := ssh.NewSignerFromKey(edPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -674,10 +679,41 @@ func TestValidateSSHAuthorizedKey(t *testing.T) {
 	}
 	ecLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshECPub)))
 
+	rsa2048Priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshRSA2048Pub, err := ssh.NewPublicKey(&rsa2048Priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsa2048Line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshRSA2048Pub)))
+
+	rsa1024Priv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshRSA1024Pub, err := ssh.NewPublicKey(&rsa1024Priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsa1024Line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshRSA1024Pub)))
+
+	cert := &ssh.Certificate{
+		Key:      sshEdPub,
+		CertType: ssh.UserCert,
+		KeyId:    "user-cert",
+	}
+	if err := cert.SignCert(rand.Reader, edSigner); err != nil {
+		t.Fatal(err)
+	}
+	certLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cert)))
+
 	validKeys := []string{
 		edLine,
 		edLine + " alice@laptop",
 		"  " + ecLine + " bob@workstation  ",
+		rsa2048Line + " carol@rsa",
 	}
 	for _, k := range validKeys {
 		if err := ValidateSSHAuthorizedKey(k); err != nil {
@@ -700,6 +736,9 @@ func TestValidateSSHAuthorizedKey(t *testing.T) {
 		`command="/bin/false" ` + edLine,
 		`restrict ` + edLine,
 		`from="10.0.0.0/8",no-port-forwarding ` + edLine,
+		rsa1024Line,
+		certLine,
+		"ssh-dss AAAAB3NzaC1kc3MAAACBAP1/U4EddRIpUt9KnC7s5Of2EbdSPO9EAMMeP4C2USZpRV1AIlH7WT2NWPq/xfW6MPbLm1Vs14E7gB00b/JmYLdrmVClpJ+f6AR7ECLCT7up1/63xhv4O1fnxqimFQ8E+4P208UewwI1VBNaFpEy9nXzrith1yrv8iIDGZ3RSAHAAAAFQD2b/jLAA== dsa@legacy",
 	}
 	for _, k := range invalidKeys {
 		if err := ValidateSSHAuthorizedKey(k); err == nil {

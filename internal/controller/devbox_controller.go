@@ -38,8 +38,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -105,10 +107,11 @@ type DevBoxReconciler struct {
 	rvFenceOnce sync.Once
 	rvFence     *boundedLRU[types.NamespacedName, rvFenceEntry]
 
-	// sshSecretHashes caches the verified authorized_keys digest per DevBox so
-	// steady-state Running reconciles perform zero uncached Secret GETs.
+	// sshSecretHashes caches the verified authorized_keys digest and host public
+	// key per DevBox so steady-state Running reconciles perform zero uncached
+	// Secret GETs.
 	sshSecretHashesOnce sync.Once
-	sshSecretHashes     *boundedLRU[sshSecretCacheKey, [32]byte]
+	sshSecretHashes     *boundedLRU[sshSecretCacheKey, sshSecretCacheEntry]
 
 	// routeCache holds short-TTL singleflight caches for SSH gateway trusted
 	// keys, SSHGateway addresses, and TCP Gateway endpoint info.
@@ -400,15 +403,6 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 		return ctrl.Result{}, nil, err
 	}
 
-	// status.endpoints is the read contract for platforms: the operator owns
-	// the routes and publishes the addresses they serve, so a platform only has
-	// to watch the DevBox. A route failure is reported on AccessReady and
-	// retried; it never holds the workload back.
-	routeErr := r.reconcileRoutes(ctx, box)
-	if routeErr != nil {
-		logf.FromContext(ctx).Error(routeErr, "Failed to reconcile northbound routes")
-	}
-
 	pod, err := r.currentPod(ctx, box)
 	if err != nil {
 		if errors.Is(err, errResourceNotOwned) {
@@ -419,6 +413,32 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	}
 	if err := r.ensureWorkloadRoleLabel(ctx, box, pod); err != nil {
 		return ctrl.Result{}, pod, err
+	}
+
+	// Ensure the SSH host key Secret and authorized_keys before reconciling
+	// northbound routes so desiredSSHRoute can inline the DevBox's public host
+	// key on SSHRoute without requiring sshgw to read the private host key Secret.
+	var hostPublicKey string
+	if sshEnabled(box) {
+		var secretErr error
+		_, hostPublicKey, secretErr = r.ensureSSHSecretAndHostKey(ctx, box, pod)
+		if secretErr != nil {
+			if errors.Is(secretErr, errResourceNotOwned) {
+				r.setFailed(ctx, box, reasonResourceConflict, secretErr)
+				return ctrl.Result{}, pod, nil
+			}
+			r.setFailed(ctx, box, "SSHKeyFailed", secretErr)
+			return ctrl.Result{}, pod, secretErr
+		}
+	}
+
+	// status.endpoints is the read contract for platforms: the operator owns
+	// the routes and publishes the addresses they serve, so a platform only has
+	// to watch the DevBox. A route failure is reported on AccessReady and
+	// retried; it never holds the workload back.
+	routeErr := r.reconcileRoutesWithHostKey(ctx, box, hostPublicKey)
+	if routeErr != nil {
+		logf.FromContext(ctx).Error(routeErr, "Failed to reconcile northbound routes")
 	}
 
 	var result ctrl.Result
@@ -673,14 +693,8 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	// image pull without ever landing in the spec hash.
 	rebase := box.Status.PendingRebaseImage != ""
 
-	// The host key must exist before the pod starts, because the pod mounts it
-	// and a missing volume keeps the container in ContainerCreating.
-	if sshEnabled(box) {
-		if _, err := r.ensureSSHSecretWithPod(ctx, box, pod); err != nil {
-			r.setFailed(ctx, box, "SSHKeyFailed", err)
-			return ctrl.Result{}, err
-		}
-	}
+	// The host key Secret and authorized_keys were already ensured earlier in
+	// reconcileLifecycle before reconcileRoutesWithHostKey.
 
 	if pod == nil {
 		return r.createPod(ctx, box, pvc, info, rebase)
@@ -1086,6 +1100,18 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		route := &unstructured.Unstructured{}
 		route.SetGroupVersionKind(gvk)
 		ctrlBuilder = ctrlBuilder.Owns(route, builder.WithPredicates(devBoxRoutePredicate()))
+	}
+	if r.Config.AccessSSHGateway.Name != "" || r.Config.SSHGatewayTrustedKeys.Name != "" {
+		keyEvents := make(chan event.GenericEvent, 1024)
+		ctrlBuilder = ctrlBuilder.WatchesRawSource(source.Channel(keyEvents, &handler.EnqueueRequestForObject{}))
+		if err := mgr.Add(&sshGatewayKeysWatcher{
+			reconciler: r,
+			client:     mgr.GetClient(),
+			events:     keyEvents,
+			interval:   sshGatewayKeysPollInterval,
+		}); err != nil {
+			return fmt.Errorf("register SSH gateway keys watcher: %w", err)
+		}
 	}
 	return ctrlBuilder.
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).

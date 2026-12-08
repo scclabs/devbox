@@ -118,12 +118,21 @@ type Config struct {
 	// attaches to. When set, the operator owns one SSHRoute per DevBox with
 	// SSH keys configured. Empty leaves SSH routing to someone else.
 	AccessSSHGateway types.NamespacedName
+	// AccessSSHSection is the listener (sectionName) on AccessSSHGateway that
+	// SSHRoutes bind to. Empty attaches to every compatible listener.
+	AccessSSHSection string
 	// AccessSSHHost overrides the published SSH address, host[:port]. Empty
-	// uses the first address the SSHGateway reports in its status.
+	// uses the SSHRoute's reported endpoint or the first address the
+	// SSHGateway reports in its status.
 	AccessSSHHost string
-	// SSHGatewayTrustedKeys names a ConfigMap whose authorized_keys entry holds
-	// the public keys the SSH gateway logs in to backends with.
+	// SSHGatewayTrustedKeys names a ConfigMap or Secret whose authorized keys
+	// hold the public keys the SSH gateway logs in to backends with. When empty
+	// and AccessSSHGateway is set, defaults to Secret
+	// <AccessSSHGateway.Namespace>/sshgw-identity.
 	SSHGatewayTrustedKeys types.NamespacedName
+	// SSHGatewayTrustedKeysKind pins the object kind for SSHGatewayTrustedKeys
+	// ("", "ConfigMap", or "Secret"). Empty tries ConfigMap with Secret fallback.
+	SSHGatewayTrustedKeysKind string
 
 	// AccessTCPGateway is the Gateway API Gateway that protocol=TCP access ports
 	// attach to via TCPRoute. Empty leaves TCP routing unconfigured.
@@ -269,6 +278,12 @@ func (c Config) RetentionDays() int32 {
 	return *c.RetentionDaysAfterStop
 }
 
+// TrustedKeysKind* identify explicit object kinds for --ssh-gateway-trusted-keys.
+const (
+	TrustedKeysKindConfigMap = "ConfigMap"
+	TrustedKeysKindSecret    = "Secret"
+)
+
 // ParseObjectRef parses a "<namespace>/<name>" reference. An empty string is
 // the zero value, which disables whatever the reference configures.
 func ParseObjectRef(raw string) (types.NamespacedName, error) {
@@ -281,6 +296,33 @@ func ParseObjectRef(raw string) (types.NamespacedName, error) {
 		return types.NamespacedName{}, fmt.Errorf("%q is not a <namespace>/<name> reference", raw)
 	}
 	return types.NamespacedName{Namespace: namespace, Name: name}, nil
+}
+
+// ParseTrustedKeysRef parses "[<secret|configmap>/]<namespace>/<name>" into an
+// explicit object kind ("" when unprefixed) and NamespacedName. Empty input
+// yields ("", zero, nil).
+func ParseTrustedKeysRef(raw string) (kind string, ref types.NamespacedName, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", types.NamespacedName{}, nil
+	}
+	lower := strings.ToLower(trimmed)
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "secret/"):
+		kind = TrustedKeysKindSecret
+		rest = trimmed[len("secret/"):]
+	case strings.HasPrefix(lower, "configmap/"):
+		kind = TrustedKeysKindConfigMap
+		rest = trimmed[len("configmap/"):]
+	default:
+		rest = trimmed
+	}
+	ref, err = ParseObjectRef(rest)
+	if err != nil {
+		return "", types.NamespacedName{}, fmt.Errorf("%q is not a [<secret|configmap>/]<namespace>/<name> reference", raw)
+	}
+	return kind, ref, nil
 }
 
 const (
@@ -696,6 +738,18 @@ func (c Config) validateAccessConfig() []error {
 	}
 	if host := strings.TrimSpace(c.AccessSSHHost); host != "" && strings.Contains(host, "://") {
 		errs = append(errs, fmt.Errorf("access SSH host %q must not carry a URL scheme", c.AccessSSHHost))
+	}
+	if section := strings.TrimSpace(c.AccessSSHSection); section != "" {
+		if msgs := validation.IsDNS1123Label(section); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("access SSH section %q must be a valid DNS-1123 label: %s",
+				c.AccessSSHSection, strings.Join(msgs, "; ")))
+		}
+	}
+	switch c.SSHGatewayTrustedKeysKind {
+	case "", TrustedKeysKindConfigMap, TrustedKeysKindSecret:
+	default:
+		errs = append(errs, fmt.Errorf("SSH gateway trusted keys kind %q must be %q, %q, or empty",
+			c.SSHGatewayTrustedKeysKind, TrustedKeysKindConfigMap, TrustedKeysKindSecret))
 	}
 	if host := strings.TrimSpace(c.AccessTCPHost); host != "" && (strings.Contains(host, "://") || policy.HasWhitespaceOrControl(host)) {
 		errs = append(errs, fmt.Errorf("access TCP host %q must not carry a URL scheme or whitespace", c.AccessTCPHost))

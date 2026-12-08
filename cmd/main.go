@@ -99,6 +99,7 @@ type managerFlags struct {
 	accessHTTPGateway     string
 	accessHTTPSection     string
 	accessSSHGateway      string
+	accessSSHSection      string
 	sshGatewayTrustedKeys string
 	accessTCPGateway      string
 	accessTCPSection      string
@@ -238,9 +239,12 @@ func (f *managerFlags) bindAccessFlags(fs *flag.FlagSet) {
 	fs.StringVar(&f.accessSSHGateway, "access-ssh-gateway", "",
 		"sshgw SSHGateway, as <namespace>/<name>, that DevBox SSH attaches to. When set the operator "+
 			"owns one SSHRoute per DevBox with SSH enabled. Empty leaves SSH routing to another component.")
+	fs.StringVar(&f.accessSSHSection, "access-ssh-section", "",
+		"Listener (sectionName) on --access-ssh-gateway that SSHRoutes bind to. Empty binds to every compatible listener.")
 	fs.StringVar(&f.sshGatewayTrustedKeys, "ssh-gateway-trusted-keys", "",
-		"ConfigMap, as <namespace>/<name>, whose authorized_keys entry holds the public keys the SSH "+
-			"gateway logs in to DevBoxes with. They are added to every DevBox's authorized_keys file.")
+		"Gateway backend identity public keys as secret/<ns>/<name>, configmap/<ns>/<name>, or <ns>/<name> "+
+			"(ConfigMap with Secret fallback). Empty auto-discovers Secret <ssh-gateway-namespace>/sshgw-identity "+
+			"when --access-ssh-gateway is set.")
 	fs.StringVar(&f.accessDomain, "access-domain", "",
 		"Public DNS suffix of HTTP/gRPC route hostnames, <port>-<devbox>-<namespace>-<hash>.<domain> "+
 			"(for example dev.example.com). Required with --access-http-gateway.")
@@ -338,10 +342,14 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		return controller.Config{}, fmt.Errorf("parse --prepull-threshold: %w", err)
 	}
 	gatewayRefs, err := parseGatewayRefs(
-		f.accessHTTPGateway, f.accessSSHGateway, f.sshGatewayTrustedKeys, f.accessTCPGateway,
+		f.accessHTTPGateway, f.accessSSHGateway, f.accessTCPGateway,
 	)
 	if err != nil {
 		return controller.Config{}, err
+	}
+	trustedKeysKind, trustedKeysRef, err := controller.ParseTrustedKeysRef(f.sshGatewayTrustedKeys)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --ssh-gateway-trusted-keys: %w", err)
 	}
 	parsedPingGroupRange, err := controller.ParsePingGroupRange(f.pingGroupRange)
 	if err != nil {
@@ -383,8 +391,10 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		AccessHTTPGateway:                gatewayRefs[0],
 		AccessHTTPSection:                f.accessHTTPSection,
 		AccessSSHGateway:                 gatewayRefs[1],
-		SSHGatewayTrustedKeys:            gatewayRefs[2],
-		AccessTCPGateway:                 gatewayRefs[3],
+		AccessSSHSection:                 f.accessSSHSection,
+		SSHGatewayTrustedKeys:            trustedKeysRef,
+		SSHGatewayTrustedKeysKind:        trustedKeysKind,
+		AccessTCPGateway:                 gatewayRefs[2],
 		AccessTCPSection:                 f.accessTCPSection,
 		AccessTCPHost:                    f.accessTCPHost,
 		AccessTCPPublicPort:              f.accessTCPPublicPort,
@@ -425,12 +435,11 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 	return cfg, nil
 }
 
-func parseGatewayRefs(httpGW, sshGW, sshKeys, tcpGW string) ([4]types.NamespacedName, error) {
-	var refs [4]types.NamespacedName
+func parseGatewayRefs(httpGW, sshGW, tcpGW string) ([3]types.NamespacedName, error) {
+	var refs [3]types.NamespacedName
 	for i, item := range []struct{ flagName, value string }{
 		{"--access-http-gateway", httpGW},
 		{"--access-ssh-gateway", sshGW},
-		{"--ssh-gateway-trusted-keys", sshKeys},
 		{"--access-tcp-gateway", tcpGW},
 	} {
 		parsed, err := controller.ParseObjectRef(item.value)
@@ -470,10 +479,12 @@ func logOperatorConfig(cfg controller.Config) {
 		"accessPublicPort", cfg.AccessPublicPort,
 		"accessHTTPGateway", cfg.AccessHTTPGateway.String(),
 		"accessSSHGateway", cfg.AccessSSHGateway.String(),
+		"accessSSHSection", cfg.AccessSSHSection,
 		"accessTCPGateway", cfg.AccessTCPGateway.String(),
 		"accessTCPHost", cfg.AccessTCPHost,
 		"accessTCPPublicPort", cfg.AccessTCPPublicPort,
 		"sshGatewayTrustedKeys", cfg.SSHGatewayTrustedKeys.String(),
+		"sshGatewayTrustedKeysKind", cfg.SSHGatewayTrustedKeysKind,
 		"wakeBindAddress", cfg.WakeBindAddress,
 		"wakeAuthEnabled", cfg.WakeAuthToken != "",
 		"defaultIdleShutdownMinutes", cfg.DefaultIdleShutdownMinutes,

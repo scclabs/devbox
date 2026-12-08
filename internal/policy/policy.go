@@ -18,6 +18,7 @@ package policy
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"path"
@@ -42,6 +43,8 @@ const (
 	managedDockerPVCSuffix      = "-docker"
 
 	maxAuthorizedKeyLength = 16384
+	minSSHRSABits          = 2048
+	maxSSHRSABits          = 8192
 )
 
 var (
@@ -333,6 +336,30 @@ func ValidateSSHAuthorizedKey(line string) error {
 	}
 	if len(bytes.TrimSpace(rest)) > 0 {
 		return errors.New("SSH authorized key must contain a single key entry")
+	}
+	if _, isCert := pub.(*ssh.Certificate); isCert {
+		return errors.New("SSH certificates are not supported")
+	}
+	switch pub.Type() {
+	case ssh.KeyAlgoED25519,
+		ssh.KeyAlgoRSA,
+		ssh.KeyAlgoECDSA256,
+		ssh.KeyAlgoECDSA384,
+		ssh.KeyAlgoECDSA521,
+		ssh.KeyAlgoSKED25519,
+		ssh.KeyAlgoSKECDSA256:
+	case "ssh-dss":
+		return errors.New("DSA SSH keys are not supported")
+	default:
+		return fmt.Errorf("unsupported SSH key type %q", pub.Type())
+	}
+	if ck, ok := pub.(ssh.CryptoPublicKey); ok {
+		if rk, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok {
+			bits := rk.N.BitLen()
+			if bits < minSSHRSABits || bits > maxSSHRSABits {
+				return fmt.Errorf("RSA SSH keys must be between %d and %d bits (got %d)", minSSHRSABits, maxSSHRSABits, bits)
+			}
+		}
 	}
 	return nil
 }

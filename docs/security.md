@@ -3,9 +3,12 @@
 ## SSH 接入
 
 - 内置 Go SSH 服务在切根后的主容器内运行，直通完整 rootfs、CUDA 环境与所有进程；不依赖镜像自带的 `sshd`，精简镜像开箱可连。
-- 仅公钥认证；用户名任意，登录 shell 默认 `/bin/bash`，可通过 `spec.access.ssh.shell` 覆盖；首选工作目录可通过 `spec.workingDir` 指定。
+- 仅公钥认证；用户名任意，登录 shell 默认 `/bin/bash`，可通过 `spec.access.ssh.shell` 覆盖；首选工作目录可通过 `spec.workingDir` 指定。准入与控制器严格对齐 `sshgw` 公钥基线（仅接受 Ed25519、ECDSA、SK 与 2048–8192 位 RSA，拒绝 `command=`/`restrict` 等选项、SSH 证书及 DSA）。
 - HostKey 持久化在 `<name>-hostkey` Secret（`ssh_host_ed25519_key` / `.pub`），跨开关机与跨节点不变，客户端 `known_hosts` 不会报警。删除该 Secret 即可轮换。
-- 配置 SSH 网关时，网关自身的身份公钥由 `--ssh-gateway-trusted-keys` 指向的 ConfigMap（键 `authorized_keys`）提供，Operator 只把它渲染进 Secret 的 `authorized_keys`，从不写入用户的 `spec`；轮换后无需重建 Pod。
+- 配置 `sshgw` 网关时：
+  - Operator 自动在 `SSHRoute` 上内联 `spec.rules[0].backendRefs[0].hostKey`（取自 `<name>-hostkey` 的公钥），无需 `sshgw` 读取 DevBox 命名空间的私钥 Secret。
+  - 网关后端身份公钥默认自动发现 `<ssh-gateway-namespace>/sshgw-identity` Secret（优先读取 `authorized-publickeys` 以无缝同步三阶段无损轮换 `prepare` → `promote` → `finalize`，回退 `ssh-publickey`），也可通过 `--ssh-gateway-trusted-keys` 显式指定 `secret/<ns>/<name>`、`configmap/<ns>/<name>` 或 `<ns>/<name>`。Operator 只把网关公钥渲染进 Pod 挂载的 Secret `authorized_keys`，从不写入用户的 `spec`；后台轮询检测到身份密钥轮换后会自动热更新现有 DevBox 的 `authorized_keys` Secret，全程无需重建 Pod。
+  - 经 `sshgw` 接入时数据面强制 `session`-only 通道白名单（支持交互式 Shell、`exec` 与内置 SFTP/SCP）并与目标命名空间的 `SSHAccessPolicy` 协同执行来源 CIDR 访问控制；需要 `-L` / `-R` / `-A` 转发时可直连 Pod Service 或使用 `kubectl devbox ssh --port-forward`。
 - **内置功能与安全约束**：
   - 交互式 Shell、`exec` 与内置纯 Go **SFTP 子系统**（开箱兼容现代 OpenSSH `scp` / `sftp` 与 VS Code / Cursor / JetBrains Remote-SSH 文件传输；`devbox-init` 二进制位于只读内存卷 `/run/devbox`，运行时状态与会话套接字位于独立可写内存卷 `/run/devbox-state`，根盘 100% 写满时仍可登录删文件自救）。
   - **非 root 降权与 `NO_NEW_PRIVS`**：配置 `spec.security.runAsUser` / `runAsGroup` / `supplementalGroups` 时，容器内 `devbox-init` 仅以 UID 0 监听 22 端口与读取 `0600` HostKey，对所有受管进程、生命周期钩子、SSH Shell/Exec 及独立子进程 `--sftp-server` 降权运行（SFTP 永不以 root 进程内执行），并施加 `PR_SET_NO_NEW_PRIVS` 防止子进程通过 setuid-root 二进制或文件能力提权回 UID 0。
@@ -39,9 +42,10 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `--access-tcp-host` / `--access-tcp-public-port` | `access.tcpHost` / `access.tcpPublicPort` | 覆盖 `protocol: TCP` 发布地址/端口；空则从 TCP Gateway 自动发现 |
 | `--access-domain` | `access.domain` | 路由主机名后缀（`<port>-<devbox>-<namespace>-<hash>.<domain>`），配置 HTTP 网关时必填 |
 | `--access-scheme` / `--access-public-port` | `access.scheme` / `access.publicPort` | 发布 URL 的协议与外部端口（如 `7443`） |
-| `--access-ssh-gateway=<ns>/<name>` | `access.sshGateway` | 每个配置了公钥的 DevBox 生成一条 `sshgw` `SSHRoute`，用户名 `<devbox>-<namespace>-<hash>` |
-| `--access-ssh-host` | `access.sshHost` | 覆盖发布的 SSH 地址；空则取 `SSHGateway.status.addresses[0]` |
-| `--ssh-gateway-trusted-keys=<ns>/<name>` | `access.sshTrustedKeys` | 网关身份公钥 ConfigMap |
+| `--access-ssh-gateway=<ns>/<name>` | `access.sshGateway` | 每个配置了公钥的 DevBox 生成一条 `sshgw` `SSHRoute`，用户名 `<devbox>-<namespace>-<hash>` 并内联 `backendRefs[].hostKey` |
+| `--access-ssh-section` | `access.sshSection` | SSH 绑定的 `SSHGateway` listener（`sectionName`）；空则绑定所有兼容监听器 |
+| `--access-ssh-host` | `access.sshHost` | 覆盖发布的 SSH 地址；空则优先取 `SSHRoute.status.parents[].endpoint`，再回退 `SSHGateway.status.addresses[0]` |
+| `--ssh-gateway-trusted-keys` | `access.sshTrustedKeys` | 网关身份公钥源（`secret/<ns>/<name>`、`configmap/<ns>/<name>` 或 `<ns>/<name>`）；留空时自动发现 `<ssh-gateway-ns>/sshgw-identity` Secret 并同步轮换 |
 | `--wake-bind-address=:8082` / `DEVBOX_WAKE_AUTH_TOKEN` | `wake.enabled` / `wake.port` / `wake.authTokenSecretName` / `wake.networkPolicy` | 启动 `POST`-only Auto-Wake 代理、Bearer Token 鉴权（由 Secret 环境变量注入）与可选 `<fullname>-wake` NetworkPolicy |
 
 - 路由以 SSA（`fieldManager: devbox`）写入，带指向 DevBox 的 controller OwnerReference 与 `devbox.scclabs.dev/devbox` 标签；删除端口或关闭 SSH 时只清理自有路由。

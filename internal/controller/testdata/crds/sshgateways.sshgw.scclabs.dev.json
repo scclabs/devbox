@@ -2,6 +2,9 @@
  "apiVersion": "apiextensions.k8s.io/v1",
  "kind": "CustomResourceDefinition",
  "metadata": {
+  "annotations": {
+   "controller-gen.kubebuilder.io/version": "v0.22.0"
+  },
   "name": "sshgateways.sshgw.scclabs.dev"
  },
  "spec": {
@@ -33,15 +36,32 @@
       "type": "string"
      },
      {
+      "jsonPath": ".status.conditions[?(@.type=='Programmed')].status",
+      "name": "Programmed",
+      "priority": 1,
+      "type": "string"
+     },
+     {
       "jsonPath": ".status.conditions[?(@.type=='Ready')].status",
       "name": "Ready",
       "type": "string"
+     },
+     {
+      "jsonPath": ".status.configShards",
+      "name": "Shards",
+      "priority": 1,
+      "type": "integer"
+     },
+     {
+      "jsonPath": ".metadata.creationTimestamp",
+      "name": "Age",
+      "type": "date"
      }
     ],
     "name": "v1alpha1",
     "schema": {
      "openAPIV3Schema": {
-      "description": "SSHGateway is a platform entry point for SSH into project pods, modelled on\nthe Gateway API Gateway. The operator runs sshpiper for it; sshpiper routes\neach connection by username to the SSHRoute that matches, and authenticates\nthe client with the route's authorized keys.\n\nGateways live in the gateway namespace. Routes attach from project\nnamespaces when the listener's allowedRoutes admits them.",
+      "description": "SSHGateway is an entry point for SSH into backend Services, modelled on\nthe Gateway API Gateway. The operator runs the native sshgw proxy for it;\nthe proxy routes each connection by username to the SSHRoute that matches,\nand authenticates the client with the route's authorized keys.\n\nGateways live in the gateway namespace. Routes attach from permitted\nnamespaces when the listener's allowedRoutes admits them.",
       "properties": {
        "apiVersion": {
         "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
@@ -57,6 +77,907 @@
        "spec": {
         "description": "spec defines the desired state of SSHGateway",
         "properties": {
+         "affinity": {
+          "description": "affinity configures node and pod scheduling affinity rules for gateway pods.",
+          "properties": {
+           "nodeAffinity": {
+            "description": "Describes node affinity scheduling rules for the pod.",
+            "properties": {
+             "preferredDuringSchedulingIgnoredDuringExecution": {
+              "description": "The scheduler will prefer to schedule pods to nodes that satisfy\nthe affinity expressions specified by this field, but it may choose\na node that violates one or more of the expressions. The node that is\nmost preferred is the one with the greatest sum of weights, i.e.\nfor each node that meets all of the scheduling requirements (resource\nrequest, requiredDuringScheduling affinity expressions, etc.),\ncompute a sum by iterating through the elements of this field and adding\n\"weight\" to the sum if the node matches the corresponding matchExpressions; the\nnode(s) with the highest sum are the most preferred.",
+              "items": {
+               "description": "An empty preferred scheduling term matches all objects with implicit weight 0\n(i.e. it's a no-op). A null preferred scheduling term matches no objects (i.e. is also a no-op).",
+               "properties": {
+                "preference": {
+                 "description": "A node selector term, associated with the corresponding weight.",
+                 "properties": {
+                  "matchExpressions": {
+                   "description": "A list of node selector requirements by node's labels.",
+                   "items": {
+                    "description": "A node selector requirement is a selector that contains values, a key, and an operator\nthat relates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "The label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "Represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "An array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. If the operator is Gt or Lt, the values\narray must have a single element, which will be interpreted as an integer.\nThis array is replaced during a strategic merge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "matchFields": {
+                   "description": "A list of node selector requirements by node's fields.",
+                   "items": {
+                    "description": "A node selector requirement is a selector that contains values, a key, and an operator\nthat relates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "The label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "Represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "An array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. If the operator is Gt or Lt, the values\narray must have a single element, which will be interpreted as an integer.\nThis array is replaced during a strategic merge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  }
+                 },
+                 "type": "object",
+                 "x-kubernetes-map-type": "atomic"
+                },
+                "weight": {
+                 "description": "Weight associated with matching the corresponding nodeSelectorTerm, in the range 1-100.",
+                 "format": "int32",
+                 "type": "integer"
+                }
+               },
+               "required": [
+                "preference",
+                "weight"
+               ],
+               "type": "object"
+              },
+              "type": "array",
+              "x-kubernetes-list-type": "atomic"
+             },
+             "requiredDuringSchedulingIgnoredDuringExecution": {
+              "description": "If the affinity requirements specified by this field are not met at\nscheduling time, the pod will not be scheduled onto the node.\nIf the affinity requirements specified by this field cease to be met\nat some point during pod execution (e.g. due to an update), the system\nmay or may not try to eventually evict the pod from its node.",
+              "properties": {
+               "nodeSelectorTerms": {
+                "description": "Required. A list of node selector terms. The terms are ORed.",
+                "items": {
+                 "description": "A null or empty node selector term matches no objects. The requirements of\nthem are ANDed.\nThe TopologySelectorTerm type implements a subset of the NodeSelectorTerm.",
+                 "properties": {
+                  "matchExpressions": {
+                   "description": "A list of node selector requirements by node's labels.",
+                   "items": {
+                    "description": "A node selector requirement is a selector that contains values, a key, and an operator\nthat relates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "The label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "Represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "An array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. If the operator is Gt or Lt, the values\narray must have a single element, which will be interpreted as an integer.\nThis array is replaced during a strategic merge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "matchFields": {
+                   "description": "A list of node selector requirements by node's fields.",
+                   "items": {
+                    "description": "A node selector requirement is a selector that contains values, a key, and an operator\nthat relates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "The label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "Represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "An array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. If the operator is Gt or Lt, the values\narray must have a single element, which will be interpreted as an integer.\nThis array is replaced during a strategic merge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  }
+                 },
+                 "type": "object",
+                 "x-kubernetes-map-type": "atomic"
+                },
+                "type": "array",
+                "x-kubernetes-list-type": "atomic"
+               }
+              },
+              "required": [
+               "nodeSelectorTerms"
+              ],
+              "type": "object",
+              "x-kubernetes-map-type": "atomic"
+             }
+            },
+            "type": "object"
+           },
+           "podAffinity": {
+            "description": "Describes pod affinity scheduling rules (e.g. co-locate this pod in the same node, zone, etc. as some other pod(s)).",
+            "properties": {
+             "preferredDuringSchedulingIgnoredDuringExecution": {
+              "description": "The scheduler will prefer to schedule pods to nodes that satisfy\nthe affinity expressions specified by this field, but it may choose\na node that violates one or more of the expressions. The node that is\nmost preferred is the one with the greatest sum of weights, i.e.\nfor each node that meets all of the scheduling requirements (resource\nrequest, requiredDuringScheduling affinity expressions, etc.),\ncompute a sum by iterating through the elements of this field and adding\n\"weight\" to the sum if the node has pods which matches the corresponding podAffinityTerm; the\nnode(s) with the highest sum are the most preferred.",
+              "items": {
+               "description": "The weights of all of the matched WeightedPodAffinityTerm fields are added per-node to find the most preferred node(s)",
+               "properties": {
+                "podAffinityTerm": {
+                 "description": "Required. A pod affinity term, associated with the corresponding weight.",
+                 "properties": {
+                  "labelSelector": {
+                   "description": "A label query over a set of resources, in this case pods.\nIf it's null, this PodAffinityTerm matches with no Pods.",
+                   "properties": {
+                    "matchExpressions": {
+                     "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                     "items": {
+                      "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                      "properties": {
+                       "key": {
+                        "description": "key is the label key that the selector applies to.",
+                        "type": "string"
+                       },
+                       "operator": {
+                        "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                        "type": "string"
+                       },
+                       "values": {
+                        "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                        "items": {
+                         "type": "string"
+                        },
+                        "type": "array",
+                        "x-kubernetes-list-type": "atomic"
+                       }
+                      },
+                      "required": [
+                       "key",
+                       "operator"
+                      ],
+                      "type": "object"
+                     },
+                     "type": "array",
+                     "x-kubernetes-list-type": "atomic"
+                    },
+                    "matchLabels": {
+                     "additionalProperties": {
+                      "type": "string"
+                     },
+                     "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                     "type": "object"
+                    }
+                   },
+                   "type": "object",
+                   "x-kubernetes-map-type": "atomic"
+                  },
+                  "matchLabelKeys": {
+                   "description": "MatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key in (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both matchLabelKeys and labelSelector.\nAlso, matchLabelKeys cannot be set when labelSelector isn't set.",
+                   "items": {
+                    "type": "string"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "mismatchLabelKeys": {
+                   "description": "MismatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key notin (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both mismatchLabelKeys and labelSelector.\nAlso, mismatchLabelKeys cannot be set when labelSelector isn't set.",
+                   "items": {
+                    "type": "string"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "namespaceSelector": {
+                   "description": "A label query over the set of namespaces that the term applies to.\nThe term is applied to the union of the namespaces selected by this field\nand the ones listed in the namespaces field.\nnull selector and null or empty namespaces list means \"this pod's namespace\".\nAn empty selector ({}) matches all namespaces.",
+                   "properties": {
+                    "matchExpressions": {
+                     "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                     "items": {
+                      "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                      "properties": {
+                       "key": {
+                        "description": "key is the label key that the selector applies to.",
+                        "type": "string"
+                       },
+                       "operator": {
+                        "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                        "type": "string"
+                       },
+                       "values": {
+                        "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                        "items": {
+                         "type": "string"
+                        },
+                        "type": "array",
+                        "x-kubernetes-list-type": "atomic"
+                       }
+                      },
+                      "required": [
+                       "key",
+                       "operator"
+                      ],
+                      "type": "object"
+                     },
+                     "type": "array",
+                     "x-kubernetes-list-type": "atomic"
+                    },
+                    "matchLabels": {
+                     "additionalProperties": {
+                      "type": "string"
+                     },
+                     "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                     "type": "object"
+                    }
+                   },
+                   "type": "object",
+                   "x-kubernetes-map-type": "atomic"
+                  },
+                  "namespaces": {
+                   "description": "namespaces specifies a static list of namespace names that the term applies to.\nThe term is applied to the union of the namespaces listed in this field\nand the ones selected by namespaceSelector.\nnull or empty namespaces list and null namespaceSelector means \"this pod's namespace\".",
+                   "items": {
+                    "type": "string"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "topologyKey": {
+                   "description": "This pod should be co-located (affinity) or not co-located (anti-affinity) with the pods matching\nthe labelSelector in the specified namespaces, where co-located is defined as running on a node\nwhose value of the label with key topologyKey matches that of any node on which any of the\nselected pods is running.\nEmpty topologyKey is not allowed.",
+                   "type": "string"
+                  }
+                 },
+                 "required": [
+                  "topologyKey"
+                 ],
+                 "type": "object"
+                },
+                "weight": {
+                 "description": "weight associated with matching the corresponding podAffinityTerm,\nin the range 1-100.",
+                 "format": "int32",
+                 "type": "integer"
+                }
+               },
+               "required": [
+                "podAffinityTerm",
+                "weight"
+               ],
+               "type": "object"
+              },
+              "type": "array",
+              "x-kubernetes-list-type": "atomic"
+             },
+             "requiredDuringSchedulingIgnoredDuringExecution": {
+              "description": "If the affinity requirements specified by this field are not met at\nscheduling time, the pod will not be scheduled onto the node.\nIf the affinity requirements specified by this field cease to be met\nat some point during pod execution (e.g. due to a pod label update), the\nsystem may or may not try to eventually evict the pod from its node.\nWhen there are multiple elements, the lists of nodes corresponding to each\npodAffinityTerm are intersected, i.e. all terms must be satisfied.",
+              "items": {
+               "description": "Defines a set of pods (namely those matching the labelSelector\nrelative to the given namespace(s)) that this pod should be\nco-located (affinity) or not co-located (anti-affinity) with,\nwhere co-located is defined as running on a node whose value of\nthe label with key <topologyKey> matches that of any node on which\na pod of the set of pods is running",
+               "properties": {
+                "labelSelector": {
+                 "description": "A label query over a set of resources, in this case pods.\nIf it's null, this PodAffinityTerm matches with no Pods.",
+                 "properties": {
+                  "matchExpressions": {
+                   "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                   "items": {
+                    "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "key is the label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "matchLabels": {
+                   "additionalProperties": {
+                    "type": "string"
+                   },
+                   "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                   "type": "object"
+                  }
+                 },
+                 "type": "object",
+                 "x-kubernetes-map-type": "atomic"
+                },
+                "matchLabelKeys": {
+                 "description": "MatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key in (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both matchLabelKeys and labelSelector.\nAlso, matchLabelKeys cannot be set when labelSelector isn't set.",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "mismatchLabelKeys": {
+                 "description": "MismatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key notin (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both mismatchLabelKeys and labelSelector.\nAlso, mismatchLabelKeys cannot be set when labelSelector isn't set.",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "namespaceSelector": {
+                 "description": "A label query over the set of namespaces that the term applies to.\nThe term is applied to the union of the namespaces selected by this field\nand the ones listed in the namespaces field.\nnull selector and null or empty namespaces list means \"this pod's namespace\".\nAn empty selector ({}) matches all namespaces.",
+                 "properties": {
+                  "matchExpressions": {
+                   "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                   "items": {
+                    "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "key is the label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "matchLabels": {
+                   "additionalProperties": {
+                    "type": "string"
+                   },
+                   "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                   "type": "object"
+                  }
+                 },
+                 "type": "object",
+                 "x-kubernetes-map-type": "atomic"
+                },
+                "namespaces": {
+                 "description": "namespaces specifies a static list of namespace names that the term applies to.\nThe term is applied to the union of the namespaces listed in this field\nand the ones selected by namespaceSelector.\nnull or empty namespaces list and null namespaceSelector means \"this pod's namespace\".",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "topologyKey": {
+                 "description": "This pod should be co-located (affinity) or not co-located (anti-affinity) with the pods matching\nthe labelSelector in the specified namespaces, where co-located is defined as running on a node\nwhose value of the label with key topologyKey matches that of any node on which any of the\nselected pods is running.\nEmpty topologyKey is not allowed.",
+                 "type": "string"
+                }
+               },
+               "required": [
+                "topologyKey"
+               ],
+               "type": "object"
+              },
+              "type": "array",
+              "x-kubernetes-list-type": "atomic"
+             }
+            },
+            "type": "object"
+           },
+           "podAntiAffinity": {
+            "description": "Describes pod anti-affinity scheduling rules (e.g. avoid putting this pod in the same node, zone, etc. as some other pod(s)).",
+            "properties": {
+             "preferredDuringSchedulingIgnoredDuringExecution": {
+              "description": "The scheduler will prefer to schedule pods to nodes that satisfy\nthe anti-affinity expressions specified by this field, but it may choose\na node that violates one or more of the expressions. The node that is\nmost preferred is the one with the greatest sum of weights, i.e.\nfor each node that meets all of the scheduling requirements (resource\nrequest, requiredDuringScheduling anti-affinity expressions, etc.),\ncompute a sum by iterating through the elements of this field and subtracting\n\"weight\" from the sum if the node has pods which matches the corresponding podAffinityTerm; the\nnode(s) with the highest sum are the most preferred.",
+              "items": {
+               "description": "The weights of all of the matched WeightedPodAffinityTerm fields are added per-node to find the most preferred node(s)",
+               "properties": {
+                "podAffinityTerm": {
+                 "description": "Required. A pod affinity term, associated with the corresponding weight.",
+                 "properties": {
+                  "labelSelector": {
+                   "description": "A label query over a set of resources, in this case pods.\nIf it's null, this PodAffinityTerm matches with no Pods.",
+                   "properties": {
+                    "matchExpressions": {
+                     "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                     "items": {
+                      "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                      "properties": {
+                       "key": {
+                        "description": "key is the label key that the selector applies to.",
+                        "type": "string"
+                       },
+                       "operator": {
+                        "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                        "type": "string"
+                       },
+                       "values": {
+                        "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                        "items": {
+                         "type": "string"
+                        },
+                        "type": "array",
+                        "x-kubernetes-list-type": "atomic"
+                       }
+                      },
+                      "required": [
+                       "key",
+                       "operator"
+                      ],
+                      "type": "object"
+                     },
+                     "type": "array",
+                     "x-kubernetes-list-type": "atomic"
+                    },
+                    "matchLabels": {
+                     "additionalProperties": {
+                      "type": "string"
+                     },
+                     "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                     "type": "object"
+                    }
+                   },
+                   "type": "object",
+                   "x-kubernetes-map-type": "atomic"
+                  },
+                  "matchLabelKeys": {
+                   "description": "MatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key in (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both matchLabelKeys and labelSelector.\nAlso, matchLabelKeys cannot be set when labelSelector isn't set.",
+                   "items": {
+                    "type": "string"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "mismatchLabelKeys": {
+                   "description": "MismatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key notin (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both mismatchLabelKeys and labelSelector.\nAlso, mismatchLabelKeys cannot be set when labelSelector isn't set.",
+                   "items": {
+                    "type": "string"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "namespaceSelector": {
+                   "description": "A label query over the set of namespaces that the term applies to.\nThe term is applied to the union of the namespaces selected by this field\nand the ones listed in the namespaces field.\nnull selector and null or empty namespaces list means \"this pod's namespace\".\nAn empty selector ({}) matches all namespaces.",
+                   "properties": {
+                    "matchExpressions": {
+                     "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                     "items": {
+                      "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                      "properties": {
+                       "key": {
+                        "description": "key is the label key that the selector applies to.",
+                        "type": "string"
+                       },
+                       "operator": {
+                        "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                        "type": "string"
+                       },
+                       "values": {
+                        "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                        "items": {
+                         "type": "string"
+                        },
+                        "type": "array",
+                        "x-kubernetes-list-type": "atomic"
+                       }
+                      },
+                      "required": [
+                       "key",
+                       "operator"
+                      ],
+                      "type": "object"
+                     },
+                     "type": "array",
+                     "x-kubernetes-list-type": "atomic"
+                    },
+                    "matchLabels": {
+                     "additionalProperties": {
+                      "type": "string"
+                     },
+                     "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                     "type": "object"
+                    }
+                   },
+                   "type": "object",
+                   "x-kubernetes-map-type": "atomic"
+                  },
+                  "namespaces": {
+                   "description": "namespaces specifies a static list of namespace names that the term applies to.\nThe term is applied to the union of the namespaces listed in this field\nand the ones selected by namespaceSelector.\nnull or empty namespaces list and null namespaceSelector means \"this pod's namespace\".",
+                   "items": {
+                    "type": "string"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "topologyKey": {
+                   "description": "This pod should be co-located (affinity) or not co-located (anti-affinity) with the pods matching\nthe labelSelector in the specified namespaces, where co-located is defined as running on a node\nwhose value of the label with key topologyKey matches that of any node on which any of the\nselected pods is running.\nEmpty topologyKey is not allowed.",
+                   "type": "string"
+                  }
+                 },
+                 "required": [
+                  "topologyKey"
+                 ],
+                 "type": "object"
+                },
+                "weight": {
+                 "description": "weight associated with matching the corresponding podAffinityTerm,\nin the range 1-100.",
+                 "format": "int32",
+                 "type": "integer"
+                }
+               },
+               "required": [
+                "podAffinityTerm",
+                "weight"
+               ],
+               "type": "object"
+              },
+              "type": "array",
+              "x-kubernetes-list-type": "atomic"
+             },
+             "requiredDuringSchedulingIgnoredDuringExecution": {
+              "description": "If the anti-affinity requirements specified by this field are not met at\nscheduling time, the pod will not be scheduled onto the node.\nIf the anti-affinity requirements specified by this field cease to be met\nat some point during pod execution (e.g. due to a pod label update), the\nsystem may or may not try to eventually evict the pod from its node.\nWhen there are multiple elements, the lists of nodes corresponding to each\npodAffinityTerm are intersected, i.e. all terms must be satisfied.",
+              "items": {
+               "description": "Defines a set of pods (namely those matching the labelSelector\nrelative to the given namespace(s)) that this pod should be\nco-located (affinity) or not co-located (anti-affinity) with,\nwhere co-located is defined as running on a node whose value of\nthe label with key <topologyKey> matches that of any node on which\na pod of the set of pods is running",
+               "properties": {
+                "labelSelector": {
+                 "description": "A label query over a set of resources, in this case pods.\nIf it's null, this PodAffinityTerm matches with no Pods.",
+                 "properties": {
+                  "matchExpressions": {
+                   "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                   "items": {
+                    "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "key is the label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "matchLabels": {
+                   "additionalProperties": {
+                    "type": "string"
+                   },
+                   "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                   "type": "object"
+                  }
+                 },
+                 "type": "object",
+                 "x-kubernetes-map-type": "atomic"
+                },
+                "matchLabelKeys": {
+                 "description": "MatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key in (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both matchLabelKeys and labelSelector.\nAlso, matchLabelKeys cannot be set when labelSelector isn't set.",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "mismatchLabelKeys": {
+                 "description": "MismatchLabelKeys is a set of pod label keys to select which pods will\nbe taken into consideration. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are merged with `labelSelector` as `key notin (value)`\nto select the group of existing pods which pods will be taken into consideration\nfor the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming\npod labels will be ignored. The default value is empty.\nThe same key is forbidden to exist in both mismatchLabelKeys and labelSelector.\nAlso, mismatchLabelKeys cannot be set when labelSelector isn't set.",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "namespaceSelector": {
+                 "description": "A label query over the set of namespaces that the term applies to.\nThe term is applied to the union of the namespaces selected by this field\nand the ones listed in the namespaces field.\nnull selector and null or empty namespaces list means \"this pod's namespace\".\nAn empty selector ({}) matches all namespaces.",
+                 "properties": {
+                  "matchExpressions": {
+                   "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                   "items": {
+                    "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                    "properties": {
+                     "key": {
+                      "description": "key is the label key that the selector applies to.",
+                      "type": "string"
+                     },
+                     "operator": {
+                      "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                      "type": "string"
+                     },
+                     "values": {
+                      "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                      "items": {
+                       "type": "string"
+                      },
+                      "type": "array",
+                      "x-kubernetes-list-type": "atomic"
+                     }
+                    },
+                    "required": [
+                     "key",
+                     "operator"
+                    ],
+                    "type": "object"
+                   },
+                   "type": "array",
+                   "x-kubernetes-list-type": "atomic"
+                  },
+                  "matchLabels": {
+                   "additionalProperties": {
+                    "type": "string"
+                   },
+                   "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                   "type": "object"
+                  }
+                 },
+                 "type": "object",
+                 "x-kubernetes-map-type": "atomic"
+                },
+                "namespaces": {
+                 "description": "namespaces specifies a static list of namespace names that the term applies to.\nThe term is applied to the union of the namespaces listed in this field\nand the ones selected by namespaceSelector.\nnull or empty namespaces list and null namespaceSelector means \"this pod's namespace\".",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "topologyKey": {
+                 "description": "This pod should be co-located (affinity) or not co-located (anti-affinity) with the pods matching\nthe labelSelector in the specified namespaces, where co-located is defined as running on a node\nwhose value of the label with key topologyKey matches that of any node on which any of the\nselected pods is running.\nEmpty topologyKey is not allowed.",
+                 "type": "string"
+                }
+               },
+               "required": [
+                "topologyKey"
+               ],
+               "type": "object"
+              },
+              "type": "array",
+              "x-kubernetes-list-type": "atomic"
+             }
+            },
+            "type": "object"
+           }
+          },
+          "type": "object"
+         },
+         "allowedCIDRs": {
+          "description": "allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs at the\ngateway level, enforced fail-closed by the sshgw proxy before\nauthentication (works with LoadBalancer, NodePort, and ClusterIP + PROXY\nprotocol). Empty allows all sources not matched by deniedCIDRs.",
+          "items": {
+           "maxLength": 64,
+           "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+         },
+         "audit": {
+          "description": "audit configures sshgw proxy session screen recording.",
+          "properties": {
+           "emptyDir": {
+            "description": "emptyDir stores recordings in a pod-local emptyDir volume when true.\nMutually exclusive with persistentVolumeClaimName.",
+            "type": "boolean"
+           },
+           "emptyDirSizeLimit": {
+            "anyOf": [
+             {
+              "type": "integer"
+             },
+             {
+              "type": "string"
+             }
+            ],
+            "default": "256Mi",
+            "description": "emptyDirSizeLimit sets the maximum size of the recording emptyDir volume\n(defaults to 256Mi when emptyDir is true and omitted).",
+            "pattern": "^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$",
+            "x-kubernetes-int-or-string": true
+           },
+           "enabled": {
+            "description": "enabled turns on sshgw proxy session screen recording when true.",
+            "type": "boolean"
+           },
+           "format": {
+            "default": "asciicast",
+            "description": "format selects the recording file format (asciicast or typescript).\nDefaults to asciicast.",
+            "enum": [
+             "asciicast",
+             "typescript"
+            ],
+            "type": "string"
+           },
+           "maxSessionSize": {
+            "anyOf": [
+             {
+              "type": "integer"
+             },
+             {
+              "type": "string"
+             }
+            ],
+            "default": "64Mi",
+            "description": "maxSessionSize caps the on-disk size of a single session recording.\nSessions exceeding this limit are terminated fail-closed to prevent a\nsingle session from exhausting the audit volume. Defaults to 64Mi.",
+            "pattern": "^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$",
+            "x-kubernetes-int-or-string": true
+           },
+           "persistentVolumeClaimName": {
+            "description": "persistentVolumeClaimName names an existing PersistentVolumeClaim in the\ngateway namespace to store recordings. Mutually exclusive with emptyDir.",
+            "maxLength": 253,
+            "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+            "type": "string"
+           },
+           "usernameAsSubdir": {
+            "default": true,
+            "description": "usernameAsSubdir stores recordings in per-username subdirectories when true.\nDefaults to true.",
+            "type": "boolean"
+           }
+          },
+          "type": "object",
+          "x-kubernetes-validations": [
+           {
+            "message": "when audit is enabled, specify exactly one of persistentVolumeClaimName or emptyDir",
+            "rule": "!(has(self.enabled) && self.enabled) || ((has(self.persistentVolumeClaimName) && size(self.persistentVolumeClaimName) > 0) != (has(self.emptyDir) && self.emptyDir))"
+           }
+          ]
+         },
+         "bannerText": {
+          "description": "bannerText sets the SSH pre-authentication banner sent by the sshgw proxy.",
+          "maxLength": 4096,
+          "type": "string"
+         },
+         "connectionLimits": {
+          "description": "connectionLimits tunes per-pod sshgw proxy concurrency caps. Raise them\ntogether with resources.limits.memory (budget roughly 128Ki per idle\nproxied connection and up to 512Ki per bulk-transfer session).",
+          "properties": {
+           "maxConnections": {
+            "description": "maxConnections caps concurrent downstream TCP connections per pod.\nDefaults to 4096.",
+            "format": "int32",
+            "maximum": 262144,
+            "minimum": 1,
+            "type": "integer"
+           },
+           "maxSessionsPerConnection": {
+            "description": "maxSessionsPerConnection caps concurrent session channels per downstream\nSSH connection. Defaults to 16.",
+            "format": "int32",
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+           },
+           "maxUnauthConnections": {
+            "description": "maxUnauthConnections caps concurrent unauthenticated SSH handshakes per pod.\nDefaults to 512.",
+            "format": "int32",
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+           },
+           "maxUnauthPerIP": {
+            "description": "maxUnauthPerIP caps concurrent unauthenticated SSH handshakes per source\nIP (/32 IPv4, /64 IPv6) per pod. Defaults to 32.",
+            "format": "int32",
+            "maximum": 4096,
+            "minimum": 1,
+            "type": "integer"
+           }
+          },
+          "type": "object",
+          "x-kubernetes-validations": [
+           {
+            "message": "maxUnauthConnections must not exceed maxConnections",
+            "rule": "!has(self.maxUnauthConnections) || !has(self.maxConnections) || self.maxUnauthConnections <= self.maxConnections"
+           },
+           {
+            "message": "maxUnauthPerIP must not exceed maxUnauthConnections",
+            "rule": "!has(self.maxUnauthPerIP) || !has(self.maxUnauthConnections) || self.maxUnauthPerIP <= self.maxUnauthConnections"
+           }
+          ]
+         },
+         "deniedCIDRs": {
+          "description": "deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway\nlevel, enforced fail-closed by the sshgw proxy before authentication\n(takes precedence over allowedCIDRs).",
+          "items": {
+           "maxLength": 64,
+           "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+         },
+         "externalHost": {
+          "description": "externalHost is the public hostname or host:port clients connect to\n(e.g. \"ssh.example.com\" or \"ssh.example.com:2222\"). When set, it is\npublished first in status.addresses (using the listener port when no port\nis specified) and used to build SSHRoute status endpoints.",
+          "maxLength": 512,
+          "type": "string",
+          "x-kubernetes-validations": [
+           {
+            "message": "externalHost must be a valid host, IP, or host:port without whitespace, control characters, URI delimiters, or shell metacharacters",
+            "rule": "self == '' || isIP(self) || self.matches(r'^([A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9.])?|\\[[0-9A-Fa-f:.]+\\])(:[1-9][0-9]{0,4})?$')"
+           }
+          ]
+         },
          "externalTrafficPolicy": {
           "description": "externalTrafficPolicy controls source-IP preservation on LoadBalancer/NodePort\nServices (defaults to Local when omitted).",
           "enum": [
@@ -65,13 +986,94 @@
           ],
           "type": "string"
          },
+         "extraHostKeySecretName": {
+          "description": "extraHostKeySecretName names an additional Secret in the gateway namespace\nholding a private host key (under ssh_host_ecdsa_key, ssh_host_rsa_key, or\nfallback ssh_host_ed25519_key) of a different algorithm (e.g. ECDSA or RSA)\nto serve alongside the primary Ed25519 host key. Ed25519 keys are rejected\nto prevent overwriting the primary host key.",
+          "maxLength": 253,
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+          "type": "string"
+         },
+         "failToBan": {
+          "description": "failToBan configures built-in brute-force protection on the sshgw proxy.",
+          "properties": {
+           "banDuration": {
+            "default": "60m",
+            "description": "banDuration is how long a banned IP stays blocked (e.g. \"60m\"). Defaults to\n60m when omitted.",
+            "type": "string"
+           },
+           "enabled": {
+            "description": "enabled turns on temporary client IP banning after repeated\nauthentication failures.",
+            "type": "boolean"
+           },
+           "ignoreIPs": {
+            "description": "ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback\naddresses are always ignored automatically.",
+            "items": {
+             "maxLength": 64,
+             "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+           },
+           "logOnly": {
+            "description": "logOnly logs ban decisions without blocking connections when true.",
+            "type": "boolean"
+           },
+           "maxFailures": {
+            "default": 5,
+            "description": "maxFailures is the number of failed authentication attempts before an IP is\nbanned. Defaults to 5.",
+            "format": "int32",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         },
          "gatewayClassName": {
-          "description": "gatewayClassName names the SSHGatewayClass that selects the controller.",
-          "minLength": 1,
+          "description": "gatewayClassName names the SSHGatewayClass that selects the controller.\nWhen omitted, this controller serves the gateway directly.",
+          "maxLength": 253,
+          "type": "string"
+         },
+         "idleTimeout": {
+          "description": "idleTimeout closes authenticated SSH connections after the specified\nduration without session activity (10s..24h). When omitted, idle\nconnections are not timed out.",
+          "type": "string"
+         },
+         "imagePullSecrets": {
+          "description": "imagePullSecrets lists Secrets used to pull the sshgw proxy container image.",
+          "items": {
+           "description": "LocalObjectReference contains enough information to let you locate the\nreferenced object inside the same namespace.",
+           "properties": {
+            "name": {
+             "default": "",
+             "description": "Name of the referent.\nThis field is effectively required, but due to backwards compatibility is\nallowed to be empty. Instances of this type with an empty value here are\nalmost certainly wrong.\nMore info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names",
+             "type": "string"
+            }
+           },
+           "type": "object",
+           "x-kubernetes-map-type": "atomic"
+          },
+          "maxItems": 16,
+          "type": "array"
+         },
+         "ipFamilies": {
+          "description": "ipFamilies specifies the ordered list of IP families (IPv4, IPv6) assigned\nto the gateway Service.",
+          "items": {
+           "description": "IPFamily represents the IP Family (IPv4 or IPv6). This type is used\nto express the family of an IP expressed by a type (e.g. service.spec.ipFamilies).",
+           "type": "string"
+          },
+          "maxItems": 2,
+          "type": "array"
+         },
+         "ipFamilyPolicy": {
+          "description": "ipFamilyPolicy controls single-stack or dual-stack IP allocation on the\ngateway Service.",
+          "enum": [
+           "SingleStack",
+           "PreferDualStack",
+           "RequireDualStack"
+          ],
           "type": "string"
          },
          "listeners": {
-          "description": "listeners of the gateway. sshpiper serves one port, so exactly one.",
+          "description": "listeners of the gateway. Currently exactly one SSH listener is supported.",
           "items": {
            "description": "SSHListener is a port the gateway accepts SSH connections on.",
            "properties": {
@@ -137,7 +1139,17 @@
                  "x-kubernetes-map-type": "atomic"
                 }
                },
-               "type": "object"
+               "type": "object",
+               "x-kubernetes-validations": [
+                {
+                 "message": "selector is required when from is Selector",
+                 "rule": "!(has(self.from) && self.from == 'Selector') || has(self.selector)"
+                },
+                {
+                 "message": "selector is only allowed when from is Selector",
+                 "rule": "(has(self.from) && self.from == 'Selector') || !has(self.selector)"
+                }
+               ]
               }
              },
              "type": "object"
@@ -166,8 +1178,7 @@
             }
            },
            "required": [
-            "name",
-            "port"
+            "name"
            ],
            "type": "object"
           },
@@ -175,19 +1186,663 @@
           "minItems": 1,
           "type": "array"
          },
+         "loadBalancerClass": {
+          "description": "loadBalancerClass selects the load balancer implementation for a\nLoadBalancer Service.",
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+         },
+         "loadBalancerIP": {
+          "description": "loadBalancerIP requests a specific IP address for a LoadBalancer Service.",
+          "maxLength": 64,
+          "type": "string",
+          "x-kubernetes-validations": [
+           {
+            "message": "loadBalancerIP must be a valid IPv4 or IPv6 address",
+            "rule": "self == '' || isIP(self)"
+           }
+          ]
+         },
          "loadBalancerSourceRanges": {
           "description": "loadBalancerSourceRanges restricts client IP CIDRs permitted to reach a\nLoadBalancer Service.",
           "items": {
+           "maxLength": 64,
            "type": "string"
           },
           "maxItems": 64,
           "type": "array"
+         },
+         "logLevel": {
+          "default": "info",
+          "description": "logLevel sets the sshgw proxy log verbosity. Defaults to info.",
+          "enum": [
+           "debug",
+           "info",
+           "warn",
+           "error"
+          ],
+          "type": "string"
+         },
+         "loginGraceTime": {
+          "description": "loginGraceTime bounds the SSH authentication handshake timeout (1s..10m).",
+          "type": "string"
+         },
+         "metrics": {
+          "description": "metrics configures the sshgw proxy Prometheus metrics endpoint and its\ninternal ClusterIP Service.",
+          "properties": {
+           "enabled": {
+            "description": "enabled enables the sshgw proxy Prometheus metrics endpoint and exposes\nit via an internal ClusterIP Service.",
+            "type": "boolean"
+           },
+           "port": {
+            "default": 9000,
+            "description": "port the sshgw proxy metrics HTTP endpoint listens on. Defaults to 9000.",
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         },
+         "networkPolicy": {
+          "description": "networkPolicy configures a NetworkPolicy restricting gateway pod traffic.",
+          "properties": {
+           "egressTo": {
+            "description": "egressTo configures destination peers the gateway pods may connect to (DNS\negress on TCP/UDP ports 53 and 5353 is always allowed, supporting both\nCoreDNS and NodeLocal DNSCache). When empty, egress defaults to DNS plus\nthe currently planned backend namespaces (without Service-port filtering so\narbitrary backend Pod targetPorts work under post-DNAT CNIs); when\nnon-empty, it replaces those default backend egress peers.",
+            "items": {
+             "description": "NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of\nfields are allowed",
+             "properties": {
+              "ipBlock": {
+               "description": "ipBlock defines policy on a particular IPBlock. If this field is set then\nneither of the other fields can be.",
+               "properties": {
+                "cidr": {
+                 "description": "cidr is a string representing the IPBlock\nValid examples are \"192.168.1.0/24\" or \"2001:db8::/64\"",
+                 "type": "string"
+                },
+                "except": {
+                 "description": "except is a slice of CIDRs that should not be included within an IPBlock\nValid examples are \"192.168.1.0/24\" or \"2001:db8::/64\"\nExcept values will be rejected if they are outside the cidr range",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                }
+               },
+               "required": [
+                "cidr"
+               ],
+               "type": "object"
+              },
+              "namespaceSelector": {
+               "description": "namespaceSelector selects namespaces using cluster-scoped labels. This field follows\nstandard label selector semantics; if present but empty, it selects all namespaces.\n\nIf podSelector is also set, then the NetworkPolicyPeer as a whole selects\nthe pods matching podSelector in the namespaces selected by namespaceSelector.\nOtherwise it selects all pods in the namespaces selected by namespaceSelector.",
+               "properties": {
+                "matchExpressions": {
+                 "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                 "items": {
+                  "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                  "properties": {
+                   "key": {
+                    "description": "key is the label key that the selector applies to.",
+                    "type": "string"
+                   },
+                   "operator": {
+                    "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                    "type": "string"
+                   },
+                   "values": {
+                    "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                    "items": {
+                     "type": "string"
+                    },
+                    "type": "array",
+                    "x-kubernetes-list-type": "atomic"
+                   }
+                  },
+                  "required": [
+                   "key",
+                   "operator"
+                  ],
+                  "type": "object"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "matchLabels": {
+                 "additionalProperties": {
+                  "type": "string"
+                 },
+                 "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                 "type": "object"
+                }
+               },
+               "type": "object",
+               "x-kubernetes-map-type": "atomic"
+              },
+              "podSelector": {
+               "description": "podSelector is a label selector which selects pods. This field follows standard label\nselector semantics; if present but empty, it selects all pods.\n\nIf namespaceSelector is also set, then the NetworkPolicyPeer as a whole selects\nthe pods matching podSelector in the Namespaces selected by NamespaceSelector.\nOtherwise it selects the pods matching podSelector in the policy's own namespace.",
+               "properties": {
+                "matchExpressions": {
+                 "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                 "items": {
+                  "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                  "properties": {
+                   "key": {
+                    "description": "key is the label key that the selector applies to.",
+                    "type": "string"
+                   },
+                   "operator": {
+                    "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                    "type": "string"
+                   },
+                   "values": {
+                    "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                    "items": {
+                     "type": "string"
+                    },
+                    "type": "array",
+                    "x-kubernetes-list-type": "atomic"
+                   }
+                  },
+                  "required": [
+                   "key",
+                   "operator"
+                  ],
+                  "type": "object"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "matchLabels": {
+                 "additionalProperties": {
+                  "type": "string"
+                 },
+                 "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                 "type": "object"
+                }
+               },
+               "type": "object",
+               "x-kubernetes-map-type": "atomic"
+              }
+             },
+             "type": "object"
+            },
+            "maxItems": 32,
+            "type": "array"
+           },
+           "enabled": {
+            "description": "enabled creates a NetworkPolicy for the gateway pods when true.",
+            "type": "boolean"
+           },
+           "ingressFrom": {
+            "description": "ingressFrom restricts peers allowed to reach the SSH listener port.\nWhen empty, any source is permitted to reach the SSH port.",
+            "items": {
+             "description": "NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of\nfields are allowed",
+             "properties": {
+              "ipBlock": {
+               "description": "ipBlock defines policy on a particular IPBlock. If this field is set then\nneither of the other fields can be.",
+               "properties": {
+                "cidr": {
+                 "description": "cidr is a string representing the IPBlock\nValid examples are \"192.168.1.0/24\" or \"2001:db8::/64\"",
+                 "type": "string"
+                },
+                "except": {
+                 "description": "except is a slice of CIDRs that should not be included within an IPBlock\nValid examples are \"192.168.1.0/24\" or \"2001:db8::/64\"\nExcept values will be rejected if they are outside the cidr range",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                }
+               },
+               "required": [
+                "cidr"
+               ],
+               "type": "object"
+              },
+              "namespaceSelector": {
+               "description": "namespaceSelector selects namespaces using cluster-scoped labels. This field follows\nstandard label selector semantics; if present but empty, it selects all namespaces.\n\nIf podSelector is also set, then the NetworkPolicyPeer as a whole selects\nthe pods matching podSelector in the namespaces selected by namespaceSelector.\nOtherwise it selects all pods in the namespaces selected by namespaceSelector.",
+               "properties": {
+                "matchExpressions": {
+                 "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                 "items": {
+                  "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                  "properties": {
+                   "key": {
+                    "description": "key is the label key that the selector applies to.",
+                    "type": "string"
+                   },
+                   "operator": {
+                    "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                    "type": "string"
+                   },
+                   "values": {
+                    "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                    "items": {
+                     "type": "string"
+                    },
+                    "type": "array",
+                    "x-kubernetes-list-type": "atomic"
+                   }
+                  },
+                  "required": [
+                   "key",
+                   "operator"
+                  ],
+                  "type": "object"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "matchLabels": {
+                 "additionalProperties": {
+                  "type": "string"
+                 },
+                 "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                 "type": "object"
+                }
+               },
+               "type": "object",
+               "x-kubernetes-map-type": "atomic"
+              },
+              "podSelector": {
+               "description": "podSelector is a label selector which selects pods. This field follows standard label\nselector semantics; if present but empty, it selects all pods.\n\nIf namespaceSelector is also set, then the NetworkPolicyPeer as a whole selects\nthe pods matching podSelector in the Namespaces selected by NamespaceSelector.\nOtherwise it selects the pods matching podSelector in the policy's own namespace.",
+               "properties": {
+                "matchExpressions": {
+                 "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                 "items": {
+                  "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                  "properties": {
+                   "key": {
+                    "description": "key is the label key that the selector applies to.",
+                    "type": "string"
+                   },
+                   "operator": {
+                    "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                    "type": "string"
+                   },
+                   "values": {
+                    "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                    "items": {
+                     "type": "string"
+                    },
+                    "type": "array",
+                    "x-kubernetes-list-type": "atomic"
+                   }
+                  },
+                  "required": [
+                   "key",
+                   "operator"
+                  ],
+                  "type": "object"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "matchLabels": {
+                 "additionalProperties": {
+                  "type": "string"
+                 },
+                 "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                 "type": "object"
+                }
+               },
+               "type": "object",
+               "x-kubernetes-map-type": "atomic"
+              }
+             },
+             "type": "object"
+            },
+            "maxItems": 32,
+            "type": "array"
+           },
+           "metricsIngressFrom": {
+            "description": "metricsIngressFrom restricts peers allowed to scrape the metrics port when\nmetrics are enabled. When empty, ingress defaults to the gateway namespace.",
+            "items": {
+             "description": "NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of\nfields are allowed",
+             "properties": {
+              "ipBlock": {
+               "description": "ipBlock defines policy on a particular IPBlock. If this field is set then\nneither of the other fields can be.",
+               "properties": {
+                "cidr": {
+                 "description": "cidr is a string representing the IPBlock\nValid examples are \"192.168.1.0/24\" or \"2001:db8::/64\"",
+                 "type": "string"
+                },
+                "except": {
+                 "description": "except is a slice of CIDRs that should not be included within an IPBlock\nValid examples are \"192.168.1.0/24\" or \"2001:db8::/64\"\nExcept values will be rejected if they are outside the cidr range",
+                 "items": {
+                  "type": "string"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                }
+               },
+               "required": [
+                "cidr"
+               ],
+               "type": "object"
+              },
+              "namespaceSelector": {
+               "description": "namespaceSelector selects namespaces using cluster-scoped labels. This field follows\nstandard label selector semantics; if present but empty, it selects all namespaces.\n\nIf podSelector is also set, then the NetworkPolicyPeer as a whole selects\nthe pods matching podSelector in the namespaces selected by namespaceSelector.\nOtherwise it selects all pods in the namespaces selected by namespaceSelector.",
+               "properties": {
+                "matchExpressions": {
+                 "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                 "items": {
+                  "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                  "properties": {
+                   "key": {
+                    "description": "key is the label key that the selector applies to.",
+                    "type": "string"
+                   },
+                   "operator": {
+                    "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                    "type": "string"
+                   },
+                   "values": {
+                    "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                    "items": {
+                     "type": "string"
+                    },
+                    "type": "array",
+                    "x-kubernetes-list-type": "atomic"
+                   }
+                  },
+                  "required": [
+                   "key",
+                   "operator"
+                  ],
+                  "type": "object"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "matchLabels": {
+                 "additionalProperties": {
+                  "type": "string"
+                 },
+                 "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                 "type": "object"
+                }
+               },
+               "type": "object",
+               "x-kubernetes-map-type": "atomic"
+              },
+              "podSelector": {
+               "description": "podSelector is a label selector which selects pods. This field follows standard label\nselector semantics; if present but empty, it selects all pods.\n\nIf namespaceSelector is also set, then the NetworkPolicyPeer as a whole selects\nthe pods matching podSelector in the Namespaces selected by NamespaceSelector.\nOtherwise it selects the pods matching podSelector in the policy's own namespace.",
+               "properties": {
+                "matchExpressions": {
+                 "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+                 "items": {
+                  "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                  "properties": {
+                   "key": {
+                    "description": "key is the label key that the selector applies to.",
+                    "type": "string"
+                   },
+                   "operator": {
+                    "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                    "type": "string"
+                   },
+                   "values": {
+                    "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                    "items": {
+                     "type": "string"
+                    },
+                    "type": "array",
+                    "x-kubernetes-list-type": "atomic"
+                   }
+                  },
+                  "required": [
+                   "key",
+                   "operator"
+                  ],
+                  "type": "object"
+                 },
+                 "type": "array",
+                 "x-kubernetes-list-type": "atomic"
+                },
+                "matchLabels": {
+                 "additionalProperties": {
+                  "type": "string"
+                 },
+                 "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+                 "type": "object"
+                }
+               },
+               "type": "object",
+               "x-kubernetes-map-type": "atomic"
+              }
+             },
+             "type": "object"
+            },
+            "maxItems": 32,
+            "type": "array"
+           }
+          },
+          "type": "object"
+         },
+         "nodePort": {
+          "description": "nodePort pins a specific NodePort for NodePort or LoadBalancer Services.",
+          "format": "int32",
+          "maximum": 32767,
+          "minimum": 30000,
+          "type": "integer"
+         },
+         "nodeSelector": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "description": "nodeSelector constrains gateway pods to nodes with matching labels.",
+          "maxProperties": 64,
+          "type": "object"
+         },
+         "podAnnotations": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "description": "podAnnotations adds custom annotations to the gateway pod template metadata.",
+          "maxProperties": 64,
+          "type": "object"
+         },
+         "podDisruptionBudget": {
+          "description": "podDisruptionBudget configures a PodDisruptionBudget for the gateway pods.",
+          "properties": {
+           "enabled": {
+            "description": "enabled creates a PodDisruptionBudget for the gateway Deployment when true.",
+            "type": "boolean"
+           },
+           "maxUnavailable": {
+            "anyOf": [
+             {
+              "type": "integer"
+             },
+             {
+              "type": "string"
+             }
+            ],
+            "description": "maxUnavailable is the maximum number or percentage of gateway pods that may\nbe unavailable during voluntary disruptions.",
+            "x-kubernetes-int-or-string": true
+           },
+           "minAvailable": {
+            "anyOf": [
+             {
+              "type": "integer"
+             },
+             {
+              "type": "string"
+             }
+            ],
+            "description": "minAvailable is the minimum number or percentage of gateway pods that must\nremain available during voluntary disruptions. Defaults to 1 when both\nminAvailable and maxUnavailable are omitted.",
+            "x-kubernetes-int-or-string": true
+           }
+          },
+          "type": "object",
+          "x-kubernetes-validations": [
+           {
+            "message": "minAvailable and maxUnavailable are mutually exclusive",
+            "rule": "!(has(self.minAvailable) && has(self.maxUnavailable))"
+           }
+          ]
+         },
+         "podLabels": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "description": "podLabels adds custom labels to the gateway pod template metadata.",
+          "maxProperties": 64,
+          "type": "object"
+         },
+         "priorityClassName": {
+          "description": "priorityClassName assigns a PriorityClass to the gateway pods.",
+          "maxLength": 253,
+          "type": "string"
+         },
+         "proxyProtocol": {
+          "description": "proxyProtocol configures PROXY protocol v1/v2 support for connections from\ntrusted proxies or load balancers.",
+          "properties": {
+           "allowedAddresses": {
+            "description": "allowedAddresses lists the trusted proxy IPs or CIDRs permitted to send\nPROXY protocol headers. Required when enabled is true.",
+            "items": {
+             "maxLength": 64,
+             "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+           },
+           "enabled": {
+            "description": "enabled enables PROXY protocol v1/v2 parsing for connections arriving from\ntrusted proxies or load balancers.",
+            "type": "boolean"
+           },
+           "readHeaderTimeout": {
+            "description": "readHeaderTimeout bounds how long the sshgw proxy waits to read the PROXY\nheader (must be > 0 and <= 30s when set).",
+            "type": "string"
+           }
+          },
+          "type": "object",
+          "x-kubernetes-validations": [
+           {
+            "message": "allowedAddresses must be non-empty when proxyProtocol is enabled",
+            "rule": "!(has(self.enabled) && self.enabled) || (has(self.allowedAddresses) && size(self.allowedAddresses) > 0)"
+           }
+          ]
+         },
+         "rateLimit": {
+          "description": "rateLimit configures bounded-memory per-IP connection rate limiting on\nthe sshgw proxy.",
+          "properties": {
+           "enabled": {
+            "description": "enabled turns on per-IP connection rate limiting on the sshgw proxy.",
+            "type": "boolean"
+           },
+           "ignoreIPs": {
+            "description": "ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback\naddresses (127.0.0.1/32, ::1/128) are always ignored automatically.",
+            "items": {
+             "maxLength": 64,
+             "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+           },
+           "maxConnections": {
+            "default": 20,
+            "description": "maxConnections is the maximum number of new connections permitted per\nclient IP within window. Defaults to 20.",
+            "format": "int32",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+           },
+           "maxTrackedIPs": {
+            "default": 8192,
+            "description": "maxTrackedIPs caps the in-memory tracking table size in the sshgw proxy\nto prevent OOM under botnet random-IP floods. Defaults to 8192.",
+            "format": "int32",
+            "maximum": 65536,
+            "minimum": 64,
+            "type": "integer"
+           },
+           "window": {
+            "default": "1m",
+            "description": "window is the fixed rate-limit counting window (1s..1h). Defaults to 1m.",
+            "type": "string"
+           }
+          },
+          "type": "object"
+         },
+         "replicas": {
+          "default": 1,
+          "description": "replicas is the number of sshgw proxy gateway pods to run. Defaults to 1.",
+          "format": "int32",
+          "maximum": 128,
+          "minimum": 1,
+          "type": "integer"
+         },
+         "resources": {
+          "description": "resources sets compute resource requests and limits for the sshgw-proxy container.\nDefaults to lightweight requests/limits when omitted.",
+          "properties": {
+           "claims": {
+            "description": "Claims lists the names of resources, defined in spec.resourceClaims,\nthat are used by this container.\n\nThis field depends on the\nDynamicResourceAllocation feature gate.\n\nThis field is immutable. It can only be set for containers.",
+            "items": {
+             "description": "ResourceClaim references one entry in PodSpec.ResourceClaims.",
+             "properties": {
+              "name": {
+               "description": "Name must match the name of one entry in pod.spec.resourceClaims of\nthe Pod where this field is used. It makes that resource available\ninside a container.",
+               "type": "string"
+              },
+              "request": {
+               "description": "Request is the name chosen for a request in the referenced claim.\nIf empty, everything from the claim is made available, otherwise\nonly the result of this request.",
+               "type": "string"
+              }
+             },
+             "required": [
+              "name"
+             ],
+             "type": "object"
+            },
+            "type": "array",
+            "x-kubernetes-list-map-keys": [
+             "name"
+            ],
+            "x-kubernetes-list-type": "map"
+           },
+           "limits": {
+            "additionalProperties": {
+             "anyOf": [
+              {
+               "type": "integer"
+              },
+              {
+               "type": "string"
+              }
+             ],
+             "pattern": "^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$",
+             "x-kubernetes-int-or-string": true
+            },
+            "description": "Limits describes the maximum amount of compute resources allowed.\nMore info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/",
+            "type": "object"
+           },
+           "requests": {
+            "additionalProperties": {
+             "anyOf": [
+              {
+               "type": "integer"
+              },
+              {
+               "type": "string"
+              }
+             ],
+             "pattern": "^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$",
+             "x-kubernetes-int-or-string": true
+            },
+            "description": "Requests describes the minimum amount of compute resources required.\nIf Requests is omitted for a container, it defaults to Limits if that is explicitly specified,\notherwise to an implementation-defined value. Requests cannot exceed Limits.\nMore info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/",
+            "type": "object"
+           }
+          },
+          "type": "object"
          },
          "serviceAnnotations": {
           "additionalProperties": {
            "type": "string"
           },
           "description": "serviceAnnotations sets extra annotations on the materialized gateway Service\n(e.g. cloud load-balancer parameters).",
+          "maxProperties": 64,
           "type": "object"
          },
          "serviceType": {
@@ -199,13 +1854,202 @@
            "ClusterIP"
           ],
           "type": "string"
+         },
+         "terminationGracePeriodSeconds": {
+          "default": 300,
+          "description": "terminationGracePeriodSeconds sets the graceful shutdown period for gateway\npods in seconds. Defaults to 300 when omitted.",
+          "format": "int64",
+          "maximum": 86400,
+          "minimum": 0,
+          "type": "integer"
+         },
+         "tolerations": {
+          "description": "tolerations allow gateway pods to schedule onto nodes with matching taints.",
+          "items": {
+           "description": "The pod this Toleration is attached to tolerates any taint that matches\nthe triple <key,value,effect> using the matching operator <operator>.",
+           "properties": {
+            "effect": {
+             "description": "Effect indicates the taint effect to match. Empty means match all taint effects.\nWhen specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.",
+             "type": "string"
+            },
+            "key": {
+             "description": "Key is the taint key that the toleration applies to. Empty means match all taint keys.\nIf the key is empty, operator must be Exists; this combination means to match all values and all keys.",
+             "type": "string"
+            },
+            "operator": {
+             "description": "Operator represents a key's relationship to the value.\nValid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.\nExists is equivalent to wildcard for value, so that a pod can\ntolerate all taints of a particular category.\nLt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).",
+             "type": "string"
+            },
+            "tolerationSeconds": {
+             "description": "TolerationSeconds represents the period of time the toleration (which must be\nof effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,\nit is not set, which means tolerate the taint forever (do not evict). Zero and\nnegative values will be treated as 0 (evict immediately) by the system.",
+             "format": "int64",
+             "type": "integer"
+            },
+            "value": {
+             "description": "Value is the taint value the toleration matches to.\nIf the operator is Exists, the value should be empty, otherwise just a regular string.",
+             "type": "string"
+            }
+           },
+           "type": "object"
+          },
+          "maxItems": 32,
+          "type": "array"
+         },
+         "topologySpreadConstraints": {
+          "description": "topologySpreadConstraints controls how gateway pods are spread across\nfailure domains such as zones or nodes.",
+          "items": {
+           "description": "TopologySpreadConstraint specifies how to spread matching pods among the given topology.",
+           "properties": {
+            "labelSelector": {
+             "description": "LabelSelector is used to find matching pods.\nPods that match this label selector are counted to determine the number of pods\nin their corresponding topology domain.",
+             "properties": {
+              "matchExpressions": {
+               "description": "matchExpressions is a list of label selector requirements. The requirements are ANDed.",
+               "items": {
+                "description": "A label selector requirement is a selector that contains values, a key, and an operator that\nrelates the key and values.",
+                "properties": {
+                 "key": {
+                  "description": "key is the label key that the selector applies to.",
+                  "type": "string"
+                 },
+                 "operator": {
+                  "description": "operator represents a key's relationship to a set of values.\nValid operators are In, NotIn, Exists and DoesNotExist.",
+                  "type": "string"
+                 },
+                 "values": {
+                  "description": "values is an array of string values. If the operator is In or NotIn,\nthe values array must be non-empty. If the operator is Exists or DoesNotExist,\nthe values array must be empty. This array is replaced during a strategic\nmerge patch.",
+                  "items": {
+                   "type": "string"
+                  },
+                  "type": "array",
+                  "x-kubernetes-list-type": "atomic"
+                 }
+                },
+                "required": [
+                 "key",
+                 "operator"
+                ],
+                "type": "object"
+               },
+               "type": "array",
+               "x-kubernetes-list-type": "atomic"
+              },
+              "matchLabels": {
+               "additionalProperties": {
+                "type": "string"
+               },
+               "description": "matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels\nmap is equivalent to an element of matchExpressions, whose key field is \"key\", the\noperator is \"In\", and the values array contains only \"value\". The requirements are ANDed.",
+               "type": "object"
+              }
+             },
+             "type": "object",
+             "x-kubernetes-map-type": "atomic"
+            },
+            "matchLabelKeys": {
+             "description": "MatchLabelKeys is a set of pod label keys to select the pods over which\nspreading will be calculated. The keys are used to lookup values from the\nincoming pod labels, those key-value labels are ANDed with labelSelector\nto select the group of existing pods over which spreading will be calculated\nfor the incoming pod. The same key is forbidden to exist in both MatchLabelKeys and LabelSelector.\nMatchLabelKeys cannot be set when LabelSelector isn't set.\nKeys that don't exist in the incoming pod labels will\nbe ignored. A null or empty list means only match against labelSelector.\n\nThis is a beta field and requires the MatchLabelKeysInPodTopologySpread feature gate to be enabled (enabled by default).",
+             "items": {
+              "type": "string"
+             },
+             "type": "array",
+             "x-kubernetes-list-type": "atomic"
+            },
+            "maxSkew": {
+             "description": "MaxSkew describes the degree to which pods may be unevenly distributed.\nWhen `whenUnsatisfiable=DoNotSchedule`, it is the maximum permitted difference\nbetween the number of matching pods in the target topology and the global minimum.\nThe global minimum is the minimum number of matching pods in an eligible domain\nor zero if the number of eligible domains is less than MinDomains.\nFor example, in a 3-zone cluster, MaxSkew is set to 1, and pods with the same\nlabelSelector spread as 2/2/1:\nIn this case, the global minimum is 1.\n| zone1 | zone2 | zone3 |\n|  P P  |  P P  |   P   |\n- if MaxSkew is 1, incoming pod can only be scheduled to zone3 to become 2/2/2;\nscheduling it onto zone1(zone2) would make the ActualSkew(3-1) on zone1(zone2)\nviolate MaxSkew(1).\n- if MaxSkew is 2, incoming pod can be scheduled onto any zone.\nWhen `whenUnsatisfiable=ScheduleAnyway`, it is used to give higher precedence\nto topologies that satisfy it.\nIt's a required field. Default value is 1 and 0 is not allowed.",
+             "format": "int32",
+             "type": "integer"
+            },
+            "minDomains": {
+             "description": "MinDomains indicates a minimum number of eligible domains.\nWhen the number of eligible domains with matching topology keys is less than minDomains,\nPod Topology Spread treats \"global minimum\" as 0, and then the calculation of Skew is performed.\nAnd when the number of eligible domains with matching topology keys equals or greater than minDomains,\nthis value has no effect on scheduling.\nAs a result, when the number of eligible domains is less than minDomains,\nscheduler won't schedule more than maxSkew Pods to those domains.\nIf value is nil, the constraint behaves as if MinDomains is equal to 1.\nValid values are integers greater than 0.\nWhen value is not nil, WhenUnsatisfiable must be DoNotSchedule.\n\nFor example, in a 3-zone cluster, MaxSkew is set to 2, MinDomains is set to 5 and pods with the same\nlabelSelector spread as 2/2/2:\n| zone1 | zone2 | zone3 |\n|  P P  |  P P  |  P P  |\nThe number of domains is less than 5(MinDomains), so \"global minimum\" is treated as 0.\nIn this situation, new pod with the same labelSelector cannot be scheduled,\nbecause computed skew will be 3(3 - 0) if new Pod is scheduled to any of the three zones,\nit will violate MaxSkew.",
+             "format": "int32",
+             "type": "integer"
+            },
+            "nodeAffinityPolicy": {
+             "description": "NodeAffinityPolicy indicates how we will treat Pod's nodeAffinity/nodeSelector\nwhen calculating pod topology spread skew. Options are:\n- Honor: only nodes matching nodeAffinity/nodeSelector are included in the calculations.\n- Ignore: nodeAffinity/nodeSelector are ignored. All nodes are included in the calculations.\n\nIf this value is nil, the behavior is equivalent to the Honor policy.",
+             "type": "string"
+            },
+            "nodeTaintsPolicy": {
+             "description": "NodeTaintsPolicy indicates how we will treat node taints when calculating\npod topology spread skew. Options are:\n- Honor: nodes without taints, along with tainted nodes for which the incoming pod\nhas a toleration, are included.\n- Ignore: node taints are ignored. All nodes are included.\n\nIf this value is nil, the behavior is equivalent to the Ignore policy.",
+             "type": "string"
+            },
+            "topologyKey": {
+             "description": "TopologyKey is the key of node labels. Nodes that have a label with this key\nand identical values are considered to be in the same topology.\nWe consider each <key, value> as a \"bucket\", and try to put balanced number\nof pods into each bucket.\nWe define a domain as a particular instance of a topology.\nAlso, we define an eligible domain as a domain whose nodes meet the requirements of\nnodeAffinityPolicy and nodeTaintsPolicy.\ne.g. If TopologyKey is \"kubernetes.io/hostname\", each Node is a domain of that topology.\nAnd, if TopologyKey is \"topology.kubernetes.io/zone\", each zone is a domain of that topology.\nIt's a required field.",
+             "type": "string"
+            },
+            "whenUnsatisfiable": {
+             "description": "WhenUnsatisfiable indicates how to deal with a pod if it doesn't satisfy\nthe spread constraint.\n- DoNotSchedule (default) tells the scheduler not to schedule it.\n- ScheduleAnyway tells the scheduler to schedule the pod in any location,\n  but giving higher precedence to topologies that would help reduce the\n  skew.\nA constraint is considered \"Unsatisfiable\" for an incoming pod\nif and only if every possible node assignment for that pod would violate\n\"MaxSkew\" on some topology.\nFor example, in a 3-zone cluster, MaxSkew is set to 1, and pods with the same\nlabelSelector spread as 3/1/1:\n| zone1 | zone2 | zone3 |\n| P P P |   P   |   P   |\nIf WhenUnsatisfiable is set to DoNotSchedule, incoming pod can only be scheduled\nto zone2(zone3) to become 3/2/1(3/1/2) as ActualSkew(2-1) on zone2(zone3) satisfies\nMaxSkew(1). In other words, the cluster can still be imbalanced, but scheduler\nwon't make it *more* imbalanced.\nIt's a required field.",
+             "type": "string"
+            }
+           },
+           "required": [
+            "maxSkew",
+            "topologyKey",
+            "whenUnsatisfiable"
+           ],
+           "type": "object"
+          },
+          "maxItems": 16,
+          "type": "array"
+         },
+         "upstreamMultiplexing": {
+          "description": "upstreamMultiplexing lets sessions from different clients that resolve to\nthe same backend address, backend user, pinned host key, and gateway\nidentity share authenticated upstream SSH connections. Disabled by default\nto keep per-client backend connection isolation.",
+          "properties": {
+           "enabled": {
+            "description": "enabled turns on upstream SSH connection sharing.",
+            "type": "boolean"
+           },
+           "idleTimeout": {
+            "description": "idleTimeout closes a shared upstream connection after it carried no\nsessions for this long (1s..1h). Defaults to 60s.",
+            "type": "string"
+           },
+           "maxSessionsPerConnection": {
+            "description": "maxSessionsPerConnection caps concurrent session channels carried by one\nshared upstream connection. Keep it below the backend sshd MaxSessions\n(OpenSSH default 10). Defaults to 8.",
+            "format": "int32",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+           }
+          },
+          "type": "object"
          }
         },
         "required": [
-         "gatewayClassName",
          "listeners"
         ],
-        "type": "object"
+        "type": "object",
+        "x-kubernetes-validations": [
+         {
+          "message": "loadBalancerSourceRanges is only allowed when serviceType is LoadBalancer",
+          "rule": "!has(self.loadBalancerSourceRanges) || size(self.loadBalancerSourceRanges) == 0 || !has(self.serviceType) || self.serviceType == 'LoadBalancer'"
+         },
+         {
+          "message": "loadBalancerClass and loadBalancerIP are only allowed when serviceType is LoadBalancer",
+          "rule": "(!has(self.loadBalancerClass) && (!has(self.loadBalancerIP) || size(self.loadBalancerIP) == 0)) || !has(self.serviceType) || self.serviceType == 'LoadBalancer'"
+         },
+         {
+          "message": "nodePort is not allowed when serviceType is ClusterIP",
+          "rule": "!has(self.nodePort) || !has(self.serviceType) || self.serviceType != 'ClusterIP'"
+         },
+         {
+          "message": "externalTrafficPolicy is not allowed when serviceType is ClusterIP",
+          "rule": "(!has(self.externalTrafficPolicy) || size(self.externalTrafficPolicy) == 0) || !has(self.serviceType) || self.serviceType != 'ClusterIP'"
+         },
+         {
+          "message": "ipFamilies entries must be IPv4 or IPv6",
+          "rule": "!has(self.ipFamilies) || self.ipFamilies.all(f, f == 'IPv4' || f == 'IPv6')"
+         },
+         {
+          "message": "ipFamilies entries must be unique",
+          "rule": "!has(self.ipFamilies) || size(self.ipFamilies) <= 1 || !((self.ipFamilies[0] == 'IPv4' && self.ipFamilies[1] == 'IPv4') || (self.ipFamilies[0] == 'IPv6' && self.ipFamilies[1] == 'IPv6'))"
+         },
+         {
+          "message": "ipFamilyPolicy must be PreferDualStack or RequireDualStack when two ipFamilies are specified",
+          "rule": "!has(self.ipFamilies) || size(self.ipFamilies) <= 1 || (has(self.ipFamilyPolicy) && self.ipFamilyPolicy != 'SingleStack')"
+         },
+         {
+          "message": "metrics.port must not equal the SSH listener port",
+          "rule": "!(has(self.metrics) && has(self.metrics.enabled) && self.metrics.enabled) || !has(self.listeners) || size(self.listeners) == 0 || ((has(self.metrics.port) && self.metrics.port > 0 ? self.metrics.port : 9000) != (has(self.listeners[0].port) && self.listeners[0].port > 0 ? self.listeners[0].port : 2222))"
+         }
+        ]
        },
        "status": {
         "description": "status defines the observed state of SSHGateway",
@@ -276,6 +2120,28 @@
           ],
           "x-kubernetes-list-type": "map"
          },
+         "configShards": {
+          "description": "configShards is the number of ConfigMap shards holding the rendered\nsshgw proxy routing configuration.",
+          "format": "int32",
+          "type": "integer"
+         },
+         "configSizeBytes": {
+          "description": "configSizeBytes is the total byte size of the rendered sshgw proxy routing\nconfiguration across all shards.",
+          "format": "int64",
+          "type": "integer"
+         },
+         "extraHostKeyFingerprint": {
+          "description": "extraHostKeyFingerprint is the SHA256 fingerprint of the additional SSH\nhost key configured via spec.extraHostKeySecretName.",
+          "type": "string"
+         },
+         "hostKeyFingerprint": {
+          "description": "hostKeyFingerprint is the SHA256 fingerprint of the gateway's primary SSH\nhost key.",
+          "type": "string"
+         },
+         "identityPublicKeyFingerprint": {
+          "description": "identityPublicKeyFingerprint is the SHA256 fingerprint of the active\ngateway identity public key used to authenticate to backends.",
+          "type": "string"
+         },
          "listeners": {
           "description": "listeners reports the state of each listener.",
           "items": {
@@ -298,6 +2164,10 @@
            "type": "object"
           },
           "type": "array"
+         },
+         "nextIdentityPublicKeyFingerprint": {
+          "description": "nextIdentityPublicKeyFingerprint is the SHA256 fingerprint of the staged\nnext gateway identity public key during a prepared key rotation.",
+          "type": "string"
          }
         },
         "type": "object"
@@ -306,7 +2176,13 @@
       "required": [
        "spec"
       ],
-      "type": "object"
+      "type": "object",
+      "x-kubernetes-validations": [
+       {
+        "message": "metadata.name must be a DNS label of at most 49 characters",
+        "rule": "!has(self.metadata.name) || size(self.metadata.name) == 0 || (size(self.metadata.name) <= 49 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))"
+       }
+      ]
      }
     },
     "served": true,

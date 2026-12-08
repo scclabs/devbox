@@ -17,6 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"slices"
 	"strings"
@@ -25,6 +28,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -35,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
@@ -58,16 +63,34 @@ func getRoute(gvk schema.GroupVersionKind, namespace, name string) (*unstructure
 
 // acceptRoute plays the gateway controller, which envtest does not run.
 func acceptRoute(route *unstructured.Unstructured, gateway string) {
+	var section string
+	if specParents, ok, _ := unstructured.NestedSlice(route.Object, fieldSpec, fieldParentRefs); ok && len(specParents) > 0 {
+		if first, ok := specParents[0].(map[string]any); ok {
+			section, _ = first["sectionName"].(string)
+		}
+	}
+	setRouteParentStatus(route, "example.com/gateway", gateway, testGatewayNamespace, section, "")
+}
+
+func setRouteParentStatus(route *unstructured.Unstructured, controllerName, gateway, gwNamespace, section, endpoint string) {
 	now := metav1.Now().UTC().Format(time.RFC3339)
 	cond := func(condType string) any {
 		return map[string]any{"type": condType, "status": "True", "reason": condType,
 			"message": "", "lastTransitionTime": now}
 	}
-	route.Object["status"] = map[string]any{"parents": []any{map[string]any{
-		"controllerName": "example.com/gateway",
-		"parentRef":      map[string]any{fieldName: gateway, fieldNamespace: testGatewayNamespace},
+	parentRef := map[string]any{fieldName: gateway, fieldNamespace: gwNamespace}
+	if section != "" {
+		parentRef["sectionName"] = section
+	}
+	parentStatus := map[string]any{
+		"controllerName": controllerName,
+		"parentRef":      parentRef,
 		"conditions":     []any{cond("Accepted"), cond("ResolvedRefs")},
-	}}}
+	}
+	if endpoint != "" {
+		parentStatus["endpoint"] = endpoint
+	}
+	route.Object["status"] = map[string]any{overhaulFieldParents: []any{parentStatus}}
 	ExpectWithOffset(1, k8sClient.Status().Update(ctx, route)).To(Succeed())
 }
 
@@ -345,6 +368,170 @@ var _ = Describe("DevBox northbound routes", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sshRoute.GetAnnotations()).NotTo(HaveKey(AnnotationAutoWake))
 	})
+
+	It("pins inline hostKey, binds sectionName, publishes status.parents endpoint, and auto-discovers sshgw-identity across rotation", func() {
+		gwNS := namespace + "-gw"
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: gwNS},
+		})).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: gwNS},
+			}))).To(Succeed())
+		})
+
+		k1 := testClientKey()
+		k2 := testClientKey()
+		identity := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: gwNS, Name: SSHGatewayIdentitySecretName},
+			Data: map[string][]byte{
+				GatewayIdentityAuthorizedKeysKey: []byte(k1 + "\n"),
+				GatewayIdentityPublicKeyKey:      []byte(k1 + "\n"),
+				"ssh-privatekey":                 []byte("-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----\n"),
+			},
+		}
+		Expect(k8sClient.Create(ctx, identity)).To(Succeed())
+
+		r.Config.AccessHTTPGateway = types.NamespacedName{}
+		r.Config.AccessSSHGateway = types.NamespacedName{Namespace: gwNS, Name: testProfileMain}
+		r.Config.AccessSSHSection = AppProtocolSSH
+		r.Config.SSHGatewayTrustedKeys = types.NamespacedName{}
+		r.Config.SSHGatewayTrustedKeysKind = ""
+		r.Config.AccessSSHHost = ""
+
+		userKey := testClientKey()
+		box := newSSHDevBox("sshgw-box", namespace, userKey)
+		Expect(k8sClient.Create(ctx, box)).To(Succeed())
+		_, err := reconcileOnce(r, client.ObjectKeyFromObject(box))
+		Expect(err).NotTo(HaveOccurred())
+		markClaimBound(types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix})
+		box = reconcileBox(box)
+
+		podKey := types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		box = reconcileBox(box)
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
+
+		secret := &corev1.Secret{}
+		secretKey := types.NamespacedName{Namespace: namespace, Name: box.Name + SSHSecretSuffix}
+		Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
+		Expect(strings.Split(strings.TrimSpace(string(secret.Data[SSHAuthorizedKeyID])), "\n")).
+			To(Equal([]string{userKey, k1}))
+
+		expectedHostPub, err := extractHostPublicKey(secret)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(expectedHostPub).To(Equal(keyIdentity(string(secret.Data[SSHHostKeyPubKey]))))
+
+		sshRoute, err := getRoute(sshRouteGVK, namespace, box.Name)
+		Expect(err).NotTo(HaveOccurred())
+		parents, _, _ := unstructured.NestedSlice(sshRoute.Object, fieldSpec, fieldParentRefs)
+		Expect(parents).To(HaveLen(1))
+		Expect(parents[0]).To(HaveKeyWithValue(fieldName, testProfileMain))
+		Expect(parents[0]).To(HaveKeyWithValue(fieldNamespace, gwNS))
+		Expect(parents[0]).To(HaveKeyWithValue("sectionName", AppProtocolSSH))
+
+		rules, _, _ := unstructured.NestedSlice(sshRoute.Object, fieldSpec, fieldRules)
+		Expect(rules).To(HaveLen(1))
+		routeKeys, _, _ := unstructured.NestedStringSlice(rules[0].(map[string]any), "authorizedKeys")
+		Expect(routeKeys).To(Equal([]string{userKey}))
+		backends, _, _ := unstructured.NestedSlice(rules[0].(map[string]any), fieldBackendRefs)
+		Expect(backends).To(HaveLen(1))
+		Expect(backends[0]).To(HaveKeyWithValue("hostKey", expectedHostPub))
+
+		// Parent status with mismatched sectionName keeps AccessReady pending.
+		setRouteParentStatus(sshRoute, "sshgw.scclabs.dev/ssh-gateway", testProfileMain, gwNS, "other", "ssh://wrong-section@ssh.example.net:2222")
+		box = reconcileBox(box)
+		Expect(meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady).Reason).To(Equal(reasonRoutePending))
+
+		// Matching sectionName publishes status.parents[].endpoint verbatim when AccessSSHHost is empty.
+		sshRoute, err = getRoute(sshRouteGVK, namespace, box.Name)
+		Expect(err).NotTo(HaveOccurred())
+		const routeEndpoint = "ssh://custom-gw-user@ssh.dev1.example:2222"
+		setRouteParentStatus(sshRoute, "sshgw.scclabs.dev/ssh-gateway", testProfileMain, gwNS, AppProtocolSSH, routeEndpoint)
+		box = reconcileBox(box)
+		Expect(meta.FindStatusCondition(box.Status.Conditions, ConditionAccessReady).Status).To(Equal(metav1.ConditionTrue))
+		Expect(box.Status.Endpoints).NotTo(BeNil())
+		Expect(box.Status.Endpoints.SSH).To(Equal(routeEndpoint))
+
+		// Explicit AccessSSHHost overrides SSHRoute status.parents[].endpoint.
+		r.Config.AccessSSHHost = "override.example.com:2222"
+		box = reconcileBox(box)
+		Expect(box.Status.Endpoints.SSH).To(Equal("ssh://" + publishedSSHUsername(box) + "@override.example.com:2222"))
+		r.Config.AccessSSHHost = ""
+
+		// 3-phase rotation via sshGatewayKeysWatcher updates <box>-hostkey without recreating the Pod.
+		initialPodUID := pod.UID
+		initialSpecHash := pod.Annotations[AnnotationSpecHash]
+
+		eventsCh := make(chan event.GenericEvent, 16)
+		watcher := &sshGatewayKeysWatcher{
+			reconciler: r,
+			client:     k8sClient,
+			events:     eventsCh,
+		}
+		Expect(watcher.pollOnce(ctx, true)).To(Succeed())
+		Expect(eventsCh).To(BeEmpty())
+
+		pollAndFindBox := func(wantNS, wantName string) bool {
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- watcher.pollOnce(ctx, false)
+			}()
+			found := false
+			var pollErr error
+			for errCh != nil {
+				select {
+				case ev := <-eventsCh:
+					if ev.Object != nil && ev.Object.GetNamespace() == wantNS && ev.Object.GetName() == wantName {
+						found = true
+					}
+				case err := <-errCh:
+					pollErr = err
+					errCh = nil
+				}
+			}
+			for {
+				select {
+				case ev := <-eventsCh:
+					if ev.Object != nil && ev.Object.GetNamespace() == wantNS && ev.Object.GetName() == wantName {
+						found = true
+					}
+				default:
+					ExpectWithOffset(1, pollErr).NotTo(HaveOccurred())
+					return found
+				}
+			}
+		}
+
+		// Phase 1: dual-key [K1, K2]
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(identity), identity)).To(Succeed())
+		identity.Data[GatewayIdentityAuthorizedKeysKey] = []byte(k1 + "\n" + k2 + "\n")
+		Expect(k8sClient.Update(ctx, identity)).To(Succeed())
+		Expect(pollAndFindBox(namespace, box.Name)).To(BeTrue())
+		box = reconcileBox(box)
+		Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
+		Expect(strings.Split(strings.TrimSpace(string(secret.Data[SSHAuthorizedKeyID])), "\n")).
+			To(Equal([]string{userKey, k1, k2}))
+
+		// Phase 3: final single-key [K2]
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(identity), identity)).To(Succeed())
+		identity.Data[GatewayIdentityAuthorizedKeysKey] = []byte(k2 + "\n")
+		identity.Data[GatewayIdentityPublicKeyKey] = []byte(k2 + "\n")
+		Expect(k8sClient.Update(ctx, identity)).To(Succeed())
+		Expect(pollAndFindBox(namespace, box.Name)).To(BeTrue())
+		_ = reconcileBox(box)
+		Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
+		Expect(strings.Split(strings.TrimSpace(string(secret.Data[SSHAuthorizedKeyID])), "\n")).
+			To(Equal([]string{userKey, k2}))
+
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+		Expect(pod.UID).To(Equal(initialPodUID))
+		Expect(pod.Annotations[AnnotationSpecHash]).To(Equal(initialSpecHash))
+	})
 })
 
 func newTCPRouteTestHarness(t *testing.T, includeTCPRoute bool) (*DevBoxReconciler, client.Client, *meta.DefaultRESTMapper) {
@@ -507,4 +694,322 @@ func TestTCPRouteMissingCRDReportsUnavailable(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonRouteAPIMissing {
 		t.Fatalf("AccessReady condition = %+v, want False/%s", cond, reasonRouteAPIMissing)
 	}
+}
+
+func genEd25519AuthorizedKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+}
+
+func TestSSHGatewayTrustedKeysSources(t *testing.T) {
+	t.Parallel()
+
+	s := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+
+	kAutoAgg := genEd25519AuthorizedKey(t)
+	kAutoPub := genEd25519AuthorizedKey(t)
+	kExplicitSec := genEd25519AuthorizedKey(t)
+	kExplicitCM := genEd25519AuthorizedKey(t)
+	kLegacySec := genEd25519AuthorizedKey(t)
+
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "gw-auto", Name: SSHGatewayIdentitySecretName},
+			Data: map[string][]byte{
+				GatewayIdentityAuthorizedKeysKey: []byte(kAutoAgg + "\n"),
+				GatewayIdentityPublicKeyKey:      []byte(kAutoPub + "\n"),
+				"ssh-privatekey":                 []byte("private-material-must-never-be-read"),
+			},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "gw-pubonly", Name: SSHGatewayIdentitySecretName},
+			Data: map[string][]byte{
+				GatewayIdentityPublicKeyKey: []byte(kAutoPub + "\n"),
+			},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "custom", Name: "sec-keys"},
+			Data: map[string][]byte{
+				GatewayIdentityAuthorizedKeysKey: []byte(kExplicitSec + "\n"),
+			},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "custom", Name: "cm-keys"},
+			Data: map[string]string{
+				GatewayTrustedKeysKey: kExplicitCM + "\n",
+			},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "legacy", Name: "fallback-sec"},
+			Data: map[string][]byte{
+				GatewayTrustedKeysKey: []byte(kLegacySec + "\n"),
+			},
+		},
+	).Build()
+
+	t.Run("auto-discovers sshgw-identity authorized-publickeys", func(t *testing.T) {
+		rec := &DevBoxReconciler{
+			Client: fc,
+			Scheme: s,
+			Config: Config{
+				AccessSSHGateway: types.NamespacedName{Namespace: "gw-auto", Name: testProfileMain},
+			},
+		}
+		got, err := rec.gatewayTrustedKeys(t.Context())
+		if err != nil {
+			t.Fatalf("gatewayTrustedKeys() error = %v", err)
+		}
+		if !slices.Equal(got, []string{kAutoAgg}) {
+			t.Fatalf("gatewayTrustedKeys() = %v, want [%s]", got, kAutoAgg)
+		}
+	})
+
+	t.Run("auto-discovers ssh-publickey fallback when authorized-publickeys is absent", func(t *testing.T) {
+		rec := &DevBoxReconciler{
+			Client: fc,
+			Scheme: s,
+			Config: Config{
+				AccessSSHGateway: types.NamespacedName{Namespace: "gw-pubonly", Name: testProfileMain},
+			},
+		}
+		got, err := rec.gatewayTrustedKeys(t.Context())
+		if err != nil {
+			t.Fatalf("gatewayTrustedKeys() error = %v", err)
+		}
+		if !slices.Equal(got, []string{kAutoPub}) {
+			t.Fatalf("gatewayTrustedKeys() = %v, want [%s]", got, kAutoPub)
+		}
+	})
+
+	t.Run("auto-discovery caches negative empty snapshot on missing identity", func(t *testing.T) {
+		rec := &DevBoxReconciler{
+			Client: fc,
+			Scheme: s,
+			Config: Config{
+				AccessSSHGateway: types.NamespacedName{Namespace: "gw-missing", Name: testProfileMain},
+			},
+		}
+		got, err := rec.gatewayTrustedKeys(t.Context())
+		if err != nil {
+			t.Fatalf("gatewayTrustedKeys(missing auto) error = %v, want nil", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("gatewayTrustedKeys(missing auto) = %v, want empty", got)
+		}
+	})
+
+	t.Run("explicit secret configmap and legacy fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{raw: "secret/custom/sec-keys", want: kExplicitSec},
+			{raw: "configmap/custom/cm-keys", want: kExplicitCM},
+			{raw: "legacy/fallback-sec", want: kLegacySec},
+		} {
+			kind, ref, err := ParseTrustedKeysRef(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseTrustedKeysRef(%q) error = %v", tc.raw, err)
+			}
+			rec := &DevBoxReconciler{
+				Client: fc,
+				Scheme: s,
+				Config: Config{
+					SSHGatewayTrustedKeysKind: kind,
+					SSHGatewayTrustedKeys:     ref,
+				},
+			}
+			got, err := rec.gatewayTrustedKeys(t.Context())
+			if err != nil {
+				t.Fatalf("%s: gatewayTrustedKeys() error = %v", tc.raw, err)
+			}
+			if !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("%s: gatewayTrustedKeys() = %v, want [%s]", tc.raw, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestSSHGatewayIdentityRotationWatcherWithTemplate(t *testing.T) {
+	t.Parallel()
+
+	const (
+		directBoxName = "direct-ssh"
+		tplBoxName    = "tpl-ssh"
+	)
+
+	s := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
+
+	k1 := genEd25519AuthorizedKey(t)
+	k2 := genEd25519AuthorizedKey(t)
+	userDirect := genEd25519AuthorizedKey(t)
+	userTpl := genEd25519AuthorizedKey(t)
+
+	identity := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "sshgw-system", Name: SSHGatewayIdentitySecretName},
+		Data: map[string][]byte{
+			GatewayIdentityAuthorizedKeysKey: []byte(k1 + "\n"),
+			GatewayIdentityPublicKeyKey:      []byte(k1 + "\n"),
+		},
+	}
+	tpl := &devpilotv1alpha1.DevBoxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "ssh-base"},
+		Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+			Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+				Access: &devpilotv1alpha1.DevBoxAccess{
+					SSH: &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{userTpl}},
+				},
+			},
+		},
+	}
+	directBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: directBoxName, Namespace: testNamespaceTeamA, UID: types.UID("uid-direct")},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:  testUbuntuImage,
+			Access: devpilotv1alpha1.DevBoxAccess{SSH: &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{userDirect}}},
+		},
+	}
+	tplBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: tplBoxName, Namespace: testNamespaceTeamA, UID: types.UID("uid-tpl")},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			Image:       testUbuntuImage,
+			TemplateRef: &devpilotv1alpha1.DevBoxTemplateRef{Name: tpl.Name},
+		},
+	}
+	noSSHBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-ssh", Namespace: testNamespaceTeamA, UID: types.UID("uid-nossh")},
+		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(identity, tpl, directBox, tplBox, noSSHBox).Build()
+	rec := &DevBoxReconciler{
+		Client: fc,
+		Scheme: s,
+		Config: Config{
+			AccessSSHGateway: types.NamespacedName{Namespace: "sshgw-system", Name: testProfileMain},
+			AccessSSHSection: AppProtocolSSH,
+		},
+	}
+	eventsCh := make(chan event.GenericEvent, 16)
+	w := &sshGatewayKeysWatcher{
+		reconciler: rec,
+		client:     fc,
+		events:     eventsCh,
+	}
+
+	drainNames := func() []string {
+		var names []string
+		for {
+			select {
+			case ev := <-eventsCh:
+				names = append(names, ev.Object.GetName())
+			default:
+				slices.Sort(names)
+				return names
+			}
+		}
+	}
+
+	reconcileSecrets := func(wantDirect, wantTpl []string) {
+		t.Helper()
+		for _, tc := range []struct {
+			raw  *devpilotv1alpha1.DevBox
+			want []string
+		}{
+			{raw: directBox, want: wantDirect},
+			{raw: tplBox, want: wantTpl},
+		} {
+			eff, err := ResolveEffectiveDevBox(t.Context(), fc, tc.raw)
+			if err != nil {
+				t.Fatalf("ResolveEffectiveDevBox(%s): %v", tc.raw.Name, err)
+			}
+			sec, hostPub, err := rec.ensureSSHSecretAndHostKey(t.Context(), eff, nil)
+			if err != nil {
+				t.Fatalf("ensureSSHSecretAndHostKey(%s): %v", tc.raw.Name, err)
+			}
+			if sec == nil || hostPub == "" {
+				t.Fatalf("ensureSSHSecretAndHostKey(%s) returned empty secret or hostPub", tc.raw.Name)
+			}
+			gotLines := strings.Split(strings.TrimSpace(string(sec.Data[SSHAuthorizedKeyID])), "\n")
+			if !slices.Equal(gotLines, tc.want) {
+				t.Fatalf("%s authorized_keys = %v, want %v", tc.raw.Name, gotLines, tc.want)
+			}
+		}
+	}
+
+	// Seed phase: [K1]
+	if err := w.pollOnce(context.Background(), true); err != nil {
+		t.Fatalf("seed pollOnce() error = %v", err)
+	}
+	if got := drainNames(); len(got) != 0 {
+		t.Fatalf("seed pollOnce enqueued unexpected boxes: %v", got)
+	}
+	reconcileSecrets([]string{userDirect, k1}, []string{userTpl, k1})
+
+	// Phase 1: dual-key [K1, K2]
+	if err := fc.Get(t.Context(), client.ObjectKeyFromObject(identity), identity); err != nil {
+		t.Fatalf("get identity: %v", err)
+	}
+	identity.Data[GatewayIdentityAuthorizedKeysKey] = []byte(k1 + "\n" + k2 + "\n")
+	if err := fc.Update(t.Context(), identity); err != nil {
+		t.Fatalf("update identity phase 1: %v", err)
+	}
+	if err := w.pollOnce(context.Background(), false); err != nil {
+		t.Fatalf("phase 1 pollOnce() error = %v", err)
+	}
+	if got := drainNames(); !slices.Equal(got, []string{directBoxName, tplBoxName}) {
+		t.Fatalf("phase 1 enqueued = %v, want [%s %s]", got, directBoxName, tplBoxName)
+	}
+	reconcileSecrets([]string{userDirect, k1, k2}, []string{userTpl, k1, k2})
+
+	// Phase 2: switch active publickey to K2 while authorized-publickeys keeps [K1, K2] -> no change
+	if err := fc.Get(t.Context(), client.ObjectKeyFromObject(identity), identity); err != nil {
+		t.Fatalf("get identity: %v", err)
+	}
+	identity.Data[GatewayIdentityPublicKeyKey] = []byte(k2 + "\n")
+	if err := fc.Update(t.Context(), identity); err != nil {
+		t.Fatalf("update identity phase 2: %v", err)
+	}
+	if err := w.pollOnce(context.Background(), false); err != nil {
+		t.Fatalf("phase 2 pollOnce() error = %v", err)
+	}
+	if got := drainNames(); len(got) != 0 {
+		t.Fatalf("phase 2 enqueued unexpected boxes: %v", got)
+	}
+
+	// Phase 3: final single-key [K2]
+	if err := fc.Get(t.Context(), client.ObjectKeyFromObject(identity), identity); err != nil {
+		t.Fatalf("get identity: %v", err)
+	}
+	identity.Data[GatewayIdentityAuthorizedKeysKey] = []byte(k2 + "\n")
+	if err := fc.Update(t.Context(), identity); err != nil {
+		t.Fatalf("update identity phase 3: %v", err)
+	}
+	if err := w.pollOnce(context.Background(), false); err != nil {
+		t.Fatalf("phase 3 pollOnce() error = %v", err)
+	}
+	if got := drainNames(); !slices.Equal(got, []string{directBoxName, tplBoxName}) {
+		t.Fatalf("phase 3 enqueued = %v, want [%s %s]", got, directBoxName, tplBoxName)
+	}
+	reconcileSecrets([]string{userDirect, k2}, []string{userTpl, k2})
 }
