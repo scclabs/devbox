@@ -202,6 +202,9 @@ spec:
             {{- with .Values.access.sshGateway }}
             - --access-ssh-gateway={{ . }}
             {{- end }}
+            {{- with .Values.access.sshSection }}
+            - --access-ssh-section={{ . }}
+            {{- end }}
             {{- with .Values.access.sshTrustedKeys }}
             - --ssh-gateway-trusted-keys={{ . }}
             {{- end }}

@@ -2,6 +2,9 @@
  "apiVersion": "apiextensions.k8s.io/v1",
  "kind": "CustomResourceDefinition",
  "metadata": {
+  "annotations": {
+   "controller-gen.kubebuilder.io/version": "v0.22.0"
+  },
   "name": "sshroutes.sshgw.scclabs.dev"
  },
  "spec": {
@@ -21,10 +24,33 @@
   "scope": "Namespaced",
   "versions": [
    {
+    "additionalPrinterColumns": [
+     {
+      "jsonPath": ".status.endpoint",
+      "name": "Endpoint",
+      "type": "string"
+     },
+     {
+      "jsonPath": ".status.parents[0].conditions[?(@.type=='Accepted')].status",
+      "name": "Accepted",
+      "type": "string"
+     },
+     {
+      "jsonPath": ".status.parents[0].conditions[?(@.type=='ResolvedRefs')].status",
+      "name": "ResolvedRefs",
+      "priority": 1,
+      "type": "string"
+     },
+     {
+      "jsonPath": ".metadata.creationTimestamp",
+      "name": "Age",
+      "type": "date"
+     }
+    ],
     "name": "v1alpha1",
     "schema": {
      "openAPIV3Schema": {
-      "description": "SSHRoute attaches SSH connections to a backend Service in its namespace,\nmodelled on the Gateway API routes. It lets an SSH client with one of the\nlisted keys log in to the sshd behind the Service.",
+      "description": "SSHRoute attaches SSH connections to a backend Service (in its namespace, or\nin another namespace permitted by an SSHReferenceGrant), modelled on the\nGateway API routes. It lets an SSH client with one of the listed keys log in\nto the sshd behind the Service.",
       "properties": {
        "apiVersion": {
         "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
@@ -40,6 +66,15 @@
        "spec": {
         "description": "spec defines the desired state of SSHRoute",
         "properties": {
+         "disabled": {
+          "description": "disabled temporarily suspends the entire route without deleting it.",
+          "type": "boolean"
+         },
+         "expiresAt": {
+          "description": "expiresAt automatically suspends the route once the timestamp passes.",
+          "format": "date-time",
+          "type": "string"
+         },
          "parentRefs": {
           "description": "parentRefs are the gateways the route attaches to.",
           "items": {
@@ -47,15 +82,21 @@
            "properties": {
             "name": {
              "description": "name of the SSHGateway.",
+             "maxLength": 253,
              "minLength": 1,
+             "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
              "type": "string"
             },
             "namespace": {
-             "description": "namespace of the SSHGateway. Defaults to the route's namespace.",
+             "description": "namespace of the SSHGateway. Defaults to the gateway namespace.",
+             "maxLength": 63,
+             "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
              "type": "string"
             },
             "sectionName": {
              "description": "sectionName is the listener of the gateway. Defaults to every listener.",
+             "maxLength": 63,
+             "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
              "type": "string"
             }
            },
@@ -74,20 +115,83 @@
            "description": "SSHRouteRule forwards the connections of some usernames to a backend.",
            "properties": {
             "allowedCIDRs": {
-             "description": "allowedCIDRs restricts incoming client source IPs/CIDRs via OpenSSH\nauthorized_keys `from=` patterns. Empty allows all sources not in deniedCIDRs.",
+             "description": "allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs, enforced\nfail-closed by the sshgw proxy. Empty allows all sources not matched by\ndeniedCIDRs.",
              "items": {
+              "maxLength": 64,
               "type": "string"
              },
              "maxItems": 64,
              "type": "array"
             },
             "authorizedKeys": {
-             "description": "authorizedKeys are the OpenSSH public keys allowed to log in as the\nmatched usernames. Passwords are never offered, so at least one key is\nrequired. Keys with options (from=, command=) and certificates are\nrejected.",
+             "description": "authorizedKeys are inline OpenSSH public keys allowed to log in as the\nmatched usernames. Passwords are never offered, so at least one key must\nbe provided via authorizedKeys or authorizedKeysFrom. Keys with options\n(from=, command=) and certificates are rejected.",
              "items": {
+              "maxLength": 16384,
+              "pattern": "^[^\\r\\n]*$",
               "type": "string"
              },
              "maxItems": 64,
-             "minItems": 1,
+             "type": "array"
+            },
+            "authorizedKeysFrom": {
+             "description": "authorizedKeysFrom references ConfigMaps or Secrets in the route's\nnamespace containing OpenSSH public keys (one per line).",
+             "items": {
+              "description": "SSHAuthorizedKeysSource references a ConfigMap or Secret key containing\nOpenSSH public keys (one per line, blank lines and '#' comments ignored).",
+              "properties": {
+               "configMapRef": {
+                "description": "configMapRef selects a key from a ConfigMap in the SSHRoute's namespace.",
+                "properties": {
+                 "key": {
+                  "default": "authorized_keys",
+                  "description": "key in the ConfigMap or Secret data holding an authorized_keys block.\nDefaults to \"authorized_keys\".",
+                  "maxLength": 253,
+                  "type": "string"
+                 },
+                 "name": {
+                  "description": "name of the ConfigMap or Secret in the same namespace as the SSHRoute.",
+                  "maxLength": 253,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                  "type": "string"
+                 }
+                },
+                "required": [
+                 "name"
+                ],
+                "type": "object"
+               },
+               "secretRef": {
+                "description": "secretRef selects a key from a Secret in the SSHRoute's namespace.",
+                "properties": {
+                 "key": {
+                  "default": "authorized_keys",
+                  "description": "key in the ConfigMap or Secret data holding an authorized_keys block.\nDefaults to \"authorized_keys\".",
+                  "maxLength": 253,
+                  "type": "string"
+                 },
+                 "name": {
+                  "description": "name of the ConfigMap or Secret in the same namespace as the SSHRoute.",
+                  "maxLength": 253,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                  "type": "string"
+                 }
+                },
+                "required": [
+                 "name"
+                ],
+                "type": "object"
+               }
+              },
+              "type": "object",
+              "x-kubernetes-validations": [
+               {
+                "message": "exactly one of configMapRef or secretRef must be set",
+                "rule": "has(self.configMapRef) != has(self.secretRef)"
+               }
+              ]
+             },
+             "maxItems": 16,
              "type": "array"
             },
             "backendRefs": {
@@ -95,13 +199,26 @@
              "items": {
               "description": "SSHBackendRef is the Service a matched connection is forwarded to.",
               "properties": {
+               "hostKey": {
+                "description": "hostKey is an optional OpenSSH public host key line (e.g. \"ssh-ed25519 AAAA...\")\nthat pins the sshd behind the Service directly without requiring a\n<name>-hostkey Secret. Only public keys are accepted.",
+                "maxLength": 16384,
+                "type": "string"
+               },
                "name": {
-                "description": "name of the Service in the route's namespace that exposes an sshd. The\nSecret <name>-hostkey holds the SSH host key of that sshd; the gateway pins it.",
+                "description": "name of the Service that exposes an sshd. When hostKey is omitted, the\nSecret <name>-hostkey in the backend namespace holds the SSH host key of\nthat sshd and the gateway pins it.",
                 "maxLength": 63,
                 "minLength": 1,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                "type": "string"
+               },
+               "namespace": {
+                "description": "namespace of the backend Service. Defaults to the SSHRoute's namespace.\nCross-namespace references require a matching SSHReferenceGrant in the\ntarget namespace.",
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
                 "type": "string"
                },
                "port": {
+                "default": 22,
                 "description": "port of the sshd behind the Service. Defaults to 22.",
                 "format": "int32",
                 "maximum": 65535,
@@ -109,7 +226,8 @@
                 "type": "integer"
                },
                "username": {
-                "description": "username is the account the gateway logs in to the backend as. The\nbackend must accept the platform identity key for it.",
+                "description": "username is the account the gateway logs in to the backend as. The\nbackend must accept the gateway identity key for it.",
+                "maxLength": 32,
                 "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
                 "type": "string"
                }
@@ -125,12 +243,17 @@
              "type": "array"
             },
             "deniedCIDRs": {
-             "description": "deniedCIDRs blocks incoming client source IPs/CIDRs via negated OpenSSH\nauthorized_keys `from=` patterns (takes precedence over allowedCIDRs).",
+             "description": "deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs, enforced\nfail-closed by the sshgw proxy (takes precedence over allowedCIDRs).",
              "items": {
+              "maxLength": 64,
               "type": "string"
              },
              "maxItems": 64,
              "type": "array"
+            },
+            "disabled": {
+             "description": "disabled temporarily excludes this rule from the gateway routing table\nwithout deleting it.",
+             "type": "boolean"
             },
             "matches": {
              "description": "matches are the usernames the rule answers to.",
@@ -139,6 +262,7 @@
               "properties": {
                "username": {
                 "description": "username the client logs in as. The gateway routes on this name, so it\nmust be unique across the routes of a gateway.",
+                "maxLength": 32,
                 "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
                 "type": "string"
                }
@@ -154,11 +278,20 @@
             }
            },
            "required": [
-            "authorizedKeys",
             "backendRefs",
             "matches"
            ],
-           "type": "object"
+           "type": "object",
+           "x-kubernetes-validations": [
+            {
+             "message": "at least one of authorizedKeys or authorizedKeysFrom must be non-empty",
+             "rule": "(has(self.authorizedKeys) && size(self.authorizedKeys) > 0) || (has(self.authorizedKeysFrom) && size(self.authorizedKeysFrom) > 0)"
+            },
+            {
+             "message": "matches must not contain duplicate usernames",
+             "rule": "!has(self.matches) || self.matches.all(m, self.matches.exists_one(n, n.username == m.username))"
+            }
+           ]
           },
           "maxItems": 16,
           "minItems": 1,
@@ -174,6 +307,10 @@
        "status": {
         "description": "status defines the observed state of SSHRoute",
         "properties": {
+         "endpoint": {
+          "description": "endpoint is the primary SSH URI for this route (from the first accepted\nparent gateway with a known address).",
+          "type": "string"
+         },
          "parents": {
           "description": "parents reports the state of the route on each parent gateway.",
           "items": {
@@ -242,20 +379,30 @@
              "description": "controllerName of the controller that wrote the status.",
              "type": "string"
             },
+            "endpoint": {
+             "description": "endpoint is the SSH URI for this route on this gateway\n(e.g. \"ssh://user@ssh.example.com:2222\"), populated when accepted and\nthe gateway reports an address.",
+             "type": "string"
+            },
             "parentRef": {
              "description": "parentRef is the gateway the status is about.",
              "properties": {
               "name": {
                "description": "name of the SSHGateway.",
+               "maxLength": 253,
                "minLength": 1,
+               "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
                "type": "string"
               },
               "namespace": {
-               "description": "namespace of the SSHGateway. Defaults to the route's namespace.",
+               "description": "namespace of the SSHGateway. Defaults to the gateway namespace.",
+               "maxLength": 63,
+               "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
                "type": "string"
               },
               "sectionName": {
                "description": "sectionName is the listener of the gateway. Defaults to every listener.",
+               "maxLength": 63,
+               "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
                "type": "string"
               }
              },

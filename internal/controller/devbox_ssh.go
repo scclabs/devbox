@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -69,14 +70,19 @@ type sshSecretCacheKey struct {
 	uid       types.UID
 }
 
+type sshSecretCacheEntry struct {
+	authorizedKeysHash [32]byte
+	hostPublicKey      string
+}
+
 const (
 	maxSSHSecretCacheEntries = 100_000
 	sshSecretCreateAttempts  = 3
 )
 
-func (r *DevBoxReconciler) sshSecretCache() *boundedLRU[sshSecretCacheKey, [32]byte] {
+func (r *DevBoxReconciler) sshSecretCache() *boundedLRU[sshSecretCacheKey, sshSecretCacheEntry] {
 	r.sshSecretHashesOnce.Do(func() {
-		r.sshSecretHashes = newBoundedLRU[sshSecretCacheKey, [32]byte](maxSSHSecretCacheEntries)
+		r.sshSecretHashes = newBoundedLRU[sshSecretCacheKey, sshSecretCacheEntry](maxSSHSecretCacheEntries)
 	})
 	return r.sshSecretHashes
 }
@@ -92,6 +98,22 @@ func (r *DevBoxReconciler) clearSSHSecretCache(box *devpilotv1alpha1.DevBox) {
 	})
 }
 
+func extractHostPublicKey(secret *corev1.Secret) (string, error) {
+	if secret == nil {
+		return "", fmt.Errorf("SSH host key secret is nil")
+	}
+	if rawPub := strings.TrimSpace(string(secret.Data[SSHHostKeyPubKey])); rawPub != "" {
+		if pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(rawPub)); err == nil && pub != nil {
+			return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))), nil
+		}
+	}
+	signer, err := sshhost.ParseHostKey(secret.Data[SSHHostKeyKey])
+	if err != nil {
+		return "", fmt.Errorf("extract SSH public host key from secret %s: %w", secret.Name, err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), nil
+}
+
 // ensureSSHSecret creates the host key on first use and keeps authorized_keys
 // in step with the spec.
 //
@@ -105,25 +127,120 @@ func (r *DevBoxReconciler) ensureSSHSecret(ctx context.Context, box *devpilotv1a
 func (r *DevBoxReconciler) ensureSSHSecretWithPod(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod,
 ) (*corev1.Secret, error) {
+	sec, _, err := r.ensureSSHSecretAndHostKey(ctx, box, pod)
+	return sec, err
+}
+
+func validateUserSSHKeys(box *devpilotv1alpha1.DevBox) error {
+	if box == nil || box.Spec.Access.SSH == nil {
+		return nil
+	}
+	for i, key := range box.Spec.Access.SSH.AuthorizedKeys {
+		if err := policy.ValidateSSHAuthorizedKey(key); err != nil {
+			return fmt.Errorf("access.ssh.authorizedKeys[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func (r *DevBoxReconciler) setSSHSecretCacheEntry(
+	box *devpilotv1alpha1.DevBox,
+	cacheKey sshSecretCacheKey,
+	wantedHash [32]byte,
+	hostPub string,
+) {
+	if box.UID == "" {
+		return
+	}
+	r.sshSecretCache().Set(cacheKey, sshSecretCacheEntry{
+		authorizedKeysHash: wantedHash,
+		hostPublicKey:      hostPub,
+	})
+}
+
+func (r *DevBoxReconciler) createSSHHostKeySecret(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, name string, wanted []byte,
+) (secret *corev1.Secret, hostPub string, retry bool, err error) {
+	private, public, genErr := sshhost.GenerateHostKey("devpilot:" + box.Name)
+	if genErr != nil {
+		return nil, "", false, fmt.Errorf("generate SSH host key for %s: %w", box.Name, genErr)
+	}
+	secret = &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: box.Namespace,
+			Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			SSHHostKeyKey:      private,
+			SSHHostKeyPubKey:   public,
+			SSHAuthorizedKeyID: wanted,
+		},
+	}
+	if ownerErr := ctrlSetOwner(secret, box, r.Scheme); ownerErr != nil {
+		return nil, "", false, fmt.Errorf("set owner reference on secret %s: %w", name, ownerErr)
+	}
+	if createErr := r.Create(ctx, secret); createErr != nil {
+		return nil, "", isAlreadyExists(createErr), fmt.Errorf("create secret %s: %w", name, createErr)
+	}
+	hostPub, pubErr := extractHostPublicKey(secret)
+	if pubErr != nil {
+		return nil, "", false, pubErr
+	}
+	logf.FromContext(ctx).Info("Created SSH host key", "secret", name)
+	return secret, hostPub, false, nil
+}
+
+func (r *DevBoxReconciler) updateSSHSecretAuthorizedKeys(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, secret *corev1.Secret, wanted []byte,
+) (hostPub string, retry bool, err error) {
+	name := secret.Name
+	if !isOwnedByDevBox(secret, box) {
+		// A tenant that pre-created this name or another DevBox's Secret must
+		// not have its key served as this DevBox's platform host key.
+		return "", false, fmt.Errorf("%w: secret %s already exists and is not managed by devbox %s; delete or rename it to let devbox create the host key",
+			errResourceNotOwned, name, box.Name)
+	}
+	if _, ok := secret.Data[SSHHostKeyKey]; !ok {
+		// Overwriting would invalidate every known_hosts entry the user has
+		// accumulated. Deleting the secret is the deliberate way to rotate.
+		return "", false, fmt.Errorf("secret %s has no %s; delete it to regenerate the host key",
+			name, SSHHostKeyKey)
+	}
+	hostPub, err = extractHostPublicKey(secret)
+	if err != nil {
+		return "", false, err
+	}
+	if bytes.Equal(secret.Data[SSHAuthorizedKeyID], wanted) {
+		return hostPub, false, nil
+	}
+	secret.Data[SSHAuthorizedKeyID] = wanted
+	if updateErr := r.Update(ctx, secret); updateErr != nil {
+		return "", isConflict(updateErr), fmt.Errorf("update authorized keys in secret %s: %w", name, updateErr)
+	}
+	logf.FromContext(ctx).Info("Updated SSH authorized keys", "secret", name)
+	return hostPub, false, nil
+}
+
+func (r *DevBoxReconciler) ensureSSHSecretAndHostKey(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod,
+) (*corev1.Secret, string, error) {
 	log := logf.FromContext(ctx)
 	name := box.Name + SSHSecretSuffix
 
-	if box.Spec.Access.SSH != nil {
-		for i, key := range box.Spec.Access.SSH.AuthorizedKeys {
-			if err := policy.ValidateSSHAuthorizedKey(key); err != nil {
-				return nil, fmt.Errorf("access.ssh.authorizedKeys[%d]: %w", i, err)
-			}
-		}
+	if err := validateUserSSHKeys(box); err != nil {
+		return nil, "", err
 	}
 
 	gatewayKeys, err := r.gatewayTrustedKeys(ctx)
 	if client.IgnoreNotFound(err) != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err != nil {
-		// A missing ConfigMap only costs gateway logins; holding the pod back
+		// A missing source only costs gateway logins; holding the pod back
 		// for it would cost the user's direct logins too.
-		log.Info("SSH gateway keys not found; rendering user keys only", "configMap", r.Config.SSHGatewayTrustedKeys)
+		log.Info("SSH gateway keys not found; rendering user keys only", "source", r.trustedKeysTargetDescription())
 	}
 	wanted := authorizedKeysData(box, gatewayKeys)
 	wantedHash := sha256.Sum256(wanted)
@@ -135,8 +252,10 @@ func (r *DevBoxReconciler) ensureSSHSecretWithPod(
 	if pod != nil && box.UID != "" &&
 		box.Status.Phase == devpilotv1alpha1.PhaseRunning &&
 		box.Status.ObservedGeneration == box.Generation {
-		if prevHash, ok := r.sshSecretCache().Get(cacheKey); ok && prevHash == wantedHash {
-			return nil, nil
+		if prev, ok := r.sshSecretCache().Get(cacheKey); ok &&
+			prev.authorizedKeysHash == wantedHash &&
+			prev.hostPublicKey != "" {
+			return nil, prev.hostPublicKey, nil
 		}
 	}
 
@@ -144,76 +263,31 @@ func (r *DevBoxReconciler) ensureSSHSecretWithPod(
 		secret := &corev1.Secret{}
 		getErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, secret)
 		if isNotFound(getErr) {
-			private, public, genErr := sshhost.GenerateHostKey("devpilot:" + box.Name)
-			if genErr != nil {
-				return nil, fmt.Errorf("generate SSH host key for %s: %w", box.Name, genErr)
-			}
-			secret = &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      name,
-					Namespace: box.Namespace,
-					Labels:    map[string]string{LabelManagedBy: ValueManagedBy, LabelDevBoxName: box.Name},
-				},
-				Type: corev1.SecretTypeOpaque,
-				Data: map[string][]byte{
-					SSHHostKeyKey:      private,
-					SSHHostKeyPubKey:   public,
-					SSHAuthorizedKeyID: wanted,
-				},
-			}
-			if ownerErr := ctrlSetOwner(secret, box, r.Scheme); ownerErr != nil {
-				return nil, fmt.Errorf("set owner reference on secret %s: %w", name, ownerErr)
-			}
-			if createErr := r.Create(ctx, secret); createErr != nil {
-				if isAlreadyExists(createErr) && attempt+1 < sshSecretCreateAttempts {
+			created, hostPub, retry, createErr := r.createSSHHostKeySecret(ctx, box, name, wanted)
+			if createErr != nil {
+				if retry && attempt+1 < sshSecretCreateAttempts {
 					continue
 				}
-				return nil, fmt.Errorf("create secret %s: %w", name, createErr)
+				return nil, "", createErr
 			}
-			log.Info("Created SSH host key", "secret", name)
-			if box.UID != "" {
-				r.sshSecretCache().Set(cacheKey, wantedHash)
-			}
-			return secret, nil
+			r.setSSHSecretCacheEntry(box, cacheKey, wantedHash, hostPub)
+			return created, hostPub, nil
 		}
 		if getErr != nil {
-			return nil, fmt.Errorf("get secret %s: %w", name, getErr)
+			return nil, "", fmt.Errorf("get secret %s: %w", name, getErr)
 		}
 
-		if !isOwnedByDevBox(secret, box) {
-			// A tenant that pre-created this name or another DevBox's Secret must
-			// not have its key served as this DevBox's platform host key.
-			return nil, fmt.Errorf("%w: secret %s already exists and is not managed by devbox %s; delete or rename it to let devbox create the host key",
-				errResourceNotOwned, name, box.Name)
-		}
-
-		if _, ok := secret.Data[SSHHostKeyKey]; !ok {
-			// Overwriting would invalidate every known_hosts entry the user has
-			// accumulated. Deleting the secret is the deliberate way to rotate.
-			return nil, fmt.Errorf("secret %s has no %s; delete it to regenerate the host key",
-				name, SSHHostKeyKey)
-		}
-
-		if bytes.Equal(secret.Data[SSHAuthorizedKeyID], wanted) {
-			if box.UID != "" {
-				r.sshSecretCache().Set(cacheKey, wantedHash)
-			}
-			return secret, nil
-		}
-		secret.Data[SSHAuthorizedKeyID] = wanted
-		if updateErr := r.Update(ctx, secret); updateErr != nil {
-			if isConflict(updateErr) && attempt+1 < sshSecretCreateAttempts {
+		hostPub, retry, updateErr := r.updateSSHSecretAuthorizedKeys(ctx, box, secret, wanted)
+		if updateErr != nil {
+			if retry && attempt+1 < sshSecretCreateAttempts {
 				continue
 			}
-			return nil, fmt.Errorf("update authorized keys in secret %s: %w", name, updateErr)
+			return nil, "", updateErr
 		}
-		log.Info("Updated SSH authorized keys", "secret", name)
-		if box.UID != "" {
-			r.sshSecretCache().Set(cacheKey, wantedHash)
-		}
-		return secret, nil
+		r.setSSHSecretCacheEntry(box, cacheKey, wantedHash, hostPub)
+		return secret, hostPub, nil
 	}
-	return nil, fmt.Errorf("reconcile secret %s: exhausted retries", name)
+	return nil, "", fmt.Errorf("reconcile secret %s: exhausted retries", name)
 }
 
 // authorizedKeysData renders the spec keys, then the SSH gateway's keys, as an

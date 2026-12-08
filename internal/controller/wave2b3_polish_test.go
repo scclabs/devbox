@@ -102,7 +102,10 @@ func TestRVFenceAndSSHSecretCacheConcurrentRace(t *testing.T) {
 				if j%2 == 0 {
 					r.clearSSHSecretCache(box)
 				} else {
-					r.sshSecretCache().Set(cacheKey, [32]byte{byte(id), byte(j)})
+					r.sshSecretCache().Set(cacheKey, sshSecretCacheEntry{
+						authorizedKeysHash: [32]byte{byte(id), byte(j)},
+						hostPublicKey:      "ssh-ed25519 AAAA",
+					})
 				}
 			}
 		}(i)

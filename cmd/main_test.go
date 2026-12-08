@@ -21,8 +21,15 @@ import (
 	"slices"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 	"github.com/scclabs/devbox/internal/controller"
+)
+
+const (
+	testInitImageArg   = "--devbox-init-image=ghcr.io/scclabs/devbox-init:v1"
+	testSSHGWNamespace = "sshgw-system"
 )
 
 func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
@@ -33,7 +40,7 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 	var flags managerFlags
 	flags.bind(fs)
 
-	if err := fs.Parse([]string{"--devbox-init-image=ghcr.io/scclabs/devbox-init:v1"}); err != nil {
+	if err := fs.Parse([]string{testInitImageArg}); err != nil {
 		t.Fatalf("Parse(defaults) error = %v", err)
 	}
 	cfg, err := flags.buildOperatorConfig()
@@ -65,7 +72,7 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 	var custom managerFlags
 	custom.bind(fs2)
 	err = fs2.Parse([]string{
-		"--devbox-init-image=ghcr.io/scclabs/devbox-init:v1",
+		testInitImageArg,
 		"--retention-reclaim=trash",
 		"--retention-trash-label=custom.example.com/expire-at",
 		"--commit-allow-legacy-project-secret=true",
@@ -121,5 +128,77 @@ func TestResolveWakeAuthTokenPrecedence(t *testing.T) {
 	t.Setenv("DEVBOX_WAKE_AUTH_TOKEN", "")
 	if got := resolveWakeAuthToken(""); got != "legacy-env" {
 		t.Fatalf("WAKE_AUTH_TOKEN fallback = %q, want legacy-env", got)
+	}
+}
+
+func TestManagerFlagsSSHGatewaySectionAndTrustedKeys(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantSec  string
+		wantKind string
+		wantRef  types.NamespacedName
+		wantErr  bool
+	}{
+		{
+			name:     "secret prefix and section",
+			args:     []string{"--access-ssh-section=ssh", "--ssh-gateway-trusted-keys=secret/sshgw-system/sshgw-identity"},
+			wantSec:  "ssh",
+			wantKind: controller.TrustedKeysKindSecret,
+			wantRef:  types.NamespacedName{Namespace: testSSHGWNamespace, Name: "sshgw-identity"},
+		},
+		{
+			name:     "configmap prefix",
+			args:     []string{"--ssh-gateway-trusted-keys=configmap/sshgw-system/keys"},
+			wantKind: controller.TrustedKeysKindConfigMap,
+			wantRef:  types.NamespacedName{Namespace: testSSHGWNamespace, Name: "keys"},
+		},
+		{
+			name:    "legacy unprefixed",
+			args:    []string{"--ssh-gateway-trusted-keys=sshgw-system/keys"},
+			wantRef: types.NamespacedName{Namespace: testSSHGWNamespace, Name: "keys"},
+		},
+		{
+			name:    "invalid section",
+			args:    []string{"--access-ssh-section=SSH_INVALID"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid trusted keys prefix",
+			args:    []string{"--ssh-gateway-trusted-keys=pod/sshgw-system/keys"},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fs := flag.NewFlagSet("manager-ssh", flag.ContinueOnError)
+			var f managerFlags
+			f.bind(fs)
+			args := append([]string{testInitImageArg}, tc.args...)
+			if err := fs.Parse(args); err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			cfg, err := f.buildOperatorConfig()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got cfg=%+v", cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildOperatorConfig() error = %v", err)
+			}
+			if cfg.AccessSSHSection != tc.wantSec ||
+				cfg.SSHGatewayTrustedKeysKind != tc.wantKind ||
+				cfg.SSHGatewayTrustedKeys != tc.wantRef {
+				t.Fatalf("got (sec=%q, kind=%q, ref=%v), want (sec=%q, kind=%q, ref=%v)",
+					cfg.AccessSSHSection, cfg.SSHGatewayTrustedKeysKind, cfg.SSHGatewayTrustedKeys,
+					tc.wantSec, tc.wantKind, tc.wantRef)
+			}
+		})
 	}
 }

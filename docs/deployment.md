@@ -65,8 +65,8 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `admissionPolicy.nri.enabled` / `exemptUsers` | `false` / `[]` | K8s ≥ 1.30 `ValidatingAdmissionPolicy`，禁止非控制器主体在 Pod 上注入 `overlay/docker/resview.nri.scclabs.dev/*` 注解 |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |
 | `access.tcpGateway` / `tcpSection` / `tcpHost` / `tcpPublicPort` | `""` / `""` / `""` / `0` | `--access-tcp-gateway` / `--access-tcp-section` / `--access-tcp-host` / `--access-tcp-public-port`（`tcpHost`/`tcpPublicPort` 留空时自动读取 Gateway 地址与监听器端口） |
-| `access.sshGateway` / `sshTrustedKeys` | `""` / `""` | `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` |
-| `access.domain` / `scheme` / `publicPort` / `sshHost` | `""` / `""` / `0` / `""` | `--access-domain`（主机名 `<port>-<devbox>-<namespace>-<hash>.<domain>`）/ `--access-scheme` / `--access-public-port` / `--access-ssh-host` |
+| `access.sshGateway` / `sshSection` / `sshTrustedKeys` | `""` / `""` / `""` | `--access-ssh-gateway` / `--access-ssh-section` / `--ssh-gateway-trusted-keys`（支持 `secret/`/`configmap/` 前缀；留空自动发现 `<ssh-gateway-ns>/sshgw-identity` Secret） |
+| `access.domain` / `scheme` / `publicPort` / `sshHost` | `""` / `""` / `0` / `""` | `--access-domain`（主机名 `<port>-<devbox>-<namespace>-<hash>.<domain>`）/ `--access-scheme` / `--access-public-port` / `--access-ssh-host`（空则优先取 `SSHRoute` 端点，再回退 `SSHGateway` 地址） |
 | `access.gateway.create` | `false` | 由 Chart 创建 Gateway（同时门控 `access.gateway.tls.certManager` 证书渲染） |
 | `access.gateway.name` / `gatewayClassName` / `port` | `devbox` / `""` / `2233` | Chart 创建的 Gateway；`create: true` 时**必须显式指定 `gatewayClassName`**（否则 Helm 渲染报错） |
 | `access.gateway.tls.enabled` / `tls.secretName` | `false` / `<name>-tls` | Gateway listener TLS |
@@ -150,8 +150,8 @@ extraArgs:
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |
 | `--access-tcp-gateway` / `--access-tcp-section` | 空 | TCP 端口 `TCPRoute` 绑定网关与监听器 |
 | `--access-tcp-host` / `--access-tcp-public-port` | 空 / `0` | 覆盖 `protocol: TCP` 发布的公网地址/端口；为空时自动从 TCP Gateway 状态与监听器发现 |
-| `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址 |
-| `--access-ssh-gateway` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由与网关公钥 |
+| `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址（SSH 空时优先读取 `SSHRoute.status.parents[].endpoint`，再回退 `SSHGateway.status.addresses[0]`） |
+| `--access-ssh-gateway` / `--access-ssh-section` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由、监听器 `sectionName` 与网关身份公钥源（支持 `secret/<ns>/<name>`、`configmap/<ns>/<name>`、`ns/name`；留空自动发现 `<ssh-gateway-ns>/sshgw-identity`） |
 
 另支持 controller-runtime 的 zap 参数（`--zap-log-level`、`--zap-devel` 等）。已移除废弃参数 `--commit-freeze-timeout`（在线冻结超时由底层 CSI 驱动控制）。
 

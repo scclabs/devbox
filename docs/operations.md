@@ -105,7 +105,7 @@ kubectl delete devbox <name>
 未设置 `--default-root-disk-storage-class`，且 DevBox / 模板均未写 `rootDisk.storageClassName`。Operator 不会回退到集群默认 StorageClass。
 
 **SSH / SFTP 连不上**
-确认 `access.ssh.authorizedKeys` 非空、Pod 为 `Running`（启用 SSH 时自动带 TCP `:22` 就绪探针）；未配置网关时用 `kubectl devbox ssh <name>` 或 `port-forward svc/<name> 2222:22`。HostKey 轮换后客户端需清理 `known_hosts`。开启非 root `spec.security` 后 SFTP 通过独立降权进程运行，需确认目标目录对 `runAsUser`/`fsGroup` 可访问。
+确认 `access.ssh.authorizedKeys` 非空（仅支持 Ed25519、ECDSA、SK 与 2048–8192 位 RSA，无 options/证书/DSA）、Pod 为 `Running`（启用 SSH 时自动带 TCP `:22` 就绪探针）；未配置网关时用 `kubectl devbox ssh <name>` 或 `port-forward svc/<name> 2222:22`。若通过 `sshgw` 接入，检查 `kubectl describe sshroute <name>`（`Accepted`、`ResolvedRefs`、目标命名空间 `SSHAccessPolicy` 与 `<name>-hostkey` 中是否已同步 `sshgw-identity` 公钥）及 `NetworkPolicy` 是否放行网关命名空间；注意 `sshgw` 仅代理 `session` 通道（Shell/`exec`/SFTP），需要 `-L` / `-R` / `-A` 转发时请使用 `kubectl devbox ssh <name> --port-forward`。HostKey 轮换后客户端需清理 `known_hosts`。开启非 root `spec.security` 后 SFTP 通过独立降权进程运行，需确认目标目录对 `runAsUser`/`fsGroup` 可访问。
 
 **`import torch` 很慢或首次启动很久**
 查看 `status.imageCacheState`：`ColdPulling` 说明节点无缓存。确认 `stickyNodeAffinity` 开启、节点 containerd 保留压缩层（`discard_unpacked_layers = false`）、`ImagePrewarm` 已覆盖常用底座、镜像体积达到阈值时 `prepull` 生效。

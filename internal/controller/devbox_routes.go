@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -65,6 +66,16 @@ const (
 	SSHBackendUser = "root"
 	// GatewayTrustedKeysKey is the ConfigMap entry holding the gateway keys.
 	GatewayTrustedKeysKey = "authorized_keys"
+	// SSHGatewayIdentitySecretName is the default sshgw backend identity Secret.
+	SSHGatewayIdentitySecretName = "sshgw-identity"
+	// GatewayIdentityAuthorizedKeysKey holds the aggregated active+next/previous
+	// public keys in sshgw-identity during normal operation and 3-phase rotation.
+	GatewayIdentityAuthorizedKeysKey = "authorized-publickeys"
+	// GatewayIdentityPublicKeyKey holds the active public key in sshgw-identity.
+	GatewayIdentityPublicKeyKey = "ssh-publickey"
+	// sshGatewayKeysPollInterval bounds how quickly gateway identity key rotations
+	// propagate to existing DevBox hostkey Secrets and authorized_keys files.
+	sshGatewayKeysPollInterval = 15 * time.Second
 
 	gatewayAPIGroup = "gateway.networking.k8s.io"
 	sshgwGroup      = "sshgw.scclabs.dev"
@@ -105,8 +116,9 @@ var (
 )
 
 type gatewayKeysSnapshot struct {
-	lines []string
-	ids   map[string]struct{}
+	lines  []string
+	ids    map[string]struct{}
+	digest [32]byte
 }
 
 type tcpGatewayInfo struct {
@@ -117,6 +129,8 @@ type tcpGatewayInfo struct {
 type routeMetadataCache struct {
 	mu         sync.RWMutex
 	keysRef    types.NamespacedName
+	keysKind   string
+	keysAuto   bool
 	keysVal    gatewayKeysSnapshot
 	keysErr    error
 	keysExp    time.Time
@@ -164,9 +178,10 @@ func (r *DevBoxReconciler) ownedRouteKinds(mapper meta.RESTMapper) []schema.Grou
 
 // routeOutcome is one route's contribution to the AccessReady condition.
 type routeOutcome struct {
-	ready   bool
-	reason  string
-	message string
+	ready    bool
+	reason   string
+	message  string
+	endpoint string
 }
 
 // reconcileRoutes keeps the operator's HTTPRoutes, GRPCRoutes, TCPRoutes and
@@ -175,6 +190,10 @@ type routeOutcome struct {
 // error leaves the workload alone; the caller retries, and AccessReady says
 // what is wrong.
 func (r *DevBoxReconciler) reconcileRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	return r.reconcileRoutesWithHostKey(ctx, box, "")
+}
+
+func (r *DevBoxReconciler) reconcileRoutesWithHostKey(ctx context.Context, box *devpilotv1alpha1.DevBox, hostPublicKey string) error {
 	if !r.Config.NorthboundEnabled() {
 		// Someone else may own routing and status.endpoints; touch neither.
 		return nil
@@ -200,7 +219,7 @@ func (r *DevBoxReconciler) reconcileRoutes(ctx context.Context, box *devpilotv1a
 		endpoints.Ports = ports
 	}
 	if r.Config.AccessSSHGateway.Name != "" {
-		addr, out, err := r.reconcileSSHRoute(ctx, box)
+		addr, out, err := r.reconcileSSHRoute(ctx, box, hostPublicKey)
 		if out != nil {
 			outcomes = append(outcomes, *out)
 		}
@@ -283,7 +302,7 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 		wanted[gvk] = append(wanted[gvk], name)
 		host := publishedHost(box, port.Name, domain)
 		route := r.desiredHTTPRoute(box, gvk, name, host, port)
-		out, err := r.applyRoute(ctx, box, route, r.Config.AccessHTTPGateway)
+		out, err := r.applyRoute(ctx, box, route, r.Config.AccessHTTPGateway, r.Config.AccessHTTPSection)
 		outcomes = append(outcomes, out)
 		if err != nil {
 			errs = append(errs, err)
@@ -327,7 +346,7 @@ func (r *DevBoxReconciler) reconcileTCPRoutes(ctx context.Context, box *devpilot
 		}
 		wanted = append(wanted, name)
 		route := r.desiredTCPRoute(box, name, port)
-		out, err := r.applyRoute(ctx, box, route, r.Config.AccessTCPGateway)
+		out, err := r.applyRoute(ctx, box, route, r.Config.AccessTCPGateway, r.Config.AccessTCPSection)
 		outcomes = append(outcomes, out)
 		if err != nil {
 			errs = append(errs, err)
@@ -368,7 +387,7 @@ func (r *DevBoxReconciler) reconcileTCPRoutes(ctx context.Context, box *devpilot
 
 // reconcileSSHRoute applies the DevBox's SSHRoute, or withdraws it when SSH has
 // no user authorized keys. It returns the published address.
-func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv1alpha1.DevBox) (string, *routeOutcome, error) {
+func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv1alpha1.DevBox, hostPublicKey string) (string, *routeOutcome, error) {
 	if !r.routeAPIAvailable(sshRouteGVK) {
 		if !sshEnabled(box) {
 			return "", nil, nil
@@ -396,13 +415,19 @@ func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv
 			message: "spec.access.ssh.authorizedKeys contains no user keys, so the SSH gateway has nobody to admit"}, nil
 	}
 
-	route := r.desiredSSHRoute(box, userKeys)
-	out, err := r.applyRoute(ctx, box, route, r.Config.AccessSSHGateway)
+	route := r.desiredSSHRoute(box, userKeys, hostPublicKey)
+	out, err := r.applyRoute(ctx, box, route, r.Config.AccessSSHGateway, r.Config.AccessSSHSection)
 	if err != nil {
 		return "", &out, err
 	}
 	if out.reason == reasonResourceConflict {
 		return "", &out, nil
+	}
+	if host := strings.TrimSpace(r.Config.AccessSSHHost); host != "" {
+		return publishedSSHEndpoint(publishedSSHUsername(box), host), &out, nil
+	}
+	if out.endpoint != "" {
+		return out.endpoint, &out, nil
 	}
 	host, err := r.sshGatewayAddress(ctx)
 	if err != nil {
@@ -517,26 +542,35 @@ func (r *DevBoxReconciler) desiredTCPRoute(box *devpilotv1alpha1.DevBox, name st
 }
 
 // desiredSSHRoute renders the DevBox's SSHRoute: the gateway admits the user's
-// keys under <devbox>-<namespace> and logs in to the access Service as root.
-func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKeys []string) *unstructured.Unstructured {
+// keys under <devbox>-<namespace>-<hash> and logs in to the access Service as
+// root, pinning the DevBox's public host key inline when available.
+func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKeys []string, hostPublicKey string) *unstructured.Unstructured {
 	obj := routeObject(box, sshRouteGVK, box.Name, "")
 	keys := make([]any, 0, len(userKeys))
 	for _, key := range userKeys {
 		keys = append(keys, key)
 	}
+	parent := map[string]any{
+		fieldName:      r.Config.AccessSSHGateway.Name,
+		fieldNamespace: r.Config.AccessSSHGateway.Namespace,
+	}
+	if section := strings.TrimSpace(r.Config.AccessSSHSection); section != "" {
+		parent["sectionName"] = section
+	}
+	backend := map[string]any{
+		fieldName:  box.Name,
+		fieldPort:  int64(SSHPort),
+		"username": SSHBackendUser,
+	}
+	if hk := strings.TrimSpace(hostPublicKey); hk != "" {
+		backend["hostKey"] = hk
+	}
 	obj.Object[fieldSpec] = map[string]any{
-		fieldParentRefs: []any{map[string]any{
-			fieldName:      r.Config.AccessSSHGateway.Name,
-			fieldNamespace: r.Config.AccessSSHGateway.Namespace,
-		}},
+		fieldParentRefs: []any{parent},
 		fieldRules: []any{map[string]any{
 			"matches":        []any{map[string]any{"username": publishedSSHUsername(box)}},
 			"authorizedKeys": keys,
-			fieldBackendRefs: []any{map[string]any{
-				fieldName:  box.Name,
-				fieldPort:  int64(SSHPort),
-				"username": SSHBackendUser,
-			}},
+			fieldBackendRefs: []any{backend},
 		}},
 	}
 	return obj
@@ -550,6 +584,7 @@ func (r *DevBoxReconciler) applyRoute(
 	box *devpilotv1alpha1.DevBox,
 	route *unstructured.Unstructured,
 	gateway types.NamespacedName,
+	section string,
 ) (routeOutcome, error) {
 	gvk := route.GroupVersionKind()
 	kind, name := route.GetKind(), route.GetName()
@@ -590,7 +625,7 @@ func (r *DevBoxReconciler) applyRoute(
 			}, nil
 		}
 		if routeMatchesDesired(existing, route) {
-			return routeAcceptance(existing, gateway), nil
+			return routeAcceptanceForSection(existing, gateway, section), nil
 		}
 	}
 
@@ -599,7 +634,7 @@ func (r *DevBoxReconciler) applyRoute(
 		return routeOutcome{reason: reasonRouteApplyFailed,
 			message: fmt.Sprintf("apply %s %s: %v", kind, name, err)}, fmt.Errorf("apply %s %s: %w", kind, name, err)
 	}
-	return routeAcceptance(route, gateway), nil
+	return routeAcceptanceForSection(route, gateway, section), nil
 }
 
 func routeMatchesDesired(existing, desired *unstructured.Unstructured) bool {
@@ -648,7 +683,12 @@ func devBoxRoutePredicate() predicate.Predicate {
 // API and sshgw report the same shape: status.parents[].conditions with
 // Accepted and ResolvedRefs.
 func routeAcceptance(route *unstructured.Unstructured, gateway types.NamespacedName) routeOutcome {
+	return routeAcceptanceForSection(route, gateway, "")
+}
+
+func routeAcceptanceForSection(route *unstructured.Unstructured, gateway types.NamespacedName, section string) routeOutcome {
 	kind, name := route.GetKind(), route.GetName()
+	trimmedSection := strings.TrimSpace(section)
 	parents, _, _ := unstructured.NestedSlice(route.Object, "status", "parents")
 	for _, raw := range parents {
 		parent, ok := raw.(map[string]any)
@@ -657,10 +697,14 @@ func routeAcceptance(route *unstructured.Unstructured, gateway types.NamespacedN
 		}
 		refName, _, _ := unstructured.NestedString(parent, "parentRef", fieldName)
 		refNamespace, _, _ := unstructured.NestedString(parent, "parentRef", fieldNamespace)
+		refSection, _, _ := unstructured.NestedString(parent, "parentRef", "sectionName")
 		if refNamespace == "" {
 			refNamespace = route.GetNamespace()
 		}
 		if refName != gateway.Name || refNamespace != gateway.Namespace {
+			continue
+		}
+		if trimmedSection != "" && refSection != trimmedSection {
 			continue
 		}
 		conditions, _, _ := unstructured.NestedSlice(parent, "conditions")
@@ -675,7 +719,8 @@ func routeAcceptance(route *unstructured.Unstructured, gateway types.NamespacedN
 					message: fmt.Sprintf("%s %s: %s=%s (%s) %s", kind, name, condType, status, reason, message)}
 			}
 		}
-		return routeOutcome{ready: true}
+		endpoint, _, _ := unstructured.NestedString(parent, "endpoint")
+		return routeOutcome{ready: true, endpoint: strings.TrimSpace(endpoint)}
 	}
 	return routeOutcome{reason: reasonRoutePending,
 		message: fmt.Sprintf("%s %s: waiting for gateway %s to accept the route", kind, name, gateway)}
@@ -725,11 +770,35 @@ func (r *DevBoxReconciler) pruneRoutes(ctx context.Context, box *devpilotv1alpha
 	return errors.Join(errs...)
 }
 
+func (r *DevBoxReconciler) trustedKeysTarget() (kind string, ref types.NamespacedName, auto bool) {
+	if r.Config.SSHGatewayTrustedKeys.Name != "" {
+		return r.Config.SSHGatewayTrustedKeysKind, r.Config.SSHGatewayTrustedKeys, false
+	}
+	if r.Config.AccessSSHGateway.Name != "" && r.Config.AccessSSHGateway.Namespace != "" {
+		return TrustedKeysKindSecret, types.NamespacedName{
+			Namespace: r.Config.AccessSSHGateway.Namespace,
+			Name:      SSHGatewayIdentitySecretName,
+		}, true
+	}
+	return "", types.NamespacedName{}, false
+}
+
+func (r *DevBoxReconciler) trustedKeysTargetDescription() string {
+	kind, ref, _ := r.trustedKeysTarget()
+	if ref.Name == "" {
+		return ""
+	}
+	if kind == "" {
+		return ref.String()
+	}
+	return kind + "/" + ref.String()
+}
+
 // gatewayTrustedKeys reads the public keys the SSH gateway logs in to backends
 // with, cached briefly in memory with singleflight coalescing so thousands of
-// concurrent reconciles do not hammer the API server with uncached ConfigMap
-// reads. NotFound responses are cached for a short negative TTL (5s); transient
-// API errors are never cached.
+// concurrent reconciles do not hammer the API server with uncached reads.
+// NotFound responses are cached for a short negative TTL (5s); transient API
+// errors are never cached.
 func (r *DevBoxReconciler) gatewayTrustedKeys(ctx context.Context) ([]string, error) {
 	snap, err := r.gatewayTrustedKeysSnapshot(ctx)
 	if err != nil {
@@ -739,52 +808,261 @@ func (r *DevBoxReconciler) gatewayTrustedKeys(ctx context.Context) ([]string, er
 }
 
 func (r *DevBoxReconciler) gatewayTrustedKeysSnapshot(ctx context.Context) (gatewayKeysSnapshot, error) {
-	ref := r.Config.SSHGatewayTrustedKeys
+	return r.fetchGatewayTrustedKeysSnapshot(ctx, false)
+}
+
+func (r *DevBoxReconciler) refreshGatewayTrustedKeysSnapshot(ctx context.Context) (gatewayKeysSnapshot, error) {
+	return r.fetchGatewayTrustedKeysSnapshot(ctx, true)
+}
+
+func (r *DevBoxReconciler) fetchGatewayTrustedKeysSnapshot(ctx context.Context, forceRefresh bool) (gatewayKeysSnapshot, error) {
+	kind, ref, auto := r.trustedKeysTarget()
 	if ref.Name == "" {
 		return gatewayKeysSnapshot{}, nil
 	}
 	mc := r.metadataCache()
-	now := timeNow()
-	mc.mu.RLock()
-	if mc.keysRef == ref && now.Before(mc.keysExp) {
-		snap, cachedErr := mc.keysVal, mc.keysErr
+	if !forceRefresh {
+		now := timeNow()
+		mc.mu.RLock()
+		if mc.keysRef == ref && mc.keysKind == kind && mc.keysAuto == auto && now.Before(mc.keysExp) {
+			snap, cachedErr := mc.keysVal, mc.keysErr
+			mc.mu.RUnlock()
+			return snap, cachedErr
+		}
 		mc.mu.RUnlock()
-		return snap, cachedErr
 	}
-	mc.mu.RUnlock()
 
-	return mc.keysFlight.Do(ctx, ref.String(), func() (gatewayKeysSnapshot, error) {
+	flightKey := kind + ":" + ref.String()
+	if forceRefresh {
+		flightKey = "refresh:" + flightKey
+	}
+	return mc.keysFlight.Do(ctx, flightKey, func() (gatewayKeysSnapshot, error) {
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		cm := &corev1.ConfigMap{}
-		if err := r.reader().Get(fetchCtx, ref, cm); err != nil {
-			wrapped := fmt.Errorf("read SSH gateway keys %s: %w", ref, err)
-			if isNotFound(err) {
+		lines, cacheNeg, err := r.readTrustedKeyLines(fetchCtx, kind, ref, auto)
+		if err != nil {
+			if cacheNeg {
 				mc.mu.Lock()
 				mc.keysRef = ref
+				mc.keysKind = kind
+				mc.keysAuto = auto
 				mc.keysVal = gatewayKeysSnapshot{}
-				mc.keysErr = wrapped
+				mc.keysErr = err
 				mc.keysExp = timeNow().Add(gatewayMetadataNegativeCacheTTL)
 				mc.mu.Unlock()
 			}
-			return gatewayKeysSnapshot{}, wrapped
+			return gatewayKeysSnapshot{}, err
 		}
-		lines := authorizedKeyLines(cm.Data[GatewayTrustedKeysKey])
-		ids := make(map[string]struct{}, len(lines))
-		for _, line := range lines {
-			if id := keyIdentity(line); id != "" {
-				ids[id] = struct{}{}
-			}
+		if cacheNeg {
+			mc.mu.Lock()
+			mc.keysRef = ref
+			mc.keysKind = kind
+			mc.keysAuto = auto
+			mc.keysVal = gatewayKeysSnapshot{}
+			mc.keysErr = nil
+			mc.keysExp = timeNow().Add(gatewayMetadataNegativeCacheTTL)
+			mc.mu.Unlock()
+			return gatewayKeysSnapshot{}, nil
 		}
-		snap := gatewayKeysSnapshot{lines: lines, ids: ids}
+		snap := buildGatewayKeysSnapshot(lines)
 		mc.mu.Lock()
 		mc.keysRef = ref
+		mc.keysKind = kind
+		mc.keysAuto = auto
 		mc.keysVal = snap
 		mc.keysErr = nil
 		mc.keysExp = timeNow().Add(gatewayMetadataCacheTTL)
 		mc.mu.Unlock()
 		return snap, nil
 	})
+}
+
+func (r *DevBoxReconciler) readTrustedKeyLines(
+	ctx context.Context, kind string, ref types.NamespacedName, auto bool,
+) (lines []string, cacheNegative bool, err error) {
+	switch kind {
+	case TrustedKeysKindSecret:
+		sec := &corev1.Secret{}
+		getErr := r.reader().Get(ctx, ref, sec)
+		if getErr == nil {
+			return extractSecretTrustedKeyLines(sec), false, nil
+		}
+		if auto && (isNotFound(getErr) || apierrors.IsForbidden(getErr)) {
+			return nil, true, nil
+		}
+		return nil, isNotFound(getErr), fmt.Errorf("read SSH gateway keys %s: %w", ref, getErr)
+	case TrustedKeysKindConfigMap:
+		cm := &corev1.ConfigMap{}
+		getErr := r.reader().Get(ctx, ref, cm)
+		if getErr == nil {
+			return extractConfigMapTrustedKeyLines(cm), false, nil
+		}
+		return nil, isNotFound(getErr), fmt.Errorf("read SSH gateway keys %s: %w", ref, getErr)
+	default:
+		cm := &corev1.ConfigMap{}
+		cmErr := r.reader().Get(ctx, ref, cm)
+		if cmErr == nil {
+			return extractConfigMapTrustedKeyLines(cm), false, nil
+		}
+		if !isNotFound(cmErr) {
+			return nil, false, fmt.Errorf("read SSH gateway keys %s: %w", ref, cmErr)
+		}
+		sec := &corev1.Secret{}
+		secErr := r.reader().Get(ctx, ref, sec)
+		if secErr == nil {
+			return extractSecretTrustedKeyLines(sec), false, nil
+		}
+		if isNotFound(secErr) {
+			return nil, true, fmt.Errorf("read SSH gateway keys %s: %w", ref, cmErr)
+		}
+		return nil, false, fmt.Errorf("read SSH gateway keys secret %s: %w", ref, secErr)
+	}
+}
+
+func extractSecretTrustedKeyLines(sec *corev1.Secret) []string {
+	if sec == nil || len(sec.Data) == 0 {
+		return nil
+	}
+	for _, key := range []string{
+		GatewayIdentityAuthorizedKeysKey,
+		GatewayIdentityPublicKeyKey,
+		GatewayTrustedKeysKey,
+	} {
+		if lines := authorizedKeyLines(string(sec.Data[key])); len(lines) > 0 {
+			return lines
+		}
+	}
+	return nil
+}
+
+func extractConfigMapTrustedKeyLines(cm *corev1.ConfigMap) []string {
+	if cm == nil || len(cm.Data) == 0 {
+		return nil
+	}
+	for _, key := range []string{
+		GatewayTrustedKeysKey,
+		GatewayIdentityAuthorizedKeysKey,
+		GatewayIdentityPublicKeyKey,
+	} {
+		if lines := authorizedKeyLines(cm.Data[key]); len(lines) > 0 {
+			return lines
+		}
+	}
+	return nil
+}
+
+func buildGatewayKeysSnapshot(lines []string) gatewayKeysSnapshot {
+	if len(lines) == 0 {
+		return gatewayKeysSnapshot{}
+	}
+	ids := make(map[string]struct{}, len(lines))
+	uniqueLines := make([]string, 0, len(lines))
+	sortedIDs := make([]string, 0, len(lines))
+	for _, line := range lines {
+		id := keyIdentity(line)
+		if id == "" {
+			continue
+		}
+		if _, dup := ids[id]; dup {
+			continue
+		}
+		ids[id] = struct{}{}
+		uniqueLines = append(uniqueLines, line)
+		sortedIDs = append(sortedIDs, id)
+	}
+	if len(sortedIDs) == 0 {
+		return gatewayKeysSnapshot{}
+	}
+	slices.Sort(sortedIDs)
+	return gatewayKeysSnapshot{
+		lines:  uniqueLines,
+		ids:    ids,
+		digest: sha256.Sum256([]byte(strings.Join(sortedIDs, "\n"))),
+	}
+}
+
+// sshGatewayKeysWatcher periodically polls the configured/auto-discovered SSH
+// gateway trusted keys source (such as sshgw-identity during 3-phase rotation)
+// and enqueues SSH-enabled DevBoxes whenever the key set changes.
+type sshGatewayKeysWatcher struct {
+	reconciler  *DevBoxReconciler
+	client      client.Client
+	events      chan<- event.GenericEvent
+	interval    time.Duration
+	initialized bool
+	lastDigest  [32]byte
+}
+
+func (w *sshGatewayKeysWatcher) NeedLeaderElection() bool { return true }
+
+func (w *sshGatewayKeysWatcher) Start(ctx context.Context) error {
+	if w == nil || w.reconciler == nil {
+		return nil
+	}
+	interval := w.interval
+	if interval <= 0 {
+		interval = sshGatewayKeysPollInterval
+	}
+	_ = w.pollOnce(ctx, true)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := w.pollOnce(ctx, false); err != nil {
+				logf.FromContext(ctx).V(1).Info("Skipped SSH gateway trusted keys poll",
+					"source", w.reconciler.trustedKeysTargetDescription(),
+					"error", err.Error())
+			}
+		}
+	}
+}
+
+func (w *sshGatewayKeysWatcher) pollOnce(ctx context.Context, seedOnly bool) error {
+	snap, err := w.reconciler.refreshGatewayTrustedKeysSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	if !w.initialized || seedOnly {
+		w.lastDigest = snap.digest
+		w.initialized = true
+		return nil
+	}
+	if snap.digest == w.lastDigest {
+		return nil
+	}
+	if w.client == nil || w.events == nil {
+		w.lastDigest = snap.digest
+		return nil
+	}
+	var list devpilotv1alpha1.DevBoxList
+	if err := w.client.List(ctx, &list); err != nil {
+		return fmt.Errorf("list devboxes for SSH gateway key update: %w", err)
+	}
+	enqueued := 0
+	for i := range list.Items {
+		box := &list.Items[i]
+		if !box.DeletionTimestamp.IsZero() {
+			continue
+		}
+		effective, effErr := ResolveEffectiveDevBox(ctx, w.client, box)
+		if effErr != nil || !sshEnabled(effective) {
+			continue
+		}
+		select {
+		case w.events <- event.GenericEvent{Object: box.DeepCopy()}:
+			enqueued++
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	w.lastDigest = snap.digest
+	if enqueued > 0 {
+		logf.FromContext(ctx).Info("Detected SSH gateway trusted keys change; enqueued SSH DevBoxes", "count", enqueued)
+	}
+	return nil
 }
 
 // sshGatewayAddress is where clients connect: the configured override, or the

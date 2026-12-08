@@ -1742,6 +1742,114 @@ func TestServeEnforcesChannelAndDirectForwardConcurrencyLimits(t *testing.T) {
 	}
 }
 
+func TestServeNegotiatesHardenedSSHGWAlgorithms(t *testing.T) {
+	host := newSigner(t)
+	client := newSigner(t)
+	homeDir := t.TempDir()
+
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+		Env:                append(os.Environ(), "HOME="+homeDir),
+	})
+
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		Config: ssh.Config{
+			KeyExchanges: []string{
+				"mlkem768x25519-sha256",
+				"curve25519-sha256",
+				"curve25519-sha256@libssh.org",
+			},
+			Ciphers: []string{
+				"aes128-gcm@openssh.com",
+				"aes256-gcm@openssh.com",
+				"chacha20-poly1305@openssh.com",
+			},
+			MACs: []string{
+				"hmac-sha2-256-etm@openssh.com",
+				"hmac-sha2-512-etm@openssh.com",
+			},
+		},
+		User:              testUser,
+		Auth:              []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
+		HostKeyCallback:   ssh.FixedHostKey(host.PublicKey()),
+		Timeout:           5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial with hardened sshgw config: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. Exec verification.
+	execSess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("new exec session: %v", err)
+	}
+	out, err := execSess.Output("echo hardened-ok")
+	_ = execSess.Close()
+	if err != nil {
+		t.Fatalf("exec hardened-ok: %v", err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "hardened-ok" {
+		t.Fatalf("exec output = %q, want hardened-ok", got)
+	}
+
+	// 2. SFTP subsystem round-trip.
+	sftpClient, err := sftp.NewClient(conn)
+	if err != nil {
+		t.Fatalf("sftp.NewClient: %v", err)
+	}
+	defer func() { _ = sftpClient.Close() }()
+
+	f, err := sftpClient.Create("hardened.txt")
+	if err != nil {
+		t.Fatalf("sftp create: %v", err)
+	}
+	const wantPayload = "hardened-sftp-payload"
+	if _, err := f.Write([]byte(wantPayload)); err != nil {
+		t.Fatalf("sftp write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("sftp close: %v", err)
+	}
+	rf, err := sftpClient.Open("hardened.txt")
+	if err != nil {
+		t.Fatalf("sftp open: %v", err)
+	}
+	gotBytes, err := io.ReadAll(rf)
+	_ = rf.Close()
+	if err != nil || string(gotBytes) != wantPayload {
+		t.Fatalf("sftp read = %q (err=%v), want %q", string(gotBytes), err, wantPayload)
+	}
+	if err := sftpClient.Remove("hardened.txt"); err != nil {
+		t.Fatalf("sftp remove: %v", err)
+	}
+
+	// 3. Two concurrent multiplexed sessions on the same hardened connection.
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Go(func() {
+			sess, sessErr := conn.NewSession()
+			if sessErr != nil {
+				t.Errorf("concurrent session %d: %v", i, sessErr)
+				return
+			}
+			defer func() { _ = sess.Close() }()
+			want := fmt.Sprintf("mux-%d", i)
+			gotOut, runErr := sess.Output("sleep 0.05 && echo " + want)
+			if runErr != nil {
+				t.Errorf("concurrent session %d run: %v", i, runErr)
+				return
+			}
+			if got := strings.TrimSpace(string(gotOut)); got != want {
+				t.Errorf("concurrent session %d output = %q, want %q", i, got, want)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func BenchmarkAllowedKeysCache(b *testing.B) {
 	var buf bytes.Buffer
 	for range 8 {

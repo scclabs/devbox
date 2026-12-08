@@ -176,11 +176,17 @@ access:
   # omits a port. 0 uses the TCP Gateway listener port if available.
   tcpPublicPort: 0
   # sshgw SSHGateway for SSH, <namespace>/<name>. The operator creates one
-  # SSHRoute per DevBox with at least one authorized key.
+  # SSHRoute per DevBox with at least one authorized key (with inline
+  # backendRefs[].hostKey pinning).
   sshGateway: ""
-  # ConfigMap, <namespace>/<name>, whose authorized_keys entry holds the
-  # public keys the SSH gateway logs in to DevBoxes with. Rendered into every
-  # DevBox's authorized_keys file, never into its spec.
+  # Listener (sectionName) on sshGateway to bind SSHRoutes to; empty binds to
+  # all compatible listeners.
+  sshSection: ""
+  # Gateway backend identity public keys as secret/<ns>/<name>,
+  # configmap/<ns>/<name>, or <ns>/<name> (ConfigMap with Secret fallback).
+  # Empty auto-discovers Secret <sshGateway-namespace>/sshgw-identity
+  # (supporting authorized-publickeys / ssh-publickey and 3-phase rotation)
+  # when sshGateway is set. Rendered into DevBox authorized_keys, never spec.
   sshTrustedKeys: ""
   # Public DNS suffix of route hostnames,
   # <port>-<devbox>-<namespace>-<hash>.<domain>, e.g. dev.example.com.
@@ -195,8 +201,8 @@ access:
   # is true.
   publicPort: 0
   # Public SSH address, optionally with port, e.g. gw.example.com:2222,
-  # published in status.endpoints.ssh. Empty uses the address the SSHGateway
-  # reports in its status.
+  # published in status.endpoints.ssh. Empty uses SSHRoute status.parents[].endpoint
+  # first, falling back to SSHGateway status.addresses[0].
   sshHost: ""
 
   # Optional chart-managed Gateway API Gateway and TLS Certificate for DevBox
