@@ -1117,7 +1117,7 @@ func TestCommitC1C2Bug4Bug10AndMultiArch(t *testing.T) {
 	commit := &devpilotv1alpha1.DevBoxCommit{
 		ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: overhaulNS},
 	}
-	refs := r.postCommitPrewarmPullSecrets(t.Context(), commit, box)
+	refs := postCommitPrewarmPullSecrets(box)
 	for _, ref := range refs {
 		if ref.Namespace == buildNS || ref.Name == testRegistrySecret {
 			t.Fatalf("postCommitPrewarmPullSecrets leaked build/push secret: %+v", refs)

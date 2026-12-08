@@ -20,6 +20,7 @@ package initroot
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -30,17 +31,22 @@ import (
 
 // Sync flushes dirty filesystem pages of the container's root OverlayFS
 // (upperdir) via syncfs(2), avoiding a host-wide sync(2) that could stall on
-// unrelated tenant mounts. Falls back to sync(2) only if syncfs fails.
+// unrelated tenant mounts. Falls back to sync(2) only when syncfs(2) is
+// unsupported by the kernel; real writeback errors (EIO, ENOSPC, EDQUOT, EROFS)
+// are returned so callers abort online snapshots instead of capturing corrupt state.
 func Sync() error {
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		unix.Sync()
-		return nil
+		return fmt.Errorf("open / for syncfs: %w", err)
 	}
 	syncErr := unix.Syncfs(fd)
 	_ = unix.Close(fd)
 	if syncErr != nil {
-		unix.Sync()
+		if errors.Is(syncErr, unix.ENOSYS) || errors.Is(syncErr, unix.EOPNOTSUPP) || errors.Is(syncErr, unix.EINVAL) {
+			unix.Sync()
+			return nil
+		}
+		return fmt.Errorf("syncfs /: %w", syncErr)
 	}
 	return nil
 }

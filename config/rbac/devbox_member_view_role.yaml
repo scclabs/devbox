@@ -1,5 +1,4 @@
-# Read-only counterpart of devbox-member-edit, aggregated into project
-# members by the workspace.scclabs.dev project operator. A viewer can watch a
+# Read-only counterpart of devbox-member-edit. A viewer can watch a
 # devbox and the progress of its image commits, and nothing else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -7,7 +6,6 @@ metadata:
   labels:
     app.kubernetes.io/name: devbox
     app.kubernetes.io/managed-by: kustomize
-    workspace.scclabs.dev/aggregate-to-member: view
   name: devbox-member-view
 rules:
 - apiGroups:

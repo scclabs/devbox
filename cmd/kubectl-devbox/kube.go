@@ -123,11 +123,20 @@ func makeObjectName(devboxName, kind string) string {
 func formatObjectName(devboxName, kind, suffix string) string {
 	tail := "-" + kind + "-" + suffix
 	maxPrefix := 63 - len(tail)
-	prefix := strings.ToLower(devboxName)
-	if len(prefix) > maxPrefix {
-		prefix = prefix[:maxPrefix]
+	raw := strings.ToLower(devboxName)
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
 	}
-	prefix = strings.TrimRight(prefix, "-")
+	prefix := strings.Trim(b.String(), "-")
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
 	if prefix == "" {
 		prefix = "devbox"
 	}

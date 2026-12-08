@@ -788,12 +788,29 @@ func registryOptions(username, password string, rt http.RoundTripper) ([]remote.
 	return opts, nil
 }
 
+const maxTerminationLogBytes = 4096
+
 // writeResult stores the JSON summary for the operator to read back.
+// Kubelet truncates /dev/termination-log at 4096 bytes, so if the full payload
+// exceeds the limit (e.g. many long tags in images), trim images while
+// preserving digest, layerDiffID, layerSize, and baseImageDigest.
 func writeResult(stderr *os.File, resultPath string, payload map[string]any) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "devbox-commit: Could not encode the result: %v\n", err)
 		return
+	}
+	if len(data)+1 > maxTerminationLogBytes {
+		compact := make(map[string]any, len(payload))
+		for k, v := range payload {
+			if k == "images" {
+				continue
+			}
+			compact[k] = v
+		}
+		if cdata, cerr := json.Marshal(compact); cerr == nil && len(cdata)+1 <= maxTerminationLogBytes {
+			data = cdata
+		}
 	}
 	if err := os.WriteFile(resultPath, append(data, '\n'), 0o644); err != nil {
 		_, _ = fmt.Fprintf(stderr, "devbox-commit: Could not write %s: %v\n", resultPath, err)

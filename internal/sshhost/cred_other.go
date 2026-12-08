@@ -19,6 +19,7 @@ limitations under the License.
 package sshhost
 
 import (
+	"net"
 	"os"
 	"os/exec"
 
@@ -43,3 +44,5 @@ func chownPathIfRoot(string, *int64, *int64) error { return nil }
 func needsCredentialDrop(Config) bool { return false }
 
 func startWithNoNewPrivs(_ Config, start func() error) error { return start() }
+
+func verifyAgentPeerCred(net.Conn, Config) error { return nil }

@@ -47,6 +47,7 @@ import (
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 	"github.com/scclabs/devbox/internal/initroot"
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 // DevBoxCommitReconciler reconciles a DevBoxCommit object. Each commit is one
@@ -84,9 +85,9 @@ type DevBoxCommitReconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshotcontents,verbs=get;create;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
@@ -796,7 +797,7 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 		return ""
 	}
 
-	pullSecrets := r.postCommitPrewarmPullSecrets(ctx, commit, box)
+	pullSecrets := postCommitPrewarmPullSecrets(box)
 
 	ipw := &devpilotv1alpha1.ImagePrewarm{
 		ObjectMeta: metav1.ObjectMeta{
@@ -827,8 +828,8 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 	return fmt.Sprintf("; prewarming %s on node %s", box.Name, targetNode)
 }
 
-func (r *DevBoxCommitReconciler) postCommitPrewarmPullSecrets(
-	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
+func postCommitPrewarmPullSecrets(
+	box *devpilotv1alpha1.DevBox,
 ) []devpilotv1alpha1.PrewarmSecretReference {
 	seen := make(map[string]struct{})
 	var out []devpilotv1alpha1.PrewarmSecretReference
@@ -846,15 +847,10 @@ func (r *DevBoxCommitReconciler) postCommitPrewarmPullSecrets(
 			Namespace: ns,
 		})
 	}
-	// Never attach push credentials from an isolated build namespace to a
-	// cluster-scoped ImagePrewarm: ImagePrewarm only needs pull secrets already
-	// belonging to the DevBox (or the project secret when isolation is off).
-	if regSecret := r.Config.RegistrySecret; regSecret != "" && r.buildNamespace(commit) == "" {
-		sec := &corev1.Secret{}
-		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: regSecret}, sec); err == nil {
-			add(commit.Namespace, regSecret)
-		}
-	}
+	// Never attach the operator's RegistrySecret (which ImagePrewarm explicitly
+	// rejects as a managed credential) or isolated build-namespace push secrets
+	// to a cluster-scoped ImagePrewarm. Only forward pull secrets explicitly
+	// declared on the DevBox.
 	for _, ref := range box.Spec.ImagePullSecrets {
 		add(box.Namespace, ref.Name)
 	}
@@ -1217,7 +1213,13 @@ func envPairs(env []devpilotv1alpha1.NameValue) string {
 	}
 	pairs := make([]string, 0, len(env))
 	for _, entry := range env {
+		if policy.IsReservedCommitEnvKey(entry.Name) {
+			continue
+		}
 		pairs = append(pairs, entry.Name+"="+entry.Value)
+	}
+	if len(pairs) == 0 {
+		return ""
 	}
 	data, err := json.Marshal(pairs)
 	if err != nil {

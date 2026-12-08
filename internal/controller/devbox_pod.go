@@ -1042,11 +1042,17 @@ func mainContainer(
 	if rdmaEnabled {
 		caps = append(caps, capabilityIPCLock)
 	}
+	pullPolicy := corev1.PullIfNotPresent
+	if len(box.Spec.ImagePullSecrets) > 0 {
+		// Enforce registry authorization on private images so a tenant cannot
+		// bypass credentials via a cached layer left by another tenant on the node.
+		pullPolicy = corev1.PullAlways
+	}
 	return corev1.Container{
 		Name: MainContainerName,
 		// The pod pulls the pinned digest, never a tag that may have moved.
 		Image:           pinnedImageRef(info.ImageRef, info.Digest),
-		ImagePullPolicy: corev1.PullIfNotPresent,
+		ImagePullPolicy: pullPolicy,
 		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info)...),
 		WorkingDir:      strings.TrimSpace(box.Spec.WorkingDir),
 		Env:             env,

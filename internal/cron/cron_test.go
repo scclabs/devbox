@@ -284,6 +284,31 @@ func TestDSTTransitions(t *testing.T) {
 	}
 }
 
+func TestMidnightDSTSpringForwardNoInfiniteLoop(t *testing.T) {
+	t.Parallel()
+
+	sched, err := Parse("0 9 * * MON-FRI")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tz := range []string{"America/Havana", "America/Santiago", "America/Asuncion", "Asia/Beirut"} {
+		loc, lerr := LoadLocation(tz)
+		if lerr != nil {
+			continue
+		}
+		// Start on Saturday 2026-03-07 before Cuba's midnight spring-forward on 2026-03-08 00:00.
+		start := time.Date(2026, 3, 7, 12, 0, 0, 0, loc)
+		next, ok := sched.Next(start)
+		if !ok || !next.After(start) {
+			t.Fatalf("%s: Next(%v) = (%v, %v), want valid instant after start", tz, start, next, ok)
+		}
+		prev, ok := sched.Prev(next.Add(-time.Minute))
+		if !ok || !prev.Before(next) {
+			t.Fatalf("%s: Prev(%v) = (%v, %v), want valid instant before next", tz, next, prev, ok)
+		}
+	}
+}
+
 func TestBoundedCacheEvictionAndConcurrency(t *testing.T) {
 	t.Parallel()
 

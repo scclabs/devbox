@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,14 +203,14 @@ func (r *DevBoxReconciler) getDevBoxFresh(ctx context.Context, key types.Namespa
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;update;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes;grpcroutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
 
 // Reconcile drives one DevBox toward its desired state: spec.desiredState
@@ -999,7 +1000,7 @@ func (r *DevBoxReconciler) resolvePinnedImage(ctx context.Context, box *devpilot
 	}
 	ref := pinnedImageRef(imageRef, digest)
 	arch := targetArchForSelector(r.Config, r.effectiveNodeSelectors(box))
-	cacheKey := arch + "|" + ref
+	cacheKey := arch + "|" + box.Namespace + "|" + pullSecretsCacheKey(box.Spec.ImagePullSecrets) + "|" + ref
 	if cached, ok := r.pinnedImageCache().Get(cacheKey); ok {
 		cached.ImageRef = imageRef
 		cached.Digest = digest
@@ -1089,7 +1090,8 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&devpilotv1alpha1.DevBox{}, builder.WithPredicates(devBoxForPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(devBoxPodPredicate())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
-		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate()))
+		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate())).
+		Watches(&devpilotv1alpha1.DevBoxTemplate{}, handler.EnqueueRequestsFromMapFunc(r.enqueueDevBoxesForTemplate))
 	if r.Config.EnableTenantNetworkPolicy {
 		ctrlBuilder = ctrlBuilder.Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(devBoxNetPolPredicate()))
 	}
@@ -1117,6 +1119,43 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).
 		Named("devbox").
 		Complete(r)
+}
+
+func pullSecretsCacheKey(refs []corev1.LocalObjectReference) string {
+	if len(refs) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(refs))
+	for _, r := range refs {
+		if n := strings.TrimSpace(r.Name); n != "" {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	return strings.Join(names, ",")
+}
+
+func (r *DevBoxReconciler) enqueueDevBoxesForTemplate(ctx context.Context, obj client.Object) []ctrl.Request {
+	tpl, ok := obj.(*devpilotv1alpha1.DevBoxTemplate)
+	if !ok || tpl.Name == "" {
+		return nil
+	}
+	list := &devpilotv1alpha1.DevBoxList{}
+	var opts []client.ListOption
+	if r.UseFieldIndex {
+		opts = append(opts, client.MatchingFields{indexDevBoxByTemplate: tpl.Name})
+	}
+	if err := r.List(ctx, list, opts...); err != nil {
+		return nil
+	}
+	reqs := make([]ctrl.Request, 0, len(list.Items))
+	for i := range list.Items {
+		b := &list.Items[i]
+		if b.Spec.TemplateRef != nil && strings.TrimSpace(b.Spec.TemplateRef.Name) == tpl.Name {
+			reqs = append(reqs, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)})
+		}
+	}
+	return reqs
 }
 
 func devBoxForPredicate() predicate.Predicate {

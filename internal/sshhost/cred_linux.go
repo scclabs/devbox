@@ -21,6 +21,7 @@ package sshhost
 import (
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -44,6 +45,42 @@ var (
 
 func defaultCredPrctlNoNewPrivs() error {
 	return unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+}
+
+// verifyAgentPeerCred checks SO_PEERCRED on an accepted Unix domain socket
+// connection so only the expected session UID (or current effective UID) can
+// access the forwarded SSH agent socket.
+func verifyAgentPeerCred(conn net.Conn, cfg Config) error {
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return nil
+	}
+	rawConn, err := unixConn.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("inspect agent peer syscall conn: %w", err)
+	}
+	var (
+		ucred    *unix.Ucred
+		sockErr  error
+		expected uint32
+	)
+	if cfg.RunAsUser != nil && *cfg.RunAsUser >= 0 {
+		expected = uint32(*cfg.RunAsUser)
+	} else {
+		expected = uint32(credGeteuid())
+	}
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		ucred, sockErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); ctrlErr != nil {
+		return fmt.Errorf("control agent peer socket: %w", ctrlErr)
+	}
+	if sockErr != nil {
+		return fmt.Errorf("getsockopt SO_PEERCRED: %w", sockErr)
+	}
+	if ucred.Uid != expected {
+		return fmt.Errorf("agent socket peer uid %d does not match session uid %d", ucred.Uid, expected)
+	}
+	return nil
 }
 
 func shouldSetNoNewPrivs(runAsUser *int64) bool {

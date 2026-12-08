@@ -129,7 +129,7 @@ vulncheck: ## Run govulncheck across all packages.
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	go build -trimpath -ldflags="-s -w" -o bin/manager cmd/main.go
 
 # The init binary is always cross-compiled for the cluster: it runs inside
 # user images on Linux nodes and must not carry a host libc dependency.
@@ -245,7 +245,9 @@ helm-install: ## Install or upgrade the controller with Helm into the current cl
 		--namespace $(HELM_NAMESPACE) --create-namespace \
 		--set image.repository=$(HELM_IMAGE_REPOSITORY) \
 		--set image.tag=$(VERSION) \
+		--set init.image.repository=$(HELM_IMAGE_REPOSITORY)-init \
 		--set init.image.tag=$(VERSION) \
+		--set commit.image.repository=$(HELM_IMAGE_REPOSITORY)-commit \
 		--set commit.image.tag=$(VERSION) $(HELM_EXTRA_ARGS)
 
 .PHONY: helm-uninstall

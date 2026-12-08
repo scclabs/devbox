@@ -30,7 +30,6 @@ import (
 var defaultExcludeRules = []string{
 	// runtime and pseudo file systems
 	"tmp/**", "var/tmp/**", "run/**", "var/run/**", "proc/**", "sys/**", "dev/**",
-	".old_root/**",
 
 	// files the kubelet and the container runtime inject per pod. A 0 byte
 	// nvidia-smi or libcuda.so placeholder left behind by the NVIDIA toolkit
@@ -44,25 +43,26 @@ var defaultExcludeRules = []string{
 	"var/lib/devbox/**",
 
 	// user credentials and tokens that must not be baked into committed images
-	"root/.ssh/id_*", "home/*/.ssh/id_*",
-	"root/.ssh/*.pem", "home/*/.ssh/*.pem",
-	"root/.ssh/*.key", "home/*/.ssh/*.key",
-	"root/.ssh/authorized_keys", "home/*/.ssh/authorized_keys",
-	"root/.kube/**", "home/*/.kube/**",
-	"root/.docker/config.json", "home/*/.docker/config.json",
-	"root/.netrc", "home/*/.netrc",
-	"root/.npmrc", "home/*/.npmrc",
-	"root/.pypirc", "home/*/.pypirc",
-	"root/.pgpass", "home/*/.pgpass",
-	"root/.git-credentials", "home/*/.git-credentials",
-	"root/.aws/credentials", "home/*/.aws/credentials",
-	"root/.aws/sso/cache/**", "home/*/.aws/sso/cache/**",
-	"root/.config/gh/hosts.yml", "home/*/.config/gh/hosts.yml",
-	"root/.config/gcloud/**", "home/*/.config/gcloud/**",
-	"root/.azure/**", "home/*/.azure/**",
-	"root/.vault-token", "home/*/.vault-token",
-	"root/.cache/huggingface/token", "home/*/.cache/huggingface/token",
-	"root/.cache/huggingface/stored_tokens", "home/*/.cache/huggingface/stored_tokens",
+	// (covers /root, /home/*, and non-root workingDir homes such as /workspace or /app)
+	"root/.ssh/id_*", "home/*/.ssh/id_*", "*/.ssh/id_*",
+	"root/.ssh/*.pem", "home/*/.ssh/*.pem", "*/.ssh/*.pem",
+	"root/.ssh/*.key", "home/*/.ssh/*.key", "*/.ssh/*.key",
+	"root/.ssh/authorized_keys", "home/*/.ssh/authorized_keys", "*/.ssh/authorized_keys",
+	"root/.kube/**", "home/*/.kube/**", "*/.kube/**",
+	"root/.docker/config.json", "home/*/.docker/config.json", "*/.docker/config.json",
+	"root/.netrc", "home/*/.netrc", "*/.netrc",
+	"root/.npmrc", "home/*/.npmrc", "*/.npmrc",
+	"root/.pypirc", "home/*/.pypirc", "*/.pypirc",
+	"root/.pgpass", "home/*/.pgpass", "*/.pgpass",
+	"root/.git-credentials", "home/*/.git-credentials", "*/.git-credentials",
+	"root/.aws/credentials", "home/*/.aws/credentials", "*/.aws/credentials",
+	"root/.aws/sso/cache/**", "home/*/.aws/sso/cache/**", "*/.aws/sso/cache/**",
+	"root/.config/gh/hosts.yml", "home/*/.config/gh/hosts.yml", "*/.config/gh/hosts.yml",
+	"root/.config/gcloud/**", "home/*/.config/gcloud/**", "*/.config/gcloud/**",
+	"root/.azure/**", "home/*/.azure/**", "*/.azure/**",
+	"root/.vault-token", "home/*/.vault-token", "*/.vault-token",
+	"root/.cache/huggingface/token", "home/*/.cache/huggingface/token", "*/.cache/huggingface/token",
+	"root/.cache/huggingface/stored_tokens", "home/*/.cache/huggingface/stored_tokens", "*/.cache/huggingface/stored_tokens",
 }
 
 // packageCacheRules are dropped when CleanPackageCache is set. They are large,
@@ -71,10 +71,13 @@ var packageCacheRules = []string{
 	"var/cache/apt/archives/**",
 	"root/.cache/pip/**",
 	"home/*/.cache/pip/**",
+	"*/.cache/pip/**",
 	"root/.cache/uv/**",
 	"home/*/.cache/uv/**",
+	"*/.cache/uv/**",
 	"root/.npm/_cacache/**",
 	"home/*/.npm/_cacache/**",
+	"*/.npm/_cacache/**",
 }
 
 const globMetaChars = "*?[\\"

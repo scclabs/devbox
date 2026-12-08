@@ -82,7 +82,8 @@ func layerMediaType(compression string, docker bool) (types.MediaType, error) {
 func newCompressor(w io.Writer, compression string) (io.WriteCloser, error) {
 	switch compression {
 	case CompressionZstd:
-		enc, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		conc := min(max(runtime.GOMAXPROCS(0), 1), 4)
+		enc, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(conc))
 		if err != nil {
 			return nil, fmt.Errorf("create zstd encoder: %w", err)
 		}

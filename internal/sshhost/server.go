@@ -63,7 +63,9 @@ const (
 
 	// pooledCopyBufSize is the 128 KiB pooled buffer size used for SSH tunnels,
 	// PTY streams, and piped SFTP/exec data paths.
-	pooledCopyBufSize = 128 * 1024
+	// 32 KiB pooled copy buffers keep steady-state memory 4x lower across
+	// thousands of DevBox Pods while remaining optimal for pipe/PTY I/O.
+	pooledCopyBufSize = 32 * 1024
 )
 
 var (
@@ -872,9 +874,30 @@ func runShell(
 	} else {
 		go copyStdin()
 	}
-	copyPooled(channel, ptmx)
+	// Wait for the shell to exit in parallel with draining ptmx -> channel.
+	// If a background child inherited the slave PTY FD, ptmx.Read would never
+	// hit EOF/EIO on its own; closing ptmx shortly after the shell exits unblocks
+	// copyPooled so `ssh` exits cleanly instead of hanging forever.
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- waitFn()
+	}()
+	copyDone := make(chan struct{})
+	go func() {
+		defer close(copyDone)
+		copyPooled(channel, ptmx)
+	}()
 
-	return exitCode(waitFn(), logf, spec)
+	waitErr := <-waitCh
+	drainTimer := time.NewTimer(50 * time.Millisecond)
+	select {
+	case <-copyDone:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		_ = ptmx.Close()
+		<-copyDone
+	}
+	return exitCode(waitErr, logf, spec)
 }
 
 // runSFTP serves the built-in pure-Go SFTP subsystem over channel so modern
@@ -890,7 +913,7 @@ func runSFTP(
 ) int {
 	sftpEnv := resolveSessionEnv(cfg.Env, sessionSpec{user: user}, cfg)
 	dir := resolveWorkDir(cfg.WorkDir, sftpEnv)
-	if shouldDropCredentials(cfg) {
+	if shouldDropCredentials(cfg) || len(cfg.SFTPCommand) > 0 {
 		return runSFTPSubprocess(ctx, channel, user, dir, sftpEnv, cfg, logf, stdinWG)
 	}
 	stop := context.AfterFunc(ctx, func() {
@@ -1123,8 +1146,22 @@ func runPipedCommand(
 		copyPooled(stderr, stderrR)
 	})
 
-	outWG.Wait()
-	return waitFn()
+	waitErr := waitFn()
+	outDone := make(chan struct{})
+	go func() {
+		outWG.Wait()
+		close(outDone)
+	}()
+	drainTimer := time.NewTimer(50 * time.Millisecond)
+	select {
+	case <-outDone:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		closeStdout()
+		closeStderr()
+		<-outDone
+	}
+	return waitErr
 }
 
 func commandForConfig(ctx context.Context, cfg Config, name string, args ...string) *exec.Cmd {

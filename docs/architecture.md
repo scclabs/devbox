@@ -49,14 +49,11 @@ DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1al
 /mnt/.devbox-rootdisk/
 ├── upper/                  # OverlayFS upperdir：所有新增、修改与 whiteout
 ├── work/                   # OverlayFS workdir：必须与 upper/ 同文件系统
-├── merged/                 # 组装后的新根，切根后成为 /
 └── .meta/
-    ├── base-image.json     # 锁定的基础镜像摘要与原始 Entrypoint/Cmd/Env 快照
-    ├── generation.json     # 最近挂载时间、Rebase 世代与 cleanUnmount 标记（兼容旧卷）
-    └── opaque-dirs.json    # 兼容旧卷的 opaque 目录清单
+    └── base-image.json     # 锁定的基础镜像引用、摘要、Rebase 世代与 xattr 命名空间
 ```
 
-`/workspace` 不是单独的挂载：它与 `/root`、`/opt` 一样位于 `upper/` 中，因此会随 Commit 打包，也会随 Rebase / `ResetRootDisk` 一起清空。需要独立生命周期的目录请通过 `spec.volumes` 挂载 PVC（例如 `mountPath: /workspace`），或按需使用 `configMap`/`secret`/`emptyDir` 与 `subPath`。旧版本根盘遗留的 `workspace/` 会在下次开机时自动迁移到 `upper/workspace`。
+`/workspace` 不是单独的挂载：它与 `/root`、`/opt` 一样位于 `upper/` 中，因此会随 Commit 打包，也会随 Rebase / `ResetRootDisk` 一起清空。需要独立生命周期的目录请通过 `spec.volumes` 挂载 PVC（例如 `mountPath: /workspace`），或按需使用 `configMap`/`secret`/`emptyDir` 与 `subPath`。
 
 ### 启动与持久化流程（`overlay-nri` + `devbox-init`）
 

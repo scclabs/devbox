@@ -358,16 +358,26 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 	for _, ref := range box.Spec.ImagePullSecrets {
 		addCandidate(box.Namespace, ref.Name, true)
 	}
+	// Only include the operator's RegistrySecret when the requested base image
+	// belongs to this namespace's authorized commit repository namespace (or when
+	// no commit repository restriction is configured and the secret lives in the
+	// DevBox's own namespace). Never use a shared operator registry credential
+	// to resolve another tenant's private repository.
 	if r.Config.RegistrySecret != "" {
-		addCandidate(box.Namespace, r.Config.RegistrySecret, false)
-		if suffix := r.Config.BuildNamespaceSuffixMode(); suffix != "" {
-			buildNS := box.Namespace + suffix
-			ns := &corev1.Namespace{}
-			if err := r.reader().Get(ctx, types.NamespacedName{Name: buildNS}, ns); err == nil &&
-				ns.DeletionTimestamp.IsZero() &&
-				ns.Labels[LabelManagedBy] == ValueManagedBy &&
-				ns.Labels[LabelProjectNS] == box.Namespace {
-				addCandidate(buildNS, r.Config.RegistrySecret, false)
+		imgRepo := imageRepoFromRef(box.Spec.Image)
+		allowedForNS := len(r.Config.CommitAllowedRepositories) == 0 ||
+			(imgRepo != "" && r.Config.RepositoryAllowed(box.Namespace, imgRepo))
+		if allowedForNS {
+			addCandidate(box.Namespace, r.Config.RegistrySecret, false)
+			if suffix := r.Config.BuildNamespaceSuffixMode(); suffix != "" {
+				buildNS := box.Namespace + suffix
+				ns := &corev1.Namespace{}
+				if err := r.reader().Get(ctx, types.NamespacedName{Name: buildNS}, ns); err == nil &&
+					ns.DeletionTimestamp.IsZero() &&
+					ns.Labels[LabelManagedBy] == ValueManagedBy &&
+					ns.Labels[LabelProjectNS] == box.Namespace {
+					addCandidate(buildNS, r.Config.RegistrySecret, false)
+				}
 			}
 		}
 	}
@@ -385,6 +395,14 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 		}
 	}
 	return dockerConfigKeychain(secrets...)
+}
+
+func imageRepoFromRef(raw string) string {
+	ref, err := name.ParseReference(strings.TrimSpace(raw), name.WeakValidation)
+	if err != nil {
+		return ""
+	}
+	return ref.Context().Name()
 }
 
 func resolveWithKeychain(ctx context.Context, resolver ImageResolver, image string, keychainFn func() authn.Keychain) (ImageInfo, error) {
