@@ -66,6 +66,7 @@ var (
 		"240.0.0.0/4",
 		"64:ff9b::/96",
 		"64:ff9b:1::/48",
+		"2002::/16",
 		"::/96",
 		"::ffff:0:0:0/96",
 	})
@@ -493,6 +494,8 @@ func NewSafeTransport(opts SafeTransportOptions) *http.Transport {
 	base.TLSHandshakeTimeout = tlsTimeout
 	if opts.ResponseHeaderTimeout > 0 {
 		base.ResponseHeaderTimeout = opts.ResponseHeaderTimeout
+	} else {
+		base.ResponseHeaderTimeout = 30 * time.Second
 	}
 	if opts.TLSClientConfig != nil {
 		base.TLSClientConfig = opts.TLSClientConfig.Clone()
@@ -570,15 +573,21 @@ func NewSafeTransport(opts SafeTransportOptions) *http.Transport {
 // blocks HTTPS-to-HTTP downgrades, and strips sensitive headers on cross-origin
 // redirects.
 func NewSafeRoundTripper(opts SafeTransportOptions) http.RoundTripper {
+	maxRedir := opts.MaxRedirects
+	if maxRedir <= 0 {
+		maxRedir = DefaultMaxRedirects
+	}
 	return &safeRoundTripper{
-		base:    NewSafeTransport(opts),
-		checker: newTargetChecker(opts),
+		base:         NewSafeTransport(opts),
+		checker:      newTargetChecker(opts),
+		maxRedirects: maxRedir,
 	}
 }
 
 type safeRoundTripper struct {
-	base    *http.Transport
-	checker targetChecker
+	base         *http.Transport
+	checker      targetChecker
+	maxRedirects int
 }
 
 func (t *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -590,11 +599,22 @@ func (t *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	outReq := req
 	if req.Response != nil && req.Response.Request != nil && req.Response.Request.URL != nil {
+		hops := 0
+		var initialURL *url.URL
+		for prev := req.Response; prev != nil && prev.Request != nil; prev = prev.Request.Response {
+			hops++
+			if prev.Request.URL != nil {
+				initialURL = prev.Request.URL
+			}
+			if hops > t.maxRedirects {
+				return nil, fmt.Errorf("stopped after %d redirects", t.maxRedirects)
+			}
+		}
 		prevURL := req.Response.Request.URL
 		if strings.EqualFold(prevURL.Scheme, schemeHTTPS) && !strings.EqualFold(req.URL.Scheme, schemeHTTPS) {
 			return nil, fmt.Errorf("redirect to %q downgrades https to %s", SanitizeURL(req.URL.String()), req.URL.Scheme)
 		}
-		if !sameOrigin(req.URL, prevURL) {
+		if !sameOrigin(req.URL, prevURL) || (initialURL != nil && !sameOrigin(req.URL, initialURL)) {
 			cloned := req.Clone(req.Context())
 			cloned.Header.Del("Authorization")
 			cloned.Header.Del("Cookie")

@@ -167,13 +167,14 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 	defer func() { _ = tw.Close() }()
 
 	lw := &layerWriter{
-		tw:         tw,
-		src:        src,
-		opaque:     opaque,
-		hardlinks:  make(map[uint64]string),
-		stats:      &stats,
-		limits:     limits,
-		collectAll: collectKeptFiles,
+		tw:             tw,
+		src:            src,
+		opaque:         opaque,
+		hardlinks:      make(map[uint64]string),
+		excludedInodes: make(map[uint64]struct{}),
+		stats:          &stats,
+		limits:         limits,
+		collectAll:     collectKeptFiles,
 	}
 
 	var walked int
@@ -204,6 +205,11 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 		walkErr = src.Walk(func(rel string, info fs.FileInfo) error {
 			if excludes.matched(rel) {
 				stats.Skipped++
+				if info != nil && info.Mode().IsRegular() {
+					if ino, ok := src.Inode(info); ok {
+						lw.excludedInodes[ino] = struct{}{}
+					}
+				}
 				if err := checkEntryLimit(); err != nil {
 					return err
 				}
@@ -236,15 +242,16 @@ type entry struct {
 }
 
 type layerWriter struct {
-	tw         *tar.Writer
-	src        Source
-	opaque     map[string]struct{}
-	hardlinks  map[uint64]string
-	stats      *Stats
-	limits     writeLimits
-	copyBuf    []byte
-	collectAll bool
-	keptFiles  []string
+	tw             *tar.Writer
+	src            Source
+	opaque         map[string]struct{}
+	hardlinks      map[uint64]string
+	excludedInodes map[uint64]struct{}
+	stats          *Stats
+	limits         writeLimits
+	copyBuf        []byte
+	collectAll     bool
+	keptFiles      []string
 }
 
 // writeEntry renders one discovered path: a whiteout, an opaque marker, a
@@ -282,6 +289,13 @@ func (lw *layerWriter) writeEntry(e entry) error {
 			return fmt.Errorf("write whiteout %s: %w", e.rel, err)
 		}
 		lw.stats.Whiteouts++
+		return nil
+	}
+
+	// Reject user-created entries already named .wh.* in upper/ or disk.img so
+	// an untrusted guest cannot forge OCI whiteouts or opaque markers.
+	if strings.HasPrefix(path.Base(e.rel), WhiteoutPrefix) {
+		lw.stats.Skipped++
 		return nil
 	}
 
@@ -354,6 +368,10 @@ func (lw *layerWriter) writeEntry(e entry) error {
 func (lw *layerWriter) writeRegular(e entry, uid, gid int, hasOwner bool) error {
 	mode := e.info.Mode()
 	if ino, ok := lw.src.Inode(e.info); ok {
+		if _, excluded := lw.excludedInodes[ino]; excluded {
+			lw.stats.Skipped++
+			return nil
+		}
 		if first, seen := lw.hardlinks[ino]; seen {
 			if err := lw.tw.WriteHeader(&tar.Header{
 				Typeflag: tar.TypeLink,
@@ -401,14 +419,24 @@ func (lw *layerWriter) writeRegular(e entry, uid, gid int, hasOwner bool) error 
 		if opened.hasOwner {
 			uid, gid, hasOwner = opened.uid, opened.gid, true
 		}
+		if st, serr := opened.Stat(); serr == nil && st.Size() >= 0 {
+			size = st.Size()
+		}
 		xattrs, xerr = xattrsFromRegularFile(opened.File, opened.uid, opened.hasOwner)
 	} else if osFile, ok := f.(*os.File); ok && isDirSource(lw.src) {
+		if st, serr := osFile.Stat(); serr == nil && st.Size() >= 0 {
+			size = st.Size()
+		}
 		xattrs, xerr = xattrsFromRegularFile(osFile, uid, hasOwner)
 	} else {
 		xattrs, xerr = lw.src.Xattrs(e.rel, e.info)
 	}
 	if xerr != nil {
 		return fmt.Errorf("read xattrs %s: %w", e.rel, xerr)
+	}
+	xattrBytes, err := lw.validateXattrBudget(e.rel, size, xattrs)
+	if err != nil {
+		return err
 	}
 
 	if err := lw.tw.WriteHeader(&tar.Header{
@@ -441,7 +469,7 @@ func (lw *layerWriter) writeRegular(e entry, uid, gid int, hasOwner bool) error 
 	}
 
 	lw.stats.Files++
-	lw.stats.UncompressedBytes += size
+	lw.stats.UncompressedBytes += size + xattrBytes
 	if isModelCachePath(e.rel) {
 		lw.stats.ModelCacheBytes += size
 	}
@@ -449,6 +477,21 @@ func (lw *layerWriter) writeRegular(e entry, uid, gid int, hasOwner bool) error 
 		lw.keptFiles = append(lw.keptFiles, e.rel)
 	}
 	return nil
+}
+
+func (lw *layerWriter) validateXattrBudget(rel string, fileSize int64, xattrs map[string][]byte) (int64, error) {
+	var xattrBytes int64
+	for k, v := range xattrs {
+		xattrBytes += int64(len(k) + len(v) + len("SCHILY.xattr."))
+	}
+	if xattrBytes > 64*1024 {
+		return 0, fmt.Errorf("xattr payload for %s exceeds 64 KiB limit (%d bytes)", rel, xattrBytes)
+	}
+	if lw.limits.maxBytes > 0 && (fileSize > lw.limits.maxBytes-lw.stats.UncompressedBytes || xattrBytes > lw.limits.maxBytes-lw.stats.UncompressedBytes-fileSize) {
+		return 0, fmt.Errorf("layer uncompressed size exceeds maximum allowed (%d bytes) at %s",
+			lw.limits.maxBytes, rel)
+	}
+	return xattrBytes, nil
 }
 
 func isDirSource(src Source) bool {

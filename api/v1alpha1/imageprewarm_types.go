@@ -57,9 +57,11 @@ type ImagePrewarmSpec struct {
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
 	// tolerations are attached to the pre-warm Pods so tainted GPU nodes can
-	// be warmed.
+	// be warmed. Wildcard Exists tolerations and control-plane node tolerations
+	// are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:XValidation:rule="self.all(t, has(t.key) && size(t.key) > 0 && !(t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master']))",message="spec.tolerations must have a non-empty key and must not tolerate control-plane nodes"
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
 	// imagePullSecrets references pull secrets used both to resolve the image

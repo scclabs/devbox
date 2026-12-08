@@ -744,6 +744,12 @@ func isDevBoxReady(box *devpilotv1alpha1.DevBox) bool {
 	if box == nil || box.Status.Phase != devpilotv1alpha1.PhaseRunning {
 		return false
 	}
+	if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		return false
+	}
+	if box.Generation > 0 && box.Status.ObservedGeneration > 0 && box.Status.ObservedGeneration < box.Generation {
+		return false
+	}
 	cond := conditionOf(box, ConditionReady)
 	return cond != nil && cond.Status == metav1.ConditionTrue
 }

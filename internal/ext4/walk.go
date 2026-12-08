@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	maxWalkDepth      = 4096
-	walkPrefetchBatch = 512
+	maxWalkDepth        = 4096
+	walkPrefetchBatch   = 512
+	maxWalkLiveDirBytes = 64 << 20 // 64 MiB cap on live directory entries across active recursion frames
 )
 
 // Walk walks the tree rooted at root (resolved with Lookup) in lexical
@@ -53,9 +54,10 @@ func (img *Image) Walk(root string, fn func(rel string, ino *Inode) error) error
 }
 
 type walker struct {
-	img  *Image
-	fn   func(string, *Inode) error
-	seen map[uint32]bool
+	img          *Image
+	fn           func(string, *Inode) error
+	seen         map[uint32]bool
+	liveDirBytes int64
 }
 
 // prefetchInodes reads the inodes for ents in ascending inode-number order so
@@ -104,6 +106,15 @@ func (w *walker) visit(rel string, ino *Inode, depth int) error {
 	if err != nil {
 		return fmt.Errorf("ext4: %s: %w", rel, err)
 	}
+	var frameBytes int64
+	for _, e := range ents {
+		frameBytes += int64(len(e.Name)) + 32
+	}
+	if w.liveDirBytes+frameBytes > maxWalkLiveDirBytes {
+		return corruptf("live directory entry memory exceeds %d bytes at %q", maxWalkLiveDirBytes, rel)
+	}
+	w.liveDirBytes += frameBytes
+	defer func() { w.liveDirBytes -= frameBytes }()
 	for base := 0; base < len(ents); base += walkPrefetchBatch {
 		batch := ents[base:min(base+walkPrefetchBatch, len(ents))]
 		var inodes []*Inode

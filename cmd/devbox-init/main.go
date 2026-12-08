@@ -30,6 +30,8 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,9 +47,12 @@ func main() {
 }
 
 func run(args []string, stderr *os.File) int {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	return runWithContext(ctx, args, stderr)
+	// Do not wrap the root context in signal.NotifyContext for PID 1 Boot():
+	// supervisor.RunContext installs its own signal.Notify for SIGTERM/SIGINT/
+	// SIGQUIT/SIGHUP, and a duplicate NotifyContext races on SIGINT and
+	// converts it to SIGTERM ~50% of the time. Utility modes like --hold
+	// install their own signal handler inside handleUtilityMode.
+	return runWithContext(context.Background(), args, stderr)
 }
 
 func runWithContext(ctx context.Context, args []string, stderr *os.File) int {
@@ -80,6 +85,7 @@ type cliOptions struct {
 	docker                 bool
 	dockerMount            string
 	checkIdle              time.Duration
+	checkIdleSet           bool
 	diagnostics            bool
 	statePath              string
 }
@@ -174,8 +180,13 @@ func parseFlags(args []string, stderr *os.File) (cliOptions, []string, error) {
 	if err := fs.Parse(args); err != nil {
 		return opts, nil, err
 	}
-	if opts.checkIdle < 0 {
-		err := fmt.Errorf("invalid --check-idle %s: must be non-negative", opts.checkIdle)
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "check-idle" {
+			opts.checkIdleSet = true
+		}
+	})
+	if opts.checkIdleSet && opts.checkIdle <= 0 {
+		err := fmt.Errorf("invalid --check-idle %s: must be positive", opts.checkIdle)
 		_, _ = fmt.Fprintln(stderr, err)
 		return opts, nil, err
 	}
@@ -195,6 +206,13 @@ func runWithIO(ctx context.Context, args []string, stdout, stderr *os.File) int 
 	if code, handled := handleUtilityMode(ctx, opts, stdout, logf); handled {
 		return code
 	}
+
+	// Bound PID 1 Go runtime overhead on high-core-count GPU nodes so per-P
+	// mcache/GC arenas stay minimal across thousands of running DevBox Pods.
+	if runtime.GOMAXPROCS(0) > 2 {
+		runtime.GOMAXPROCS(2)
+	}
+	debug.SetMemoryLimit(24 << 20)
 
 	bootOpts, err := buildBootOptions(ctx, opts, argv, logf)
 	if err != nil {
@@ -234,8 +252,10 @@ func handleUtilityMode(
 		return 0, true
 	}
 	if opts.hold {
+		holdCtx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
 		logf("Holding sentinel pod until signal")
-		<-ctx.Done()
+		<-holdCtx.Done()
 		logf("Released sentinel hold")
 		return 0, true
 	}

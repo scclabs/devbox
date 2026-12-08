@@ -27,6 +27,8 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/scclabs/devbox/internal/policy"
 )
 
 // KeyType is the OpenSSH type name Go emits for ed25519 keys.
@@ -81,6 +83,9 @@ func AuthorizedKeys(lines []string) ([]ssh.PublicKey, error) {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if err := policy.ValidateSSHAuthorizedKey(line); err != nil {
+			return nil, fmt.Errorf("authorized key %d: %w", i+1, err)
 		}
 		key, _, options, _, err := ssh.ParseAuthorizedKey([]byte(line))
 		if err != nil {

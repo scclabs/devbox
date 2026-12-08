@@ -53,6 +53,9 @@ const (
 	// indexRouteByDevBox indexes Gateway/SSH routes by their DevBox owner label
 	// for O(1) route pruning per DevBox.
 	indexRouteByDevBox = "metadata.devboxRouteName"
+	// indexDevBoxByTemplate indexes DevBoxes by spec.templateRef.name for O(1)
+	// template change fan-out.
+	indexDevBoxByTemplate = "spec.templateRef.name"
 )
 
 type routeIndexKey struct {
@@ -99,6 +102,20 @@ func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) erro
 				return nil
 			}
 			return []string{op.Spec.DevBoxName}
+		}); err != nil {
+		return err
+	}
+	if err := indexer.IndexField(ctx, &devpilotv1alpha1.DevBox{}, indexDevBoxByTemplate,
+		func(obj client.Object) []string {
+			b, ok := obj.(*devpilotv1alpha1.DevBox)
+			if !ok || b.Spec.TemplateRef == nil {
+				return nil
+			}
+			name := strings.TrimSpace(b.Spec.TemplateRef.Name)
+			if name == "" {
+				return nil
+			}
+			return []string{name}
 		}); err != nil {
 		return err
 	}

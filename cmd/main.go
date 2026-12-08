@@ -690,6 +690,11 @@ func main() {
 	metricsServerOptions := flags.buildMetricsOptions(tlsOpts)
 
 	restCfg := ctrl.GetConfigOrDie()
+	// Prefer binary Protobuf for built-in K8s types (Pods, PVCs, Nodes, Services)
+	// with automatic JSON fallback for CRDs, cutting controller CPU & allocations.
+	if restCfg.AcceptContentTypes == "" {
+		restCfg.AcceptContentTypes = "application/vnd.kubernetes.protobuf,application/json"
+	}
 	if flags.kubeAPIQPS > 0 {
 		restCfg.QPS = float32(flags.kubeAPIQPS)
 	}

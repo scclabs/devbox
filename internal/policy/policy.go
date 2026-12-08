@@ -49,9 +49,13 @@ const (
 
 var (
 	forbiddenEnvNames = map[string]struct{}{
-		envLDPreload:     {},
-		envLDAudit:       {},
-		envLDLibraryPath: {},
+		envLDPreload:      {},
+		envLDAudit:        {},
+		envLDLibraryPath:  {},
+		"LD_ORIGIN_PATH":  {},
+		"LD_DEBUG_OUTPUT": {},
+		"GLIBC_TUNABLES":  {},
+		"GCONV_PATH":      {},
 	}
 
 	forbiddenTolerationKeys = map[string]struct{}{
@@ -149,34 +153,41 @@ func HasWhitespaceOrControl(s string) bool {
 }
 
 // IsForbiddenEnvName reports whether name is forbidden in DevBox spec.env
-// (reserved DEVBOX_* / NVIDIA_* prefixes or dynamic loader variables
-// LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH).
+// (reserved DEVBOX_* / NVIDIA_* prefixes or dynamic loader / glibc override
+// variables). Normalized by trimming whitespace and uppercasing.
 func IsForbiddenEnvName(name string) bool {
-	if strings.HasPrefix(name, reservedEnvPrefixDevBox) || strings.HasPrefix(name, reservedEnvPrefixNVIDIA) {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if strings.HasPrefix(upper, reservedEnvPrefixDevBox) || strings.HasPrefix(upper, reservedEnvPrefixNVIDIA) {
 		return true
 	}
-	_, blocked := forbiddenEnvNames[name]
+	_, blocked := forbiddenEnvNames[upper]
 	return blocked
 }
 
 // IsForbiddenEnvFromPrefix reports whether prefix is forbidden in
 // DevBox spec.envFrom[].prefix (reserved DEVBOX_, NVIDIA_, or LD_ prefixes).
 func IsForbiddenEnvFromPrefix(prefix string) bool {
-	return strings.HasPrefix(prefix, reservedEnvPrefixDevBox) ||
-		strings.HasPrefix(prefix, reservedEnvPrefixNVIDIA) ||
-		strings.HasPrefix(prefix, reservedEnvPrefixLoader)
+	upper := strings.ToUpper(strings.TrimSpace(prefix))
+	return strings.HasPrefix(upper, reservedEnvPrefixDevBox) ||
+		strings.HasPrefix(upper, reservedEnvPrefixNVIDIA) ||
+		strings.HasPrefix(upper, reservedEnvPrefixLoader)
 }
 
 // IsForbiddenImageConfigEnvName reports whether name is forbidden when defined
 // inside a base OCI image's config.Env. Standard GPU runtime variables such as
 // NVIDIA_* and LD_LIBRARY_PATH are allowed because official GPU images ship
-// them; DEVBOX_*, LD_PRELOAD, and LD_AUDIT are rejected.
+// them; DEVBOX_*, LD_PRELOAD, LD_AUDIT, LD_ORIGIN_PATH, GLIBC_TUNABLES, and
+// GCONV_PATH are rejected.
 func IsForbiddenImageConfigEnvName(name string) bool {
-	key := strings.TrimSpace(name)
-	if strings.HasPrefix(key, reservedEnvPrefixDevBox) {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if strings.HasPrefix(upper, reservedEnvPrefixDevBox) {
 		return true
 	}
-	return key == envLDPreload || key == envLDAudit
+	switch upper {
+	case envLDPreload, envLDAudit, "LD_ORIGIN_PATH", "LD_DEBUG_OUTPUT", "GLIBC_TUNABLES", "GCONV_PATH":
+		return true
+	}
+	return false
 }
 
 // IsReservedCommitEnvKey reports whether name is forbidden in DevBoxCommit

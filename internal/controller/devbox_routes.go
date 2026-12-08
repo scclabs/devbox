@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -373,11 +372,7 @@ func (r *DevBoxReconciler) reconcileTCPRoutes(ctx context.Context, box *devpilot
 		if tcpPort <= 0 {
 			tcpPort = int(tcpInfo.port)
 		}
-		if _, _, err := net.SplitHostPort(host); err == nil {
-			ports[port.Name] = host
-		} else {
-			ports[port.Name] = publishedTCPEndpoint(host, tcpPort)
-		}
+		ports[port.Name] = publishedTCPEndpoint(host, tcpPort)
 	}
 	if r.routeAPIAvailable(tcpRouteGVK) {
 		errs = append(errs, r.pruneRoutes(ctx, box, tcpRouteGVK, wanted))

@@ -519,7 +519,9 @@ func (m *Monitor) now() time.Time {
 	if m.Now != nil {
 		return m.Now()
 	}
-	return time.Now().UTC()
+	// Preserve the monotonic clock reading for elapsed/idle math; callers that
+	// persist timestamps format or convert to UTC at serialization time.
+	return time.Now()
 }
 
 func (m *Monitor) nowUnixNano() int64 {
@@ -529,11 +531,14 @@ func (m *Monitor) nowUnixNano() int64 {
 	return time.Now().UnixNano()
 }
 
+var stateTmpSeq atomic.Uint64
+
 func writeRuntimeState(dst string, st RuntimeState) error {
 	if dst == "" {
 		return nil
 	}
 	dir := filepath.Dir(dst)
+	base := filepath.Base(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -541,29 +546,34 @@ func writeRuntimeState(dst string, st RuntimeState) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
+	defer func() { _ = root.Close() }()
+	tmpName := fmt.Sprintf(".state-%d-%d-%d.tmp", os.Getpid(), time.Now().UnixNano(), stateTmpSeq.Add(1))
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpName)
 		}
 	}()
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
+	if err := root.Rename(tmpName, base); err != nil {
 		return err
 	}
 	cleanup = false

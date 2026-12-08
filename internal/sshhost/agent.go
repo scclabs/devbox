@@ -92,6 +92,11 @@ func startAgentForwarder(
 				logf("Agent forward accept failed", "err", acceptErr.Error())
 				return
 			}
+			if err := verifyAgentPeerCred(localConn, cfg); err != nil {
+				logf("Rejected SSH agent connection: peer credential mismatch", "err", err.Error())
+				_ = localConn.Close()
+				continue
+			}
 			var globalBridge, connBridge semaphore
 			if limits != nil {
 				connBridge = limits.agentBridges
@@ -198,11 +203,14 @@ func createAgentSocket(cfg Config) (string, string, net.Listener, error) {
 }
 
 func agentSocketBaseCandidates(preferred string) []string {
-	candidates := make([]string, 0, 4)
+	candidates := make([]string, 0, 3)
 	if preferred != "" {
 		candidates = append(candidates, preferred)
 	}
-	candidates = append(candidates, defaultAgentSocketBaseDir, os.TempDir(), fallbackTmpHome)
+	// Never consult ambient $TMPDIR (os.TempDir()) when running as UID 0: a
+	// user-controlled TMPDIR could redirect agent socket creation into an
+	// untrusted symlinked directory. Use only operator-managed paths or /tmp.
+	candidates = append(candidates, defaultAgentSocketBaseDir, fallbackTmpHome)
 	out := make([]string, 0, len(candidates))
 	for _, dir := range candidates {
 		if dir == "" {

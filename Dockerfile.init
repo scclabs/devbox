@@ -16,7 +16,7 @@ COPY . .
 # Rocky, Alpine) where no libc of ours exists, and the operator copies it out
 # of this image into an emptyDir volume rather than executing it here.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
-	go build -a -trimpath -ldflags="-s -w" -o devbox-init ./cmd/devbox-init
+	go build -trimpath -ldflags="-s -w" -o devbox-init ./cmd/devbox-init
 
 # The image only carries the binary; the operator copies it into the DevBox
 # pod. distroless/static keeps it free of a shell and package manager so a
@@ -24,4 +24,5 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
 COPY --from=builder /workspace/devbox-init /devbox-init
+USER 65532:65532
 ENTRYPOINT ["/devbox-init"]

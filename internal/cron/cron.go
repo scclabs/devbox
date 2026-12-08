@@ -351,11 +351,11 @@ func (s *Schedule) Next(after time.Time) (time.Time, bool) {
 	maxYear := t.Year() + maxSearchYears
 	for t.Year() <= maxYear {
 		if !s.matchMonth(int(t.Month())) {
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, loc)
+			t = advanceToNextMonth(t, loc)
 			continue
 		}
 		if !s.matchDay(t.Day(), int(t.Weekday())) {
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
+			t = advanceToNextDay(t, loc)
 			continue
 		}
 		if !s.matchHour(t.Hour()) {
@@ -369,6 +369,35 @@ func (s *Schedule) Next(after time.Time) (time.Time, bool) {
 		return t, true
 	}
 	return time.Time{}, false
+}
+
+// advanceToNextMonth returns the earliest valid local instant on or after the
+// 1st of the next calendar month strictly after t, safely handling timezones
+// where midnight 00:00 does not exist due to a DST spring-forward transition.
+func advanceToNextMonth(t time.Time, loc *time.Location) time.Time {
+	noon := time.Date(t.Year(), t.Month(), 1, 12, 0, 0, 0, loc).AddDate(0, 1, 0)
+	return firstValidInstantOfDay(noon.Year(), noon.Month(), noon.Day(), t, loc)
+}
+
+// advanceToNextDay returns the earliest valid local instant on the next
+// calendar day strictly after t, preventing infinite loops on midnight-DST
+// transitions (e.g. America/Havana, America/Santiago) where time.Date(..., d+1, 0, 0)
+// resolves back to 23:00 on day d.
+func advanceToNextDay(t time.Time, loc *time.Location) time.Time {
+	noon := time.Date(t.Year(), t.Month(), t.Day(), 12, 0, 0, 0, loc).AddDate(0, 0, 1)
+	return firstValidInstantOfDay(noon.Year(), noon.Month(), noon.Day(), t, loc)
+}
+
+func firstValidInstantOfDay(year int, month time.Month, day int, after time.Time, loc *time.Location) time.Time {
+	cand := time.Date(year, month, day, 0, 0, 0, 0, loc)
+	for !cand.After(after) || cand.Year() != year || cand.Month() != month || cand.Day() != day {
+		cand = cand.Add(time.Hour)
+	}
+	// Backtrack minute-by-minute if a sub-hour DST jump occurred, keeping strictly > after.
+	for prev := cand.Add(-time.Minute); prev.After(after) && prev.Year() == year && prev.Month() == month && prev.Day() == day; prev = cand.Add(-time.Minute) {
+		cand = prev
+	}
+	return cand
 }
 
 // Prev returns the most recent scheduled instant at or before atOrBefore,
@@ -400,11 +429,11 @@ func (s *Schedule) PrevBetween(earliest, atOrBefore time.Time) (time.Time, bool)
 			return time.Time{}, false
 		}
 		if !s.matchMonth(int(t.Month())) {
-			t = time.Date(t.Year(), t.Month(), 0, 23, 59, 0, 0, loc)
+			t = retreatToPrevMonth(t, loc)
 			continue
 		}
 		if !s.matchDay(t.Day(), int(t.Weekday())) {
-			t = time.Date(t.Year(), t.Month(), t.Day()-1, 23, 59, 0, 0, loc)
+			t = retreatToPrevDay(t, loc)
 			continue
 		}
 		if !s.matchHour(t.Hour()) {
@@ -418,4 +447,22 @@ func (s *Schedule) PrevBetween(earliest, atOrBefore time.Time) (time.Time, bool)
 		return t, true
 	}
 	return time.Time{}, false
+}
+
+func retreatToPrevMonth(t time.Time, loc *time.Location) time.Time {
+	noon := time.Date(t.Year(), t.Month(), 1, 12, 0, 0, 0, loc).AddDate(0, 0, -1)
+	return lastValidInstantOfDay(noon.Year(), noon.Month(), noon.Day(), t, loc)
+}
+
+func retreatToPrevDay(t time.Time, loc *time.Location) time.Time {
+	noon := time.Date(t.Year(), t.Month(), t.Day(), 12, 0, 0, 0, loc).AddDate(0, 0, -1)
+	return lastValidInstantOfDay(noon.Year(), noon.Month(), noon.Day(), t, loc)
+}
+
+func lastValidInstantOfDay(year int, month time.Month, day int, before time.Time, loc *time.Location) time.Time {
+	cand := time.Date(year, month, day, 23, 59, 0, 0, loc)
+	for !cand.Before(before) || cand.Year() != year || cand.Month() != month || cand.Day() != day {
+		cand = cand.Add(-time.Hour)
+	}
+	return cand
 }

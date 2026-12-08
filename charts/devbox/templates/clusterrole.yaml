@@ -73,7 +73,6 @@ rules:
       - ""
     resources:
       - services
-      - secrets
     verbs:
       - create
       - delete
@@ -82,6 +81,16 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - update
   - apiGroups:
       - ""
     resources:
@@ -136,11 +145,16 @@ rules:
       - ""
     resources:
       - nodes
-      - persistentvolumes
     verbs:
       - get
       - list
       - watch
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumes
+    verbs:
+      - get
   - apiGroups:
       - batch
     resources:
@@ -155,13 +169,20 @@ rules:
       - snapshot.storage.k8s.io
     resources:
       - volumesnapshots
-      - volumesnapshotcontents
     verbs:
       - create
       - delete
       - get
       - list
       - watch
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshotcontents
+    verbs:
+      - create
+      - delete
+      - get
   - apiGroups:
       - snapshot.storage.k8s.io
     resources:
@@ -174,8 +195,6 @@ rules:
       - storageclasses
     verbs:
       - get
-      - list
-      - watch
   {{- $tenantNetPolEnabled := eq (toString (((.Values.networkPolicy | default dict).tenant | default dict).enabled)) "true" }}
   {{- if $tenantNetPolEnabled }}
   # Optional tenant isolation NetworkPolicy per DevBox workload Pod and isolated
@@ -255,8 +274,6 @@ rules:
       - sshgateways
     verbs:
       - get
-      - list
-      - watch
   {{- end }}
   {{- $metrics := .Values.metrics | default dict }}
   {{- if eq (toString $metrics.enabled) "true" }}

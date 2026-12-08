@@ -8,6 +8,7 @@ rules:
   - ""
   resources:
   - configmaps
+  - persistentvolumes
   verbs:
   - get
 - apiGroups:
@@ -21,7 +22,6 @@ rules:
   - ""
   resources:
   - nodes
-  - persistentvolumes
   verbs:
   - get
   - list
@@ -30,7 +30,6 @@ rules:
   - ""
   resources:
   - persistentvolumeclaims
-  - secrets
   - services
   verbs:
   - create
@@ -57,6 +56,16 @@ rules:
   - pods/exec
   verbs:
   - create
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
 - apiGroups:
   - ""
   - events.k8s.io
@@ -163,6 +172,13 @@ rules:
   - snapshot.storage.k8s.io
   resources:
   - volumesnapshotcontents
+  verbs:
+  - create
+  - delete
+  - get
+- apiGroups:
+  - snapshot.storage.k8s.io
+  resources:
   - volumesnapshots
   verbs:
   - create
@@ -182,8 +198,6 @@ rules:
   - sshgateways
   verbs:
   - get
-  - list
-  - watch
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
@@ -202,5 +216,3 @@ rules:
   - storageclasses
   verbs:
   - get
-  - list
-  - watch

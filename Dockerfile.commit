@@ -15,7 +15,7 @@ COPY . .
 # CGO must stay off: the binary runs on cluster nodes where it only needs the
 # kernel and the network, and a static binary keeps the image free of a libc.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
-	go build -a -trimpath -ldflags="-s -w" -o devbox-commit ./cmd/devbox-commit
+	go build -trimpath -ldflags="-s -w" -o devbox-commit ./cmd/devbox-commit
 
 # distroless/static carries no shell and no package manager, so pulling it
 # cannot execute an installer and a scanner sees nothing installed. The build

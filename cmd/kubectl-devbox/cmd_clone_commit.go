@@ -146,6 +146,11 @@ func buildClonedDevBox(
 	specCopy := source.Spec.DeepCopy()
 	specCopy.DisplayName = ""
 	specCopy.Image = resolvedImage
+	// Do not inherit deletion protection or expired one-shot autoStopAt on clones.
+	specCopy.Lifecycle.DeletionProtection = nil
+	if specCopy.Lifecycle.AutoStopAt != nil && !specCopy.Lifecycle.AutoStopAt.After(time.Now()) {
+		specCopy.Lifecycle.AutoStopAt = nil
+	}
 	if stopped {
 		specCopy.DesiredState = devpilotv1alpha1.DesiredStateStopped
 	} else {
