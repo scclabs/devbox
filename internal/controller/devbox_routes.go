@@ -280,6 +280,7 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 	domain := strings.Trim(strings.TrimSpace(r.Config.AccessDomain), ".")
 
 	wanted := map[schema.GroupVersionKind][]string{}
+	var wantedAuthSecrets []string
 	ports := map[string]string{}
 	var outcomes []routeOutcome
 	var errs []error
@@ -298,9 +299,19 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 					gvk.Kind, port.Name)})
 			continue
 		}
+		authSecret, managed, err := r.ensurePortAuthSecret(ctx, box, port)
+		if err != nil {
+			errs = append(errs, err)
+			outcomes = append(outcomes, routeOutcome{reason: reasonRouteApplyFailed,
+				message: fmt.Sprintf("reconcile port %s auth secret: %v", port.Name, err)})
+			continue
+		}
+		if managed {
+			wantedAuthSecrets = append(wantedAuthSecrets, authSecret)
+		}
 		wanted[gvk] = append(wanted[gvk], name)
 		host := publishedHost(box, port.Name, domain)
-		route := r.desiredHTTPRoute(box, gvk, name, host, port)
+		route := r.desiredHTTPRoute(box, gvk, name, host, port, authSecret)
 		out, err := r.applyRoute(ctx, box, route, r.Config.AccessHTTPGateway, r.Config.AccessHTTPSection)
 		outcomes = append(outcomes, out)
 		if err != nil {
@@ -317,6 +328,9 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 			continue
 		}
 		errs = append(errs, r.pruneRoutes(ctx, box, gvk, wanted[gvk]))
+	}
+	if err := r.prunePortAuthSecrets(ctx, box, wantedAuthSecrets); err != nil {
+		errs = append(errs, err)
 	}
 	return ports, outcomes, errors.Join(errs...)
 }
@@ -506,8 +520,22 @@ func serviceBackendRef(serviceName string, port int32) map[string]any {
 // the API server would default (group, kind, weight) are spelled out so the
 // applied intent equals the stored object and a re-apply is a no-op.
 func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind,
-	name, host string, port devpilotv1alpha1.DevBoxPort) *unstructured.Unstructured {
+	name, host string, port devpilotv1alpha1.DevBoxPort, authSecretName string) *unstructured.Unstructured {
 	obj := routeObject(box, gvk, name, routeVisibility(port.Visibility))
+	if mode := portAuthModeAnnotation(port.Auth); mode != "" && authSecretName != "" {
+		ann := obj.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[devpilotv1alpha1.AnnotationAuthMode] = mode
+		ann[devpilotv1alpha1.AnnotationAuthSecret] = authSecretName
+		if portAuthStripAuthorization(port.Auth) {
+			ann[devpilotv1alpha1.AnnotationAuthStripAuthorization] = annotationValueTrue
+		} else {
+			ann[devpilotv1alpha1.AnnotationAuthStripAuthorization] = "false"
+		}
+		obj.SetAnnotations(ann)
+	}
 	parent := gatewayParentRef(r.Config.AccessHTTPGateway, r.Config.AccessHTTPSection)
 	backend := serviceBackendRef(box.Name, port.Port)
 	rule := map[string]any{fieldBackendRefs: []any{backend}}
@@ -641,7 +669,11 @@ func routeMatchesDesired(existing, desired *unstructured.Unstructured) bool {
 		return false
 	}
 	ea, da := existing.GetAnnotations(), desired.GetAnnotations()
-	if ea[AnnotationVisibility] != da[AnnotationVisibility] || ea[AnnotationAutoWake] != da[AnnotationAutoWake] {
+	if ea[AnnotationVisibility] != da[AnnotationVisibility] ||
+		ea[AnnotationAutoWake] != da[AnnotationAutoWake] ||
+		ea[devpilotv1alpha1.AnnotationAuthMode] != da[devpilotv1alpha1.AnnotationAuthMode] ||
+		ea[devpilotv1alpha1.AnnotationAuthSecret] != da[devpilotv1alpha1.AnnotationAuthSecret] ||
+		ea[devpilotv1alpha1.AnnotationAuthStripAuthorization] != da[devpilotv1alpha1.AnnotationAuthStripAuthorization] {
 		return false
 	}
 	return equality.Semantic.DeepEqual(existing.Object[fieldSpec], desired.Object[fieldSpec])

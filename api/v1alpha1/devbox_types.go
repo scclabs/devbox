@@ -448,7 +448,30 @@ type SSHAccess struct {
 	AllowReversePortForwarding bool `json:"allowReversePortForwarding,omitempty"`
 }
 
+// DevBoxPortAuth configures optional gateway-level authentication for an
+// exposed HTTP/gRPC port. Presence of auth.mode enables gateway private auth
+// on the port's HTTPRoute/GRPCRoute via auth.scclabs.dev/* annotations.
+type DevBoxPortAuth struct {
+	// mode enables gateway-level authentication for this port: Basic or Bearer.
+	// +kubebuilder:validation:Enum=Basic;Bearer
+	Mode string `json:"mode"`
+
+	// secretRef names an existing Secret in the DevBox namespace containing
+	// the port's credentials. When omitted, the controller creates a managed
+	// Secret (<devbox>-port-<portName>-auth) with randomly generated credentials.
+	// +optional
+	SecretRef *corev1.LocalObjectReference `json:"secretRef,omitempty"`
+
+	// stripAuthorization removes the Authorization header after gateway
+	// verification before forwarding upstream. Defaults to true for Bearer
+	// and false for Basic when omitted.
+	// +optional
+	StripAuthorization *bool `json:"stripAuthorization,omitempty"`
+}
+
 // DevBoxPort is an extra HTTP, gRPC, or TCP port.
+// +kubebuilder:validation:XValidation:rule="!has(self.auth) || !has(self.protocol) || self.protocol != 'TCP'",message="access.ports[].auth is only supported for HTTP and GRPC ports"
+// +kubebuilder:validation:XValidation:rule="!has(self.auth) || !has(self.auth.secretRef) || (has(self.auth.secretRef.name) && size(self.auth.secretRef.name) > 0 && !self.auth.secretRef.name.endsWith('-hostkey') && !self.auth.secretRef.name.endsWith('-registry'))",message="access.ports[].auth.secretRef.name must be non-empty and must not reference managed DevBox hostkey or registry Secrets"
 type DevBoxPort struct {
 	// name identifies the exposed port. It becomes the Service port name and the
 	// leftmost label of the public host, so it follows the DNS-1123 label rules.
@@ -474,6 +497,12 @@ type DevBoxPort struct {
 	// +kubebuilder:default=Private
 	// +kubebuilder:validation:Enum=Private;Public
 	Visibility string `json:"visibility,omitempty"`
+
+	// auth enables optional gateway-level authentication (Basic or Bearer) on
+	// HTTP/gRPC ports. Presence of auth enables private gateway authentication
+	// via auth.scclabs.dev/* route annotations.
+	// +optional
+	Auth *DevBoxPortAuth `json:"auth,omitempty"`
 }
 
 // DevBoxSchedule configures recurring cron-based start and stop windows.
