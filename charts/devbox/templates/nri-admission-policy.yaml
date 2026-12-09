@@ -22,7 +22,8 @@ spec:
     - name: skip-trusted-controllers
       expression: >-
         !({{ $exempt | toJson }}.exists(u, request.userInfo.username == u) ||
-        ('system:masters' in request.userInfo.groups))
+        ('system:masters' in request.userInfo.groups) ||
+        ('kubeadm:cluster-admins' in request.userInfo.groups))
   validations:
     - expression: >-
         !has(object.metadata.annotations) ||
