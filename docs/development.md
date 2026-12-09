@@ -51,9 +51,9 @@ make docker-build-commit IMG_COMMIT=<img>
 
 # 多架构 buildx 构建并推送（支持分别构建或一次性全部构建）
 make docker-buildx-all \
-  IMG=ghcr.io/scclabs/devbox:0.9.0 \
-  IMG_INIT=ghcr.io/scclabs/devbox-init:0.9.0 \
-  IMG_COMMIT=ghcr.io/scclabs/devbox-commit:0.9.0
+  IMG=ghcr.io/scclabs/devbox:<version> \
+  IMG_INIT=ghcr.io/scclabs/devbox-init:<version> \
+  IMG_COMMIT=ghcr.io/scclabs/devbox-commit:<version>
 ```
 
 ## 开发规则

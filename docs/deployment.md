@@ -13,7 +13,6 @@
 
 ```bash
 helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
-  --version 0.9.0 \
   --namespace devbox-system --create-namespace \
   --set defaults.rootDiskStorageClass=standard-rwo
 ```
@@ -215,13 +214,13 @@ extraArgs:
   - **自定义 CA**：保持 `webhook.certManager.enabled=false`，预先创建包含 `tls.crt`/`tls.key` 的 Secret（`webhook.secretName`），并通过 `webhook.caBundle` 传入 base64 编码的 PEM CA。
 - **内置 Prometheus `ServiceMonitor`**：开启 `metrics.enabled=true` 与 `metrics.serviceMonitor.enabled=true` 即可渲染 `monitoring.coreos.com/v1` `ServiceMonitor`，可通过 `metrics.serviceMonitor.labels` 匹配 Prometheus 实例的 `serviceMonitorSelector`。`insecureSkipVerify` 默认为 `null`：当 `tlsConfig` 提供 `ca` 或 `caFile` 时自动切换为 `false`，否则回退 `true`；生产环境携带 `bearerTokenFile` 时强烈建议配置 CA 证书并校验证书链，避免将 Bearer Token 发送给未经校验的服务端。
 - **内置 Scale-to-Zero Auto-Wake**：开启 `wake.enabled=true` 后，控制器在 `wake.port`（默认 `8082`）启动唤醒代理，Chart 同步创建 ClusterIP Service `<fullname>-wake`（端口 `wake.service.port`，默认 `8082`），供内部网关/入口调用 `POST /wake/{namespace}/{name}` 与 `GET /healthz`。生产环境建议同时配置 `wake.authTokenSecretName`（经 `DEVBOX_WAKE_AUTH_TOKEN` 环境变量注入）与 `wake.networkPolicy.enabled=true`（将 `wake.networkPolicy.allowedNamespaces` 限定为网关命名空间）。
-- **CRD 升级**：Chart 把 CRD 放在 `crds/`：Helm 只在首次安装时创建，**升级不会更新，卸载也不会删除**。升级包含 CRD 变更的版本（例如升级至 `0.9.0` 新增 `DevBoxTemplate` 及字段扩展）时，须先执行 `kubectl apply -f config/crd/bases/`（或 `kubectl apply --server-side -f charts/devbox/crds/`）。
+- **CRD 升级**：Chart 把 CRD 放在 `crds/`：Helm 只在首次安装时创建，**升级不会更新，卸载也不会删除**。升级包含 CRD 变更的版本时，须先执行 `kubectl apply -f config/crd/bases/`（或 `kubectl apply --server-side -f charts/devbox/crds/`）。
 - **本地部署**：
 
 ```bash
 make install                                   # 安装 / 更新 CRD
 make deploy IMG=<registry>/devbox:<tag>        # Kustomize 部署控制器
-make helm-install VERSION=0.9.0 HELM_EXTRA_ARGS='--set defaults.rootDiskStorageClass=standard-rwo'
+make helm-install HELM_EXTRA_ARGS='--set defaults.rootDiskStorageClass=standard-rwo'
 ```
 
 本地运行时 `make run` 使用当前 kubeconfig，需要已安装 CRD，并显式传入 `--devbox-init-image`、`--devbox-commit-image` 与 `--default-root-disk-storage-class`。

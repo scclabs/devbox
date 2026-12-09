@@ -1,6 +1,6 @@
 # DevBox
 
-面向机器学习平台的 Kubernetes 交互式开发机 Operator（API Group：`devbox.scclabs.dev/v1alpha1`，目标版本 `0.9.0`）。
+面向机器学习平台的 Kubernetes 交互式开发机 Operator（API Group：`devbox.scclabs.dev/v1alpha1`）。
 
 DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) 在容器 `pivot_root` 与 `RuntimeDefault` Seccomp 前完成 OverlayFS 持久化叠层组装，结合无特权 `devbox-init`（内置 SSH/SFTP、Agent/回环反向端口转发、非 root UID 降权、生命周期钩子、多厂商加速器闲置探针与运行时诊断）、可选 Pod 级平级容器沙箱 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri)（在 PSA `baseline` 下提供原生 `docker` / `buildx` / `compose` 与 `--gpus`）、可选资源视图虚拟化 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri)（使 `free` / `lscpu` / `iostat` 仅展示本 Pod 配额与归属块盘）、流式增量镜像构建 `devbox-commit` 与开发者插件 `kubectl-devbox`，实现**关机/抢占后全系统盘保留、跨节点自由调度**、**FinOps 定时/限长/Scale-to-Zero 自动化**以及**无需 `containerd.sock` 的非特权 OCI 镜像固化**。
 
@@ -27,7 +27,6 @@ DevBox 通过宿主机无状态 NRI 插件 [`scclabs/overlay-nri`](https://githu
 
 ```bash
 helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
-  --version 0.9.0 \
   --namespace devbox-system --create-namespace \
   --set defaults.rootDiskStorageClass=standard-rwo
 ```
@@ -36,7 +35,6 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 
 ```bash
 helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
-  --version 0.9.0 \
   --namespace devbox-system --create-namespace \
   --set defaults.rootDiskStorageClass=standard-rwo \
   --set webhook.enabled=true \
