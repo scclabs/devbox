@@ -527,6 +527,7 @@ var reservedServicePortNames = []string{"ssh"}
 var (
 	validPortProtocols    = []string{devpilotv1alpha1.PortProtocolHTTP, devpilotv1alpha1.PortProtocolGRPC, devpilotv1alpha1.PortProtocolTCP}
 	validPortVisibilities = []string{devpilotv1alpha1.PortVisibilityPrivate, devpilotv1alpha1.PortVisibilityPublic}
+	validPortAuthModes    = []string{devpilotv1alpha1.PortAuthModeBasic, devpilotv1alpha1.PortAuthModeBearer}
 )
 
 func validateSSHAuthorizedKey(line string) error {
@@ -592,6 +593,28 @@ func validateAccess(access devpilotv1alpha1.DevBoxAccess, base *field.Path) fiel
 		case "", devpilotv1alpha1.PortVisibilityPrivate, devpilotv1alpha1.PortVisibilityPublic:
 		default:
 			errs = append(errs, field.NotSupported(idx.Child("visibility"), extra.Visibility, validPortVisibilities))
+		}
+		if extra.Auth != nil {
+			authPath := idx.Child("auth")
+			if extra.Protocol == devpilotv1alpha1.PortProtocolTCP {
+				errs = append(errs, field.Invalid(authPath, extra.Auth.Mode,
+					"auth is only supported for HTTP and GRPC ports"))
+			}
+			switch extra.Auth.Mode {
+			case devpilotv1alpha1.PortAuthModeBasic, devpilotv1alpha1.PortAuthModeBearer:
+			default:
+				errs = append(errs, field.NotSupported(authPath.Child("mode"), extra.Auth.Mode, validPortAuthModes))
+			}
+			if extra.Auth.SecretRef != nil {
+				secName := strings.TrimSpace(extra.Auth.SecretRef.Name)
+				if secName == "" {
+					errs = append(errs, field.Required(authPath.Child("secretRef", "name"),
+						"secretRef.name must not be empty"))
+				} else if policy.IsManagedSecretName(secName) {
+					errs = append(errs, field.Forbidden(authPath.Child("secretRef", "name"),
+						fmt.Sprintf("auth.secretRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
+				}
+			}
 		}
 		if other, dup := seenPorts[extra.Port]; dup {
 			errs = append(errs, field.Invalid(idx.Child("port"), extra.Port,

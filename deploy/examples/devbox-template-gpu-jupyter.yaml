@@ -1,0 +1,99 @@
+# Cluster-scoped GPU DevBoxTemplate with SSH + JupyterLab access, in-container Docker,
+# and resview-nri resource view isolation, plus an example DevBox consuming it.
+#
+# Cluster prerequisites:
+#   1. GPU nodes with NVIDIA device plugin / GPU Operator (`nvidia.com/gpu`).
+#   2. `scclabs/docker-nri` DaemonSet + operator Helm value `docker.enabled=true` (`--enable-docker=true`).
+#   3. `scclabs/resview-nri` DaemonSet + operator Helm value `resourceView.enabled=true`
+#      (`--enable-resource-view=true`). Resource view isolation is configured at the operator level
+#      and automatically injects `resview.nri.scclabs.dev/enable.devbox: "true"` and
+#      `resview.nri.scclabs.dev/single-process-oom.devbox: "true"` on every DevBox Pod.
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxTemplate
+metadata:
+  name: gpu-jupyter-docker
+spec:
+  displayName: "GPU Jupyter + Docker"
+  description: "Single-GPU PyTorch workspace with SSH and JupyterLab access, persistent in-container Docker, and resview resource isolation."
+  defaults:
+    image: nvcr.io/nvidia/pytorch:25.08-py3
+    workingDir: /workspace
+    command:
+      - /bin/sh
+      - -c
+      - |
+        mkdir -p /workspace
+        exec jupyter lab \
+          --ip=0.0.0.0 \
+          --port=8888 \
+          --no-browser \
+          --allow-root \
+          --ServerApp.root_dir=/workspace \
+          --ServerApp.token="${JUPYTER_TOKEN:-devbox}"
+    resources:
+      limits:
+        cpu: "8"
+        memory: 32Gi
+        nvidia.com/gpu: "1"
+    shmSizePercent: 50
+    rootDisk:
+      size: 100Gi
+      # storageClassName: standard-rwo  # Omit to use the operator's default RWO StorageClass
+    docker:
+      enabled: true
+      dataDisk:
+        size: 50Gi
+    access:
+      ssh:
+        shell: /bin/bash
+        allowAgentForwarding: true
+        allowReversePortForwarding: true
+      ports:
+        - name: jupyter
+          port: 8888
+          protocol: HTTP
+          auth:
+            mode: Basic
+        # Example: add a Bearer-token-protected inference testing port
+        # - name: vllm
+        #   port: 8000
+        #   protocol: HTTP
+        #   auth:
+        #     mode: Bearer
+    lifecycle:
+      idleShutdownMinutes: 240
+# Prerequisite: create an RWX shared PVC named `shared-workspace` in the same namespace, e.g.:
+#   apiVersion: v1
+#   kind: PersistentVolumeClaim
+#   metadata:
+#     name: shared-workspace
+#     namespace: default
+#   spec:
+#     accessModes: [ReadWriteMany]
+#     storageClassName: shared-rwx  # e.g. shared-vast-cs, shared-gpfs, shared-nfs
+#     resources:
+#       requests:
+#         storage: 100Gi
+---
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBox
+metadata:
+  name: gpu-jupyter-dev
+  namespace: default
+spec:
+  displayName: "GPU Jupyter DevBox"
+  templateRef:
+    name: gpu-jupyter-docker
+  env:
+    - name: JUPYTER_TOKEN
+      value: "devbox"
+  volumes:
+    - name: shared-storage
+      persistentVolumeClaim:
+        claimName: shared-workspace
+      mountPath: /workspace/shared
+      readOnly: false
+  access:
+    ssh:
+      authorizedKeys:
+        - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB user@example"

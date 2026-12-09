@@ -50,12 +50,25 @@ const (
 	// root disk PVC handed to the voltrash recycler.
 	LabelVoltrashExpireAt = "voltrash.scclabs.dev/expire-at"
 
+	// LabelAuthManaged marks Secrets created and owned by the operator for
+	// per-port gateway authentication.
+	LabelAuthManaged = "auth.scclabs.dev/managed"
+
 	// AnnotationLastActive is the RFC 3339 heartbeat timestamp refreshed by a console
 	// or platform while a DevBox is actively used. Used by spec.lifecycle.idleShutdownMinutes.
 	AnnotationLastActive = "devbox.scclabs.dev/last-active"
 	// AnnotationVisibility projects a port's access visibility ("private" or
 	// "public") onto northbound routes so gateways can enforce authentication.
 	AnnotationVisibility = "devbox.scclabs.dev/visibility"
+	// AnnotationAuthMode projects a port's gateway authentication mode ("basic"
+	// or "bearer") onto northbound HTTP/gRPC routes. Presence enables gateway auth.
+	AnnotationAuthMode = "auth.scclabs.dev/mode"
+	// AnnotationAuthSecret names the same-namespace Secret holding credentials
+	// for a gateway-authenticated HTTP/gRPC route.
+	AnnotationAuthSecret = "auth.scclabs.dev/secret"
+	// AnnotationAuthStripAuthorization tells the gateway authz service whether to
+	// strip the Authorization header after verification before forwarding upstream.
+	AnnotationAuthStripAuthorization = "auth.scclabs.dev/strip-authorization"
 	// AnnotationAutoWake marks the access Service and northbound routes of a
 	// DevBox that opts into auto-wake on incoming traffic.
 	AnnotationAutoWake = "devbox.scclabs.dev/auto-wake"
@@ -140,4 +153,9 @@ const (
 	// DevBoxPort.Visibility values.
 	PortVisibilityPrivate = "Private"
 	PortVisibilityPublic  = "Public"
+
+	// PortAuthModeBasic and PortAuthModeBearer are the valid
+	// DevBoxPortAuth.Mode values.
+	PortAuthModeBasic  = "Basic"
+	PortAuthModeBearer = "Bearer"
 )

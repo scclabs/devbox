@@ -39,7 +39,7 @@
 | `access.ssh.shell` | string，≤256 | `/bin/bash` | 覆盖内置 SSH 登录 shell（如 `/bin/zsh`），须为规范化非根绝对路径 |
 | `access.ssh.allowAgentForwarding` | bool | `false` | 按需启用 SSH Agent 转发（`auth-agent-req@openssh.com`），每会话在 `/run/devbox-state` 下独占 `0600` Unix Socket 并在退出时自动清理 |
 | `access.ssh.allowReversePortForwarding` | bool | `false` | 按需启用 SSH 反向端口转发（`ssh -R`），强制仅允许回环绑定（`127.0.0.1` / `::1`）且单连接限流 16 条 |
-| `access.ports` | []DevBoxPort，≤16 | — | 额外暴露端口：`name` ≤15 字符且不得为 `ssh`，端口号唯一；`protocol` 为 `HTTP`（默认）、`GRPC` 或 `TCP`；`visibility` 为 `Private`（默认）或 `Public`（通过注解 `devbox.scclabs.dev/visibility` 下发至路由） |
+| `access.ports` | []DevBoxPort，≤16 | — | 额外暴露端口：`name` ≤15 字符且不得为 `ssh`，端口号唯一；`protocol` 为 `HTTP`（默认）、`GRPC` 或 `TCP`；`visibility` 为 `Private`（默认）或 `Public`；可选 `auth`（仅 HTTP/gRPC）：设置 `auth.mode`（`Basic` 或 `Bearer`）即启用网关私有鉴权，通过 `auth.scclabs.dev/mode`、`auth.scclabs.dev/secret`、`auth.scclabs.dev/strip-authorization` 下发至路由；省略 `auth.secretRef` 时控制器自动生成同命名空间随机凭据 Secret（`<devbox>-port-<portName>-auth`） |
 | `access.autoWake` | bool | `false` | 允许自动唤醒代理（`--wake-bind-address`）在收到流量时将 `Stopped` DevBox 唤醒为 `Running`，并在 Service 与路由上标注 `devbox.scclabs.dev/auto-wake: "true"` |
 | `security.runAsUser` / `runAsGroup` | *int64，0–2147483647 | —（容器内 root） | 可选非 root UID/GID；`devbox-init` 仍在容器 UID 0 监听 22 端口并读取 `0600` HostKey，对用户主进程、生命周期钩子、SSH 会话及独立 `--sftp-server` 子进程自动降权并施加 `PR_SET_NO_NEW_PRIVS` |
 | `security.fsGroup` / `supplementalGroups` | *int64 / []int64（≤64，0–2147483647） | — | 下发至 Pod 级 `SecurityContext`，使挂载卷对非 root 组可写 |
