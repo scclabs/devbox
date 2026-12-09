@@ -133,6 +133,14 @@ networkPolicy:
     # and commit-build NetworkPolicy egress (required to reach in-cluster/VPC
     # registries or private services when tenant NetworkPolicy is enabled).
     allowedInternalCIDRs: []
+    # Optional CiliumClusterwideNetworkPolicy permitting DevBox workload and
+    # commit-build Pods to reach host-networked NodeLocal DNSCache (e.g.
+    # 169.254.25.10:53) on Cilium clusters, where standard Kubernetes
+    # NetworkPolicy ipBlock rules cannot match Cilium's reserved:host entity.
+    # Only rendered when networkPolicy.tenant.enabled is also true. Requires
+    # the cilium.io/v2 CiliumClusterwideNetworkPolicy CRD.
+    ciliumNodeLocalDNS:
+      enabled: false
 
 # Scale-to-Zero auto-wake HTTP proxy for DevBoxes with spec.access.autoWake=true.
 # Serves GET /healthz and POST /wake/{namespace}/{name} when enabled.

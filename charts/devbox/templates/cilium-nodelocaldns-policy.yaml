@@ -1,0 +1,31 @@
+{{- $netPol := .Values.networkPolicy | default dict }}
+{{- $tenant := $netPol.tenant | default dict }}
+{{- $ciliumDNS := $tenant.ciliumNodeLocalDNS | default dict }}
+{{- if and (eq (toString $tenant.enabled) "true") (eq (toString $ciliumDNS.enabled) "true") }}
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: {{ include "devbox.fullname" . }}-cilium-nodelocaldns
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+spec:
+  description: >-
+    Allow DevBox workload and commit-build Pods to query host-networked
+    NodeLocal DNSCache (UDP/TCP 53) when tenant NetworkPolicy is enabled on
+    Cilium clusters.
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: devbox
+    matchExpressions:
+      - key: devbox.scclabs.dev/devbox
+        operator: Exists
+  egress:
+    - toEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+{{- end }}
