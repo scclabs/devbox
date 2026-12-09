@@ -4,8 +4,8 @@ IMG ?= controller:latest
 IMG_INIT ?= devbox-init:latest
 # IMG_COMMIT is the streaming image builder the DevBoxCommit reconciler runs.
 IMG_COMMIT ?= devbox-commit:latest
-# VERSION defines the default release version used for CLI ldflags and Helm installs.
-VERSION ?= 0.9.0
+# VERSION optionally overrides the version used for CLI ldflags and Helm image tags.
+VERSION ?=
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -162,7 +162,7 @@ docker-push-commit: ## Push the devbox-commit image.
 
 .PHONY: build-cli
 build-cli: ## Build the kubectl-devbox CLI plugin binary.
-	go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/kubectl-devbox ./cmd/kubectl-devbox
+	go build -trimpath -ldflags="-s -w$(if $(VERSION), -X main.version=$(VERSION))" -o bin/kubectl-devbox ./cmd/kubectl-devbox
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
@@ -185,9 +185,9 @@ docker-push: ## Push docker image with the manager.
 # All three Dockerfiles already specify `FROM --platform=$BUILDPLATFORM` and cross-compile
 # using TARGETOS/TARGETARCH, so no Dockerfile rewriting is needed.
 # Example:
-#   make docker-buildx-all IMG=ghcr.io/scclabs/devbox:0.9.0 \
-#     IMG_INIT=ghcr.io/scclabs/devbox-init:0.9.0 \
-#     IMG_COMMIT=ghcr.io/scclabs/devbox-commit:0.9.0
+#   make docker-buildx-all IMG=ghcr.io/scclabs/devbox:<version> \
+#     IMG_INIT=ghcr.io/scclabs/devbox-init:<version> \
+#     IMG_COMMIT=ghcr.io/scclabs/devbox-commit:<version>
 PLATFORMS ?= linux/amd64,linux/arm64
 BUILDX_BUILDER ?= devbox-builder
 
@@ -244,11 +244,11 @@ helm-install: ## Install or upgrade the controller with Helm into the current cl
 	$(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART) \
 		--namespace $(HELM_NAMESPACE) --create-namespace \
 		--set image.repository=$(HELM_IMAGE_REPOSITORY) \
-		--set image.tag=$(VERSION) \
+		$(if $(VERSION),--set image.tag=$(VERSION)) \
 		--set init.image.repository=$(HELM_IMAGE_REPOSITORY)-init \
-		--set init.image.tag=$(VERSION) \
+		$(if $(VERSION),--set init.image.tag=$(VERSION)) \
 		--set commit.image.repository=$(HELM_IMAGE_REPOSITORY)-commit \
-		--set commit.image.tag=$(VERSION) $(HELM_EXTRA_ARGS)
+		$(if $(VERSION),--set commit.image.tag=$(VERSION)) $(HELM_EXTRA_ARGS)
 
 .PHONY: helm-uninstall
 helm-uninstall: ## Remove the Helm release from the current cluster.
