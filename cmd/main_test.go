@@ -58,9 +58,6 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 		t.Fatalf("default EffectiveInstanceTypeLabel = %q, want %q",
 			cfg.EffectiveInstanceTypeLabel(), devpilotv1alpha1.LabelInstanceType)
 	}
-	if cfg.CommitAllowLegacyProjectSecret {
-		t.Fatal("default CommitAllowLegacyProjectSecret = true, want false")
-	}
 	if cfg.WakeAuthToken != "" {
 		t.Fatalf("default WakeAuthToken = %q, want empty", cfg.WakeAuthToken)
 	}
@@ -75,7 +72,6 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 		testInitImageArg,
 		"--retention-reclaim=trash",
 		"--retention-trash-label=custom.example.com/expire-at",
-		"--commit-allow-legacy-project-secret=true",
 		"--target-arch=arm64",
 		"--access-tcp-host=tcp.example.com",
 		"--access-tcp-public-port=15432",
@@ -99,7 +95,6 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 	}
 	if cfg2.RetentionReclaimMode() != controller.ReclaimTrash ||
 		cfg2.EffectiveRetentionTrashLabel() != "custom.example.com/expire-at" ||
-		!cfg2.CommitAllowLegacyProjectSecret ||
 		cfg2.EffectiveArch() != "arm64" ||
 		cfg2.AccessTCPHost != "tcp.example.com" ||
 		cfg2.AccessTCPPublicPort != 15432 ||

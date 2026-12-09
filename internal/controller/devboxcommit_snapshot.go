@@ -117,10 +117,7 @@ func (r *DevBoxCommitReconciler) snapshotClass(ctx context.Context, box *devpilo
 // resolveSource decides where the build Job reads the root disk from. The
 // second result is set when the source is not available yet and the caller
 // only waits: a root disk must never be read while a running pod still writes
-// to it, so an online commit snapshots a clone instead. When credential
-// isolation is active (--build-namespace-suffix + --devbox-registry-secret),
-// every commit bridges a VolumeSnapshot into <project><suffix> so the push
-// credential never enters the tenant namespace.
+// to it, so an online commit snapshots a clone instead.
 func (r *DevBoxCommitReconciler) resolveSource(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
 ) (commitSource, bool, error) {
@@ -159,11 +156,10 @@ func (r *DevBoxCommitReconciler) resolveSource(
 	// meanwhile: the build reads one point in time rather than mixing it with
 	// later writes.
 	online := commit.Status.Mode == devpilotv1alpha1.CommitModeOnlineSnapshot || pod != nil
-	isolated := r.useIsolatedBuildNamespace(commit)
 
-	if !online && !isolated {
-		// Nothing holds the claim and no isolated push secret is involved, so
-		// it can be mounted read-only directly in the project namespace.
+	if !online {
+		// Nothing holds the claim, so it can be mounted read-only directly in
+		// the project namespace.
 		if _, err := r.rootDiskClaim(ctx, box); err != nil {
 			if errors.Is(err, errResourceNotOwned) {
 				_ = r.failCommit(ctx, commit, reasonResourceConflict, err)
@@ -176,38 +172,12 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		}
 		commit.Status.Mode = devpilotv1alpha1.CommitModeOfflinePVC
 		return commitSource{
-			Namespace: commit.Namespace,
-			PVCName:   rootDiskClaimName(box),
-			Mode:      devpilotv1alpha1.CommitModeOfflinePVC,
+			PVCName: rootDiskClaimName(box),
+			Mode:    devpilotv1alpha1.CommitModeOfflinePVC,
 		}, false, nil
 	}
 
-	mode := devpilotv1alpha1.CommitModeOfflinePVC
-	if online {
-		mode = devpilotv1alpha1.CommitModeOnlineSnapshot
-	}
-
-	if isolated {
-		// Validate push credentials and build namespace ownership before taking
-		// any CSI snapshot. Fail permanently only on non-retryable credential
-		// or ownership errors; retry transient API/conflict errors with backoff.
-		if _, credErr := r.syncRegistryCredential(ctx, commit); credErr != nil {
-			if isPermanentCommitError(credErr) {
-				_ = r.failCommit(ctx, commit, "RegistryCredentialFailed", credErr)
-				return commitSource{}, false, errCommitTerminal
-			}
-			return commitSource{}, false, credErr
-		}
-	}
-
 	if r.RESTMapper() != nil && !snapshotAPIAvailable(r.RESTMapper()) {
-		if isolated {
-			_ = r.failCommit(ctx, commit, "SnapshotAPIUnavailable",
-				fmt.Errorf("isolated build namespace %s requires the VolumeSnapshot CRD (snapshot.storage.k8s.io/v1); "+
-					"install external-snapshotter CRDs or disable isolation with --build-namespace-suffix=\"\"",
-					r.buildNamespace(commit)))
-			return commitSource{}, false, errCommitTerminal
-		}
 		commit.Status.Phase = devpilotv1alpha1.CommitPhasePending
 		commit.Status.Message = fmt.Sprintf(
 			"Waiting for the pod of %s to terminate: VolumeSnapshot CRD is not installed in this cluster", box.Name)
@@ -216,15 +186,8 @@ func (r *DevBoxCommitReconciler) resolveSource(
 
 	class, err := r.snapshotClass(ctx, box)
 	if err != nil {
-		if isolated {
-			_ = r.failCommit(ctx, commit, "IsolatedBuildRequiresSnapshotClass",
-				fmt.Errorf("isolated build namespace %s requires a VolumeSnapshotClass for the root disk of %s (%w); "+
-					"configure --registry-default-snapshot-class or disable isolation with --build-namespace-suffix=\"\"",
-					r.buildNamespace(commit), box.Name, err))
-			return commitSource{}, false, errCommitTerminal
-		}
-		// Stopping the DevBox is a valid answer when isolation is off, so wait
-		// rather than failing: the offline path picks up once the pod is gone.
+		// Stopping the DevBox is a valid answer: the offline path picks up once
+		// the pod is gone.
 		commit.Status.Phase = devpilotv1alpha1.CommitPhasePending
 		commit.Status.Message = fmt.Sprintf(
 			"Waiting for the pod of %s to terminate: %v; configure a default VolumeSnapshotClass for its StorageClass to commit it while it runs",
@@ -232,23 +195,18 @@ func (r *DevBoxCommitReconciler) resolveSource(
 		return commitSource{}, true, nil
 	}
 
-	if isolated {
-		return r.ensureIsolatedSnapshotSource(ctx, commit, box, pod, class, mode)
-	}
-	pvcName, waiting, err := r.ensureSnapshotSource(ctx, commit, box, pod, class, mode)
+	pvcName, waiting, err := r.ensureSnapshotSource(ctx, commit, box, pod, class, devpilotv1alpha1.CommitModeOnlineSnapshot)
 	if err != nil {
 		return commitSource{}, false, err
 	}
 	if waiting {
 		return commitSource{}, true, nil
 	}
-	return commitSource{Namespace: commit.Namespace, PVCName: pvcName, Mode: mode}, false, nil
+	return commitSource{PVCName: pvcName, Mode: devpilotv1alpha1.CommitModeOnlineSnapshot}, false, nil
 }
 
 // commitSource is the volume one build Job reads.
 type commitSource struct {
-	// Namespace is the namespace containing PVCName (and where the build Job runs).
-	Namespace string
 	// PVCName is the claim mounted read-only at the root disk path.
 	PVCName string
 	// Mode records how the source was obtained.
@@ -282,7 +240,7 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 	pod *corev1.Pod,
 	class string,
 	mode devpilotv1alpha1.CommitMode,
-) (*snapshotv1.VolumeSnapshot, bool, error) {
+) (bool, error) {
 	log := logf.FromContext(ctx)
 
 	snap := &snapshotv1.VolumeSnapshot{}
@@ -293,41 +251,41 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 			switch {
 			case errors.Is(claimErr, errResourceNotOwned):
 				_ = r.failCommit(ctx, commit, reasonResourceConflict, claimErr)
-				return nil, false, errCommitTerminal
+				return false, errCommitTerminal
 			case errors.Is(claimErr, errRootDiskMissing) || isNotFound(claimErr):
 				_ = r.failCommit(ctx, commit, "RootDiskMissing", claimErr)
-				return nil, false, errCommitTerminal
+				return false, errCommitTerminal
 			default:
-				return nil, false, claimErr
+				return false, claimErr
 			}
 		}
 		if pod != nil && commit.Spec.Consistency == devpilotv1alpha1.ConsistencyFreeze {
 			driver, supported, chkErr := r.rootDiskSupportsHostFreeze(ctx, box)
 			if chkErr != nil {
-				return nil, false, chkErr
+				return false, chkErr
 			}
 			if !supported {
 				_ = r.failCommit(ctx, commit, "FreezeUnsupported",
 					fmt.Errorf("consistency Freeze requires a CSI driver with host-side snapshot freeze (e.g. %s), "+
 						"but the root disk of %s uses %q; use consistency Sync or OfflineOnly",
 						LoopCSIDriverName, box.Name, driver))
-				return nil, false, errCommitTerminal
+				return false, errCommitTerminal
 			}
 		}
 		if err := r.flushRootDisk(ctx, pod); err != nil {
 			_ = r.failCommit(ctx, commit, "FlushFailed",
 				fmt.Errorf("flush the root disk of %s before snapshotting: %w", box.Name, err))
-			return nil, false, errCommitTerminal
+			return false, errCommitTerminal
 		}
 		created, err := r.createSnapshot(ctx, commit, box, class)
 		if err != nil {
 			if isAlreadyExists(err) {
 				if getErr := r.reader().Get(ctx, snapKey, snap); getErr != nil {
-					return nil, false, fmt.Errorf("get existing volume snapshot %s: %w", snapKey.Name, getErr)
+					return false, fmt.Errorf("get existing volume snapshot %s: %w", snapKey.Name, getErr)
 				}
 				break
 			}
-			return nil, false, fmt.Errorf("create volume snapshot %s: %w", snapKey.Name, err)
+			return false, fmt.Errorf("create volume snapshot %s: %w", snapKey.Name, err)
 		}
 		commit.Status.Mode = mode
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
@@ -335,14 +293,14 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 		commit.Status.Message = fmt.Sprintf("Snapshotting the root disk of %s", box.Name)
 		r.setCommitCondition(commit, metav1.ConditionFalse, "Snapshotting", commit.Status.Message)
 		log.Info("Created root disk snapshot", "snapshot", created.Name, "class", class)
-		return nil, true, nil
+		return true, nil
 	case err != nil:
-		return nil, false, fmt.Errorf("get volume snapshot %s: %w", snapKey.Name, err)
+		return false, fmt.Errorf("get volume snapshot %s: %w", snapKey.Name, err)
 	}
 	if !isOwnedByCommit(snap, commit) {
 		_ = r.failCommit(ctx, commit, reasonResourceConflict,
 			fmt.Errorf("%w: volume snapshot %s/%s", errResourceNotOwned, snap.Namespace, snap.Name))
-		return nil, false, errCommitTerminal
+		return false, errCommitTerminal
 	}
 
 	commit.Status.Mode = mode
@@ -350,20 +308,20 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 	if snap.Status != nil && snap.Status.Error != nil {
 		_ = r.failCommit(ctx, commit, "SnapshotFailed",
 			fmt.Errorf("%w: volume snapshot %s/%s: %s", errSnapshotFailed, snap.Namespace, snap.Name, snapshotStatusErrorMessage(snap.Status.Error)))
-		return nil, false, errCommitTerminal
+		return false, errCommitTerminal
 	}
 	// Status is a pointer and stays nil until the CSI snapshot controller first
 	// touches the object, which is exactly the window right after Create.
 	if snap.Status == nil || snap.Status.ReadyToUse == nil || !*snap.Status.ReadyToUse {
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
 		commit.Status.Message = fmt.Sprintf("Waiting for volume snapshot %s to become ready", snap.Name)
-		return nil, true, nil
+		return true, nil
 	}
-	return snap, false, nil
+	return false, nil
 }
 
 // ensureSnapshotSource takes a snapshot of the running root disk and restores
-// it into a read-only claim in the commit namespace (when isolation is off).
+// it into a read-only claim in the commit namespace.
 func (r *DevBoxCommitReconciler) ensureSnapshotSource(
 	ctx context.Context,
 	commit *devpilotv1alpha1.DevBoxCommit,
@@ -372,12 +330,12 @@ func (r *DevBoxCommitReconciler) ensureSnapshotSource(
 	class string,
 	mode devpilotv1alpha1.CommitMode,
 ) (string, bool, error) {
-	if _, waiting, err := r.ensureSourceSnapshot(ctx, commit, box, pod, class, mode); err != nil || waiting {
+	if waiting, err := r.ensureSourceSnapshot(ctx, commit, box, pod, class, mode); err != nil || waiting {
 		return "", waiting, err
 	}
 	// A ready snapshot is the point in time the build must read, so a permanent
 	// restore error is fatal while transient API errors are retried with backoff.
-	pvcName, waiting, err := r.ensureClonePVC(ctx, commit, box, commit.Namespace, commitSnapshotName(commit), mode)
+	pvcName, waiting, err := r.ensureClonePVC(ctx, commit, box, commitSnapshotName(commit), mode)
 	if err != nil {
 		if errors.Is(err, errCommitTerminal) {
 			return "", false, errCommitTerminal
@@ -393,203 +351,6 @@ func (r *DevBoxCommitReconciler) ensureSnapshotSource(
 		return "", true, nil
 	}
 	return pvcName, false, nil
-}
-
-// ensureIsolatedSnapshotSource bridges the project-namespace VolumeSnapshot
-// into <project><suffix> via a static Retain VolumeSnapshotContent so the
-// build clone PVC and build Job execute completely inside the isolated build
-// namespace without ever copying push credentials into the tenant namespace.
-func (r *DevBoxCommitReconciler) ensureIsolatedSnapshotSource(
-	ctx context.Context,
-	commit *devpilotv1alpha1.DevBoxCommit,
-	box *devpilotv1alpha1.DevBox,
-	pod *corev1.Pod,
-	class string,
-	mode devpilotv1alpha1.CommitMode,
-) (commitSource, bool, error) {
-	sourceSnap, waiting, err := r.ensureSourceSnapshot(ctx, commit, box, pod, class, mode)
-	if err != nil || waiting {
-		return commitSource{}, waiting, err
-	}
-	if sourceSnap.Status == nil || sourceSnap.Status.BoundVolumeSnapshotContentName == nil ||
-		*sourceSnap.Status.BoundVolumeSnapshotContentName == "" {
-		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
-		commit.Status.Message = fmt.Sprintf("Waiting for volume snapshot %s to bind its content", sourceSnap.Name)
-		return commitSource{}, true, nil
-	}
-
-	sourceVSC := &snapshotv1.VolumeSnapshotContent{}
-	vscName := *sourceSnap.Status.BoundVolumeSnapshotContentName
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: vscName}, sourceVSC); err != nil {
-		return commitSource{}, false, fmt.Errorf("get bound volume snapshot content %s: %w", vscName, err)
-	}
-	if sourceVSC.Status == nil || sourceVSC.Status.SnapshotHandle == nil || *sourceVSC.Status.SnapshotHandle == "" {
-		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
-		commit.Status.Message = fmt.Sprintf("Waiting for snapshot handle on %s", vscName)
-		return commitSource{}, true, nil
-	}
-
-	buildNS := r.buildNamespace(commit)
-	if err := r.ensureBuildNamespace(ctx, buildNS, commit.Namespace); err != nil {
-		if isPermanentCommitError(err) {
-			_ = r.failCommit(ctx, commit, reasonResourceConflict, err)
-			return commitSource{}, false, errCommitTerminal
-		}
-		return commitSource{}, false, err
-	}
-	buildSnapName := commitSnapshotName(commit)
-	staticVSCName := buildSnapshotContentName(commit)
-	if err := r.ensureStaticSnapshotContent(ctx, commit, sourceVSC, staticVSCName, buildNS, buildSnapName); err != nil {
-		if isPermanentCommitError(err) {
-			_ = r.failCommit(ctx, commit, "CloneFailed", err)
-			return commitSource{}, false, errCommitTerminal
-		}
-		return commitSource{}, false, err
-	}
-	ready, err := r.ensureBuildVolumeSnapshot(ctx, commit, sourceVSC, staticVSCName, buildNS, buildSnapName)
-	if err != nil {
-		if isPermanentCommitError(err) {
-			reason := "CloneFailed"
-			if errors.Is(err, errSnapshotFailed) {
-				reason = "SnapshotFailed"
-			}
-			_ = r.failCommit(ctx, commit, reason, err)
-			return commitSource{}, false, errCommitTerminal
-		}
-		return commitSource{}, false, err
-	}
-	if !ready {
-		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
-		commit.Status.Message = fmt.Sprintf("Waiting for isolated build snapshot %s/%s to become ready", buildNS, buildSnapName)
-		return commitSource{}, true, nil
-	}
-
-	pvcName, pvcWaiting, err := r.ensureClonePVC(ctx, commit, box, buildNS, buildSnapName, mode)
-	if err != nil {
-		if errors.Is(err, errCommitTerminal) {
-			return commitSource{}, false, errCommitTerminal
-		}
-		if isPermanentCommitError(err) {
-			_ = r.failCommit(ctx, commit, "CloneFailed",
-				fmt.Errorf("restore the root disk snapshot of %s in %s: %w", box.Name, buildNS, err))
-			return commitSource{}, false, errCommitTerminal
-		}
-		return commitSource{}, false, err
-	}
-	if pvcWaiting {
-		return commitSource{}, true, nil
-	}
-	return commitSource{Namespace: buildNS, PVCName: pvcName, Mode: mode}, false, nil
-}
-
-func (r *DevBoxCommitReconciler) ensureStaticSnapshotContent(
-	ctx context.Context,
-	commit *devpilotv1alpha1.DevBoxCommit,
-	sourceVSC *snapshotv1.VolumeSnapshotContent,
-	staticVSCName, buildNS, buildSnapName string,
-) error {
-	existing := &snapshotv1.VolumeSnapshotContent{}
-	err := r.reader().Get(ctx, types.NamespacedName{Name: staticVSCName}, existing)
-	switch {
-	case err == nil:
-		if existing.Labels[LabelManagedBy] != ValueManagedBy ||
-			existing.Labels[LabelProjectNS] != commit.Namespace ||
-			existing.Labels[CommitJobLabel] != commit.Name {
-			return fmt.Errorf("%w: volume snapshot content %s already exists and is not managed for commit %s/%s",
-				errResourceNotOwned, staticVSCName, commit.Namespace, commit.Name)
-		}
-		return nil
-	case !isNotFound(err):
-		return fmt.Errorf("get static volume snapshot content %s: %w", staticVSCName, err)
-	}
-
-	handle := *sourceVSC.Status.SnapshotHandle
-	staticVSC := &snapshotv1.VolumeSnapshotContent{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: staticVSCName,
-			Labels: map[string]string{
-				LabelManagedBy:  ValueManagedBy,
-				LabelProjectNS:  commit.Namespace,
-				LabelDevBoxName: commit.Spec.DevBoxName,
-				CommitJobLabel:  commit.Name,
-			},
-		},
-		Spec: snapshotv1.VolumeSnapshotContentSpec{
-			// Retain guarantees deleting this cross-namespace bridge never
-			// calls CSI DeleteSnapshot; the source VolumeSnapshot owns the
-			// underlying snapshot's lifecycle.
-			DeletionPolicy:          snapshotv1.VolumeSnapshotContentRetain,
-			Driver:                  sourceVSC.Spec.Driver,
-			SourceVolumeMode:        sourceVSC.Spec.SourceVolumeMode,
-			VolumeSnapshotClassName: sourceVSC.Spec.VolumeSnapshotClassName,
-			Source: snapshotv1.VolumeSnapshotContentSource{
-				SnapshotHandle: &handle,
-			},
-			VolumeSnapshotRef: corev1.ObjectReference{
-				Namespace: buildNS,
-				Name:      buildSnapName,
-			},
-		},
-	}
-	if err := r.Create(ctx, staticVSC); err != nil && !isAlreadyExists(err) {
-		return fmt.Errorf("create static volume snapshot content %s: %w", staticVSCName, err)
-	}
-	logf.FromContext(ctx).Info("Created isolated static VolumeSnapshotContent",
-		"vsc", staticVSCName, "buildNamespace", buildNS, "driver", sourceVSC.Spec.Driver)
-	return nil
-}
-
-func (r *DevBoxCommitReconciler) ensureBuildVolumeSnapshot(
-	ctx context.Context,
-	commit *devpilotv1alpha1.DevBoxCommit,
-	sourceVSC *snapshotv1.VolumeSnapshotContent,
-	staticVSCName, buildNS, buildSnapName string,
-) (bool, error) {
-	snap := &snapshotv1.VolumeSnapshot{}
-	key := types.NamespacedName{Namespace: buildNS, Name: buildSnapName}
-	switch err := r.Get(ctx, key, snap); {
-	case isNotFound(err):
-		created := &snapshotv1.VolumeSnapshot{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      buildSnapName,
-				Namespace: buildNS,
-				Labels: map[string]string{
-					LabelManagedBy:  ValueManagedBy,
-					LabelProjectNS:  commit.Namespace,
-					LabelDevBoxName: commit.Spec.DevBoxName,
-					CommitJobLabel:  commit.Name,
-				},
-			},
-			Spec: snapshotv1.VolumeSnapshotSpec{
-				VolumeSnapshotClassName: sourceVSC.Spec.VolumeSnapshotClassName,
-				Source: snapshotv1.VolumeSnapshotSource{
-					VolumeSnapshotContentName: &staticVSCName,
-				},
-			},
-		}
-		if err := r.Create(ctx, created); err != nil {
-			if isAlreadyExists(err) {
-				if getErr := r.reader().Get(ctx, key, snap); getErr != nil {
-					return false, fmt.Errorf("get existing isolated volume snapshot %s/%s: %w", buildNS, buildSnapName, getErr)
-				}
-				break
-			}
-			return false, fmt.Errorf("create isolated volume snapshot %s/%s: %w", buildNS, buildSnapName, err)
-		}
-		logf.FromContext(ctx).Info("Created isolated build VolumeSnapshot",
-			"namespace", buildNS, "snapshot", buildSnapName, "vsc", staticVSCName)
-		return false, nil
-	case err != nil:
-		return false, fmt.Errorf("get isolated volume snapshot %s/%s: %w", buildNS, buildSnapName, err)
-	}
-	if !isOwnedByCommit(snap, commit) {
-		return false, fmt.Errorf("%w: isolated volume snapshot %s/%s", errResourceNotOwned, buildNS, buildSnapName)
-	}
-	if snap.Status != nil && snap.Status.Error != nil {
-		return false, fmt.Errorf("%w: isolated volume snapshot %s/%s: %s",
-			errSnapshotFailed, buildNS, buildSnapName, snapshotStatusErrorMessage(snap.Status.Error))
-	}
-	return snap.Status != nil && snap.Status.ReadyToUse != nil && *snap.Status.ReadyToUse, nil
 }
 
 // flushRootDisk asks the running pod to push its page cache to the root disk.
@@ -672,12 +433,12 @@ func (r *DevBoxCommitReconciler) ensureClonePVC(
 	ctx context.Context,
 	commit *devpilotv1alpha1.DevBoxCommit,
 	box *devpilotv1alpha1.DevBox,
-	targetNamespace, snapshotName string,
+	snapshotName string,
 	mode devpilotv1alpha1.CommitMode,
 ) (string, bool, error) {
 	pvcName := commitClonePVCName(commit)
 	pvc := &corev1.PersistentVolumeClaim{}
-	switch err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: pvcName}, pvc); {
+	switch err := r.Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: pvcName}, pvc); {
 	case isNotFound(err):
 		source, err := r.rootDiskClaim(ctx, box)
 		if err != nil {
@@ -692,7 +453,7 @@ func (r *DevBoxCommitReconciler) ensureClonePVC(
 				return "", false, err
 			}
 		}
-		created, err := r.clonePVC(commit, box, source, targetNamespace, snapshotName)
+		created, err := r.clonePVC(commit, box, source, snapshotName)
 		if err != nil {
 			_ = r.failCommit(ctx, commit, "CloneFailed",
 				fmt.Errorf("prepare the read-only clone of the root disk: %w", err))
@@ -700,18 +461,18 @@ func (r *DevBoxCommitReconciler) ensureClonePVC(
 		}
 		if err := r.Create(ctx, created); err != nil {
 			if isAlreadyExists(err) {
-				if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: pvcName}, pvc); getErr != nil {
-					return "", false, fmt.Errorf("get existing clone claim %s/%s: %w", targetNamespace, pvcName, getErr)
+				if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: pvcName}, pvc); getErr != nil {
+					return "", false, fmt.Errorf("get existing clone claim %s/%s: %w", commit.Namespace, pvcName, getErr)
 				}
 				break
 			}
-			return "", false, fmt.Errorf("create clone claim %s/%s: %w", targetNamespace, pvcName, err)
+			return "", false, fmt.Errorf("create clone claim %s/%s: %w", commit.Namespace, pvcName, err)
 		}
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
 		commit.Status.Message = fmt.Sprintf("Restoring the snapshot into %s", pvcName)
 		return pvcName, true, nil
 	case err != nil:
-		return "", false, fmt.Errorf("get clone claim %s/%s: %w", targetNamespace, pvcName, err)
+		return "", false, fmt.Errorf("get clone claim %s/%s: %w", commit.Namespace, pvcName, err)
 	}
 	if !isOwnedByCommit(pvc, commit) {
 		return "", false, fmt.Errorf("%w: clone claim %s/%s", errResourceNotOwned, pvc.Namespace, pvc.Name)
@@ -755,7 +516,7 @@ func (r *DevBoxCommitReconciler) clonePVC(
 	commit *devpilotv1alpha1.DevBoxCommit,
 	box *devpilotv1alpha1.DevBox,
 	source *corev1.PersistentVolumeClaim,
-	targetNamespace, snapshotName string,
+	snapshotName string,
 ) (*corev1.PersistentVolumeClaim, error) {
 	apiGroup := snapshotv1.GroupName
 	storageClass := source.Spec.StorageClassName
@@ -772,13 +533,10 @@ func (r *DevBoxCommitReconciler) clonePVC(
 		LabelDevBoxName: commit.Spec.DevBoxName,
 		CommitJobLabel:  commit.Name,
 	}
-	if targetNamespace != commit.Namespace {
-		labels[LabelProjectNS] = commit.Namespace
-	}
 	clone := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      commitClonePVCName(commit),
-			Namespace: targetNamespace,
+			Namespace: commit.Namespace,
 			Labels:    labels,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -795,10 +553,8 @@ func (r *DevBoxCommitReconciler) clonePVC(
 			},
 		},
 	}
-	if targetNamespace == commit.Namespace {
-		if err := controllerutil.SetControllerReference(commit, clone, r.Scheme); err != nil {
-			return nil, err
-		}
+	if err := controllerutil.SetControllerReference(commit, clone, r.Scheme); err != nil {
+		return nil, err
 	}
 	return clone, nil
 }
@@ -816,8 +572,7 @@ func (r *DevBoxCommitReconciler) releaseEphemeralBestEffort(
 	if err := r.releaseBuildJob(ctx, commit); err != nil {
 		logf.FromContext(ctx).Error(err, "Could not release the commit build Job", "commit", commit.Name)
 	}
-	if commit.Status.SnapshotName == "" && commit.Status.Mode != devpilotv1alpha1.CommitModeOnlineSnapshot &&
-		!r.useIsolatedBuildNamespace(commit) {
+	if commit.Status.SnapshotName == "" && commit.Status.Mode != devpilotv1alpha1.CommitModeOnlineSnapshot {
 		return
 	}
 	if err := r.releaseEphemeral(ctx, commit); err != nil {
@@ -825,62 +580,21 @@ func (r *DevBoxCommitReconciler) releaseEphemeralBestEffort(
 	}
 }
 
-// releaseBuildJob deletes the build Job (in the isolated build namespace and
-// any legacy project-namespace Job) with a background propagation policy so
+// releaseBuildJob deletes the build Job with a background propagation policy so
 // its pod goes with it.
 func (r *DevBoxCommitReconciler) releaseBuildJob(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
 ) error {
-	var errs []error
-	namespaces := []string{commit.Namespace}
-	if buildNS := r.buildNamespace(commit); buildNS != "" {
-		namespaces = append([]string{buildNS}, namespaces...)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: buildJobName(commit), Namespace: commit.Namespace}}
+	if err := r.deleteOwnedByCommit(ctx, commit, job, client.PropagationPolicy(metav1DeleteBackground)); err != nil {
+		return fmt.Errorf("delete build job %s/%s: %w", commit.Namespace, job.Name, err)
 	}
-	for _, ns := range namespaces {
-		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: buildJobName(commit), Namespace: ns}}
-		if err := r.deleteOwnedByCommit(ctx, commit, job, client.PropagationPolicy(metav1DeleteBackground)); err != nil {
-			errs = append(errs, fmt.Errorf("delete build job %s/%s: %w", ns, job.Name, err))
-		}
-	}
-	// Clean up any pre-upgrade transient credential copy if present.
-	if err := r.releaseRegistryCredential(ctx, commit); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return nil
 }
 
-// releaseEphemeral deletes the temporary clone(s), isolated snapshot bridge,
-// and source snapshot. Claims go first, then the Retain bridge VSC/VS, and
-// finally the source VolumeSnapshot that owns the underlying CSI snapshot.
+// releaseEphemeral deletes the temporary clone PVC and source snapshot.
 func (r *DevBoxCommitReconciler) releaseEphemeral(ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit) error {
 	var errs []error
-	if buildNS := r.buildNamespace(commit); buildNS != "" {
-		buildPVC := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: commitClonePVCName(commit), Namespace: buildNS},
-		}
-		if err := r.deleteOwnedByCommit(ctx, commit, buildPVC); err != nil {
-			errs = append(errs, fmt.Errorf("delete isolated clone claim %s/%s: %w", buildNS, buildPVC.Name, err))
-		}
-		buildSnap := &snapshotv1.VolumeSnapshot{
-			ObjectMeta: metav1.ObjectMeta{Name: commitSnapshotName(commit), Namespace: buildNS},
-		}
-		if err := r.deleteOwnedByCommit(ctx, commit, buildSnap); err != nil && !apierrors.IsForbidden(err) {
-			errs = append(errs, fmt.Errorf("delete isolated volume snapshot %s/%s: %w", buildNS, buildSnap.Name, err))
-		}
-		vscName := buildSnapshotContentName(commit)
-		vsc := &snapshotv1.VolumeSnapshotContent{}
-		if err := r.reader().Get(ctx, types.NamespacedName{Name: vscName}, vsc); err == nil {
-			if vsc.Labels[LabelManagedBy] == ValueManagedBy &&
-				vsc.Labels[LabelProjectNS] == commit.Namespace &&
-				vsc.Labels[CommitJobLabel] == commit.Name {
-				if delErr := r.Delete(ctx, vsc); delErr != nil && !isNotFound(delErr) {
-					errs = append(errs, fmt.Errorf("delete static volume snapshot content %s: %w", vscName, delErr))
-				}
-			}
-		} else if !isNotFound(err) && !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err) {
-			errs = append(errs, fmt.Errorf("get static volume snapshot content %s: %w", vscName, err))
-		}
-	}
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: commitClonePVCName(commit), Namespace: commit.Namespace},
 	}

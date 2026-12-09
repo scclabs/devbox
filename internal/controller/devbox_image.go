@@ -369,16 +369,6 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 			(imgRepo != "" && r.Config.RepositoryAllowed(box.Namespace, imgRepo))
 		if allowedForNS {
 			addCandidate(box.Namespace, r.Config.RegistrySecret, false)
-			if suffix := r.Config.BuildNamespaceSuffixMode(); suffix != "" {
-				buildNS := box.Namespace + suffix
-				ns := &corev1.Namespace{}
-				if err := r.reader().Get(ctx, types.NamespacedName{Name: buildNS}, ns); err == nil &&
-					ns.DeletionTimestamp.IsZero() &&
-					ns.Labels[LabelManagedBy] == ValueManagedBy &&
-					ns.Labels[LabelProjectNS] == box.Namespace {
-					addCandidate(buildNS, r.Config.RegistrySecret, false)
-				}
-			}
 		}
 	}
 	if len(candidates) == 0 {

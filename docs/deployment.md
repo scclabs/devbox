@@ -29,10 +29,8 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `init.image.repository` / `init.image.tag` | `ghcr.io/scclabs/devbox-init` / Chart `appVersion` | 注入镜像 |
 | `commit.image.repository` / `commit.image.tag` | `ghcr.io/scclabs/devbox-commit` / Chart `appVersion` | 构建镜像（`repository` 置空时省略 `--devbox-commit-image` 并禁用提交） |
 | `commit.allowedRepositories` | `[]` | `--commit-allowed-repositories`（允许的目标仓库前缀，支持 `{namespace}` 占位符） |
-| `commit.allowLegacyProjectSecret` | `false` | `--commit-allow-legacy-project-secret`（为 `false` 时隔离构建命名空间缺 Secret 直接 fail-closed，不回退项目命名空间） |
 | `commit.resources` | requests `500m/512Mi`、limits `2/2Gi` | `--commit-cpu-*` / `--commit-memory-*`（Commit 构建 Job 资源上下限） |
 | `commit.scratchSizeLimit` | `"64Gi"` | `--commit-scratch-size-limit`（`/scratch` emptyDir 与临时存储上限） |
-| `build.namespaceSuffix` | `-build` | `--build-namespace-suffix` |
 | `retention.daysAfterStop` | `15` | `--retention-days-after-stop`，`0` 关闭 |
 | `retention.reclaim` | `delete` | `--retention-reclaim`（`delete` 默认随 DevBox 删除卷；`trash` 需部署外部回收器如 `voltrash`） |
 | `retention.trashLabel` | `""` | `--retention-trash-label`（`reclaim: trash` 时写入 PVC 的标签键；空则默认 `voltrash.scclabs.dev/expire-at`） |
@@ -92,7 +90,7 @@ extraArgs:
   - --devbox-registry-secret=devbox-push
 ```
 
-该 Secret（docker config，键 `.dockerconfigjson`）需存在于项目命名空间或 `<project>-build`。
+该 Secret（docker config，键 `.dockerconfigjson`）需存在于 `DevBoxCommit` 所在的项目命名空间。
 
 ## Manager 参数
 
@@ -113,7 +111,6 @@ extraArgs:
 | `--root-disk-access-mode` | `ReadWriteOnce` | 新根盘与持久化 Docker PVC 的访问模式（`ReadWriteOnce` / `ReadWriteOncePod`） |
 | `--registry-default-snapshot-class` | 空 | `storageClass=snapshotClass,...` |
 | `--commit-allowed-repositories` | 空 | 逗号分隔的允许提交目标仓库前缀（支持 `{namespace}` 占位符） |
-| `--commit-allow-legacy-project-secret` | `false` | 隔离构建命名空间缺失推送 Secret 时是否回退至项目命名空间（默认 `false` fail-closed） |
 | `--commit-cpu-request` / `--commit-cpu-limit` | `500m` / `2` | Commit 构建 Job CPU 请求与上限 |
 | `--commit-memory-request` / `--commit-memory-limit` | `512Mi` / `2Gi` | Commit 构建 Job 内存请求与上限 |
 | `--commit-scratch-size-limit` | `64Gi` | Commit 构建 Job `/scratch` emptyDir 与临时存储上限 |
@@ -136,7 +133,6 @@ extraArgs:
 | `--diagnostics-interval` | `0` | 周期性容器内诊断采样间隔（如 `5m`），`0` 关闭 |
 | `--wake-bind-address` | 空 | Auto-Wake HTTP 代理监听地址（如 `:8082`），空或 `0` 关闭 |
 | `--wake-auth-token` | 空 | 可选 `POST /wake` Bearer Token；为空时回退环境变量 `DEVBOX_WAKE_AUTH_TOKEN`（或 `WAKE_AUTH_TOKEN`）。Helm 通过 `Secret` 环境变量注入，切勿在参数中明文传递 |
-| `--build-namespace-suffix` | `-build` | 凭证隔离命名空间后缀 |
 | `--prewarm-namespace` | 空 | 回退 `DEVBOX_NAMESPACE`，再回退 `devbox-system` |
 | `--prepull-threshold` | `20Gi` | `0` 关闭自动预拉取 |
 | `--freeze-csi-drivers` | `loop.csi.scclabs.dev` | 支持 `consistency: Freeze` 宿主机冻结的 CSI 驱动（已移除旧默认 `loop.devbox.scclabs.dev`） |

@@ -38,18 +38,6 @@ commit:
       memory: "2Gi"
   # Size limit for the build Job's /scratch emptyDir and ephemeral-storage limit.
   scratchSizeLimit: "64Gi"
-  # Allow DevBoxCommit to fall back to a legacy push secret in the project
-  # namespace when absent from the isolated build namespace. False fails closed.
-  allowLegacyProjectSecret: false
-
-build:
-  # Suffix of the per-project namespace that holds the durable registry push
-  # credential and executes isolated DevBoxCommit build Jobs over a bridged
-  # VolumeSnapshotContent clone. Project members can read secrets in their own
-  # project namespace, so keeping build Jobs in <project><suffix> guarantees
-  # push credentials never appear in the tenant namespace. Empty disables
-  # isolation (only safe when members cannot read secrets in their namespace).
-  namespaceSuffix: "-build"
 
 retention:
   # Number of days a stopped DevBox is retained before automatic release.
@@ -111,8 +99,7 @@ diagnostics:
   interval: ""
 
 # Optional operator-managed tenant isolation NetworkPolicy per DevBox workload
-# Pod and isolated commit build namespace (blocks IPv4/IPv6 cloud metadata IMDS
-# 169.254.0.0/16, 100.100.100.200/32, fe80::/10, fd00:ec2::254/128, loopback,
+# Pod (blocks IPv4/IPv6 cloud metadata IMDS 169.254.0.0/16, 100.100.100.200/32, fe80::/10, fd00:ec2::254/128, loopback,
 # RFC 1918/CGNAT/ULA/NAT64/0.0.0.0/8 private ranges, and Kubernetes API server
 # IP by default while permitting kube-system DNS, same-namespace traffic,
 # public internet egress, and scoped gateway ingress).

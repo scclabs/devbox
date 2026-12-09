@@ -787,16 +787,10 @@ func TestImagePrewarmPinSteadyStateAndEdgeCases(t *testing.T) {
 	}
 }
 
-func TestDevBoxPullSecretsBuildNSLabelCheckAndPrepullUnblock(t *testing.T) {
+func TestDevBoxPullSecretsAndPrepullUnblock(t *testing.T) {
 	t.Parallel()
 
 	s := newOverhaulScheme(t)
-	unlabeledBuildNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: polishNS + BuildNamespaceSuffixDefault}}
-	buildSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: polishRegSecret, Namespace: unlabeledBuildNS.Name},
-		Type:       corev1.SecretTypeDockerConfigJson,
-		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"build-only.io":{"username":"bot","password":"pw"}}}`)},
-	}
 	managedSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "polish-managed-secret",
@@ -807,7 +801,7 @@ func TestDevBoxPullSecretsBuildNSLabelCheckAndPrepullUnblock(t *testing.T) {
 		Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"managed.io":{"username":"m","password":"p"}}}`)},
 	}
 
-	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(unlabeledBuildNS, buildSecret, managedSecret).Build()
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(managedSecret).Build()
 	r := &DevBoxReconciler{
 		Client:    fc,
 		APIReader: fc,
@@ -815,7 +809,6 @@ func TestDevBoxPullSecretsBuildNSLabelCheckAndPrepullUnblock(t *testing.T) {
 		Config: Config{
 			InitImage:                   testInitImage,
 			RegistrySecret:              polishRegSecret,
-			BuildNamespaceSuffix:        BuildNamespaceSuffixDefault,
 			DefaultRootDiskStorageClass: testStorageClassNVMe,
 		},
 	}
@@ -837,25 +830,11 @@ func TestDevBoxPullSecretsBuildNSLabelCheckAndPrepullUnblock(t *testing.T) {
 		}
 	}
 
-	// imageKeychain must NOT read <ns>-build/RegistrySecret when namespace lacks ownership labels.
+	// buildPrepullPod rejects forbidden tolerations before creating prepull pods.
 	box := &devpilotv1alpha1.DevBox{
 		ObjectMeta: metav1.ObjectMeta{Name: polishBoxName, Namespace: polishNS, UID: types.UID("uid-ps-2")},
 		Spec:       devpilotv1alpha1.DevBoxSpec{Image: testUbuntuImage},
 	}
-	ref, _ := name.ParseReference("build-only.io/proj/img:v1")
-	if auth, err := r.imageKeychain(t.Context(), box).Resolve(ref.Context()); err != nil || auth != authn.Anonymous {
-		t.Fatalf("imageKeychain read from unlabeled build namespace: (%v, %v)", auth, err)
-	}
-	// Labeling the build namespace with managed-by + project-namespace permits reading it.
-	unlabeledBuildNS.Labels = map[string]string{LabelManagedBy: ValueManagedBy, LabelProjectNS: polishNS}
-	if err := fc.Update(t.Context(), unlabeledBuildNS); err != nil {
-		t.Fatal(err)
-	}
-	if auth, err := r.imageKeychain(t.Context(), box).Resolve(ref.Context()); err != nil || auth == authn.Anonymous {
-		t.Fatalf("imageKeychain failed on properly labeled build namespace: (%v, %v)", auth, err)
-	}
-
-	// buildPrepullPod rejects forbidden tolerations before creating prepull pods.
 	badTolBox := box.DeepCopy()
 	badTolBox.Spec.Tolerations = []corev1.Toleration{{Operator: corev1.TolerationOpExists}}
 	if _, err := r.buildPrepullPod(t.Context(), badTolBox, ImageInfo{ImageRef: testUbuntuImage, Digest: overhaulDigest}); err == nil {
@@ -1046,13 +1025,14 @@ func TestDevBoxCommitErrorClassificationTerminalSyncAndOptimisticRebase(t *testi
 		APIReader: fc,
 		Scheme:    s,
 		Config: Config{
-			RegistrySecret:                 polishRegSecret,
-			BuildNamespaceSuffix:           BuildNamespaceSuffixDefault,
-			CommitAllowLegacyProjectSecret: true,
+			RegistrySecret: polishRegSecret,
 		},
 	}
-	if _, err := rec.readRegistryCredential(t.Context(), polishNS, polishNS+BuildNamespaceSuffixDefault); !errors.Is(err, errRegistryCredentialPermanent) {
-		t.Fatalf("readRegistryCredential(dockercfg) err = %v, want errRegistryCredentialPermanent", err)
+	commitObj := &devpilotv1alpha1.DevBoxCommit{
+		ObjectMeta: metav1.ObjectMeta{Name: "c-cred", Namespace: polishNS},
+	}
+	if _, err := rec.resolveRegistryCredential(t.Context(), commitObj); !errors.Is(err, errRegistryCredentialPermanent) {
+		t.Fatalf("resolveRegistryCredential(dockercfg) err = %v, want errRegistryCredentialPermanent", err)
 	}
 
 	// syncFreshTerminalStatus must check APIReader when Phase=="" if CommitFinalizer is set or forceCheck=true.
@@ -1088,7 +1068,7 @@ func TestDevBoxCommitErrorClassificationTerminalSyncAndOptimisticRebase(t *testi
 		},
 	}).Build()
 	rec503 := &DevBoxCommitReconciler{Client: fc503, APIReader: fc503, Scheme: s}
-	_, _, snapErr := rec503.ensureSourceSnapshot(t.Context(), commit, box, nil, "snapclass", devpilotv1alpha1.CommitModeOnlineSnapshot)
+	_, snapErr := rec503.ensureSourceSnapshot(t.Context(), commit, box, nil, "snapclass", devpilotv1alpha1.CommitModeOnlineSnapshot)
 	if snapErr == nil || errors.Is(snapErr, errCommitTerminal) || commit.Status.Phase == devpilotv1alpha1.CommitPhaseFailed {
 		t.Fatalf("transient 503 on rootDiskClaim should retry, got err=%v phase=%q", snapErr, commit.Status.Phase)
 	}
@@ -1096,7 +1076,7 @@ func TestDevBoxCommitErrorClassificationTerminalSyncAndOptimisticRebase(t *testi
 	// True NotFound on rootDiskClaim in ensureClonePVC must fail permanently with RootDiskMissing.
 	fcMissing := fake.NewClientBuilder().WithScheme(s).WithObjects(box, commit).Build()
 	recMissing := &DevBoxCommitReconciler{Client: fcMissing, APIReader: fcMissing, Scheme: s}
-	_, _, cloneErr := recMissing.ensureClonePVC(t.Context(), commit, box, polishNS, "snap-1", devpilotv1alpha1.CommitModeOnlineSnapshot)
+	_, _, cloneErr := recMissing.ensureClonePVC(t.Context(), commit, box, "snap-1", devpilotv1alpha1.CommitModeOnlineSnapshot)
 	if !errors.Is(cloneErr, errCommitTerminal) || commit.Status.Phase != devpilotv1alpha1.CommitPhaseFailed {
 		t.Fatalf("missing root disk in ensureClonePVC should fail permanently, got err=%v phase=%q", cloneErr, commit.Status.Phase)
 	}

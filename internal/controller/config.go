@@ -70,15 +70,6 @@ type Config struct {
 	// RetentionTrashLabel sets the label key applied to expired PVCs when
 	// RetentionReclaim is ReclaimTrash. Empty defaults to LabelExpireAt.
 	RetentionTrashLabel string
-	// BuildNamespaceSuffix turns on credential isolation: the push credential
-	// is copied into <project><suffix> and the build Job mounts it from there,
-	// so project members cannot read a token that pushes to the registry.
-	// Empty keeps the credential in the project namespace.
-	BuildNamespaceSuffix string
-	// CommitAllowLegacyProjectSecret permits falling back to a legacy push
-	// credential in the project namespace when absent from the isolated build
-	// namespace. Defaults to false (fail closed).
-	CommitAllowLegacyProjectSecret bool
 	// PrewarmNamespace is the namespace where cluster-scoped ImagePrewarm
 	// resources create their zero-GPU pre-warm and sentinel Pods. When empty,
 	// DEVBOX_NAMESPACE or DefaultPrewarmNamespace is used.
@@ -616,16 +607,6 @@ func extractRegistryHostPattern(raw string) string {
 	return strings.TrimRight(s, ".")
 }
 
-// BuildNamespaceSuffixMode returns the suffix of the per-project build
-// namespace, or empty when the operator leaves credentials in the project
-// namespace. The default isolates them.
-func (c Config) BuildNamespaceSuffixMode() string {
-	if strings.TrimSpace(c.BuildNamespaceSuffix) == "" {
-		return ""
-	}
-	return c.BuildNamespaceSuffix
-}
-
 // PrewarmNamespaceOrDefault resolves the namespace for ImagePrewarm pods.
 func (c Config) PrewarmNamespaceOrDefault() string {
 	if ns := strings.TrimSpace(c.PrewarmNamespace); ns != "" {
@@ -702,9 +683,6 @@ func (c Config) Validate() error {
 	}
 	if mode := c.RetentionReclaimMode(); mode != ReclaimTrash && mode != ReclaimDelete {
 		errs = append(errs, fmt.Errorf("retention reclaim %q must be %q or %q", c.RetentionReclaim, ReclaimTrash, ReclaimDelete))
-	}
-	if suffix := c.BuildNamespaceSuffix; suffix != "" && !validBuildNamespaceSuffix(suffix) {
-		errs = append(errs, fmt.Errorf("build namespace suffix %q must be a bare DNS suffix such as -build", suffix))
 	}
 	if c.PrepullThresholdBytes < 0 {
 		errs = append(errs, fmt.Errorf("prepull threshold %d must be non-negative", c.PrepullThresholdBytes))
