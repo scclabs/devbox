@@ -437,9 +437,8 @@ func TestDockerConfigKeychainAndImagePullSecrets(t *testing.T) {
 		Client: fc,
 		Scheme: scheme,
 		Config: Config{
-			InitImage:            "init:test",
-			RegistrySecret:       regSecretName,
-			BuildNamespaceSuffix: "-build",
+			InitImage:      "init:test",
+			RegistrySecret: regSecretName,
 		},
 	}
 	box := &devpilotv1alpha1.DevBox{

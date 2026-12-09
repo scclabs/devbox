@@ -118,7 +118,7 @@ func TestEnsureClonePVCReturnsErrorWhenCloneFails(t *testing.T) {
 	// Empty Scheme causes clonePVC's SetControllerReference to return an error.
 	r := &DevBoxCommitReconciler{Client: cl, Scheme: runtime.NewScheme()}
 
-	name, waiting, err := r.ensureClonePVC(context.Background(), commit, box, testNS, "snap-1", devpilotv1alpha1.CommitModeOnlineSnapshot)
+	name, waiting, err := r.ensureClonePVC(context.Background(), commit, box, "snap-1", devpilotv1alpha1.CommitModeOnlineSnapshot)
 	if err == nil {
 		t.Fatalf("expected non-nil error when clonePVC fails, got name=%q waiting=%v err=nil", name, waiting)
 	}

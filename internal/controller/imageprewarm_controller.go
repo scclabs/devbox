@@ -17,12 +17,14 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -250,9 +252,6 @@ func (r *ImagePrewarmReconciler) prewarmKeychain(ctx context.Context, ipw *devpi
 		if policy.IsManagedSecretName(name) || (r.Config.RegistrySecret != "" && name == r.Config.RegistrySecret) {
 			return
 		}
-		if err := r.validatePullSecretSourceNamespace(ctx, ns, prewarmNS); err != nil {
-			return
-		}
 		sec := &corev1.Secret{}
 		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, sec); err == nil {
 			if isForbiddenPrewarmSecret(sec) {
@@ -305,29 +304,33 @@ func (r *ImagePrewarmReconciler) ensureResolvedDigest(ctx context.Context, ipw *
 	return nil
 }
 
+// AnnotationCredentialSource records where a mirrored pull secret was copied from.
+const AnnotationCredentialSource = "devbox.scclabs.dev/credential-source"
+
+func credentialCopy(
+	namespace, name string, source *corev1.Secret, labels, annotations map[string]string,
+) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   namespace,
+			Name:        name,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Type: source.Type,
+		Data: source.Data,
+	}
+}
+
+func sameSecretData(a, b map[string][]byte) bool {
+	return maps.EqualFunc(a, b, bytes.Equal)
+}
+
 func isForbiddenPrewarmSecret(sec *corev1.Secret) bool {
 	if sec == nil {
 		return false
 	}
 	return sec.Labels[LabelManagedBy] == ValueManagedBy || isManagedDevBoxSecret(sec)
-}
-
-func (r *ImagePrewarmReconciler) validatePullSecretSourceNamespace(ctx context.Context, srcNS, prewarmNS string) error {
-	if srcNS == "" || srcNS == prewarmNS {
-		return nil
-	}
-	if suffix := r.Config.BuildNamespaceSuffixMode(); suffix != "" && strings.HasSuffix(srcNS, suffix) {
-		return fmt.Errorf("pull secret namespace %q is an isolated build namespace and cannot be mirrored", srcNS)
-	}
-	ns := &corev1.Namespace{}
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: srcNS}, ns); err == nil {
-		if ns.Labels[LabelManagedBy] == ValueManagedBy && ns.Labels[LabelProjectNS] != "" {
-			return fmt.Errorf("pull secret namespace %q is an operator-managed build namespace and cannot be mirrored", srcNS)
-		}
-	} else if !isNotFound(err) {
-		return fmt.Errorf("inspect pull secret namespace %s: %w", srcNS, err)
-	}
-	return nil
 }
 
 func (r *ImagePrewarmReconciler) validateSourcePullSecret(
@@ -338,9 +341,6 @@ func (r *ImagePrewarmReconciler) validateSourcePullSecret(
 	}
 	if policy.IsManagedSecretName(name) || (r.Config.RegistrySecret != "" && name == r.Config.RegistrySecret) {
 		return nil, fmt.Errorf("pull secret %s/%s matches an operator-managed secret name and is forbidden", srcNS, name)
-	}
-	if err := r.validatePullSecretSourceNamespace(ctx, srcNS, prewarmNS); err != nil {
-		return nil, err
 	}
 	src := &corev1.Secret{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: srcNS, Name: name}, src); err != nil {

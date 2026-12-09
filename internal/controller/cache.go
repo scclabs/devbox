@@ -117,8 +117,8 @@ func AddOptionalCacheObjects(mapper meta.RESTMapper, opts *cache.Options) {
 }
 
 // ManagerCacheDisableObjects returns object types that must bypass the informer
-// cache (Secrets, ConfigMaps, Events, PVs, VolumeSnapshotContents, Namespaces)
-// so cluster-wide non-managed objects are never held in controller memory.
+// cache (Secrets, ConfigMaps, Events, PVs) so cluster-wide non-managed objects
+// are never held in controller memory.
 func ManagerCacheDisableObjects() []client.Object {
 	return []client.Object{
 		&corev1.Secret{},
@@ -126,8 +126,6 @@ func ManagerCacheDisableObjects() []client.Object {
 		&corev1.Event{},
 		&eventsv1.Event{},
 		&corev1.PersistentVolume{},
-		&snapshotv1.VolumeSnapshotContent{},
-		&corev1.Namespace{},
 	}
 }
 

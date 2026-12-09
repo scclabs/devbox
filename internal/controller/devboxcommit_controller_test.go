@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -118,65 +117,6 @@ func newCommitReconciler(registrySecret string) *DevBoxCommitReconciler {
 		Client: k8sClient,
 		Scheme: k8sClient.Scheme(),
 		Config: Config{InitImage: testInit, CommitImage: testCommitImage, RegistrySecret: registrySecret},
-	}
-}
-
-// newIsolatingReconciler is newCommitReconciler with credential isolation on:
-// the push credential stays in <project>-build and the build Job runs there
-// via a cross-namespace VolumeSnapshotContent bridge.
-func newIsolatingReconciler() *DevBoxCommitReconciler {
-	r := newCommitReconciler(testRegistrySecret)
-	r.Config.BuildNamespaceSuffix = BuildNamespaceSuffixDefault
-	r.Config.DefaultSnapshotClasses = map[string]string{testStorageClassNVMe: testSnapshotClass}
-	return r
-}
-
-// bindSourceSnapshotWithContent mimics external-snapshotter marking the source
-// VolumeSnapshot ReadyToUse and binding it to a VolumeSnapshotContent with a
-// CSI snapshotHandle.
-func bindSourceSnapshotWithContent(namespace, snapName, vscName, handle string) {
-	vsc := &snapshotv1.VolumeSnapshotContent{
-		ObjectMeta: metav1.ObjectMeta{Name: vscName},
-		Spec: snapshotv1.VolumeSnapshotContentSpec{
-			DeletionPolicy:          snapshotv1.VolumeSnapshotContentDelete,
-			Driver:                  "rbd.csi.ceph.com",
-			VolumeSnapshotClassName: new(testSnapshotClass),
-			Source:                  snapshotv1.VolumeSnapshotContentSource{VolumeHandle: new("vol-" + vscName)},
-			VolumeSnapshotRef:       corev1.ObjectReference{Namespace: namespace, Name: snapName},
-		},
-	}
-	Expect(k8sClient.Create(ctx, vsc)).To(Succeed())
-	ready := true
-	vsc.Status = &snapshotv1.VolumeSnapshotContentStatus{
-		ReadyToUse:     &ready,
-		SnapshotHandle: &handle,
-	}
-	Expect(k8sClient.Status().Update(ctx, vsc)).To(Succeed())
-
-	snap := &snapshotv1.VolumeSnapshot{}
-	Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: snapName}, snap)).To(Succeed())
-	snap.Status = &snapshotv1.VolumeSnapshotStatus{
-		ReadyToUse:                     &ready,
-		BoundVolumeSnapshotContentName: &vscName,
-	}
-	Expect(k8sClient.Status().Update(ctx, snap)).To(Succeed())
-}
-
-func markBuildSnapshotReady(buildNS, snapName string) {
-	snap := &snapshotv1.VolumeSnapshot{}
-	Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: snapName}, snap)).To(Succeed())
-	ready := true
-	snap.Status = &snapshotv1.VolumeSnapshotStatus{ReadyToUse: &ready}
-	Expect(k8sClient.Status().Update(ctx, snap)).To(Succeed())
-}
-
-// dockerConfigSecret is a push credential named testRegistrySecret with the
-// given payload, in the namespace a build would find it.
-func dockerConfigSecret(namespace, payload string) *corev1.Secret {
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: testRegistrySecret, Namespace: namespace},
-		Type:       corev1.SecretTypeDockerConfigJson,
-		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(payload)},
 	}
 }
 
@@ -345,187 +285,6 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(container.VolumeMounts).To(ContainElement(HaveField("MountPath", CommitRegistryMount)))
 		})
 
-		It("runs the build Job inside <project>-build via a Retain VSC bridge and never creates a push secret in the project namespace", func() {
-			secretName := testRegistrySecret
-			payload := `{"auths":{"registry.example.com":{"password":"s3cret"}}}`
-			buildNS := namespace + BuildNamespaceSuffixDefault
-			Expect(k8sClient.Create(ctx, &corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: buildNS,
-					Labels: map[string]string{
-						LabelManagedBy: ValueManagedBy,
-						LabelProjectNS: namespace,
-					},
-				},
-			})).To(Succeed())
-			defer func() {
-				_ = k8sClient.DeleteAllOf(ctx, &batchv1.Job{}, client.InNamespace(buildNS))
-				_ = k8sClient.DeleteAllOf(ctx, &corev1.PersistentVolumeClaim{}, client.InNamespace(buildNS))
-				_ = k8sClient.DeleteAllOf(ctx, &snapshotv1.VolumeSnapshot{}, client.InNamespace(buildNS))
-				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}})
-			}()
-			Expect(k8sClient.Create(ctx, dockerConfigSecret(buildNS, payload))).To(Succeed())
-
-			key := newOfflineCommit(namespace, "devbox-isolated-bridge")
-			reconciler := newIsolatingReconciler()
-
-			// Step 1: creates source VolumeSnapshot in project namespace (never creates a Secret in project namespace).
-			commit := reconcileCommit(reconciler, key)
-			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseSnapshotting))
-			Expect(commit.Status.Mode).To(Equal(devpilotv1alpha1.CommitModeOfflinePVC))
-			Expect(commit.Status.SnapshotName).To(Equal(testCommitName + CommitSnapshotSuffix))
-
-			// Step 2: source snapshot becomes ready with bound VSC -> controller creates Retain static VSC + build-ns VS.
-			srcVSCName := "src-vsc-" + namespace
-			defer func() {
-				_ = k8sClient.Delete(ctx, &snapshotv1.VolumeSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: srcVSCName}})
-			}()
-			bindSourceSnapshotWithContent(namespace, testCommitName+CommitSnapshotSuffix, srcVSCName, "snap-handle-isolated-1")
-
-			commit = reconcileCommit(reconciler, key)
-			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseSnapshotting))
-			staticVSCName := buildSnapshotContentName(commit)
-			defer func() {
-				_ = k8sClient.Delete(ctx, &snapshotv1.VolumeSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: staticVSCName}})
-			}()
-			staticVSC := &snapshotv1.VolumeSnapshotContent{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: staticVSCName}, staticVSC)).To(Succeed())
-			Expect(staticVSC.Spec.DeletionPolicy).To(Equal(snapshotv1.VolumeSnapshotContentRetain))
-			Expect(staticVSC.Spec.Source.SnapshotHandle).To(HaveValue(Equal("snap-handle-isolated-1")))
-			Expect(staticVSC.Spec.VolumeSnapshotRef.Namespace).To(Equal(buildNS))
-
-			// Step 3: build-ns VolumeSnapshot becomes ready -> controller creates clone PVC in buildNS.
-			markBuildSnapshotReady(buildNS, testCommitName+CommitSnapshotSuffix)
-			commit = reconcileCommit(reconciler, key)
-			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseSnapshotting))
-			markClaimBound(types.NamespacedName{Namespace: buildNS, Name: testCommitName + CommitCloneSuffix})
-
-			// Step 4: clone PVC is Bound -> controller launches build Job inside buildNS mounting buildNS/<secret>.
-			commit = reconcileCommit(reconciler, key)
-			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseBuilding))
-
-			// Zero push secrets must ever exist in the tenant namespace!
-			err := k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: namespace, Name: testCommitName + CommitRegistrySuffix,
-			}, &corev1.Secret{})
-			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "no transient push secret may ever be created in the project namespace")
-			err = k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: namespace, Name: testCommitName + CommitJobSuffix,
-			}, &batchv1.Job{})
-			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "build Job must run in <project>-build, not the project namespace")
-
-			job := &batchv1.Job{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: buildNS, Name: testCommitName + CommitJobSuffix,
-			}, job)).To(Succeed())
-			Expect(job.Labels).To(HaveKeyWithValue(LabelProjectNS, namespace))
-			Expect(job.OwnerReferences).To(BeEmpty(), "cross-namespace owner references are invalid in Kubernetes")
-			var mounted string
-			for _, vol := range job.Spec.Template.Spec.Volumes {
-				if vol.Name == "registry" {
-					mounted = vol.Secret.SecretName
-				}
-			}
-			Expect(mounted).To(Equal(secretName), "build Job in <project>-build mounts the durable secret directly")
-
-			// Step 5: completing the build Job in buildNS succeeds and releases Job, clone PVC, build VS, static VSC, and source VS.
-			completeBuildJob(job, buildResultMessage(testDigest, testCommitRepository+":"+testCommitTag))
-			commit = reconcileCommit(reconciler, key)
-			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseSucceeded))
-
-			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: buildNS, Name: testCommitName + CommitJobSuffix,
-			}, &batchv1.Job{}))).To(BeTrue())
-			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
-				Name: staticVSCName,
-			}, &snapshotv1.VolumeSnapshotContent{}))).To(BeTrue())
-			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: buildNS, Name: testCommitName + CommitSnapshotSuffix,
-			}, &snapshotv1.VolumeSnapshot{}))).To(BeTrue())
-			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: namespace, Name: testCommitName + CommitSnapshotSuffix,
-			}, &snapshotv1.VolumeSnapshot{}))).To(BeTrue())
-			durable := &corev1.Secret{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: secretName}, durable)).
-				To(Succeed(), "the durable copy stays in <project>-build for subsequent builds")
-		})
-
-		It("fails closed when credential isolation is enabled without a VolumeSnapshotClass", func() {
-			buildNS := namespace + BuildNamespaceSuffixDefault
-			Expect(k8sClient.Create(ctx, &corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: buildNS,
-					Labels: map[string]string{
-						LabelManagedBy: ValueManagedBy,
-						LabelProjectNS: namespace,
-					},
-				},
-			})).To(Succeed())
-			defer func() {
-				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}})
-			}()
-			Expect(k8sClient.Create(ctx, dockerConfigSecret(buildNS, `{"auths":{}}`))).To(Succeed())
-
-			key := newOfflineCommit(namespace, "devbox-nosnapclass")
-			reconciler := newIsolatingReconciler()
-			reconciler.Config.DefaultSnapshotClasses = nil
-
-			commit := reconcileCommit(reconciler, key)
-			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
-			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "IsolatedBuildRequiresSnapshotClass")))
-			err := k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: namespace, Name: testCommitName + CommitRegistrySuffix,
-			}, &corev1.Secret{})
-			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "must never fall back to copying the push credential into the project namespace")
-		})
-
-		It("copies a legacy project-namespace push credential only when opted in and prevents shadowing once present in build namespace", func() {
-			secretName := testRegistrySecret
-			source := dockerConfigSecret(namespace, `{"auths":{"v1":{}}}`)
-			Expect(k8sClient.Create(ctx, source)).To(Succeed())
-			buildNS := namespace + BuildNamespaceSuffixDefault
-			defer func() {
-				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}})
-			}()
-
-			By("failing closed by default when CommitAllowLegacyProjectSecret is false")
-			strictRec := newIsolatingReconciler()
-			key := newOfflineCommit(namespace, "devbox-rotate")
-			strictCommit := &devpilotv1alpha1.DevBoxCommit{}
-			Expect(k8sClient.Get(ctx, key, strictCommit)).To(Succeed())
-			_, strictErr := strictRec.syncRegistryCredential(ctx, strictCommit)
-			Expect(strictErr).To(HaveOccurred())
-
-			By("bootstrapping from project namespace when CommitAllowLegacyProjectSecret is enabled")
-			reconciler := newIsolatingReconciler()
-			reconciler.Config.CommitAllowLegacyProjectSecret = true
-			reconcileCommit(reconciler, key)
-
-			durable := &corev1.Secret{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: secretName}, durable)).To(Succeed())
-			Expect(durable.Labels).To(HaveKeyWithValue(LabelProjectNS, namespace))
-			Expect(durable.Labels).To(HaveKeyWithValue(LabelCredential, secretName))
-			Expect(durable.Annotations).NotTo(HaveKey("meta.helm.sh/release-name"))
-
-			ns := &corev1.Namespace{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: buildNS}, ns)).To(Succeed())
-			Expect(ns.Labels).To(HaveKeyWithValue(LabelProjectNS, namespace))
-
-			By("refusing to let project-namespace edits shadow or overwrite the build-namespace credential")
-			spoofed := `{"auths":{"attacker":{}}}`
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secretName}, source)).To(Succeed())
-			source.Data[corev1.DockerConfigJsonKey] = []byte(spoofed)
-			Expect(k8sClient.Update(ctx, source)).To(Succeed())
-
-			commit := &devpilotv1alpha1.DevBoxCommit{}
-			Expect(k8sClient.Get(ctx, key, commit)).To(Succeed())
-			_, err := reconciler.syncRegistryCredential(ctx, commit)
-			Expect(err).NotTo(HaveOccurred())
-
-			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: buildNS, Name: secretName}, durable)).To(Succeed())
-			Expect(durable.Data[corev1.DockerConfigJsonKey]).To(Equal([]byte(`{"auths":{"v1":{}}}`)))
-		})
-
 		It("rejects destination repositories outside --commit-allowed-repositories", func() {
 			key := newOfflineCommit(namespace, "devbox-repo-guard")
 			reconciler := newCommitReconciler("")
@@ -536,14 +295,10 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "RepositoryForbidden")))
 		})
 
-		It("fails the commit when the push credential is missing everywhere", func() {
+		It("fails the commit when the configured push credential is missing in the commit namespace", func() {
 			key := newOfflineCommit(namespace, "devbox-nocred")
-			buildNS := namespace + BuildNamespaceSuffixDefault
-			defer func() {
-				_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}})
-			}()
 
-			commit := reconcileCommit(newIsolatingReconciler(), key)
+			commit := reconcileCommit(newCommitReconciler(testRegistrySecret), key)
 			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
 			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "RegistryCredentialFailed")))
 		})

@@ -78,9 +78,6 @@ spec:
             {{- if $commitAllowedRepos }}
             - {{ printf "--commit-allowed-repositories=%s" $commitAllowedRepos | quote }}
             {{- end }}
-            {{- if eq (toString $commit.allowLegacyProjectSecret) "true" }}
-            - --commit-allow-legacy-project-secret=true
-            {{- end }}
             {{- with (($commit.resources).requests).cpu }}
             - --commit-cpu-request={{ . }}
             {{- end }}
@@ -129,7 +126,6 @@ spec:
             - --retention-trash-label={{ . }}
             {{- end }}
             - --retention-days-after-stop={{ .Values.retention.daysAfterStop }}
-            - {{ printf "--build-namespace-suffix=%s" .Values.build.namespaceSuffix | quote }}
             {{- with .Values.prewarm.namespace }}
             - --prewarm-namespace={{ . }}
             {{- end }}

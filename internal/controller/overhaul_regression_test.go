@@ -121,7 +121,7 @@ func TestManagerCacheOptionsAndOptionalObjects(t *testing.T) {
 	for _, obj := range disabled {
 		disabledTypes[fmt.Sprintf("%T", obj)] = true
 	}
-	for _, want := range []string{"*v1.PersistentVolume", "*v1.VolumeSnapshotContent", "*v1.Namespace", "*v1.Secret", "*v1.ConfigMap"} {
+	for _, want := range []string{"*v1.PersistentVolume", "*v1.Secret", "*v1.ConfigMap"} {
 		if !disabledTypes[want] {
 			t.Fatalf("ManagerCacheDisableObjects() missing %s: %v", want, disabledTypes)
 		}
@@ -457,43 +457,6 @@ func TestConfigHardeningValidation(t *testing.T) {
 				t.Fatalf("Validate(%s) = nil, want error", tc.name)
 			}
 		})
-	}
-}
-
-func TestEnsureBuildNamespaceNetworkPolicy(t *testing.T) {
-	t.Parallel()
-
-	s := newOverhaulScheme(t)
-	fc := fake.NewClientBuilder().WithScheme(s).Build()
-	cfg := Config{
-		EnableTenantNetworkPolicy: true,
-		TenantNetPolBlockedCIDRs:  []string{"10.96.0.0/12"},
-	}
-
-	buildNS := overhaulNS + BuildNamespaceSuffixDefault
-	if err := ensureBuildNamespaceNetworkPolicy(t.Context(), fc, fc, buildNS, cfg); err != nil {
-		t.Fatalf("ensureBuildNamespaceNetworkPolicy(create) error = %v", err)
-	}
-	np := &networkingv1.NetworkPolicy{}
-	key := types.NamespacedName{Namespace: buildNS, Name: BuildNamespaceNetworkPolicyName}
-	if err := fc.Get(t.Context(), key, np); err != nil {
-		t.Fatalf("get build namespace NetworkPolicy: %v", err)
-	}
-	if len(np.Spec.Ingress) != 0 {
-		t.Fatalf("build namespace NetworkPolicy must deny all ingress, got %+v", np.Spec.Ingress)
-	}
-	if len(np.Spec.Egress) != 3 {
-		t.Fatalf("build namespace NetworkPolicy egress rules = %d, want 3 (DNS + IPv4 + IPv6)", len(np.Spec.Egress))
-	}
-	rvBefore := np.ResourceVersion
-	if err := ensureBuildNamespaceNetworkPolicy(t.Context(), fc, fc, buildNS, cfg); err != nil {
-		t.Fatalf("ensureBuildNamespaceNetworkPolicy(idempotent) error = %v", err)
-	}
-	if err := fc.Get(t.Context(), key, np); err != nil {
-		t.Fatalf("re-get build namespace NetworkPolicy: %v", err)
-	}
-	if np.ResourceVersion != rvBefore {
-		t.Fatalf("ResourceVersion changed on idempotent build-ns netpol: %s -> %s", rvBefore, np.ResourceVersion)
 	}
 }
 
@@ -935,20 +898,8 @@ func TestImagePrewarmC2SecurityPinFlipAndSmartNodeWatch(t *testing.T) {
 
 	s := newOverhaulScheme(t)
 	prewarmNS := "devbox-system"
-	buildNS := "team-a-build"
 	userNS := "team-a"
 
-	buildNamespaceObj := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   buildNS,
-			Labels: map[string]string{LabelManagedBy: ValueManagedBy, LabelProjectNS: userNS},
-		},
-	}
-	buildSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "push-cred", Namespace: buildNS},
-		Type:       corev1.SecretTypeDockerConfigJson,
-		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
-	}
 	managedSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "normal-name",
@@ -972,7 +923,7 @@ func TestImagePrewarmC2SecurityPinFlipAndSmartNodeWatch(t *testing.T) {
 
 	fc := fake.NewClientBuilder().
 		WithScheme(s).
-		WithObjects(buildNamespaceObj, buildSecret, managedSecret, validSecret, node1).
+		WithObjects(managedSecret, validSecret, node1).
 		WithStatusSubresource(&devpilotv1alpha1.ImagePrewarm{}).
 		Build()
 
@@ -981,16 +932,14 @@ func TestImagePrewarmC2SecurityPinFlipAndSmartNodeWatch(t *testing.T) {
 		APIReader: fc,
 		Scheme:    s,
 		Config: Config{
-			InitImage:            testInitImage,
-			PrewarmNamespace:     prewarmNS,
-			BuildNamespaceSuffix: BuildNamespaceSuffixDefault,
+			InitImage:        testInitImage,
+			PrewarmNamespace: prewarmNS,
 		},
 		Images: benchImageResolver{info: ImageInfo{ImageRef: testUbuntuImage, Digest: overhaulDigest}},
 	}
 
-	// C2: refuse mirroring from build namespace, managed-by secret, and managed secret name suffix.
+	// C2: refuse mirroring managed-by secret and managed secret name suffix.
 	for _, ref := range []devpilotv1alpha1.PrewarmSecretReference{
-		{Name: "push-cred", Namespace: buildNS},
 		{Name: "normal-name", Namespace: userNS},
 		{Name: "box-registry", Namespace: userNS},
 	} {
@@ -1086,28 +1035,19 @@ func TestCommitC1C2Bug4Bug10AndMultiArch(t *testing.T) {
 	t.Parallel()
 
 	s := newOverhaulScheme(t)
-	buildNS := overhaulNS + BuildNamespaceSuffixDefault
-	unlabeledBuildNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: buildNS}}
-
-	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(unlabeledBuildNS).Build()
+	fc := fake.NewClientBuilder().WithScheme(s).Build()
 	r := &DevBoxCommitReconciler{
 		Client:    fc,
 		APIReader: fc,
 		Scheme:    s,
 		Config: Config{
-			CommitImage:          testCommitImage,
-			RegistrySecret:       testRegistrySecret,
-			BuildNamespaceSuffix: BuildNamespaceSuffixDefault,
-			TargetArch:           "arm64",
+			CommitImage:    testCommitImage,
+			RegistrySecret: testRegistrySecret,
+			TargetArch:     "arm64",
 		},
 	}
 
-	// C1: refuse adopting pre-existing unlabeled build namespace.
-	if err := r.ensureBuildNamespace(t.Context(), buildNS, overhaulNS); err == nil {
-		t.Fatal("expected ensureBuildNamespace to refuse unlabeled existing namespace")
-	}
-
-	// C2: postCommitPrewarmPullSecrets never includes buildNS/regSecret.
+	// C2: postCommitPrewarmPullSecrets never includes regSecret.
 	box := &devpilotv1alpha1.DevBox{
 		ObjectMeta: metav1.ObjectMeta{Name: overhaulBoxName, Namespace: overhaulNS},
 		Spec: devpilotv1alpha1.DevBoxSpec{
@@ -1119,8 +1059,8 @@ func TestCommitC1C2Bug4Bug10AndMultiArch(t *testing.T) {
 	}
 	refs := postCommitPrewarmPullSecrets(box)
 	for _, ref := range refs {
-		if ref.Namespace == buildNS || ref.Name == testRegistrySecret {
-			t.Fatalf("postCommitPrewarmPullSecrets leaked build/push secret: %+v", refs)
+		if ref.Name == testRegistrySecret {
+			t.Fatalf("postCommitPrewarmPullSecrets leaked push secret: %+v", refs)
 		}
 	}
 
@@ -1141,7 +1081,7 @@ func TestCommitC1C2Bug4Bug10AndMultiArch(t *testing.T) {
 	}
 	fcSnap := fake.NewClientBuilder().WithScheme(s).WithObjects(commit, failedSnap).WithStatusSubresource(commit).Build()
 	rSnap := &DevBoxCommitReconciler{Client: fcSnap, APIReader: fcSnap, Scheme: s}
-	if _, _, err := rSnap.ensureSourceSnapshot(t.Context(), commit, box, nil, "snapclass", devpilotv1alpha1.CommitModeOnlineSnapshot); !errors.Is(err, errCommitTerminal) {
+	if _, err := rSnap.ensureSourceSnapshot(t.Context(), commit, box, nil, "snapclass", devpilotv1alpha1.CommitModeOnlineSnapshot); !errors.Is(err, errCommitTerminal) {
 		t.Fatalf("ensureSourceSnapshot(Status.Error) = %v, want errCommitTerminal", err)
 	}
 	if commit.Status.Phase != devpilotv1alpha1.CommitPhaseFailed {

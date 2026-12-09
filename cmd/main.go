@@ -77,20 +77,18 @@ type managerFlags struct {
 	secureMetrics        bool
 	enableHTTP2          bool
 
-	initImage                      string
-	commitImage                    string
-	registrySecret                 string
-	defaultRootDiskStorageClass    string
-	snapshotClassMapping           string
-	retentionReclaim               string
-	retentionTrashLabel            string
-	retentionDaysAfterStop         int
-	buildNamespaceSuffix           string
-	commitAllowLegacyProjectSecret bool
-	prewarmNamespace               string
-	prepullThreshold               string
-	freezeCSIDrivers               string
-	targetArch                     string
+	initImage                   string
+	commitImage                 string
+	registrySecret              string
+	defaultRootDiskStorageClass string
+	snapshotClassMapping        string
+	retentionReclaim            string
+	retentionTrashLabel         string
+	retentionDaysAfterStop      int
+	prewarmNamespace            string
+	prepullThreshold            string
+	freezeCSIDrivers            string
+	targetArch                  string
 
 	accessDomain          string
 	accessScheme          string
@@ -197,11 +195,6 @@ func (f *managerFlags) bindStorageAndCommitFlags(fs *flag.FlagSet) {
 		"Label key applied to expired PVCs when --retention-reclaim=trash.")
 	fs.IntVar(&f.retentionDaysAfterStop, "retention-days-after-stop", int(controller.DefaultRetentionDays),
 		"Number of days a stopped DevBox is retained before automatic release. 0 disables automatic release.")
-	fs.StringVar(&f.buildNamespaceSuffix, "build-namespace-suffix", controller.BuildNamespaceSuffixDefault,
-		"Suffix of the per-project namespace that holds the push credential, "+
-			"e.g. -build. Empty keeps the credential in the project namespace.")
-	fs.BoolVar(&f.commitAllowLegacyProjectSecret, "commit-allow-legacy-project-secret", false,
-		"Allow DevBoxCommit to fall back to a push secret in the project namespace when absent from the build namespace.")
 	fs.StringVar(&f.prewarmNamespace, "prewarm-namespace", "",
 		"Namespace where ImagePrewarm zero-GPU Pods run. Defaults to DEVBOX_NAMESPACE or devbox-system.")
 	fs.StringVar(&f.prepullThreshold, "prepull-threshold", controller.DefaultPrepullThreshold,
@@ -378,8 +371,6 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		RetentionReclaim:                 f.retentionReclaim,
 		RetentionTrashLabel:              f.retentionTrashLabel,
 		RetentionDaysAfterStop:           &retentionDays,
-		BuildNamespaceSuffix:             f.buildNamespaceSuffix,
-		CommitAllowLegacyProjectSecret:   f.commitAllowLegacyProjectSecret,
 		PrewarmNamespace:                 f.prewarmNamespace,
 		PrepullThresholdBytes:            prepullThresholdBytes,
 		FreezeCSIDrivers:                 controller.ParseCSIDriverList(f.freezeCSIDrivers),
@@ -473,7 +464,6 @@ func logOperatorConfig(cfg controller.Config) {
 		"prepullThresholdBytes", cfg.PrepullThresholdBytes,
 		"defaultSnapshotClasses", cfg.SnapshotClassMapping(),
 		"targetArch", cfg.EffectiveArch(),
-		"commitAllowLegacyProjectSecret", cfg.CommitAllowLegacyProjectSecret,
 		"accessDomain", cfg.AccessDomain,
 		"accessScheme", cfg.AccessScheme,
 		"accessPublicPort", cfg.AccessPublicPort,

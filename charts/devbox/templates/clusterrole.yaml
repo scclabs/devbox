@@ -129,15 +129,6 @@ rules:
       - patch
       - update
       - watch
-  # The commit controller creates <project>-build on first use to hold the
-  # copied push credential, and reads existing namespaces before creation.
-  - apiGroups:
-      - ""
-    resources:
-      - namespaces
-    verbs:
-      - create
-      - get
   # The preemptible reclaim detector reads node taints, and the commit
   # controller reads the CSI driver of a root disk's PV to promote Sync to
   # Freeze on loop-csi (ext4 disk.img) disks.
@@ -175,14 +166,6 @@ rules:
       - get
       - list
       - watch
-  - apiGroups:
-      - snapshot.storage.k8s.io
-    resources:
-      - volumesnapshotcontents
-    verbs:
-      - create
-      - delete
-      - get
   - apiGroups:
       - snapshot.storage.k8s.io
     resources:

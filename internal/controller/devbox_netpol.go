@@ -42,9 +42,6 @@ const (
 	// NetworkPolicySuffix is appended to the DevBox name for the optional
 	// operator-managed tenant isolation NetworkPolicy.
 	NetworkPolicySuffix = "-netpol"
-	// BuildNamespaceNetworkPolicyName is the NetworkPolicy applied inside
-	// isolated commit build namespaces when tenant NetworkPolicies are enabled.
-	BuildNamespaceNetworkPolicyName = "devbox-commit-build-netpol"
 
 	dnsServicePort             int32 = 53
 	coreDNSServicePort         int32 = 5353
@@ -191,87 +188,6 @@ func tenantNetworkPolicy(box *devpilotv1alpha1.DevBox, cfg Config) *networkingv1
 			Egress:  egress,
 		},
 	}
-}
-
-// buildNamespaceNetworkPolicy constructs a deny-all-ingress, hardened-egress
-// NetworkPolicy for DevBoxCommit helper Pods running in an isolated build
-// namespace.
-func buildNamespaceNetworkPolicy(buildNS string, cfg Config) *networkingv1.NetworkPolicy {
-	external := externalEgressRules(cfg)
-	egress := make([]networkingv1.NetworkPolicyEgressRule, 0, 1+len(external))
-	egress = append(egress, dnsEgressRule())
-	egress = append(egress, external...)
-	return &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      BuildNamespaceNetworkPolicyName,
-			Namespace: buildNS,
-			Labels: map[string]string{
-				LabelManagedBy: ValueManagedBy,
-			},
-		},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					LabelManagedBy:    ValueManagedBy,
-					LabelWorkloadRole: WorkloadRoleHelper,
-				},
-			},
-			PolicyTypes: []networkingv1.PolicyType{
-				networkingv1.PolicyTypeIngress,
-				networkingv1.PolicyTypeEgress,
-			},
-			Egress: egress,
-		},
-	}
-}
-
-// ensureBuildNamespaceNetworkPolicy creates or reconciles the build-namespace
-// NetworkPolicy for isolated DevBoxCommit Jobs when tenant NetworkPolicies are
-// enabled.
-func ensureBuildNamespaceNetworkPolicy(
-	ctx context.Context, c client.Client, reader client.Reader, buildNS string, cfg Config,
-) error {
-	if !cfg.EnableTenantNetworkPolicy || strings.TrimSpace(buildNS) == "" {
-		return nil
-	}
-	if reader == nil {
-		reader = c
-	}
-	wanted := buildNamespaceNetworkPolicy(buildNS, cfg)
-	key := client.ObjectKeyFromObject(wanted)
-	existing := &networkingv1.NetworkPolicy{}
-	err := reader.Get(ctx, key, existing)
-	if isNotFound(err) {
-		if createErr := c.Create(ctx, wanted); createErr != nil {
-			if isAlreadyExists(createErr) {
-				if getErr := reader.Get(ctx, key, existing); getErr != nil {
-					return fmt.Errorf("get build networkpolicy %s/%s: %w", buildNS, wanted.Name, getErr)
-				}
-			} else {
-				return fmt.Errorf("create build networkpolicy %s/%s: %w", buildNS, wanted.Name, createErr)
-			}
-		} else {
-			logf.FromContext(ctx).Info("Created build namespace NetworkPolicy",
-				"namespace", buildNS, "networkPolicy", wanted.Name)
-			return nil
-		}
-	} else if err != nil {
-		return fmt.Errorf("get build networkpolicy %s/%s: %w", buildNS, wanted.Name, err)
-	}
-	if existing.Labels[LabelManagedBy] != ValueManagedBy {
-		return fmt.Errorf("%w: networkpolicy %s/%s", errResourceNotOwned, existing.Namespace, existing.Name)
-	}
-	if equality.Semantic.DeepEqual(existing.Spec, wanted.Spec) {
-		return nil
-	}
-	before := existing.DeepCopy()
-	existing.Spec = wanted.Spec
-	if patchErr := c.Patch(ctx, existing, client.MergeFrom(before)); patchErr != nil {
-		return fmt.Errorf("update build networkpolicy %s/%s: %w", buildNS, wanted.Name, patchErr)
-	}
-	logf.FromContext(ctx).Info("Updated build namespace NetworkPolicy",
-		"namespace", buildNS, "networkPolicy", wanted.Name)
-	return nil
 }
 
 func tenantGatewayIngressPeers(cfg Config) []networkingv1.NetworkPolicyPeer {
