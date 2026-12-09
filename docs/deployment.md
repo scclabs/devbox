@@ -6,7 +6,7 @@
 2. 一个 `ReadWriteOnce` 块存储 StorageClass（如 Ceph RBD、云厂商 Block CSI，或使用 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)）。根盘**不能**使用节点本地盘，否则节点回收即数据丢失。
 3. 如需在线提交或 `DevBoxOperation` `type: Snapshot` 快照克隆，配置 StorageClass 对应的 `VolumeSnapshotClass`（并在 `defaults.snapshotClassByStorageClass` 中建立映射）。
 4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
-5. 如需让开发机内 `free` / `lscpu` / `iostat` / `top` / `uptime` 仅展示本 Pod Cgroup v2 配额与归属块盘，在节点部署 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri) DaemonSet 并在 Operator 开启 `resourceView.enabled: true`（`--enable-resource-view`）。
+5. 如需让开发机及内置 Docker 容器（`docker run` / `compose` / `buildx`）内 `free` / `lscpu` / `iostat` / `top` / `uptime` 仅展示本 Pod（或内层 `-m` / `--cpus` 子配额）Cgroup v2 规格与归属块盘，在节点部署 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri) DaemonSet 并在 Operator 开启 `resourceView.enabled: true`（`--enable-resource-view`）。
 6. 如需通过北向 SSH 网关对外暴露开发机 SSH 接入，在集群部署 [`scclabs/sshgw`](https://github.com/scclabs/sshgw)（含 `SSHGateway` / `SSHRoute` CRD 与网关实例），并在 Operator 配置 `access.sshGateway`（`--access-ssh-gateway=<ns>/<name>`；默认自动发现 `<ssh-gateway-ns>/sshgw-identity` 身份公钥 Secret，也可通过 `access.sshTrustedKeys` 显式指定）。
 7. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
 

@@ -79,7 +79,7 @@ Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities
 - **多租户 P2P 镜像分发提示**：若集群启用 Spegel，**严禁**将私有租户固化镜像仓库加入 Spegel `registries`，仅限公共基础镜像库。
 - **可选 NRI 准入策略**：Chart 提供 `admissionPolicy.nri.enabled: true`（Kubernetes ≥ 1.30 `ValidatingAdmissionPolicy`），禁止除 DevBox 控制器外的任何主体在裸 Pod 上写入 `overlay.nri.scclabs.dev/*`、`docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` 注解。
 
-启用 `spec.docker.enabled: true` 时，DevBox Pod 本身仍完全满足 PSA `baseline`（零 `privileged`、零 `hostPath`、零 `CAP_SYS_ADMIN`）；内层容器由宿主机 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) 通过 API 重写与强制 `docker-nri-runc` OCI Wrapper 双重收敛在所属 Pod 的 Cgroup 配额、父容器 `CapBnd` 能力子集、父容器硬 `rlimit` 与 OOM 优先级下限、网络/PID/IPC 命名空间、白名单 GPU 设备及 `openat2(RESOLVE_IN_ROOT)` 容器内视图之内；客户端二进制目录以只读（`ro`）挂载、`docker.sock` 严格限制为 `root` 属主且仅允许 `0600`/`0660`，并由 `devbox-init` 启动时做 fail-closed 校验。
+启用 `spec.docker.enabled: true` 时，DevBox Pod 本身仍完全满足 PSA `baseline`（零 `privileged`、零 `hostPath`、零 `CAP_SYS_ADMIN`）；内层容器由宿主机 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) 通过 API 重写与强制 `docker-nri-runc` OCI Wrapper 双重收敛在所属 Pod 的 Cgroup 配额（含 `cpuset` 绑核与单进程 OOM 传递）、父容器 `CapBnd` 能力子集、父容器硬 `rlimit` 与 OOM 优先级下限、网络/PID/IPC 命名空间、白名单 GPU 设备及 `openat2(RESOLVE_IN_ROOT)` 容器内视图之内；同时当节点部署 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri) 时，`docker-nri-runc` 通过防软链逃逸的 OCI `CreateContainer` Hook 自动将外层生效的 `/proc` 与 `/sys` 资源视图继承至所有内层 `docker run` / `compose` / `buildx` 容器并尊重内层 `-m` / `--cpus` 子配额；客户端二进制目录以只读（`ro`）挂载、`docker.sock` 严格限制为 `root` 属主且仅允许 `0600`/`0660`，并由 `devbox-init` 启动时做 fail-closed 校验。
 
 ## RBAC
 
