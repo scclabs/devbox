@@ -134,17 +134,25 @@ func lastEnvValue(env []string, key string) string {
 // WorkDir when it exists as a directory, then the last HOME entry in env when
 // it exists, and "" otherwise so the inherited directory stands.
 func resolveWorkDir(preferred string, env []string) string {
-	if preferred != "" {
-		if info, err := os.Stat(preferred); err == nil && info.IsDir() {
-			return preferred
-		}
+	if isAccessibleDir(preferred) {
+		return preferred
 	}
 	home := lastEnvValue(env, "HOME")
-	if home == "" {
-		return ""
-	}
-	if info, err := os.Stat(home); err == nil && info.IsDir() {
+	if isAccessibleDir(home) {
 		return home
 	}
 	return ""
+}
+
+func isAccessibleDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	info, statErr := f.Stat()
+	_ = f.Close()
+	return statErr == nil && info.IsDir()
 }
