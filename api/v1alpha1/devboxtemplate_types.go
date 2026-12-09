@@ -46,7 +46,7 @@ type DevBoxTemplateDefaults struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:XValidation:rule="size(self) <= 16 && self.all(s, has(s.name) && size(s.name) > 0)",message="defaults.imagePullSecrets entries must have a non-empty name and at most 16 entries"
-	// +kubebuilder:validation:XValidation:rule="self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey') && !s.name.endsWith('-registry')))",message="defaults.imagePullSecrets must not reference managed DevBox hostkey or registry Secrets"
+	// +kubebuilder:validation:XValidation:rule="self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey') && !s.name.endsWith('-registry') && !s.name.endsWith('-auth')))",message="defaults.imagePullSecrets must not reference managed DevBox hostkey, registry, or auth Secrets"
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// command overrides the default image ENTRYPOINT/CMD.
@@ -74,8 +74,8 @@ type DevBoxTemplateDefaults struct {
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))",message="defaults.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)"
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || !has(e.valueFrom.secretKeyRef.name) || (!e.valueFrom.secretKeyRef.name.endsWith('-hostkey') && !e.valueFrom.secretKeyRef.name.endsWith('-registry')))",message="defaults.env valueFrom.secretKeyRef must not reference managed DevBox hostkey or registry Secrets"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'LD_ORIGIN_PATH', 'LD_DEBUG_OUTPUT', 'LD_PROFILE', 'LD_PROFILE_OUTPUT', 'GLIBC_TUNABLES', 'GCONV_PATH', 'HOSTALIASES', 'NLSPATH']))",message="defaults.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || !has(e.valueFrom.secretKeyRef.name) || (!e.valueFrom.secretKeyRef.name.endsWith('-hostkey') && !e.valueFrom.secretKeyRef.name.endsWith('-registry') && !e.valueFrom.secretKeyRef.name.endsWith('-auth')))",message="defaults.env valueFrom.secretKeyRef must not reference managed DevBox hostkey, registry, or auth Secrets"
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
 	// envFrom loads environment variables from ConfigMaps or Secrets in the
@@ -83,7 +83,7 @@ type DevBoxTemplateDefaults struct {
 	// reserved operator/loader prefixes (DEVBOX_*, NVIDIA_*, LD_*) are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.secretRef) || !has(e.secretRef.name) || (!e.secretRef.name.endsWith('-hostkey') && !e.secretRef.name.endsWith('-registry')))",message="defaults.envFrom must not reference managed DevBox hostkey or registry Secrets"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.secretRef) || !has(e.secretRef.name) || (!e.secretRef.name.endsWith('-hostkey') && !e.secretRef.name.endsWith('-registry') && !e.secretRef.name.endsWith('-auth')))",message="defaults.envFrom must not reference managed DevBox hostkey, registry, or auth Secrets"
 	// +kubebuilder:validation:XValidation:rule="self.all(e, (has(e.configMapRef) ? 1 : 0) + (has(e.secretRef) ? 1 : 0) == 1)",message="defaults.envFrom entries must specify exactly one of configMapRef or secretRef"
 	// +kubebuilder:validation:XValidation:rule="self.all(e, (!has(e.configMapRef) || (has(e.configMapRef.name) && size(e.configMapRef.name) > 0)) && (!has(e.secretRef) || (has(e.secretRef.name) && size(e.secretRef.name) > 0)))",message="defaults.envFrom configMapRef.name or secretRef.name must be non-empty"
 	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.prefix) || (!e.prefix.startsWith('DEVBOX_') && !e.prefix.startsWith('NVIDIA_') && !e.prefix.startsWith('LD_')))",message="defaults.envFrom prefix must not start with reserved DEVBOX_, NVIDIA_, or LD_ prefixes"

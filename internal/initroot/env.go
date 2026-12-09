@@ -38,10 +38,16 @@ const (
 // images (CUDA, NCCL, PyTorch, ROCm, Ascend) rely on image-defined library
 // search paths.
 var forbiddenDynamicLoaderEnvKeys = map[string]struct{}{
-	"LD_PRELOAD":     {},
-	"LD_AUDIT":       {},
-	"LD_ORIGIN_PATH": {},
-	"GCONV_PATH":     {},
+	"LD_PRELOAD":        {},
+	"LD_AUDIT":          {},
+	"LD_ORIGIN_PATH":    {},
+	"LD_DEBUG_OUTPUT":   {},
+	"LD_PROFILE":        {},
+	"LD_PROFILE_OUTPUT": {},
+	"GLIBC_TUNABLES":    {},
+	"GCONV_PATH":        {},
+	"HOSTALIASES":       {},
+	"NLSPATH":           {},
 }
 
 // SanitizeEnv returns a copy of env with forbidden dynamic loader / glibc

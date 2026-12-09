@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -273,6 +275,14 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 		}
 		return ctrl.Result{}, fmt.Errorf("get devbox %s: %w", commit.Spec.DevBoxName, err)
 	}
+	effectiveBox, err := ResolveEffectiveDevBox(ctx, r.Client, box)
+	if err != nil {
+		if isNotFound(err) {
+			return ctrl.Result{}, r.failCommit(ctx, commit, reasonTemplateNotFound, err)
+		}
+		return ctrl.Result{}, fmt.Errorf("resolve template for devbox %s: %w", box.Name, err)
+	}
+	box = effectiveBox
 
 	if busy, err := r.commitInProgress(ctx, commit); err != nil {
 		return ctrl.Result{}, err
@@ -411,6 +421,10 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 			}
 			return job, nil
 		}
+		if apierrors.IsInvalid(err) {
+			return nil, r.failCommit(ctx, commit, "InvalidBuildJob",
+				fmt.Errorf("create build job %s/%s: %w", job.Namespace, job.Name, err))
+		}
 		return nil, fmt.Errorf("create build job %s/%s: %w", job.Namespace, job.Name, err)
 	}
 
@@ -480,12 +494,12 @@ func (r *DevBoxCommitReconciler) buildJobWithArch(
 	jobLabels := map[string]string{
 		LabelManagedBy:  ValueManagedBy,
 		LabelDevBoxName: commit.Spec.DevBoxName,
-		CommitJobLabel:  commit.Name,
+		CommitJobLabel:  boundedCommitLabelValue(commit.Name),
 	}
 	podLabels := map[string]string{
 		LabelManagedBy:    ValueManagedBy,
 		LabelDevBoxName:   commit.Spec.DevBoxName,
-		CommitJobLabel:    commit.Name,
+		CommitJobLabel:    boundedCommitLabelValue(commit.Name),
 		LabelWorkloadRole: WorkloadRoleHelper,
 	}
 	job := &batchv1.Job{
@@ -592,6 +606,9 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		"--result-file=" + CommitResultPath,
 		"--arch=" + arch,
 	}
+	if len(r.Config.AllowedInternalRegistries) > 0 {
+		args = append(args, "--allowed-internal-registries="+strings.Join(r.Config.AllowedInternalRegistries, ","))
+	}
 	// Pass the operator-tracked base image and digest explicitly so devbox-commit
 	// does not trust a user-tamperable .meta/base-image.json on the root disk.
 	if box != nil {
@@ -604,6 +621,9 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		}
 		if baseDigest := strings.TrimSpace(box.Status.ActiveImageDigest); baseDigest != "" {
 			args = append(args, "--base-digest="+baseDigest)
+			if baseImage != "" {
+				args = append(args, "--require-explicit-base=true")
+			}
 		}
 	}
 	// Lists are passed as JSON so an entry may contain a comma (a {a,b} glob,
@@ -779,6 +799,9 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 	if err := r.Get(ctx, key, box); err != nil {
 		log.Error(err, "Could not read the DevBox to schedule post-commit prewarm", "devbox", commit.Spec.DevBoxName)
 		return ""
+	}
+	if effectiveBox, err := ResolveEffectiveDevBox(ctx, r.Client, box); err == nil {
+		box = effectiveBox
 	}
 	targetNode := box.Status.LastNodeName
 	if targetNode == "" {
@@ -1112,7 +1135,31 @@ func isOwnedByCommit(obj metav1.Object, commit *devpilotv1alpha1.DevBoxCommit) b
 		return false
 	}
 	labels := obj.GetLabels()
-	return labels[LabelManagedBy] == ValueManagedBy && labels[CommitJobLabel] == commit.Name
+	return labels[LabelManagedBy] == ValueManagedBy &&
+		(labels[CommitJobLabel] == commit.Name || labels[CommitJobLabel] == boundedCommitLabelValue(commit.Name))
+}
+
+func boundedCommitChildName(commitName, suffix string) string {
+	candidate := commitName + suffix
+	if len(candidate) <= 63 {
+		return candidate
+	}
+	sum := sha256.Sum256([]byte(commitName))
+	hashSuffix := "-" + hex.EncodeToString(sum[:4]) + suffix
+	maxPrefix := 63 - len(hashSuffix)
+	prefix := strings.TrimRight(commitName[:maxPrefix], "-.")
+	return prefix + hashSuffix
+}
+
+func boundedCommitLabelValue(commitName string) string {
+	if len(commitName) <= 63 {
+		return commitName
+	}
+	sum := sha256.Sum256([]byte(commitName))
+	hashSuffix := "-" + hex.EncodeToString(sum[:4])
+	maxPrefix := 63 - len(hashSuffix)
+	prefix := strings.TrimRight(commitName[:maxPrefix], "-.")
+	return prefix + hashSuffix
 }
 
 func commitImagesMatchDestination(images []string, repository string) bool {
@@ -1132,10 +1179,10 @@ func commitImagesMatchDestination(images []string, repository string) bool {
 	return len(images) > 0
 }
 
-// buildJobName derives the Job name from the commit, which is unique per
-// namespace, so a commit never adopts another commit's build.
+// buildJobName derives the Job name from the commit, bounded to <=63 chars so
+// batch/v1 job-name label validation never deadlocks long commit names.
 func buildJobName(commit *devpilotv1alpha1.DevBoxCommit) string {
-	return commit.Name + CommitJobSuffix
+	return boundedCommitChildName(commit.Name, CommitJobSuffix)
 }
 
 // cleanPackageCache applies the true default the CRD declares when the field is

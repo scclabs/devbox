@@ -4,6 +4,7 @@
 {{- $sa := include "devbox.serviceAccountName" . }}
 {{- $controllerUser := printf "system:serviceaccount:%s:%s" $ns $sa }}
 {{- $exempt := append (default (list) .Values.admissionPolicy.nri.exemptUsers) $controllerUser }}
+{{- $exemptGroups := .Values.admissionPolicy.nri.exemptGroups | default (list "system:masters") }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -22,8 +23,7 @@ spec:
     - name: skip-trusted-controllers
       expression: >-
         !({{ $exempt | toJson }}.exists(u, request.userInfo.username == u) ||
-        ('system:masters' in request.userInfo.groups) ||
-        ('kubeadm:cluster-admins' in request.userInfo.groups))
+        {{ $exemptGroups | toJson }}.exists(g, g in request.userInfo.groups))
   validations:
     - expression: >-
         !has(object.metadata.annotations) ||

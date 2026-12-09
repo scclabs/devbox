@@ -177,6 +177,14 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 		collectAll:     collectKeptFiles,
 	}
 
+	// Pre-collect inodes of excluded regular files (including inside excluded
+	// credential directories) BEFORE streaming any tar entries. This prevents
+	// hardlinks to excluded secrets from leaking regardless of DirSource vs
+	// Ext4Source, lexical path order, or directory SkipDir pruning.
+	if err := collectExcludedInodes(src, excludes, lw.excludedInodes); err != nil {
+		return stats, nil, err
+	}
+
 	var walked int
 	checkEntryLimit := func() error {
 		walked++
@@ -232,6 +240,48 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 		return stats, nil, fmt.Errorf("close tar stream: %w", err)
 	}
 	return stats, lw.keptFiles, nil
+}
+
+// collectExcludedInodes performs a metadata-only pre-pass over src to record
+// the inode numbers of all excluded regular files (descending into excluded
+// directories such as .kube, .aws, .azure, .config/gcloud, and run/secrets).
+// This guarantees hardlinks pointing to excluded secrets are never packaged
+// regardless of DirSource vs Ext4Source or lexical walk order.
+func collectExcludedInodes(src Source, excludes *excludeMatcher, out map[uint64]struct{}) error {
+	if src == nil || excludes == nil || out == nil {
+		return nil
+	}
+	return src.Walk(func(rel string, info fs.FileInfo) error {
+		if info == nil {
+			return nil
+		}
+		if !excludes.matched(rel) {
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			if ino, ok := src.Inode(info); ok {
+				out[ino] = struct{}{}
+			}
+			return nil
+		}
+		// Skip descending into non-credential pseudo/cache subtrees for speed,
+		// while descending into excluded credential directories so hardlinks to
+		// files inside them (e.g. .kube/config, run/secrets/...) are caught.
+		if info.IsDir() && isFastSkipNonSecretDir(rel) {
+			return fs.SkipDir
+		}
+		return nil
+	})
+}
+
+func isFastSkipNonSecretDir(rel string) bool {
+	switch rel {
+	case "proc", "sys", "dev", "tmp", "var/tmp", "var/cache/apt/archives":
+		return true
+	}
+	return strings.HasSuffix(rel, "/.cache/pip") ||
+		strings.HasSuffix(rel, "/.cache/uv") ||
+		strings.HasSuffix(rel, "/.npm/_cacache")
 }
 
 // entry is one path discovered in upper/, in walk (lexical) order.

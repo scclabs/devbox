@@ -285,6 +285,13 @@ func (s *replayScanner) scanDescriptor(b []byte, next, visited uint64) (advance 
 	var tags []journalTag
 	for off := 12; off+s.tagBytes <= s.bs-s.tailSize; {
 		fsblk, flags, tsum := s.decodeTag(b[off:])
+		tagLen := s.tagBytes
+		if flags&jbd2FlagSameUUID == 0 {
+			tagLen += 16
+		}
+		if off+tagLen > s.bs-s.tailSize {
+			return 0, false, nil // truncated non-SAME_UUID descriptor tag
+		}
 		jblk := s.wrap(next + advance)
 		advance++
 		if visited+advance > s.logLen {
@@ -303,10 +310,7 @@ func (s *replayScanner) scanDescriptor(b []byte, next, visited uint64) (advance 
 			}
 		}
 		tags = append(tags, journalTag{fsblk: fsblk, jblk: jblk, escape: flags&jbd2FlagEscape != 0})
-		off += s.tagBytes
-		if flags&jbd2FlagSameUUID == 0 {
-			off += 16
-		}
+		off += tagLen
 		if flags&jbd2FlagLastTag != 0 {
 			break
 		}

@@ -292,7 +292,7 @@ func (r *DevBoxOperationReconciler) executeRestart(
 	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 	box.Status.Message = "Restarting the devbox pod"
 	setDevBoxCondition(box, ConditionReady, metav1.ConditionFalse, "Restarting", box.Status.Message)
-	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
+	if err := r.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after restart: %w", box.Name, err)
 	}
 	r.notifyDevBoxPatched(box)
@@ -377,7 +377,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 	box.Status.Message = "Root disk deleted; a fresh one is provisioned from spec.image"
 	removeDevBoxCondition(box, ConditionPreempted)
 	removeDevBoxCondition(box, ConditionRootDiskReady)
-	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
+	if err := r.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after root disk reset: %w", box.Name, err)
 	}
 	r.notifyDevBoxPatched(box)
@@ -415,6 +415,19 @@ func (r *DevBoxOperationReconciler) executeRebase(
 		return ctrl.Result{}, err
 	}
 
+	// Persist PendingRebaseImage BEFORE deleting the running Pod so the
+	// Pod-delete watch event wakes DevBoxReconciler into the rebase path
+	// instead of racing to recreate a Pod on the old base image.
+	before := box.DeepCopy()
+	box.Status.PendingRebaseImage = targetImage
+	box.Status.PrepulledNode = ""
+	box.Status.PrepullPodName = ""
+	box.Status.Message = "Rebasing the root disk onto " + targetImage
+	if err := r.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return ctrl.Result{}, fmt.Errorf("patch devbox %s status for rebase: %w", box.Name, err)
+	}
+	r.notifyDevBoxPatched(box)
+
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -425,16 +438,6 @@ func (r *DevBoxOperationReconciler) executeRebase(
 	if err := r.deleteOwnedPod(ctx, box, prepullName); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	before := box.DeepCopy()
-	box.Status.PendingRebaseImage = targetImage
-	box.Status.PrepulledNode = ""
-	box.Status.PrepullPodName = ""
-	box.Status.Message = "Rebasing the root disk onto " + targetImage
-	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
-		return ctrl.Result{}, fmt.Errorf("patch devbox %s status for rebase: %w", box.Name, err)
-	}
-	r.notifyDevBoxPatched(box)
 
 	r.succeedOperation(op, fmt.Sprintf("Scheduled root disk rebase of devbox %s onto %s", box.Name, targetImage))
 	logf.FromContext(ctx).Info("Scheduled DevBox rebase", "operation", op.Name, "devbox", box.Name, "image", targetImage)

@@ -628,6 +628,7 @@ func registerControllers(
 			AllowedImageRegistries:     cfg.AllowedImageRegistries,
 			DefaultIdleShutdownMinutes: cfg.DefaultIdleShutdownMinutes,
 			MaxIdleShutdownMinutes:     cfg.MaxIdleShutdownMinutes,
+			RegistrySecret:             cfg.RegistrySecret,
 		}
 		if err := webhookv1alpha1.SetupDevBoxWebhookWithOptions(mgr, webhookOpts); err != nil {
 			return fmt.Errorf("create DevBox webhook: %w", err)

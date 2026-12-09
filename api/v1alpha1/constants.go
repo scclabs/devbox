@@ -49,10 +49,16 @@ const (
 	// LabelVoltrashExpireAt is the canonical alias for LabelExpireAt marking a
 	// root disk PVC handed to the voltrash recycler.
 	LabelVoltrashExpireAt = "voltrash.scclabs.dev/expire-at"
+	// LabelVoltrashTrash controls voltrash intake on PVC deletion ("skip" bypasses trash).
+	LabelVoltrashTrash = "voltrash.scclabs.dev/trash"
+	// LabelVoltrashManaged marks PVs protected by voltrash's ProtectReconciler.
+	LabelVoltrashManaged = "voltrash.scclabs.dev/managed"
 
 	// LabelAuthManaged marks Secrets created and owned by the operator for
 	// per-port gateway authentication.
 	LabelAuthManaged = "auth.scclabs.dev/managed"
+	// LabelAuthCredentials opts a Secret into gateway-authz's filtered Secret informer.
+	LabelAuthCredentials = "auth.scclabs.dev/credentials"
 
 	// AnnotationLastActive is the RFC 3339 heartbeat timestamp refreshed by a console
 	// or platform while a DevBox is actively used. Used by spec.lifecycle.idleShutdownMinutes.

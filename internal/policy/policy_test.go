@@ -700,9 +700,10 @@ func TestValidateSSHAuthorizedKey(t *testing.T) {
 	rsa1024Line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshRSA1024Pub)))
 
 	cert := &ssh.Certificate{
-		Key:      sshEdPub,
-		CertType: ssh.UserCert,
-		KeyId:    "user-cert",
+		Key:             sshEdPub,
+		CertType:        ssh.UserCert,
+		KeyId:           "user-cert",
+		ValidPrincipals: []string{"devbox"},
 	}
 	if err := cert.SignCert(rand.Reader, edSigner); err != nil {
 		t.Fatal(err)

@@ -120,7 +120,8 @@ func buildCredential(runAsUser, runAsGroup *int64, supplementalGroups []int64) (
 				gid = uid
 			}
 			if acct, err := lookupUserID(strconv.FormatInt(*runAsUser, 10)); err == nil {
-				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil && parsed < math.MaxUint32 {
+				if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil &&
+					parsed < math.MaxUint32 && (*runAsUser == 0 || parsed > 0) {
 					gid = uint32(parsed)
 				}
 			}

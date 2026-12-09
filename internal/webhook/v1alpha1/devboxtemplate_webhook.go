@@ -47,6 +47,7 @@ func SetupDevBoxTemplateWebhookWithManager(mgr ctrl.Manager, opts WebhookOptions
 		WithValidator(&DevBoxTemplateCustomValidator{
 			AllowedImageRegistries: opts.AllowedImageRegistries,
 			MaxIdleShutdownMinutes: opts.MaxIdleShutdownMinutes,
+			RegistrySecret:         opts.RegistrySecret,
 		}).
 		Complete()
 }
@@ -66,6 +67,9 @@ type DevBoxTemplateCustomValidator struct {
 	// MaxIdleShutdownMinutes caps spec.defaults.lifecycle.idleShutdownMinutes.
 	// Zero disables the cap.
 	MaxIdleShutdownMinutes int32
+	// RegistrySecret is the configured operator registry Secret name blocked
+	// from template secret references.
+	RegistrySecret string
 }
 
 var _ admission.Validator[*devpilotv1alpha1.DevBoxTemplate] = &DevBoxTemplateCustomValidator{}
@@ -120,13 +124,13 @@ func (v *DevBoxTemplateCustomValidator) validateDefaults(d *devpilotv1alpha1.Dev
 		errs = append(errs, field.Invalid(base.Child("shmSizePercent"),
 			*p, "shmSizePercent must be between 1 and 100"))
 	}
-	errs = append(errs, validateImagePullSecrets(d.ImagePullSecrets, base.Child("imagePullSecrets"))...)
-	errs = append(errs, validateEnv(d.Env, base.Child("env"))...)
-	errs = append(errs, validateEnvFrom(d.EnvFrom, base.Child("envFrom"))...)
+	errs = append(errs, validateImagePullSecrets(d.ImagePullSecrets, v.RegistrySecret, base.Child("imagePullSecrets"))...)
+	errs = append(errs, validateEnv(d.Env, v.RegistrySecret, base.Child("env"))...)
+	errs = append(errs, validateEnvFrom(d.EnvFrom, v.RegistrySecret, base.Child("envFrom"))...)
 	errs = append(errs, validateTolerations(d.Tolerations, base.Child("tolerations"))...)
-	errs = append(errs, validateVolumes(d.Volumes, base.Child("volumes"))...)
+	errs = append(errs, validateVolumes(d.Volumes, v.RegistrySecret, base.Child("volumes"))...)
 	if d.Access != nil {
-		errs = append(errs, validateAccess(*d.Access, base.Child("access"))...)
+		errs = append(errs, validateAccess(*d.Access, v.RegistrySecret, base.Child("access"))...)
 	}
 	if d.Lifecycle != nil {
 		errs = append(errs, validateLifecycle(*d.Lifecycle, v.MaxIdleShutdownMinutes, base.Child("lifecycle"))...)

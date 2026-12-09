@@ -491,11 +491,19 @@ func Serve(ctx context.Context, cfg Config) error {
 			incomingWire := key.Marshal()
 			for _, candidate := range allowedWire {
 				if len(candidate) > 0 && bytes.Equal(candidate, incomingWire) {
-					logf("Accepted SSH key", "user", conn.User(), "fingerprint", ssh.FingerprintSHA256(key))
-					return nil, nil
+					return &ssh.Permissions{
+						Extensions: map[string]string{
+							"pubkey-fp": ssh.FingerprintSHA256(key),
+						},
+					}, nil
 				}
 			}
 			return nil, fmt.Errorf("key %s is not authorized", ssh.FingerprintSHA256(key))
+		},
+		AuthLogCallback: func(conn ssh.ConnMetadata, method string, err error) {
+			if method == "publickey" && err == nil {
+				logf("Accepted SSH key", "user", fmt.Sprintf("%q", conn.User()), "remote", conn.RemoteAddr().String())
+			}
 		},
 	}
 	server.AddHostKey(cfg.HostKey)
@@ -527,7 +535,9 @@ func Serve(ctx context.Context, cfg Config) error {
 	}()
 
 	maxConns := limitOrDefault(cfg.MaxConnections, defaultMaxConnections)
+	maxPreAuth := min(16, maxConns)
 	sem := make(chan struct{}, maxConns)
+	preAuthSem := make(chan struct{}, maxPreAuth)
 
 	var wg sync.WaitGroup
 	for {
@@ -543,17 +553,45 @@ func Serve(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("accept: %w", acceptErr)
 		}
 		select {
+		case preAuthSem <- struct{}{}:
+		default:
+			logf("Rejected SSH connection: pre-auth handshake limit reached", "remote", conn.RemoteAddr().String(), "limit", maxPreAuth)
+			_ = conn.Close()
+			continue
+		}
+		select {
 		case sem <- struct{}{}:
 		default:
+			<-preAuthSem
 			logf("Rejected SSH connection: connection limit reached", "remote", conn.RemoteAddr().String(), "limit", maxConns)
 			_ = conn.Close()
 			continue
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			handle(ctx, conn, server, cfg, activeConns, globalLimits)
+			preAuthReleased := false
+			releasePreAuth := func() {
+				if !preAuthReleased {
+					preAuthReleased = true
+					<-preAuthSem
+				}
+			}
+			defer releasePreAuth()
+			handleWithPreAuth(ctx, conn, server, cfg, activeConns, globalLimits, releasePreAuth)
 		})
 	}
+}
+
+func handleWithPreAuth(
+	ctx context.Context,
+	conn net.Conn,
+	server *ssh.ServerConfig,
+	cfg Config,
+	activeConns *connTracker,
+	globalLimits *serverLimits,
+	releasePreAuth func(),
+) {
+	handle(ctx, conn, server, cfg, activeConns, globalLimits, releasePreAuth)
 }
 
 // handle runs the handshake and then one goroutine per session channel until
@@ -565,6 +603,7 @@ func handle(
 	cfg Config,
 	activeConns *connTracker,
 	globalLimits *serverLimits,
+	releasePreAuth func(),
 ) {
 	logf := logger(cfg)
 	defer func() { _ = conn.Close() }()
@@ -579,6 +618,9 @@ func handle(
 	}
 	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, server)
+	if releasePreAuth != nil {
+		releasePreAuth()
+	}
 	if err != nil {
 		// Common and not actionable: port scanners, probes and clients that gave
 		// up during the handshake all land here.

@@ -234,6 +234,11 @@ func (img *Image) ReadDir(dir *Inode) ([]DirEntry, error) {
 		return nil, err
 	}
 	slices.SortFunc(out, func(a, b DirEntry) int { return strings.Compare(a.Name, b.Name) })
+	for i := 1; i < len(out); i++ {
+		if out[i].Name == out[i-1].Name {
+			return nil, corruptf("directory inode %d: duplicate entry %q", dir.Number, out[i].Name)
+		}
+	}
 	return out, nil
 }
 

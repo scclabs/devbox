@@ -39,6 +39,7 @@ const (
 
 	managedHostKeySecretSuffix  = "-hostkey"
 	managedRegistrySecretSuffix = "-registry"
+	managedAuthSecretSuffix     = "-auth"
 	managedRootDiskPVCSuffix    = "-rootdisk"
 	managedDockerPVCSuffix      = "-docker"
 
@@ -49,13 +50,17 @@ const (
 
 var (
 	forbiddenEnvNames = map[string]struct{}{
-		envLDPreload:      {},
-		envLDAudit:        {},
-		envLDLibraryPath:  {},
-		"LD_ORIGIN_PATH":  {},
-		"LD_DEBUG_OUTPUT": {},
-		"GLIBC_TUNABLES":  {},
-		"GCONV_PATH":      {},
+		envLDPreload:        {},
+		envLDAudit:          {},
+		envLDLibraryPath:    {},
+		"LD_ORIGIN_PATH":    {},
+		"LD_DEBUG_OUTPUT":   {},
+		"LD_PROFILE":        {},
+		"LD_PROFILE_OUTPUT": {},
+		"GLIBC_TUNABLES":    {},
+		"GCONV_PATH":        {},
+		"HOSTALIASES":       {},
+		"NLSPATH":           {},
 	}
 
 	forbiddenTolerationKeys = map[string]struct{}{
@@ -220,11 +225,12 @@ func IsForbiddenToleration(key, _ string) bool {
 }
 
 // IsManagedSecretName reports whether name matches a managed DevBox Secret
-// naming suffix (*-hostkey or *-registry).
+// naming suffix (*-hostkey, *-registry, or *-auth).
 func IsManagedSecretName(name string) bool {
 	trimmed := strings.TrimSpace(name)
 	return strings.HasSuffix(trimmed, managedHostKeySecretSuffix) ||
-		strings.HasSuffix(trimmed, managedRegistrySecretSuffix)
+		strings.HasSuffix(trimmed, managedRegistrySecretSuffix) ||
+		strings.HasSuffix(trimmed, managedAuthSecretSuffix)
 }
 
 // IsManagedPVCName reports whether name matches a managed DevBox PVC naming

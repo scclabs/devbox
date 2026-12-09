@@ -114,6 +114,11 @@ type DevBoxReconciler struct {
 	sshSecretHashesOnce sync.Once
 	sshSecretHashes     *boundedLRU[sshSecretCacheKey, sshSecretCacheEntry]
 
+	// portAuthSecrets caches verified managed port-auth Secret state per DevBox
+	// so steady-state reconciles avoid uncached Secret GET/LIST scans.
+	portAuthCacheOnce sync.Once
+	portAuthCache     *boundedLRU[types.UID, portAuthCacheEntry]
+
 	// routeCache holds short-TTL singleflight caches for SSH gateway trusted
 	// keys, SSHGateway addresses, and TCP Gateway endpoint info.
 	routeCacheOnce sync.Once

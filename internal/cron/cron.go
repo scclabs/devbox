@@ -197,8 +197,8 @@ func parseSchedule(expr string) (*Schedule, error) {
 		dom:     uint32(bits[2]),
 		month:   uint16(bits[3]),
 		dow:     uint8(bits[4]),
-		domWild: parts[2] == "*",
-		dowWild: parts[4] == "*",
+		domWild: strings.HasPrefix(parts[2], "*"),
+		dowWild: strings.HasPrefix(parts[4], "*"),
 	}, nil
 }
 
@@ -228,8 +228,8 @@ func parseItemMask(item string, spec fieldSpec) (uint64, error) {
 			return 0, fmt.Errorf("invalid step in %q", item)
 		}
 		parsedStep, err := strconv.Atoi(stepExpr)
-		if err != nil || parsedStep < 1 {
-			return 0, fmt.Errorf("step %q must be a positive integer", stepExpr)
+		if err != nil || parsedStep < 1 || parsedStep > spec.max {
+			return 0, fmt.Errorf("step %q must be between 1 and %d", stepExpr, spec.max)
 		}
 		step = parsedStep
 	}
@@ -292,12 +292,16 @@ func parseAtom(tok string, spec fieldSpec) (int, error) {
 
 func buildMask(start, end, step int, isDOW bool) uint64 {
 	var mask uint64
-	for v := start; v <= end; v += step {
+	for v := start; v <= end; {
 		bit := v
 		if isDOW && bit == 7 {
 			bit = 0
 		}
 		mask |= 1 << uint(bit)
+		if end-v < step {
+			break
+		}
+		v += step
 	}
 	return mask
 }
@@ -460,9 +464,14 @@ func retreatToPrevDay(t time.Time, loc *time.Location) time.Time {
 }
 
 func lastValidInstantOfDay(year int, month time.Month, day int, before time.Time, loc *time.Location) time.Time {
-	cand := time.Date(year, month, day, 23, 59, 0, 0, loc)
-	for !cand.Before(before) || cand.Year() != year || cand.Month() != month || cand.Day() != day {
-		cand = cand.Add(-time.Hour)
+	// Derive the last valid instant of (year, month, day) by stepping backward
+	// 1 minute from the first valid instant of the next calendar day. This
+	// handles midnight DST fall-back days where 23:00..23:59 occurs twice.
+	nextNoon := time.Date(year, month, day, 12, 0, 0, 0, loc).AddDate(0, 0, 1)
+	nextStart := firstValidInstantOfDay(nextNoon.Year(), nextNoon.Month(), nextNoon.Day(), time.Time{}, loc)
+	cand := nextStart.Add(-time.Minute)
+	for !cand.Before(before) {
+		cand = cand.Add(-time.Minute)
 	}
 	return cand
 }
