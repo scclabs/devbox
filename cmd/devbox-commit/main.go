@@ -71,30 +71,32 @@ func main() {
 }
 
 type cliOptions struct {
-	rootDisk           string
-	upperDir           string
-	baseImage          string
-	baseDigest         string
-	repository         string
-	tags               string
-	arch               string
-	compression        string
-	excludes           string
-	cleanCache         bool
-	scratchDir         string
-	username           string
-	password           string
-	passwordFile       string
-	plainHTTP          bool
-	allowInsecureCreds bool
-	author             string
-	comment            string
-	envPairs           string
-	workingDir         string
-	cmdLine            string
-	resultFile         string
-	dryRun             bool
-	chunkSize          int64
+	rootDisk                  string
+	upperDir                  string
+	baseImage                 string
+	baseDigest                string
+	repository                string
+	tags                      string
+	arch                      string
+	compression               string
+	excludes                  string
+	cleanCache                bool
+	scratchDir                string
+	username                  string
+	password                  string
+	passwordFile              string
+	plainHTTP                 bool
+	allowInsecureCreds        bool
+	allowedInternalRegistries string
+	requireExplicitBase       bool
+	author                    string
+	comment                   string
+	envPairs                  string
+	workingDir                string
+	cmdLine                   string
+	resultFile                string
+	dryRun                    bool
+	chunkSize                 int64
 }
 
 func parseCLI(args []string, stderr io.Writer) (*cliOptions, error) {
@@ -134,6 +136,10 @@ func parseCLI(args []string, stderr io.Writer) (*cliOptions, error) {
 		"Talk to the registry over plain HTTP; for a local test registry.")
 	flags.BoolVar(&opts.allowInsecureCreds, "allow-insecure-credentials", false,
 		"Allow sending registry credentials over plain HTTP to non-loopback hosts.")
+	flags.StringVar(&opts.allowedInternalRegistries, "allowed-internal-registries", "",
+		"Comma-separated internal registry host patterns explicitly permitted to resolve to private/cluster IPs.")
+	flags.BoolVar(&opts.requireExplicitBase, "require-explicit-base", false,
+		"Require explicit --base-image and --base-digest instead of reading .meta/base-image.json.")
 	flags.StringVar(&opts.author, "author", "", "Set the image config author.")
 	flags.StringVar(&opts.comment, "comment", "", "Set the commit message recorded in the image history.")
 	flags.StringVar(&opts.envPairs, "env", "",
@@ -195,6 +201,11 @@ func run(args []string, stdout, stderr *os.File) int {
 	}
 	defer closeInput()
 
+	if opts.requireExplicitBase &&
+		(strings.TrimSpace(opts.baseImage) == "" || strings.TrimSpace(opts.baseDigest) == "") {
+		return fail(2, "Startup failed",
+			"explicit --base-image and --base-digest are required when --require-explicit-base is set")
+	}
 	if err := resolveBaseMeta(input.meta, input.metaErr, &opts.baseImage, &opts.baseDigest); err != nil {
 		return fail(1, "Could not determine the base image", err.Error())
 	}
@@ -236,9 +247,9 @@ func run(args []string, stdout, stderr *os.File) int {
 		return fail(2, "Could not read the registry password", err.Error())
 	}
 
-	regCfg, err := configureRegistryClients(
+	regCfg, err := configureRegistryClientsWithAllowed(
 		opts.baseImage, opts.repository, opts.username, secrets,
-		opts.plainHTTP, opts.allowInsecureCreds,
+		opts.plainHTTP, opts.allowInsecureCreds, splitList(opts.allowedInternalRegistries),
 	)
 	if err != nil {
 		return fail(2, "Could not configure the registry client", err.Error())
@@ -325,6 +336,16 @@ func configureRegistryClients(
 	baseImage, repository, username, password string,
 	plainHTTP, allowInsecureCreds bool,
 ) (*registryClientConfig, error) {
+	return configureRegistryClientsWithAllowed(
+		baseImage, repository, username, password, plainHTTP, allowInsecureCreds, nil,
+	)
+}
+
+func configureRegistryClientsWithAllowed(
+	baseImage, repository, username, password string,
+	plainHTTP, allowInsecureCreds bool,
+	allowedInternal []string,
+) (*registryClientConfig, error) {
 	destNameOpts := nameOptions(plainHTTP)
 	destRepo, err := name.NewRepository(repository, destNameOpts...)
 	if err != nil {
@@ -352,7 +373,7 @@ func configureRegistryClients(
 	if err != nil {
 		return nil, err
 	}
-	destTransport := safeRegistryTransport(destHost, plainHTTP)
+	destTransport := safeRegistryTransportWithAllowed(destHost, plainHTTP, allowedInternal)
 	destOpts, err := registryOptions(
 		username, password,
 		commit.NewNonHeadCappedTransport(destTransport, commit.MaxRegistryMetadataBytes),
@@ -368,7 +389,7 @@ func configureRegistryClients(
 	if sameRegistry {
 		baseTransport = destTransport
 		if !strings.EqualFold(baseHost, destHost) {
-			baseTransport = safeRegistryTransport(baseHost, basePlainHTTP)
+			baseTransport = safeRegistryTransportWithAllowed(baseHost, basePlainHTTP, allowedInternal)
 		}
 		baseOpts, err = registryOptions(username, password, nil)
 		if err != nil {
@@ -379,7 +400,7 @@ func configureRegistryClients(
 		// destination --plain-http so pulling an upstream HTTPS base image
 		// (e.g. ubuntu:24.04) while pushing to a plain-HTTP in-cluster registry
 		// still uses HTTPS and never sends destination credentials upstream.
-		baseTransport = safeRegistryTransport(baseHost, false)
+		baseTransport = safeRegistryTransportWithAllowed(baseHost, false, allowedInternal)
 		if _, err := authn.DefaultKeychain.Resolve(baseRef.Context()); err != nil {
 			return nil, fmt.Errorf("resolve base registry credentials for %q: %w", baseHost, err)
 		}
@@ -406,10 +427,23 @@ func configureRegistryClients(
 }
 
 func safeRegistryTransport(registryHost string, plainHTTP bool) http.RoundTripper {
+	return safeRegistryTransportWithAllowed(registryHost, plainHTTP, nil)
+}
+
+func safeRegistryTransportWithAllowed(registryHost string, plainHTTP bool, allowedInternal []string) http.RoundTripper {
+	// Never trust an untrusted user-supplied destination/base host as an internal
+	// SSRF exemption in cluster HTTPS mode; only operator-configured
+	// --allowed-internal-registries may resolve to private/cluster IPs.
+	// Standalone CLI --plain-http mode without an explicit allowlist retains
+	// scoped access to the explicitly specified local registry host.
+	allowed := allowedInternal
+	if plainHTTP && len(allowed) == 0 && registryHost != "" {
+		allowed = []string{registryHost}
+	}
 	return netutil.NewSafeRoundTripper(netutil.SafeTransportOptions{
-		AllowedHosts:  []string{registryHost},
+		AllowedHosts:  allowed,
 		AllowLoopback: false,
-		RequireHTTPS:  !plainHTTP && !netutil.IsLoopbackHost(registryHost),
+		RequireHTTPS:  !plainHTTP,
 	})
 }
 

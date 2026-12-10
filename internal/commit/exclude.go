@@ -43,26 +43,26 @@ var defaultExcludeRules = []string{
 	"var/lib/devbox/**",
 
 	// user credentials and tokens that must not be baked into committed images
-	// (covers /root, /home/*, and non-root workingDir homes such as /workspace or /app)
-	"root/.ssh/id_*", "home/*/.ssh/id_*", "*/.ssh/id_*",
-	"root/.ssh/*.pem", "home/*/.ssh/*.pem", "*/.ssh/*.pem",
-	"root/.ssh/*.key", "home/*/.ssh/*.key", "*/.ssh/*.key",
-	"root/.ssh/authorized_keys", "home/*/.ssh/authorized_keys", "*/.ssh/authorized_keys",
-	"root/.kube/**", "home/*/.kube/**", "*/.kube/**",
-	"root/.docker/config.json", "home/*/.docker/config.json", "*/.docker/config.json",
-	"root/.netrc", "home/*/.netrc", "*/.netrc",
-	"root/.npmrc", "home/*/.npmrc", "*/.npmrc",
-	"root/.pypirc", "home/*/.pypirc", "*/.pypirc",
-	"root/.pgpass", "home/*/.pgpass", "*/.pgpass",
-	"root/.git-credentials", "home/*/.git-credentials", "*/.git-credentials",
-	"root/.aws/credentials", "home/*/.aws/credentials", "*/.aws/credentials",
-	"root/.aws/sso/cache/**", "home/*/.aws/sso/cache/**", "*/.aws/sso/cache/**",
-	"root/.config/gh/hosts.yml", "home/*/.config/gh/hosts.yml", "*/.config/gh/hosts.yml",
-	"root/.config/gcloud/**", "home/*/.config/gcloud/**", "*/.config/gcloud/**",
-	"root/.azure/**", "home/*/.azure/**", "*/.azure/**",
-	"root/.vault-token", "home/*/.vault-token", "*/.vault-token",
-	"root/.cache/huggingface/token", "home/*/.cache/huggingface/token", "*/.cache/huggingface/token",
-	"root/.cache/huggingface/stored_tokens", "home/*/.cache/huggingface/stored_tokens", "*/.cache/huggingface/stored_tokens",
+	// (covers /root, /home/*, and arbitrary nested workingDir/home paths)
+	"**/.ssh/id_*",
+	"**/.ssh/*.pem",
+	"**/.ssh/*.key",
+	"**/.ssh/authorized_keys",
+	"**/.kube/**",
+	"**/.docker/config.json",
+	"**/.netrc",
+	"**/.npmrc",
+	"**/.pypirc",
+	"**/.pgpass",
+	"**/.git-credentials",
+	"**/.aws/credentials",
+	"**/.aws/sso/cache/**",
+	"**/.config/gh/hosts.yml",
+	"**/.config/gcloud/**",
+	"**/.azure/**",
+	"**/.vault-token",
+	"**/.cache/huggingface/token",
+	"**/.cache/huggingface/stored_tokens",
 }
 
 // packageCacheRules are dropped when CleanPackageCache is set. They are large,
@@ -115,6 +115,45 @@ func (r wildcardRule) match(rel string, relDepth int) bool {
 	return false
 }
 
+type anyDepthRule struct {
+	pattern  string
+	segCount int
+	subtree  bool
+	hasMeta  bool
+}
+
+func (r anyDepthRule) match(rel string) bool {
+	// Walk every segment boundary in rel so "**/<pattern>" matches at depth 0 or any nested depth.
+	for start := 0; ; {
+		tail := rel[start:]
+		if r.subtree {
+			if prefix, ok := prefixAtDepth(tail, r.segCount); ok {
+				if !r.hasMeta {
+					if prefix == r.pattern {
+						return true
+					}
+				} else if matched, _ := path.Match(r.pattern, prefix); matched {
+					return true
+				}
+			}
+		} else if segmentCount(tail) == r.segCount {
+			if !r.hasMeta {
+				if tail == r.pattern {
+					return true
+				}
+			} else if matched, _ := path.Match(r.pattern, tail); matched {
+				return true
+			}
+		}
+		idx := strings.IndexByte(tail, '/')
+		if idx < 0 {
+			break
+		}
+		start += idx + 1
+	}
+	return false
+}
+
 // excludeMatcher indexes compiled exclude patterns by exact literal path,
 // literal subtree prefix, and first path segment so non-matching paths outside
 // excluded top-level trees resolve in O(1) without allocating.
@@ -124,6 +163,7 @@ type excludeMatcher struct {
 	subtreeFirstSegs    map[string]struct{}
 	wildcardsByFirstSeg map[string][]wildcardRule
 	globalWildcards     []wildcardRule
+	anyDepthRules       []anyDepthRule
 }
 
 // compileExcludes merges the defaults, the optional cache rules and the
@@ -155,6 +195,26 @@ func compileExcludes(extra []string, cleanPackageCache bool) (*excludeMatcher, e
 		}
 		if err := validateGlobPattern(raw, pattern); err != nil {
 			return nil, err
+		}
+		if rest, ok := strings.CutPrefix(pattern, "**/"); ok {
+			if rest == "" {
+				continue
+			}
+			subtree := false
+			if base, hasSub := strings.CutSuffix(rest, "/**"); hasSub {
+				rest = base
+				subtree = true
+			}
+			if rest == "" {
+				continue
+			}
+			m.anyDepthRules = append(m.anyDepthRules, anyDepthRule{
+				pattern:  rest,
+				segCount: segmentCount(rest),
+				subtree:  subtree,
+				hasMeta:  strings.ContainsAny(rest, globMetaChars),
+			})
+			continue
 		}
 		if base, ok := strings.CutSuffix(pattern, "/**"); ok {
 			if base == "" {
@@ -243,7 +303,7 @@ func (m *excludeMatcher) matched(rel string) bool {
 	}
 
 	segWildcards := m.wildcardsByFirstSeg[first]
-	if len(segWildcards) == 0 && len(m.globalWildcards) == 0 {
+	if len(segWildcards) == 0 && len(m.globalWildcards) == 0 && len(m.anyDepthRules) == 0 {
 		return false
 	}
 
@@ -255,6 +315,11 @@ func (m *excludeMatcher) matched(rel string) bool {
 	}
 	for _, rule := range m.globalWildcards {
 		if rule.match(rel, depth) {
+			return true
+		}
+	}
+	for _, rule := range m.anyDepthRules {
+		if rule.match(rel) {
 			return true
 		}
 	}

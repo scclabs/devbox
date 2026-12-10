@@ -180,15 +180,21 @@ func createAgentSocket(cfg Config) (string, string, net.Listener, error) {
 			lastErr = err
 			continue
 		}
-		// Chown sockPath before agentDir so the non-root user never owns the
-		// parent directory while UID 0 is still changing ownership of sockPath.
-		if err := agentChownPath(sockPath, cfg.RunAsUser, cfg.RunAsGroup); err != nil {
+		// Keep agentDir owned by root (0711 when non-root RunAsUser is configured)
+		// so the non-root user can traverse agentDir to connect to sockPath (0600,
+		// chowned + SO_PEERCRED-enforced) without being able to create files inside
+		// /run/devbox-state or rename agentDir.
+		dirMode := os.FileMode(0o700)
+		if cfg.RunAsUser != nil && *cfg.RunAsUser > 0 {
+			dirMode = 0o711
+		}
+		if err := os.Chmod(agentDir, dirMode); err != nil {
 			_ = ln.Close()
 			_ = os.RemoveAll(agentDir)
 			lastErr = err
 			continue
 		}
-		if err := agentChownPath(agentDir, cfg.RunAsUser, cfg.RunAsGroup); err != nil {
+		if err := agentChownPath(sockPath, cfg.RunAsUser, cfg.RunAsGroup); err != nil {
 			_ = ln.Close()
 			_ = os.RemoveAll(agentDir)
 			lastErr = err

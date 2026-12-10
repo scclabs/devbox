@@ -350,7 +350,7 @@ func ensureNonRootWorkDir(workDir string, runAsUser, runAsGroup *int64) error {
 	if runAsGroup != nil {
 		gid = int(uint32(*runAsGroup))
 	} else if acct, err := lookupUserID(strconv.FormatInt(*runAsUser, 10)); err == nil {
-		if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil && parsed < math.MaxUint32 {
+		if parsed, parseErr := strconv.ParseUint(acct.Gid, 10, 32); parseErr == nil && parsed > 0 && parsed < math.MaxUint32 {
 			gid = int(uint32(parsed))
 		}
 	}

@@ -19,9 +19,12 @@ package controller
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -41,6 +44,7 @@ const (
 	portAuthTokenBytes      = 24
 	portAuthModeBasicLower  = "basic"
 	portAuthModeBearerLower = "bearer"
+	maxPortAuthCacheEntries = 16_384
 
 	portAuthKeyUsername = "username"
 	portAuthKeyPassword = "password"
@@ -49,10 +53,35 @@ const (
 	portAuthKeyTokens   = "tokens"
 )
 
+type portAuthCacheEntry struct {
+	managedSecrets map[string]string // secretName -> auth mode
+	prunedEmpty    bool
+}
+
+func (r *DevBoxReconciler) portAuthSecretCache() *boundedLRU[types.UID, portAuthCacheEntry] {
+	r.portAuthCacheOnce.Do(func() {
+		r.portAuthCache = newBoundedLRU[types.UID, portAuthCacheEntry](maxPortAuthCacheEntries)
+	})
+	return r.portAuthCache
+}
+
 // portAuthSecretName returns the deterministic Secret name for an operator-managed
-// per-port gateway authentication Secret.
+// per-port gateway authentication Secret. When portName contains "-port-" or the
+// plain form exceeds Kubernetes' 253-character DNS subdomain limit, a 6-hex
+// disambiguating hash is appended before "-auth" to prevent hyphen collisions.
 func portAuthSecretName(boxName, portName string) string {
-	return fmt.Sprintf("%s-port-%s-auth", boxName, portName)
+	candidate := fmt.Sprintf("%s-port-%s-auth", boxName, portName)
+	if len(candidate) <= 253 && !strings.Contains(portName, "-port-") {
+		return candidate
+	}
+	sum := sha256.Sum256([]byte(boxName + "\x00" + portName))
+	suffix := "-" + hex.EncodeToString(sum[:3]) + "-auth"
+	prefix := boxName + "-port-" + portName
+	maxPrefix := 253 - len(suffix)
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-.")
+	}
+	return prefix + suffix
 }
 
 func portAuthModeAnnotation(auth *devpilotv1alpha1.DevBoxPortAuth) string {
@@ -121,9 +150,33 @@ func secretHasPortAuthData(sec *corev1.Secret, mode string) bool {
 	}
 }
 
+// validatePortAuthSecretRef verifies that an explicit user-configured
+// ports[].auth.secretRef does not point to an operator-managed Secret, the
+// operator's RegistrySecret, or a non-Opaque Kubernetes Secret (such as a
+// ServiceAccount token or TLS private key).
+func (r *DevBoxReconciler) validatePortAuthSecretRef(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, secName string,
+) error {
+	if err := r.validateManagedSecretRef(ctx, box.Namespace, secName, "access.ports[].auth.secretRef", "spec.access.ports[].auth.secretRef"); err != nil {
+		return err
+	}
+	if r.reader() == nil {
+		return nil
+	}
+	sec := &corev1.Secret{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: secName}, sec); err == nil {
+		if sec.Type != "" && sec.Type != corev1.SecretTypeOpaque {
+			return fmt.Errorf("access.ports[].auth.secretRef %q has unsupported Secret type %q; only Opaque Secrets are allowed", secName, sec.Type)
+		}
+	} else if !isNotFound(err) {
+		return fmt.Errorf("verify port auth secret %s/%s: %w", box.Namespace, secName, err)
+	}
+	return nil
+}
+
 // ensurePortAuthSecret resolves the Secret name for port.Auth. When secretRef
-// is explicitly configured it returns that name directly; otherwise it creates
-// (or preserves) an operator-managed Secret owned by the DevBox.
+// is explicitly configured it validates and returns that name directly; otherwise
+// it creates (or preserves) an operator-managed Secret owned by the DevBox.
 func (r *DevBoxReconciler) ensurePortAuthSecret(
 	ctx context.Context,
 	box *devpilotv1alpha1.DevBox,
@@ -133,33 +186,50 @@ func (r *DevBoxReconciler) ensurePortAuthSecret(
 		return "", false, nil
 	}
 	if port.Auth.SecretRef != nil && strings.TrimSpace(port.Auth.SecretRef.Name) != "" {
-		return strings.TrimSpace(port.Auth.SecretRef.Name), false, nil
+		secName := strings.TrimSpace(port.Auth.SecretRef.Name)
+		if err := r.validatePortAuthSecretRef(ctx, box, secName); err != nil {
+			return "", false, err
+		}
+		return secName, false, nil
 	}
 
 	name := portAuthSecretName(box.Name, port.Name)
+	if box.UID != "" {
+		if cached, ok := r.portAuthSecretCache().Get(box.UID); ok {
+			if cached.managedSecrets[name] == port.Auth.Mode {
+				return name, true, nil
+			}
+		}
+	}
 	existing := &corev1.Secret{}
 	err = r.Get(ctx, types.NamespacedName{Namespace: box.Namespace, Name: name}, existing)
 	if err == nil {
 		if !isOwnedByDevBox(existing, box) {
 			return "", false, fmt.Errorf("secret %s/%s already exists and is not owned by devbox %s", box.Namespace, name, box.Name)
 		}
-		if secretHasPortAuthData(existing, port.Auth.Mode) {
+		if secretHasPortAuthData(existing, port.Auth.Mode) &&
+			existing.Labels[devpilotv1alpha1.LabelAuthCredentials] == annotationValueTrue {
+			r.recordPortAuthSecretCache(box.UID, name, port.Auth.Mode)
 			return name, true, nil
 		}
-		data, genErr := generatePortAuthSecretData(port.Auth.Mode)
-		if genErr != nil {
-			return "", false, genErr
+		if !secretHasPortAuthData(existing, port.Auth.Mode) {
+			data, genErr := generatePortAuthSecretData(port.Auth.Mode)
+			if genErr != nil {
+				return "", false, genErr
+			}
+			existing.Data = data
 		}
-		existing.Data = data
 		if existing.Labels == nil {
 			existing.Labels = map[string]string{}
 		}
 		existing.Labels[LabelManagedBy] = ValueManagedBy
 		existing.Labels[LabelDevBoxName] = box.Name
 		existing.Labels[devpilotv1alpha1.LabelAuthManaged] = annotationValueTrue
+		existing.Labels[devpilotv1alpha1.LabelAuthCredentials] = annotationValueTrue
 		if err := r.Update(ctx, existing); err != nil {
 			return "", false, fmt.Errorf("update port auth secret %s: %w", name, err)
 		}
+		r.recordPortAuthSecretCache(box.UID, name, port.Auth.Mode)
 		logf.FromContext(ctx).Info("Updated managed port auth Secret", "secret", name, "port", port.Name, "mode", port.Auth.Mode)
 		return name, true, nil
 	}
@@ -176,9 +246,10 @@ func (r *DevBoxReconciler) ensurePortAuthSecret(
 			Name:      name,
 			Namespace: box.Namespace,
 			Labels: map[string]string{
-				LabelManagedBy:                    ValueManagedBy,
-				LabelDevBoxName:                   box.Name,
-				devpilotv1alpha1.LabelAuthManaged: annotationValueTrue,
+				LabelManagedBy:                        ValueManagedBy,
+				LabelDevBoxName:                       box.Name,
+				devpilotv1alpha1.LabelAuthManaged:     annotationValueTrue,
+				devpilotv1alpha1.LabelAuthCredentials: annotationValueTrue,
 			},
 		},
 		Type: corev1.SecretTypeOpaque,
@@ -190,13 +261,50 @@ func (r *DevBoxReconciler) ensurePortAuthSecret(
 	if err := r.Create(ctx, sec); err != nil {
 		return "", false, fmt.Errorf("create port auth secret %s: %w", name, err)
 	}
+	r.recordPortAuthSecretCache(box.UID, name, port.Auth.Mode)
 	logf.FromContext(ctx).Info("Created managed port auth Secret", "secret", name, "port", port.Name, "mode", port.Auth.Mode)
 	return name, true, nil
 }
 
+func (r *DevBoxReconciler) recordPortAuthSecretCache(uid types.UID, secretName, mode string) {
+	if uid == "" {
+		return
+	}
+	cache := r.portAuthSecretCache()
+	entry, _ := cache.Get(uid)
+	next := portAuthCacheEntry{
+		managedSecrets: make(map[string]string, len(entry.managedSecrets)+1),
+		prunedEmpty:    false,
+	}
+	maps.Copy(next.managedSecrets, entry.managedSecrets)
+	next.managedSecrets[secretName] = mode
+	cache.Set(uid, next)
+}
+
 // prunePortAuthSecrets deletes operator-managed port auth Secrets owned by box
-// that are no longer referenced by any port.
+// that are no longer referenced by any port. When the DevBox has already been
+// verified to own zero managed port-auth Secrets (or its active set matches the
+// cached set), the uncached SecretList API call is skipped.
 func (r *DevBoxReconciler) prunePortAuthSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox, keep []string) error {
+	if box.UID != "" {
+		if cached, ok := r.portAuthSecretCache().Get(box.UID); ok {
+			if len(keep) == 0 && cached.prunedEmpty {
+				return nil
+			}
+			if len(keep) > 0 && len(keep) == len(cached.managedSecrets) {
+				allMatch := true
+				for _, name := range keep {
+					if _, exists := cached.managedSecrets[name]; !exists {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					return nil
+				}
+			}
+		}
+	}
 	var list corev1.SecretList
 	if err := r.List(ctx, &list,
 		client.InNamespace(box.Namespace),
@@ -219,6 +327,22 @@ func (r *DevBoxReconciler) prunePortAuthSecrets(ctx context.Context, box *devpil
 			continue
 		}
 		logf.FromContext(ctx).Info("Deleted stale port auth Secret", "secret", sec.Name)
+	}
+	if len(errs) == 0 && box.UID != "" {
+		cache := r.portAuthSecretCache()
+		entry, _ := cache.Get(box.UID)
+		next := portAuthCacheEntry{
+			managedSecrets: make(map[string]string, len(keep)),
+			prunedEmpty:    len(keep) == 0,
+		}
+		for _, name := range keep {
+			if mode, ok := entry.managedSecrets[name]; ok {
+				next.managedSecrets[name] = mode
+			} else {
+				next.managedSecrets[name] = ""
+			}
+		}
+		cache.Set(box.UID, next)
 	}
 	return errors.Join(errs...)
 }

@@ -315,6 +315,9 @@ func validateVolumeSnapshotForRootDisk(
 	if !snap.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("volume snapshot %s/%s is being deleted", namespace, snapshotName)
 	}
+	if snap.Labels[devpilotv1alpha1.LabelCommit] != "" {
+		return fmt.Errorf("volume snapshot %s/%s is an ephemeral commit snapshot and cannot be cloned", namespace, snapshotName)
+	}
 	if snap.Status.RestoreSize != nil && snap.Status.RestoreSize.Cmp(targetSize) > 0 {
 		return fmt.Errorf("volume snapshot %s/%s restore size %s exceeds rootDisk.size %s",
 			namespace, snapshotName, snap.Status.RestoreSize.String(), targetSize.String())
@@ -493,7 +496,9 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	// Always neutralize any image-baked NVIDIA_VISIBLE_DEVICES=all when the
 	// DevBox does not explicitly request a GPU (including when an instance-type
 	// label is present: a GPU webhook that injects GPUs can override this env).
-	if !hasGPU {
+	if hasGPU {
+		env = append(env, corev1.EnvVar{Name: "NVIDIA_DRIVER_CAPABILITIES", Value: "compute,utility"})
+	} else {
 		env = append(env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
 	}
 	env = append(env, box.Spec.Env...)
@@ -541,6 +546,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		annotations[devpilotv1alpha1.AnnotationResViewSingleProcessOOM] = annotationValueTrue
 	}
 
+	pullSecrets := r.effectiveImagePullSecrets(ctx, box)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        box.Name + PodSuffix,
@@ -558,9 +564,9 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			// before pivot_root, so every container in the Pod runs unprivileged
 			// under RuntimeDefault Seccomp without CAP_SYS_ADMIN or CAP_MKNOD.
 			SecurityContext:  podSecurityContextForBox(r.Config, box.Spec.Security),
-			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
+			ImagePullSecrets: pullSecrets,
 			InitContainers:   []corev1.Container{devBoxInitContainer(r.Config.InitImage, resources)},
-			Containers:       []corev1.Container{mainContainer(box, info, env, resources, rdmaEnabled)},
+			Containers:       []corev1.Container{mainContainer(box, info, env, resources, rdmaEnabled, len(pullSecrets) > 0)},
 			Volumes:          volumes(box, pvc, resources),
 			NodeSelector:     r.effectiveNodeSelectors(box),
 			Tolerations:      box.Spec.Tolerations,
@@ -911,6 +917,21 @@ func (r *DevBoxReconciler) validateEnvFrom(ctx context.Context, box *devpilotv1a
 		if policy.IsForbiddenEnvFromPrefix(src.Prefix) {
 			return fmt.Errorf("envFrom[%d] prefix %q must not start with reserved DEVBOX_, NVIDIA_, or LD_ prefixes", i, src.Prefix)
 		}
+		if src.ConfigMapRef != nil {
+			cmName := strings.TrimSpace(src.ConfigMapRef.Name)
+			if cmName != "" && r.reader() != nil {
+				cm := &corev1.ConfigMap{}
+				if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: cmName}, cm); err == nil {
+					for k := range cm.Data {
+						if policy.IsForbiddenEnvName(src.Prefix + k) {
+							return fmt.Errorf("envFrom[%d] configMap %q defines forbidden environment variable %q", i, cmName, src.Prefix+k)
+						}
+					}
+				} else if !isNotFound(err) {
+					return fmt.Errorf("verify envFrom[%d] configMap %q: %w", i, cmName, err)
+				}
+			}
+		}
 		if src.SecretRef == nil {
 			continue
 		}
@@ -920,6 +941,18 @@ func (r *DevBoxReconciler) validateEnvFrom(ctx context.Context, box *devpilotv1a
 		}
 		if err := r.validateManagedSecretRef(ctx, box.Namespace, secName, fmt.Sprintf("envFrom[%d]", i), "spec.envFrom"); err != nil {
 			return err
+		}
+		if r.reader() != nil {
+			sec := &corev1.Secret{}
+			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: secName}, sec); err == nil {
+				for k := range sec.Data {
+					if policy.IsForbiddenEnvName(src.Prefix + k) {
+						return fmt.Errorf("envFrom[%d] secret %q defines forbidden environment variable %q", i, secName, src.Prefix+k)
+					}
+				}
+			} else if !isNotFound(err) {
+				return fmt.Errorf("verify envFrom[%d] secret %q: %w", i, secName, err)
+			}
 		}
 	}
 	return nil
@@ -1034,6 +1067,7 @@ func mainContainer(
 	env []corev1.EnvVar,
 	resources corev1.ResourceRequirements,
 	rdmaEnabled bool,
+	hasPullSecrets bool,
 ) corev1.Container {
 	caps := []corev1.Capability{
 		"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL",
@@ -1043,7 +1077,7 @@ func mainContainer(
 		caps = append(caps, capabilityIPCLock)
 	}
 	pullPolicy := corev1.PullIfNotPresent
-	if len(box.Spec.ImagePullSecrets) > 0 {
+	if hasPullSecrets || len(box.Spec.ImagePullSecrets) > 0 {
 		// Enforce registry authorization on private images so a tenant cannot
 		// bypass credentials via a cached layer left by another tenant on the node.
 		pullPolicy = corev1.PullAlways

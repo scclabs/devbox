@@ -709,7 +709,8 @@ func TestCreateAgentSocketChownsSocketBeforeDirAndPropagatesError(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(shortBase) })
 
-	// 1. Socket path must be chowned before its parent directory.
+	// 1. Only sockPath must be chowned; agentDir stays root-owned (0711) so a
+	// non-root user cannot create files inside /run/devbox-state or rename agentDir.
 	var calls []string
 	agentChownPath = func(target string, _, _ *int64) error {
 		calls = append(calls, target)
@@ -723,11 +724,18 @@ func TestCreateAgentSocketChownsSocketBeforeDirAndPropagatesError(t *testing.T) 
 	if err != nil {
 		t.Fatalf("createAgentSocket: %v", err)
 	}
+	st, statErr := os.Stat(agentDir)
+	if statErr != nil {
+		t.Fatalf("stat agentDir: %v", statErr)
+	}
+	if perm := st.Mode().Perm(); perm != 0o711 {
+		t.Fatalf("agentDir perm = %o, want 0711", perm)
+	}
 	_ = ln.Close()
 	_ = os.RemoveAll(agentDir)
 
-	if want := []string{sockPath, agentDir}; !slices.Equal(calls, want) {
-		t.Fatalf("chown order = %v, want %v (socket before dir)", calls, want)
+	if want := []string{sockPath}; !slices.Equal(calls, want) {
+		t.Fatalf("chown targets = %v, want %v (socket only, dir stays root-owned)", calls, want)
 	}
 
 	// 2. Socket chown error must fail closed and clean up agentDir.
@@ -751,29 +759,6 @@ func TestCreateAgentSocketChownsSocketBeforeDirAndPropagatesError(t *testing.T) 
 	}
 	if entries, readErr := os.ReadDir(shortBase); readErr != nil || len(entries) != 0 {
 		t.Fatalf("leftover entries after socket chown failure: %v (err=%v)", entries, readErr)
-	}
-
-	// 3. Directory chown error must also fail closed and clean up agentDir.
-	agentChownPath = func(target string, _, _ *int64) error {
-		if strings.HasPrefix(filepath.Base(target), agentDirPrefix) {
-			return errors.New("dir lchown denied")
-		}
-		return nil
-	}
-	if dir, sock, gotLn, createErr := createAgentSocket(Config{
-		AgentSocketBaseDir: shortBase,
-		RunAsUser:          new(int64(1000)),
-	}); createErr == nil || !strings.Contains(createErr.Error(), "dir lchown denied") {
-		if gotLn != nil {
-			_ = gotLn.Close()
-		}
-		if dir != "" {
-			_ = os.RemoveAll(dir)
-		}
-		t.Fatalf("createAgentSocket(dir chown err) = (%q, %q, %v), want dir lchown denied", dir, sock, createErr)
-	}
-	if entries, readErr := os.ReadDir(shortBase); readErr != nil || len(entries) != 0 {
-		t.Fatalf("leftover entries after dir chown failure: %v (err=%v)", entries, readErr)
 	}
 }
 

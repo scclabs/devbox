@@ -374,6 +374,8 @@ admissionPolicy:
   nri:
     enabled: false
     exemptUsers: []
+    exemptGroups:
+      - system:masters
 
 # Defaults applied to generated DevBox pods.
 defaults:

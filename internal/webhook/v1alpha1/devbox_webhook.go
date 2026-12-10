@@ -71,6 +71,9 @@ type WebhookOptions struct {
 	// MaxIdleShutdownMinutes caps idleShutdownMinutes on DevBox and DevBoxTemplate.
 	// Zero disables the cap.
 	MaxIdleShutdownMinutes int32
+	// RegistrySecret is the configured operator registry push/pull Secret name
+	// (--devbox-registry-secret), blocked from user spec references at admission.
+	RegistrySecret string
 }
 
 // DevBoxWebhookOptions is an alias for WebhookOptions retained for compatibility.
@@ -93,6 +96,7 @@ func SetupDevBoxWebhookWithOptions(mgr ctrl.Manager, opts WebhookOptions) error 
 		WithValidator(&DevBoxValidator{
 			AllowedImageRegistries: opts.AllowedImageRegistries,
 			MaxIdleShutdownMinutes: opts.MaxIdleShutdownMinutes,
+			RegistrySecret:         opts.RegistrySecret,
 			Reader:                 reader,
 		}).
 		WithDefaulter(&DevBoxDefaulter{
@@ -165,6 +169,9 @@ type DevBoxValidator struct {
 	// MaxIdleShutdownMinutes caps spec.lifecycle.idleShutdownMinutes. Zero
 	// disables the cap.
 	MaxIdleShutdownMinutes int32
+	// RegistrySecret is the configured operator registry Secret name blocked
+	// from user spec references.
+	RegistrySecret string
 	// Reader optionally looks up cluster-scoped DevBoxTemplate objects during
 	// ValidateDelete to enforce template-inherited deletionProtection. Nil is
 	// gracefully skipped in stateless unit tests.
@@ -190,7 +197,15 @@ var (
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type DevBox.
 func (v *DevBoxValidator) ValidateCreate(_ context.Context, obj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
 	devboxlog.V(1).Info("Validating DevBox on creation", "name", obj.GetName())
-	if errs := v.validateDevBoxSpec(obj); len(errs) > 0 {
+	var errs field.ErrorList
+	if name := obj.GetName(); name != "" {
+		if len(validation.IsDNS1035Label(name)) > 0 {
+			errs = append(errs, field.Invalid(field.NewPath("metadata", "name"), name,
+				"DevBox name must be a valid DNS-1035 label (lowercase alphanumeric or '-', starting with a letter, ending with alphanumeric, at most 63 characters)"))
+		}
+	}
+	errs = append(errs, v.validateDevBoxSpec(obj)...)
+	if len(errs) > 0 {
 		return nil, apierrors.NewInvalid(devBoxGroupKind, obj.GetName(), errs)
 	}
 	return nil, nil
@@ -276,12 +291,12 @@ func (v *DevBoxValidator) validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field
 		errs = append(errs, field.Invalid(specPath.Child("shmSizePercent"),
 			*p, "shmSizePercent must be between 1 and 100"))
 	}
-	errs = append(errs, validateImagePullSecrets(spec.ImagePullSecrets, specPath.Child("imagePullSecrets"))...)
-	errs = append(errs, validateEnv(spec.Env, specPath.Child("env"))...)
-	errs = append(errs, validateEnvFrom(spec.EnvFrom, specPath.Child("envFrom"))...)
+	errs = append(errs, validateImagePullSecrets(spec.ImagePullSecrets, v.RegistrySecret, specPath.Child("imagePullSecrets"))...)
+	errs = append(errs, validateEnv(spec.Env, v.RegistrySecret, specPath.Child("env"))...)
+	errs = append(errs, validateEnvFrom(spec.EnvFrom, v.RegistrySecret, specPath.Child("envFrom"))...)
 	errs = append(errs, validateTolerations(spec.Tolerations, specPath.Child("tolerations"))...)
-	errs = append(errs, validateVolumes(spec.Volumes, specPath.Child("volumes"))...)
-	errs = append(errs, validateAccess(spec.Access, specPath.Child("access"))...)
+	errs = append(errs, validateVolumes(spec.Volumes, v.RegistrySecret, specPath.Child("volumes"))...)
+	errs = append(errs, validateAccess(spec.Access, v.RegistrySecret, specPath.Child("access"))...)
 	errs = append(errs, validateLifecycle(spec.Lifecycle, v.MaxIdleShutdownMinutes, specPath.Child("lifecycle"))...)
 	errs = append(errs, validateSecurity(spec.Security, specPath.Child("security"))...)
 	errs = append(errs, validateProbe(spec.ReadinessProbe, specPath.Child("readinessProbe"), false)...)
@@ -310,7 +325,12 @@ func (v *DevBoxValidator) validateImageAndTemplate(spec *devpilotv1alpha1.DevBox
 	return errs
 }
 
-func validateImagePullSecrets(secrets []corev1.LocalObjectReference, base *field.Path) field.ErrorList {
+func isForbiddenSecretRefName(secName, registrySecret string) bool {
+	return policy.IsManagedSecretName(secName) ||
+		(registrySecret != "" && secName == strings.TrimSpace(registrySecret))
+}
+
+func validateImagePullSecrets(secrets []corev1.LocalObjectReference, registrySecret string, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	if len(secrets) > maxImagePullSecrets {
 		errs = append(errs, field.TooMany(base, len(secrets), maxImagePullSecrets))
@@ -320,15 +340,15 @@ func validateImagePullSecrets(secrets []corev1.LocalObjectReference, base *field
 		idxPath := base.Index(i).Child("name")
 		if name == "" {
 			errs = append(errs, field.Required(idxPath, "imagePullSecrets[].name is required"))
-		} else if policy.IsManagedSecretName(name) {
+		} else if isForbiddenSecretRefName(name, registrySecret) {
 			errs = append(errs, field.Forbidden(idxPath,
-				fmt.Sprintf("imagePullSecrets[].name %q must not reference a managed DevBox hostkey or registry Secret", name)))
+				fmt.Sprintf("imagePullSecrets[].name %q must not reference a managed DevBox hostkey, registry, or auth Secret", name)))
 		}
 	}
 	return errs
 }
 
-func validateEnv(env []corev1.EnvVar, base *field.Path) field.ErrorList {
+func validateEnv(env []corev1.EnvVar, registrySecret string, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	for i, entry := range env {
 		if policy.IsForbiddenEnvName(entry.Name) {
@@ -338,17 +358,17 @@ func validateEnv(env []corev1.EnvVar, base *field.Path) field.ErrorList {
 		}
 		if entry.ValueFrom != nil && entry.ValueFrom.SecretKeyRef != nil {
 			secName := strings.TrimSpace(entry.ValueFrom.SecretKeyRef.Name)
-			if policy.IsManagedSecretName(secName) {
+			if isForbiddenSecretRefName(secName, registrySecret) {
 				errs = append(errs, field.Forbidden(
 					base.Index(i).Child("valueFrom", "secretKeyRef", "name"),
-					fmt.Sprintf("secretKeyRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
+					fmt.Sprintf("secretKeyRef.name %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
 			}
 		}
 	}
 	return errs
 }
 
-func validateEnvFrom(envFrom []corev1.EnvFromSource, base *field.Path) field.ErrorList {
+func validateEnvFrom(envFrom []corev1.EnvFromSource, registrySecret string, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	if len(envFrom) > maxEnvFromEntries {
 		errs = append(errs, field.TooMany(base, len(envFrom), maxEnvFromEntries))
@@ -378,9 +398,9 @@ func validateEnvFrom(envFrom []corev1.EnvFromSource, base *field.Path) field.Err
 			if secName == "" {
 				errs = append(errs, field.Required(idx.Child("secretRef", "name"),
 					"secretRef.name is required"))
-			} else if policy.IsManagedSecretName(secName) {
+			} else if isForbiddenSecretRefName(secName, registrySecret) {
 				errs = append(errs, field.Forbidden(idx.Child("secretRef", "name"),
-					fmt.Sprintf("secretRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
+					fmt.Sprintf("secretRef.name %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
 			}
 		}
 	}
@@ -406,7 +426,7 @@ func validateTolerations(tolerations []corev1.Toleration, base *field.Path) fiel
 	return errs
 }
 
-func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, volumesPath *field.Path) field.ErrorList {
+func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, registrySecret string, volumesPath *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	if len(volumes) > maxVolumes {
 		errs = append(errs, field.TooMany(volumesPath, len(volumes), maxVolumes))
@@ -426,7 +446,7 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, volumesPath *field
 		} else {
 			seenNames[volume.Name] = struct{}{}
 		}
-		errs = append(errs, validateVolumeSource(volume, idxPath)...)
+		errs = append(errs, validateVolumeSource(volume, registrySecret, idxPath)...)
 		if volume.SubPath != "" && !policy.IsCleanRelativePath(volume.SubPath) {
 			errs = append(errs, field.Invalid(idxPath.Child("subPath"), volume.SubPath,
 				"subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"))
@@ -451,7 +471,7 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, volumesPath *field
 	return errs
 }
 
-func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, idxPath *field.Path) field.ErrorList {
+func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, registrySecret string, idxPath *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	sources := 0
 	if volume.PersistentVolumeClaim != nil {
@@ -487,9 +507,9 @@ func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, idxPath *field.P
 		if secName == "" {
 			errs = append(errs, field.Required(idxPath.Child("secret", "secretName"),
 				"secretName is required"))
-		} else if policy.IsManagedSecretName(secName) {
+		} else if isForbiddenSecretRefName(secName, registrySecret) {
 			errs = append(errs, field.Forbidden(idxPath.Child("secret", "secretName"),
-				fmt.Sprintf("secretName %q must not reference a managed DevBox hostkey or registry Secret", secName)))
+				fmt.Sprintf("secretName %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
 		}
 	case volume.ConfigMap != nil:
 		if strings.TrimSpace(volume.ConfigMap.Name) == "" {
@@ -535,7 +555,7 @@ func validateSSHAuthorizedKey(line string) error {
 }
 
 // validateAccess checks SSH settings and port layouts on access.
-func validateAccess(access devpilotv1alpha1.DevBoxAccess, base *field.Path) field.ErrorList {
+func validateAccess(access devpilotv1alpha1.DevBoxAccess, registrySecret string, base *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	if access.SSH != nil {
 		sshPath := base.Child("ssh")
@@ -610,9 +630,9 @@ func validateAccess(access devpilotv1alpha1.DevBoxAccess, base *field.Path) fiel
 				if secName == "" {
 					errs = append(errs, field.Required(authPath.Child("secretRef", "name"),
 						"secretRef.name must not be empty"))
-				} else if policy.IsManagedSecretName(secName) {
+				} else if isForbiddenSecretRefName(secName, registrySecret) {
 					errs = append(errs, field.Forbidden(authPath.Child("secretRef", "name"),
-						fmt.Sprintf("auth.secretRef.name %q must not reference a managed DevBox hostkey or registry Secret", secName)))
+						fmt.Sprintf("auth.secretRef.name %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
 				}
 			}
 		}

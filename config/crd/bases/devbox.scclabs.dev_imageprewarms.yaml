@@ -95,6 +95,11 @@ spec:
                 maxItems: 16
                 type: array
                 x-kubernetes-list-type: atomic
+                x-kubernetes-validations:
+                - message: spec.imagePullSecrets must not reference managed DevBox
+                    hostkey, registry, or auth Secrets
+                  rule: self.all(s, !s.name.endsWith('-hostkey') && !s.name.endsWith('-registry')
+                    && !s.name.endsWith('-auth'))
               maxConcurrency:
                 default: 5
                 description: maxConcurrency caps the number of nodes pulling the image

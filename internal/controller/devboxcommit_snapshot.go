@@ -222,13 +222,13 @@ func rootDiskClaimName(box *devpilotv1alpha1.DevBox) string {
 }
 
 // commitSnapshotName and commitClonePVCName derive the temporary objects from
-// the commit name, which is unique per namespace.
+// the commit name, bounded to <=63 characters to avoid API validation deadlocks.
 func commitSnapshotName(commit *devpilotv1alpha1.DevBoxCommit) string {
-	return commit.Name + CommitSnapshotSuffix
+	return boundedCommitChildName(commit.Name, CommitSnapshotSuffix)
 }
 
 func commitClonePVCName(commit *devpilotv1alpha1.DevBoxCommit) string {
-	return commit.Name + CommitCloneSuffix
+	return boundedCommitChildName(commit.Name, CommitCloneSuffix)
 }
 
 // ensureSourceSnapshot creates and waits on the project-namespace
@@ -284,6 +284,11 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 					return false, fmt.Errorf("get existing volume snapshot %s: %w", snapKey.Name, getErr)
 				}
 				break
+			}
+			if apierrors.IsInvalid(err) {
+				_ = r.failCommit(ctx, commit, "InvalidSnapshot",
+					fmt.Errorf("create volume snapshot %s: %w", snapKey.Name, err))
+				return false, errCommitTerminal
 			}
 			return false, fmt.Errorf("create volume snapshot %s: %w", snapKey.Name, err)
 		}

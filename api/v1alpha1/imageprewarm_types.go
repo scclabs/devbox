@@ -71,6 +71,7 @@ type ImagePrewarmSpec struct {
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="self.all(s, !s.name.endsWith('-hostkey') && !s.name.endsWith('-registry') && !s.name.endsWith('-auth'))",message="spec.imagePullSecrets must not reference managed DevBox hostkey, registry, or auth Secrets"
 	ImagePullSecrets []PrewarmSecretReference `json:"imagePullSecrets,omitempty"`
 
 	// maxConcurrency caps the number of nodes pulling the image simultaneously.

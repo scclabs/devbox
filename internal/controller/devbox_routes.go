@@ -65,7 +65,11 @@ const (
 	SSHBackendUser = "root"
 	// GatewayTrustedKeysKey is the ConfigMap entry holding the gateway keys.
 	GatewayTrustedKeysKey = "authorized_keys"
-	// SSHGatewayIdentitySecretName is the default sshgw backend identity Secret.
+	// SSHGatewayTrustedKeysConfigMapName is the public-key-only ConfigMap
+	// published by sshgw (>= v0.6.5) so devbox does not need read RBAC on
+	// sshgw's private-key Secret.
+	SSHGatewayTrustedKeysConfigMapName = "sshgw-trusted-keys"
+	// SSHGatewayIdentitySecretName is the legacy fallback sshgw backend identity Secret.
 	SSHGatewayIdentitySecretName = "sshgw-identity"
 	// GatewayIdentityAuthorizedKeysKey holds the aggregated active+next/previous
 	// public keys in sshgw-identity during normal operation and 3-phase rotation.
@@ -909,12 +913,21 @@ func (r *DevBoxReconciler) readTrustedKeyLines(
 ) (lines []string, cacheNegative bool, err error) {
 	switch kind {
 	case TrustedKeysKindSecret:
+		if auto {
+			// Prefer the public-key-only ConfigMap published by sshgw so devbox
+			// does not require Secret read RBAC on sshgw's private key.
+			cmRef := types.NamespacedName{Namespace: ref.Namespace, Name: SSHGatewayTrustedKeysConfigMapName}
+			cm := &corev1.ConfigMap{}
+			if cmErr := r.reader().Get(ctx, cmRef, cm); cmErr == nil {
+				return extractConfigMapTrustedKeyLines(cm), false, nil
+			}
+		}
 		sec := &corev1.Secret{}
 		getErr := r.reader().Get(ctx, ref, sec)
 		if getErr == nil {
 			return extractSecretTrustedKeyLines(sec), false, nil
 		}
-		if auto && (isNotFound(getErr) || apierrors.IsForbidden(getErr)) {
+		if auto && isNotFound(getErr) {
 			return nil, true, nil
 		}
 		return nil, isNotFound(getErr), fmt.Errorf("read SSH gateway keys %s: %w", ref, getErr)

@@ -223,7 +223,7 @@ spec:
             - --wake-bind-address=:{{ $wake.port | default 8082 }}
             {{- end }}
             {{- if .Values.webhook.enabled }}
-            - --webhook-port={{ .Values.webhook.port }}
+            - --webhook-port={{ .Values.webhook.port | default 9443 }}
             - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
             {{- else }}
             - --webhook-port=0
@@ -266,7 +266,7 @@ spec:
               protocol: TCP
             {{- end }}
             {{- if .Values.webhook.enabled }}
-            - containerPort: {{ .Values.webhook.port }}
+            - containerPort: {{ .Values.webhook.port | default 9443 }}
               name: webhook
               protocol: TCP
             {{- end }}

@@ -425,7 +425,7 @@ func splitSSHExtraArgs(extra []string) ([]string, []string) {
 // (e.g. "-L", "-vL"), its value is the next argv token; if additional
 // characters follow it (e.g. "-vL8080:localhost:80"), they are the value.
 func sshArgTakesNextValue(arg string) bool {
-	const valueFlags = "BbcDEeFIiJLlmOopQRSWw"
+	const valueFlags = "BbcDEeFIiJLlmOoPpQRSWw"
 	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
 		return false
 	}

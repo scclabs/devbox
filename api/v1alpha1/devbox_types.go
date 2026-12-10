@@ -146,7 +146,7 @@ type DevBoxSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:XValidation:rule="size(self) <= 16 && self.all(s, has(s.name) && size(s.name) > 0)",message="spec.imagePullSecrets entries must have a non-empty name and at most 16 entries"
-	// +kubebuilder:validation:XValidation:rule="self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey') && !s.name.endsWith('-registry')))",message="spec.imagePullSecrets must not reference managed DevBox hostkey or registry Secrets"
+	// +kubebuilder:validation:XValidation:rule="self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey') && !s.name.endsWith('-registry') && !s.name.endsWith('-auth')))",message="spec.imagePullSecrets must not reference managed DevBox hostkey, registry, or auth Secrets"
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// command overrides the image ENTRYPOINT/CMD. Empty inherits them; when the
@@ -176,8 +176,8 @@ type DevBoxSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=128
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH']))",message="spec.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables (LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH)"
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || !has(e.valueFrom.secretKeyRef.name) || (!e.valueFrom.secretKeyRef.name.endsWith('-hostkey') && !e.valueFrom.secretKeyRef.name.endsWith('-registry')))",message="spec.env valueFrom.secretKeyRef must not reference managed DevBox hostkey or registry Secrets"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !e.name.startsWith('DEVBOX_') && !e.name.startsWith('NVIDIA_') && !(e.name in ['LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'LD_ORIGIN_PATH', 'LD_DEBUG_OUTPUT', 'LD_PROFILE', 'LD_PROFILE_OUTPUT', 'GLIBC_TUNABLES', 'GCONV_PATH', 'HOSTALIASES', 'NLSPATH']))",message="spec.env must not override reserved DEVBOX_*, NVIDIA_*, or dynamic loader variables"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || !has(e.valueFrom.secretKeyRef.name) || (!e.valueFrom.secretKeyRef.name.endsWith('-hostkey') && !e.valueFrom.secretKeyRef.name.endsWith('-registry') && !e.valueFrom.secretKeyRef.name.endsWith('-auth')))",message="spec.env valueFrom.secretKeyRef must not reference managed DevBox hostkey, registry, or auth Secrets"
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
 	// envFrom loads environment variables from ConfigMaps or Secrets in the same
@@ -185,7 +185,7 @@ type DevBoxSpec struct {
 	// operator/loader prefixes (DEVBOX_*, NVIDIA_*, LD_*) are forbidden.
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
-	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.secretRef) || !has(e.secretRef.name) || (!e.secretRef.name.endsWith('-hostkey') && !e.secretRef.name.endsWith('-registry')))",message="spec.envFrom must not reference managed DevBox hostkey or registry Secrets"
+	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.secretRef) || !has(e.secretRef.name) || (!e.secretRef.name.endsWith('-hostkey') && !e.secretRef.name.endsWith('-registry') && !e.secretRef.name.endsWith('-auth')))",message="spec.envFrom must not reference managed DevBox hostkey, registry, or auth Secrets"
 	// +kubebuilder:validation:XValidation:rule="self.all(e, (has(e.configMapRef) ? 1 : 0) + (has(e.secretRef) ? 1 : 0) == 1)",message="spec.envFrom entries must specify exactly one of configMapRef or secretRef"
 	// +kubebuilder:validation:XValidation:rule="self.all(e, (!has(e.configMapRef) || (has(e.configMapRef.name) && size(e.configMapRef.name) > 0)) && (!has(e.secretRef) || (has(e.secretRef.name) && size(e.secretRef.name) > 0)))",message="spec.envFrom configMapRef.name or secretRef.name must be non-empty"
 	// +kubebuilder:validation:XValidation:rule="self.all(e, !has(e.prefix) || (!e.prefix.startsWith('DEVBOX_') && !e.prefix.startsWith('NVIDIA_') && !e.prefix.startsWith('LD_')))",message="spec.envFrom prefix must not start with reserved DEVBOX_, NVIDIA_, or LD_ prefixes"
@@ -338,7 +338,7 @@ type RootDiskSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0)",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (!self.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !self.persistentVolumeClaim.claimName.endsWith('-docker'))",message="volumes[].persistentVolumeClaim.claimName must not reference a managed DevBox rootdisk or docker PVC"
 // +kubebuilder:validation:XValidation:rule="!has(self.secret) || (has(self.secret.secretName) && self.secret.secretName.size() > 0)",message="volumes[].secret.secretName is required"
-// +kubebuilder:validation:XValidation:rule="!has(self.secret) || (!self.secret.secretName.endsWith('-hostkey') && !self.secret.secretName.endsWith('-registry'))",message="volumes[].secret.secretName must not reference a managed DevBox hostkey or registry Secret"
+// +kubebuilder:validation:XValidation:rule="!has(self.secret) || (!self.secret.secretName.endsWith('-hostkey') && !self.secret.secretName.endsWith('-registry') && !self.secret.secretName.endsWith('-auth'))",message="volumes[].secret.secretName must not reference a managed DevBox hostkey, registry, or auth Secret"
 // +kubebuilder:validation:XValidation:rule="!has(self.configMap) || (has(self.configMap.name) && self.configMap.name.size() > 0)",message="volumes[].configMap.name is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.medium) || size(self.emptyDir.medium) == 0 || self.emptyDir.medium == 'Memory'",message="volumes[].emptyDir.medium must be empty or Memory (HugePages is forbidden)"
 // +kubebuilder:validation:XValidation:rule="!has(self.emptyDir) || !has(self.emptyDir.medium) || self.emptyDir.medium != 'Memory' || has(self.emptyDir.sizeLimit)",message="volumes[].emptyDir.sizeLimit is required when medium is Memory"
@@ -471,7 +471,7 @@ type DevBoxPortAuth struct {
 
 // DevBoxPort is an extra HTTP, gRPC, or TCP port.
 // +kubebuilder:validation:XValidation:rule="!has(self.auth) || !has(self.protocol) || self.protocol != 'TCP'",message="access.ports[].auth is only supported for HTTP and GRPC ports"
-// +kubebuilder:validation:XValidation:rule="!has(self.auth) || !has(self.auth.secretRef) || (has(self.auth.secretRef.name) && size(self.auth.secretRef.name) > 0 && !self.auth.secretRef.name.endsWith('-hostkey') && !self.auth.secretRef.name.endsWith('-registry'))",message="access.ports[].auth.secretRef.name must be non-empty and must not reference managed DevBox hostkey or registry Secrets"
+// +kubebuilder:validation:XValidation:rule="!has(self.auth) || !has(self.auth.secretRef) || (has(self.auth.secretRef.name) && size(self.auth.secretRef.name) > 0 && !self.auth.secretRef.name.endsWith('-hostkey') && !self.auth.secretRef.name.endsWith('-registry') && !self.auth.secretRef.name.endsWith('-auth'))",message="access.ports[].auth.secretRef.name must be non-empty and must not reference managed DevBox hostkey, registry, or auth Secrets"
 type DevBoxPort struct {
 	// name identifies the exposed port. It becomes the Service port name and the
 	// leftmost label of the public host, so it follows the DNS-1123 label rules.
