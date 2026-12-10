@@ -790,6 +790,7 @@ func (r *DevBoxReconciler) reconcilePrepull(
 			box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStatePrepulling
 			box.Status.PrepullPodName = desired.Name
 			box.Status.Message = "Pre-pulling image without locking GPUs"
+			r.setCondition(box, ConditionReady, metav1ConditionFalse, string(devpilotv1alpha1.StartingStepPrepullingImage), box.Status.Message)
 			return false, ctrl.Result{}, nil
 		}
 	}
@@ -847,7 +848,15 @@ func (r *DevBoxReconciler) reconcilePrepull(
 		box.Status.StartingStep = devpilotv1alpha1.StartingStepPrepullingImage
 		box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStatePrepulling
 		box.Status.PrepullPodName = prepullPod.Name
-		box.Status.Message = "Pre-pulling image without locking GPUs"
+		reason := string(devpilotv1alpha1.StartingStepPrepullingImage)
+		message := "Pre-pulling image without locking GPUs"
+		if _, podReason, podMsg := podPendingDetail(prepullPod); podReason != string(devpilotv1alpha1.StartingStepAllocatingResources) &&
+			podReason != string(devpilotv1alpha1.StartingStepStartingContainers) {
+			reason = podReason
+			message = podMsg
+		}
+		box.Status.Message = message
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 		return false, ctrl.Result{}, nil
 	}
 }

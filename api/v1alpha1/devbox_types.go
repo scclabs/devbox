@@ -931,6 +931,7 @@ type DevBoxEndpoints struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=dbox
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].reason`
 // +kubebuilder:printcolumn:name="SSH",type=string,JSONPath=`.status.endpoints.ssh`
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.desiredState`,priority=1
 // +kubebuilder:printcolumn:name="StopReason",type=string,JSONPath=`.status.stopReason`,priority=1

@@ -67,7 +67,7 @@ func preempted(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
 	}
-	if pod.Status.Reason == "Evicted" || pod.Status.Reason == "Preempted" {
+	if pod.Status.Reason == "Evicted" || pod.Status.Reason == reasonPreempted {
 		return true
 	}
 	for _, cond := range pod.Status.Conditions {
