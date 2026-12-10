@@ -270,34 +270,166 @@ func podReady(pod *corev1.Pod) bool {
 	return false
 }
 
+const (
+	reasonPreempted        = "Preempted"
+	reasonCrashLoopBackOff = "CrashLoopBackOff"
+	reasonImagePullBackOff = "ImagePullBackOff"
+	reasonPodFailed        = "PodFailed"
+)
+
+// isValidConditionReason checks Kubernetes metav1.Condition.Reason syntax:
+// ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$ with length 1..1024.
+func isValidConditionReason(s string) bool {
+	if len(s) == 0 || len(s) > 1024 {
+		return false
+	}
+	isAlpha := func(c byte) bool {
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	}
+	isAlphaNumOrUnderscore := func(c byte) bool {
+		return isAlpha(c) || (c >= '0' && c <= '9') || c == '_'
+	}
+	if !isAlpha(s[0]) {
+		return false
+	}
+	if len(s) == 1 {
+		return true
+	}
+	if !isAlphaNumOrUnderscore(s[len(s)-1]) {
+		return false
+	}
+	for i := 1; i < len(s)-1; i++ {
+		c := s[i]
+		if !isAlphaNumOrUnderscore(c) && c != ',' && c != ':' {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeConditionReason returns raw if it is a valid metav1.Condition.Reason,
+// otherwise fallback.
+func sanitizeConditionReason(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if isValidConditionReason(trimmed) {
+		return trimmed
+	}
+	return fallback
+}
+
+func containerWaitingMessage(status corev1.ContainerStatus, fallback string) string {
+	if status.State.Waiting != nil && status.State.Waiting.Message != "" {
+		return status.State.Waiting.Message
+	}
+	if status.LastTerminationState.Terminated != nil {
+		if msg := formatContainerFailure(status.Name, status.LastTerminationState.Terminated); msg != "" {
+			return msg
+		}
+	}
+	return fallback
+}
+
 // pendingStep picks the most informative StartingStep from the pod status.
 // InitContainerStatuses are checked before ContainerStatuses so image pull or
 // mount failures in devbox-init-install surface immediately.
 func pendingStep(pod *corev1.Pod) (devpilotv1alpha1.StartingStep, string) {
+	step, _, msg := podPendingDetail(pod)
+	return step, msg
+}
+
+// podPendingDetail extracts the coarse StartingStep, a specific Ready condition
+// reason (e.g. Unschedulable, ImagePullBackOff, CrashLoopBackOff), and a human
+// readable message from a pending or unknown pod.
+func podPendingDetail(pod *corev1.Pod) (devpilotv1alpha1.StartingStep, string, string) {
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
 			if cond.Reason == corev1.PodReasonUnschedulable {
-				return devpilotv1alpha1.StartingStepAllocatingResources, "Waiting for a node: " + cond.Message
+				return devpilotv1alpha1.StartingStepAllocatingResources, corev1.PodReasonUnschedulable, "Waiting for a node: " + cond.Message
 			}
 		}
 	}
 	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
 		for _, status := range statuses {
-			if status.State.Waiting == nil {
-				continue
+			if status.State.Waiting != nil {
+				reason := status.State.Waiting.Reason
+				switch reason {
+				case "ErrImagePull", reasonImagePullBackOff, "InvalidImageName":
+					return devpilotv1alpha1.StartingStepPullingImage,
+						sanitizeConditionReason(reason, string(devpilotv1alpha1.StartingStepPullingImage)),
+						containerWaitingMessage(status, "Pulling the base image")
+				case reasonCrashLoopBackOff:
+					return devpilotv1alpha1.StartingStepStartingContainers,
+						reasonCrashLoopBackOff,
+						containerWaitingMessage(status, "Container is in CrashLoopBackOff")
+				case "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+					return devpilotv1alpha1.StartingStepMountingStorage,
+						sanitizeConditionReason(reason, string(devpilotv1alpha1.StartingStepMountingStorage)),
+						containerWaitingMessage(status, "Waiting for container creation")
+				}
 			}
-			switch status.State.Waiting.Reason {
-			case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
-				return devpilotv1alpha1.StartingStepPullingImage, status.State.Waiting.Message
-			case "CreateContainerConfigError", "CreateContainerError":
-				return devpilotv1alpha1.StartingStepMountingStorage, status.State.Waiting.Message
+			if status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
+				term := status.State.Terminated
+				return devpilotv1alpha1.StartingStepStartingContainers,
+					sanitizeConditionReason(term.Reason, string(devpilotv1alpha1.StartingStepStartingContainers)),
+					formatContainerFailure(status.Name, term)
 			}
 		}
 	}
 	if pod.Spec.NodeName != "" {
-		return devpilotv1alpha1.StartingStepStartingContainers, "Waiting for the devbox container to become ready"
+		return devpilotv1alpha1.StartingStepStartingContainers,
+			string(devpilotv1alpha1.StartingStepStartingContainers),
+			"Waiting for the devbox container to become ready"
 	}
-	return devpilotv1alpha1.StartingStepAllocatingResources, "Waiting for the pod to be scheduled"
+	return devpilotv1alpha1.StartingStepAllocatingResources,
+		string(devpilotv1alpha1.StartingStepAllocatingResources),
+		"Waiting for the pod to be scheduled"
+}
+
+// podNotReadyDetail extracts a specific Ready condition reason and message when
+// a pod is in PodRunning phase but PodReady is false (for example during
+// CrashLoopBackOff or OOMKilled restarts).
+func podNotReadyDetail(pod *corev1.Pod) (string, string) {
+	const defaultReason = string(devpilotv1alpha1.StartingStepStartingContainers)
+	const defaultMessage = "Starting the devbox-init supervisor"
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for _, status := range statuses {
+			if status.State.Waiting != nil {
+				reason := status.State.Waiting.Reason
+				switch reason {
+				case reasonCrashLoopBackOff, "ErrImagePull", reasonImagePullBackOff, "InvalidImageName",
+					"CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+					return sanitizeConditionReason(reason, defaultReason),
+						containerWaitingMessage(status, defaultMessage)
+				}
+			}
+			if status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
+				term := status.State.Terminated
+				return sanitizeConditionReason(term.Reason, defaultReason),
+					formatContainerFailure(status.Name, term)
+			}
+		}
+	}
+	return defaultReason, defaultMessage
+}
+
+// podFailureReason extracts the most specific Ready condition reason for a
+// PodFailed pod (such as OOMKilled or Evicted), falling back to PodFailed.
+func podFailureReason(pod *corev1.Pod) string {
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for _, status := range statuses {
+			term := status.State.Terminated
+			if term == nil {
+				term = status.LastTerminationState.Terminated
+			}
+			if term != nil && term.Reason == reasonOOMKilled {
+				return reasonOOMKilled
+			}
+		}
+	}
+	if pod.Status.Reason != "" {
+		return sanitizeConditionReason(pod.Status.Reason, reasonPodFailed)
+	}
+	return reasonPodFailed
 }
 
 // podFailureMessage collects the most useful failure text from a pod, falling

@@ -239,6 +239,14 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if err := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); err != nil {
 			return ctrl.Result{}, err
 		}
+		if len(box.Finalizers) > 0 {
+			original := box.DeepCopy()
+			box.Status.Message = "Deleting devbox resources"
+			r.setCondition(box, ConditionReady, metav1ConditionFalse, "Terminating", box.Status.Message)
+			if err := r.patchStatus(ctx, original, box); err != nil && !isNotFound(err) {
+				return ctrl.Result{}, err
+			}
+		}
 		// The pod and the claim carry owner references, so garbage collection
 		// releases the disk without help from the controller.
 		return ctrl.Result{}, nil
@@ -520,7 +528,7 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 					box.Status.Message = "Stopped after idle timeout; set spec.desiredState=Running to resume"
 				}
 			case devpilotv1alpha1.StopReasonPreempted:
-				readyReason = "Preempted"
+				readyReason = reasonPreempted
 				if box.Status.Message == "" {
 					box.Status.Message = "Stopped after preemption; the root disk is retained"
 				}
@@ -544,9 +552,20 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 	}
 
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
-	if box.Status.StopReason == devpilotv1alpha1.StopReasonUserStopped {
+	stoppingReason := "Stopping"
+	switch box.Status.StopReason {
+	case devpilotv1alpha1.StopReasonIdleTimeout:
+		stoppingReason = reasonIdleTimeout
+	case devpilotv1alpha1.StopReasonPreempted:
+		stoppingReason = reasonPreempted
+	case devpilotv1alpha1.StopReasonMaxRunDuration:
+		stoppingReason = reasonMaxRunDuration
+	case devpilotv1alpha1.StopReasonScheduled:
+		stoppingReason = reasonScheduled
+	default:
 		box.Status.Message = "Waiting for the pod to terminate"
 	}
+	r.setCondition(box, ConditionReady, metav1ConditionFalse, stoppingReason, box.Status.Message)
 	if !pod.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
@@ -674,6 +693,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 		box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 		box.Status.Message = "Waiting for the root disk claim to be bound"
 		r.setCondition(box, ConditionRootDiskReady, metav1ConditionFalse, "Provisioning", box.Status.Message)
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, "ProvisioningRootDisk", box.Status.Message)
 		return ctrl.Result{}, nil
 	}
 	r.setCondition(box, ConditionRootDiskReady, metav1ConditionTrue, "Bound", "The root disk claim is bound")
@@ -847,10 +867,11 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 			}
 		}
 		if !podReady(pod) {
+			reason, message := podNotReadyDetail(pod)
 			box.Status.Phase = devpilotv1alpha1.PhaseStarting
 			box.Status.StartingStep = devpilotv1alpha1.StartingStepStartingContainers
-			box.Status.Message = "Starting the devbox-init supervisor"
-			r.setCondition(box, ConditionReady, metav1ConditionFalse, string(box.Status.StartingStep), box.Status.Message)
+			box.Status.Message = message
+			r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 			return ctrl.Result{}, nil
 		}
 		wasRunning := box.Status.Phase == devpilotv1alpha1.PhaseRunning
@@ -889,7 +910,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		}
 		return ctrl.Result{}, nil
 	case corev1.PodFailed:
-		r.setFailed(ctx, box, "PodFailed", fmt.Errorf("%s", podFailureMessage(pod)))
+		r.setFailed(ctx, box, podFailureReason(pod), fmt.Errorf("%s", podFailureMessage(pod)))
 		return ctrl.Result{}, nil
 	case corev1.PodSucceeded:
 		r.setFailed(ctx, box, "PodExited",
@@ -898,14 +919,14 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 	case corev1.PodPending, corev1.PodUnknown:
 	}
 
-	step, message := pendingStep(pod)
+	step, reason, message := podPendingDetail(pod)
 	box.Status.Phase = devpilotv1alpha1.PhaseStarting
 	box.Status.StartingStep = step
 	if summary, err := r.inspectImageCache(ctx, box, info, pod.Spec.NodeName); err == nil {
 		box.Status.ImageCacheState = classifyImageCacheState(box, pod, summary)
 	}
 	box.Status.Message = message
-	r.setCondition(box, ConditionReady, metav1ConditionFalse, string(step), message)
+	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 	return ctrl.Result{}, nil
 }
 
