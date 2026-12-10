@@ -44,6 +44,11 @@ const (
 	// DEVBOX_STATE_DIR is unset.
 	DefaultRuntimeStatePath = "/run/devbox/state.json"
 
+	// DefaultDockerActivityFile is the filename written by host-side docker-nri
+	// inside the per-Pod Docker mount directory with sibling cgroup CPU/IO and
+	// Docker API activity counters.
+	DefaultDockerActivityFile = "activity.json"
+
 	defaultCgroupDir        = "/sys/fs/cgroup"
 	defaultDevDir           = "/dev"
 	defaultPTSDir           = "/dev/pts"
@@ -51,12 +56,19 @@ const (
 	defaultSSHFlushThrottle = 5 * time.Second
 	activeCPUCoreThreshold  = 0.20                     // 20% of one core (above IDE heartbeat noise)
 	activeIOBytesPerSec     = float64(256*1024) / 15.0 // ~17.1 KiB/s (~1 MiB/min)
+	activeNetBytesPerSec    = float64(256*1024) / 15.0 // ~17.1 KiB/s (~1 MiB/min, above probes/heartbeats)
+	dockerActivityMaxBytes  = 16 * 1024                // guard PID 1 against malformed huge activity.json
 	sshActivityThrottleNS   = int64(time.Second)       // coalesce atomic SSH activity updates to >= 1s
 	diskUsedDirtyDeltaBytes = uint64(1 << 20)          // 1 MiB threshold when disk % is unchanged
 	rootDiskWarnThreshold   = 90                       // percentage
+	activeReasonBoot        = "boot"
 	activeReasonGPU         = "gpu"
 	activeReasonSSH         = "ssh"
 	activeReasonTTY         = "tty"
+	activeReasonNet         = "net"
+	activeReasonDockerCPU   = "docker-cpu"
+	activeReasonDockerIO    = "docker-io"
+	activeReasonDockerAPI   = "docker-api"
 	stateUnavailableReason  = "state-unavailable"
 	amdKFDDevicePath        = "/dev/kfd"
 )
@@ -207,19 +219,20 @@ type ptsSnapshot struct {
 	atime time.Time
 }
 
-// Monitor samples container cgroup activity, open GPU device handles,
-// non-SSH PTY terminal input (/dev/pts atime), OOM events, and root disk usage
-// in memory.
+// Monitor samples container cgroup activity, Pod network traffic (/proc/net/dev),
+// optional sibling docker-nri activity, open GPU device handles, non-SSH PTY
+// terminal input (/dev/pts atime), OOM events, and root disk usage in memory.
 type Monitor struct {
-	StatePath        string
-	CgroupDir        string
-	ProcDir          string
-	DevDir           string
-	PTSDir           string
-	RootPath         string
-	Interval         time.Duration
-	SSHFlushThrottle time.Duration
-	Now              func() time.Time
+	StatePath          string
+	CgroupDir          string
+	ProcDir            string
+	DevDir             string
+	PTSDir             string
+	DockerActivityPath string
+	RootPath           string
+	Interval           time.Duration
+	SSHFlushThrottle   time.Duration
+	Now                func() time.Time
 
 	lastSSHNS   atomic.Int64
 	lastFlushNS atomic.Int64
@@ -228,17 +241,23 @@ type Monitor struct {
 	accelOnce sync.Once
 	hasAccel  bool
 
-	mu           sync.RWMutex
-	writeMu      sync.Mutex
-	state        RuntimeState
-	lastWritten  RuntimeState
-	hasWritten   bool
-	prevCPUUsec  int64
-	prevIOBytes  uint64
-	prevSampleAt time.Time
-	hasPrev      bool
-	prevPTS      map[string]ptsSnapshot
-	hasPrevPTS   bool
+	mu            sync.RWMutex
+	writeMu       sync.Mutex
+	state         RuntimeState
+	lastWritten   RuntimeState
+	hasWritten    bool
+	prevCPUUsec   int64
+	prevIOBytes   uint64
+	prevSampleAt  time.Time
+	hasPrev       bool
+	prevNetBytes  uint64
+	hasPrevNet    bool
+	prevDockerCPU int64
+	prevDockerIO  uint64
+	prevDockerAt  time.Time
+	hasPrevDocker bool
+	prevPTS       map[string]ptsSnapshot
+	hasPrevPTS    bool
 }
 
 // NewMonitor builds a Monitor initialized to now.
@@ -260,7 +279,7 @@ func NewMonitor(statePath string) *Monitor {
 		state: RuntimeState{
 			StartedAt:    now,
 			LastActiveAt: now,
-			LastActiveBy: "boot",
+			LastActiveBy: activeReasonBoot,
 		},
 	}
 }
@@ -403,6 +422,12 @@ func (m *Monitor) SampleOnce() {
 		gpuActive = hasActiveGPUProcess(m.ProcDir)
 	}
 	curPTS := readPTSSnapshots(m.PTSDir)
+	netBytes, hasNet := readNetDevBytes(m.ProcDir)
+	var dockerAct dockerActivitySnapshot
+	hasDockerAct := false
+	if m.DockerActivityPath != "" {
+		dockerAct, hasDockerAct = readDockerActivity(m.DockerActivityPath)
+	}
 	diskUsed, diskTotal, diskPct := readDiskUsage(m.RootPath)
 
 	m.mu.Lock()
@@ -440,6 +465,20 @@ func (m *Monitor) SampleOnce() {
 				m.state.LastActiveBy = "io"
 			}
 		}
+		if hasNet && m.hasPrevNet && elapsedSec > 0 && netBytes >= m.prevNetBytes {
+			netRate := float64(netBytes-m.prevNetBytes) / elapsedSec
+			if netRate >= activeNetBytesPerSec {
+				m.state.LastActiveAt = now.UTC()
+				m.state.LastActiveBy = activeReasonNet
+			}
+		}
+	}
+	if hasNet {
+		m.prevNetBytes = netBytes
+		m.hasPrevNet = true
+	}
+	if hasDockerAct {
+		m.applyDockerActivityLocked(dockerAct, now.UTC())
 	}
 	m.prevCPUUsec = cpuUsec
 	m.prevIOBytes = ioBytes
@@ -734,6 +773,147 @@ func readCgroupIOBytes(cgroupDir string) uint64 {
 		}
 	}
 	return total
+}
+
+type dockerActivitySnapshot struct {
+	CPUUsec        int64  `json:"cpuUsec"`
+	IOBytes        uint64 `json:"ioBytes"`
+	ActiveRequests int64  `json:"activeRequests"`
+	LastAPIAt      string `json:"lastApiAt,omitempty"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+func readDockerActivity(path string) (dockerActivitySnapshot, bool) {
+	if path == "" {
+		return dockerActivitySnapshot{}, false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() || fi.Size() <= 0 || fi.Size() > dockerActivityMaxBytes {
+		return dockerActivitySnapshot{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return dockerActivitySnapshot{}, false
+	}
+	var snap dockerActivitySnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return dockerActivitySnapshot{}, false
+	}
+	return snap, true
+}
+
+func (m *Monitor) applyDockerActivityLocked(act dockerActivitySnapshot, now time.Time) {
+	if act.ActiveRequests > 0 {
+		m.state.LastActiveAt = now
+		m.state.LastActiveBy = activeReasonDockerAPI
+	} else if act.LastAPIAt != "" {
+		if t, err := time.Parse(time.RFC3339Nano, act.LastAPIAt); err == nil {
+			t = t.UTC()
+			if t.After(now) {
+				t = now
+			}
+			if t.After(m.state.LastActiveAt) {
+				m.state.LastActiveAt = t
+				m.state.LastActiveBy = activeReasonDockerAPI
+			}
+		}
+	}
+
+	sampleAt := now
+	if act.UpdatedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, act.UpdatedAt); err == nil {
+			sampleAt = parsed.UTC()
+		}
+	}
+
+	if !m.hasPrevDocker {
+		m.prevDockerCPU = act.CPUUsec
+		m.prevDockerIO = act.IOBytes
+		m.prevDockerAt = sampleAt
+		m.hasPrevDocker = true
+		return
+	}
+
+	// Skip duplicate reads of the same docker-nri snapshot between maintenance ticks.
+	if !sampleAt.After(m.prevDockerAt) {
+		return
+	}
+	elapsedSec := sampleAt.Sub(m.prevDockerAt).Seconds()
+	if elapsedSec > 0 {
+		if act.CPUUsec >= m.prevDockerCPU {
+			coresUsed := float64(act.CPUUsec-m.prevDockerCPU) / (elapsedSec * 1e6)
+			if coresUsed >= activeCPUCoreThreshold {
+				m.state.LastActiveAt = now
+				m.state.LastActiveBy = activeReasonDockerCPU
+			}
+		}
+		if act.IOBytes >= m.prevDockerIO {
+			ioRate := float64(act.IOBytes-m.prevDockerIO) / elapsedSec
+			if ioRate >= activeIOBytesPerSec {
+				m.state.LastActiveAt = now
+				m.state.LastActiveBy = activeReasonDockerIO
+			}
+		}
+	}
+	m.prevDockerCPU = act.CPUUsec
+	m.prevDockerIO = act.IOBytes
+	m.prevDockerAt = sampleAt
+}
+
+// readNetDevBytes sums RX+TX bytes across external Pod network interfaces from
+// <procDir>/net/dev, ignoring loopback and local virtual bridge/veth interfaces.
+// Because docker-nri shares the Pod network namespace, this captures network
+// downloads (e.g. apt, pip, docker pull) initiated both in the main container
+// and inside inner Docker containers.
+func readNetDevBytes(procDir string) (uint64, bool) {
+	if procDir == "" {
+		return 0, false
+	}
+	raw, err := os.ReadFile(filepath.Join(procDir, "net", "dev"))
+	if err != nil {
+		return 0, false
+	}
+	var total uint64
+	found := false
+	lineNum := 0
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		lineNum++
+		if lineNum <= 2 {
+			continue
+		}
+		iface, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(iface)
+		if name == "" || isIgnoredNetIface(name) {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < 9 {
+			continue
+		}
+		rx, err1 := strconv.ParseUint(fields[0], 10, 64)
+		tx, err2 := strconv.ParseUint(fields[8], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		total += rx + tx
+		found = true
+	}
+	return total, found
+}
+
+func isIgnoredNetIface(name string) bool {
+	if name == "lo" {
+		return true
+	}
+	for _, prefix := range []string{"docker", "br-", "veth", "tunl", "sit", "ip6tnl"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasAcceleratorDeviceNodes probes devDir (normally /dev) once at startup for

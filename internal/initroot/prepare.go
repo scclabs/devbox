@@ -183,6 +183,13 @@ func Boot(opts BootOptions) (int, error) {
 	defer stopAccess()
 
 	monitor := NewMonitor(opts.StatePath)
+	if opts.Docker != nil {
+		mountDir := opts.Docker.MountDir
+		if mountDir == "" {
+			mountDir = DefaultDockerMount
+		}
+		monitor.DockerActivityPath = filepath.Join(mountDir, DefaultDockerActivityFile)
+	}
 	monitor.Start(accessCtx)
 
 	if opts.SSH != nil {
