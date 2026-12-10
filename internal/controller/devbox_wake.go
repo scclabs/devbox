@@ -57,10 +57,14 @@ const (
 	wakeProxyDialAttempt      = 2 * time.Second
 
 	wakeLastActiveDebounce   = 2 * time.Minute
+	defaultWakeStopCooldown  = 30 * time.Second
 	wakeRateLimitLRUCapacity = 4096
 	defaultWakeRatePerSecond = 60.0
 	defaultWakeRateBurst     = 128
 	wakeRateLimitMsg         = "wake proxy rate limit reached; retry shortly"
+	wakeSourceAPI            = "wake-api"
+	wakeSourceHTTPBrowser    = "http-browser"
+	wakeSourceHTTPAPI        = "http-api"
 )
 
 // WakeResponse is the JSON payload returned by POST /wake/{namespace}/{name}.
@@ -92,6 +96,9 @@ type WakeServer struct {
 	// BackendDialTarget optionally overrides the upstream host:port dialed when
 	// proxying a woken HTTP request (defaults to "<name>.<namespace>.svc:<port>").
 	BackendDialTarget func(namespace, name string, port int32) string
+	// StopCooldown suppresses auto-wake immediately after a DevBox stops to prevent
+	// residual client reconnect storms from waking it back up (default: 30s; <0 disables).
+	StopCooldown time.Duration
 
 	semOnce   sync.Once
 	sem       chan struct{}
@@ -130,6 +137,14 @@ type wakeTriggerResult struct {
 	message    string
 	done       bool
 	targetGen  int64
+}
+
+type wakeRequestMeta struct {
+	Source    string
+	Method    string
+	Path      string
+	RemoteIP  string
+	UserAgent string
 }
 
 type tokenBucket struct {
@@ -485,6 +500,16 @@ func (s *WakeServer) pollInterval() time.Duration {
 	return defaultWakePollInterval
 }
 
+func (s *WakeServer) stopCooldown() time.Duration {
+	if s.StopCooldown < 0 {
+		return 0
+	}
+	if s.StopCooldown > 0 {
+		return s.StopCooldown
+	}
+	return defaultWakeStopCooldown
+}
+
 func (s *WakeServer) semaphore() chan struct{} {
 	s.semOnce.Do(func() {
 		capLimit := s.MaxConcurrency
@@ -608,7 +633,14 @@ func (s *WakeServer) handleWake(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	s.executeWake(req.Context(), w, namespace, name, waitForReady, timeout)
+	meta := wakeRequestMeta{
+		Source:    wakeSourceAPI,
+		Method:    req.Method,
+		Path:      req.URL.Path,
+		RemoteIP:  callerIP(req),
+		UserAgent: strings.TrimSpace(req.UserAgent()),
+	}
+	s.executeWake(req.Context(), w, namespace, name, waitForReady, timeout, meta)
 }
 
 func (s *WakeServer) executeWake(
@@ -617,6 +649,7 @@ func (s *WakeServer) executeWake(
 	namespace, name string,
 	waitForReady bool,
 	timeout time.Duration,
+	meta wakeRequestMeta,
 ) {
 	if s.reader() == nil || s.Client == nil {
 		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
@@ -631,7 +664,7 @@ func (s *WakeServer) executeWake(
 	res, err := s.wakeGroup.Do(ctx, key.String(), func() (wakeTriggerResult, error) {
 		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		return s.triggerWakeOnce(opCtx, key), nil
+		return s.triggerWakeOnce(opCtx, key, meta), nil
 	})
 	if err != nil {
 		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
@@ -662,7 +695,7 @@ func (s *WakeServer) executeWake(
 	s.waitForDevBoxReady(ctx, w, key, res.box, res.targetGen, timeout)
 }
 
-func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey) wakeTriggerResult {
+func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey, meta wakeRequestMeta) wakeTriggerResult {
 	log := logf.Log.WithName("wake-server")
 	box := &devpilotv1alpha1.DevBox{}
 	if err := s.reader().Get(ctx, key, box); err != nil {
@@ -710,6 +743,36 @@ func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey) 
 		return wakeTriggerResult{box: box, statusCode: http.StatusServiceUnavailable, message: msg, done: true}
 	}
 
+	isStopped := box.Status.Phase == devpilotv1alpha1.PhaseStopped || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped
+	if isStopped {
+		if box.Status.StopReason == devpilotv1alpha1.StopReasonUserStopped {
+			log.Info("Skipped auto-wake for manually stopped DevBox",
+				"namespace", key.Namespace, "devbox", key.Name,
+				"source", meta.Source, "method", meta.Method, "path", meta.Path, "remoteIP", meta.RemoteIP)
+			return wakeTriggerResult{
+				box:        box,
+				statusCode: http.StatusConflict,
+				message:    "devbox was manually stopped; start it explicitly to resume",
+				done:       true,
+			}
+		}
+		if cooldown := s.stopCooldown(); cooldown > 0 && box.Status.StoppedAt != nil {
+			if elapsed := now.Sub(box.Status.StoppedAt.Time); elapsed >= 0 && elapsed < cooldown {
+				remaining := max(1, int((cooldown-elapsed+time.Second-1)/time.Second))
+				log.Info("Deferred auto-wake during stop cooldown",
+					"namespace", key.Namespace, "devbox", key.Name,
+					"source", meta.Source, "remainingSeconds", remaining,
+					"method", meta.Method, "path", meta.Path, "remoteIP", meta.RemoteIP)
+				return wakeTriggerResult{
+					box:        box,
+					statusCode: http.StatusServiceUnavailable,
+					message:    fmt.Sprintf("devbox recently stopped; retry auto-wake in %ds", remaining),
+					done:       true,
+				}
+			}
+		}
+	}
+
 	if shouldRefreshWakeLastActive(box, now) {
 		if err := patchLastActiveAnnotation(ctx, s.Client, box, now); err != nil {
 			log.Error(err, "Failed to refresh last-active annotation before wake", "namespace", key.Namespace, "devbox", key.Name)
@@ -719,7 +782,7 @@ func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey) 
 
 	var targetGen int64
 	wasFailed := box.Status.Phase == devpilotv1alpha1.PhaseFailed
-	if box.Status.Phase == devpilotv1alpha1.PhaseStopped || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+	if isStopped {
 		prevGen := box.Generation
 		if err := applyDesiredStateRunning(ctx, s.Client, box); err != nil {
 			log.Error(err, "Failed to set desiredState=Running for auto-wake", "namespace", key.Namespace, "devbox", key.Name)
@@ -732,7 +795,11 @@ func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey) 
 			}
 		}
 		RecordLifecycleEvent(lifecycleEventAutoWake)
-		log.Info("Triggered auto-wake for DevBox", "namespace", key.Namespace, "devbox", key.Name)
+		log.Info("Triggered auto-wake for DevBox",
+			"namespace", key.Namespace, "devbox", key.Name,
+			"source", meta.Source, "stopReason", string(box.Status.StopReason),
+			"method", meta.Method, "path", meta.Path,
+			"remoteIP", meta.RemoteIP, "userAgent", meta.UserAgent)
 	}
 	return wakeTriggerResult{box: box, targetGen: targetGen}
 }
@@ -891,12 +958,41 @@ func (s *WakeServer) handleHTTPWake(w http.ResponseWriter, req *http.Request, ta
 		return
 	}
 
-	browser := isBrowserHTMLRequest(req)
 	key := client.ObjectKey{Namespace: target.Namespace, Name: target.Name}
+	if isBackgroundBrowserRequest(req) {
+		// Allow through only if the DevBox is already Ready (route switch race);
+		// otherwise reject without waking so idle tabs (e.g. JupyterLab polling
+		// /api/sessions or WS reconnects) never wake a stopped instance.
+		cur := &devpilotv1alpha1.DevBox{}
+		if getErr := s.Client.Get(req.Context(), key, cur); getErr == nil && isDevBoxReady(cur) {
+			s.proxyToBackend(w, req, target, cur)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
+			Namespace: target.Namespace,
+			Name:      target.Name,
+			Message:   "background browser request will not auto-wake stopped devbox",
+		})
+		return
+	}
+
+	browser := isBrowserHTMLRequest(req)
+	source := wakeSourceHTTPAPI
+	if browser {
+		source = wakeSourceHTTPBrowser
+	}
+	meta := wakeRequestMeta{
+		Source:    source,
+		Method:    req.Method,
+		Path:      req.URL.Path,
+		RemoteIP:  callerIP(req),
+		UserAgent: strings.TrimSpace(req.UserAgent()),
+	}
 	res, err := s.wakeGroup.Do(req.Context(), key.String(), func() (wakeTriggerResult, error) {
 		opCtx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), 15*time.Second)
 		defer cancel()
-		return s.triggerWakeOnce(opCtx, key), nil
+		return s.triggerWakeOnce(opCtx, key, meta), nil
 	})
 	if err != nil {
 		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
@@ -1060,7 +1156,25 @@ func isBrowserHTMLRequest(req *http.Request) bool {
 }
 
 func isWebSocketUpgrade(req *http.Request) bool {
-	return strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
+	return strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") ||
+		strings.TrimSpace(req.Header.Get("Sec-WebSocket-Key")) != "" ||
+		strings.TrimSpace(req.Header.Get("Sec-WebSocket-Version")) != ""
+}
+
+// isBackgroundBrowserRequest reports whether req is a non-navigation browser
+// subresource/XHR/fetch/WebSocket request (for example, an open JupyterLab tab
+// polling /api/sessions or reconnecting its kernel WebSocket).
+func isBackgroundBrowserRequest(req *http.Request) bool {
+	if mode := strings.ToLower(strings.TrimSpace(req.Header.Get("Sec-Fetch-Mode"))); mode != "" && mode != "navigate" {
+		return true
+	}
+	if dest := strings.ToLower(strings.TrimSpace(req.Header.Get("Sec-Fetch-Dest"))); dest != "" && dest != "document" && dest != "iframe" {
+		return true
+	}
+	if isWebSocketUpgrade(req) && strings.TrimSpace(req.Header.Get("Origin")) != "" {
+		return true
+	}
+	return false
 }
 
 func writeWakeHTML(w http.ResponseWriter, statusCode int, name, phase, message string, autoRefresh bool) {
