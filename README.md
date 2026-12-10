@@ -102,7 +102,7 @@ kubectl devbox commit pytorch-dev --repo registry.example.com/team/pytorch --tag
 | --- | --- |
 | [架构与持久化](./docs/architecture.md) | 架构设计、无特权 `overlay-nri` 启动时序、多厂商 GPU/RDMA、共享存储 `loop-csi`、大镜像加速与节点调优 |
 | [CRD 参考与生命周期](./docs/crd.md) | `DevBox` / `DevBoxTemplate` / `DevBoxCommit` / `DevBoxOperation` / `ImagePrewarm` 字段、FinOps 状态机与计量 |
-| [部署与配置](./docs/deployment.md) | 前置条件、Helm values（内置 Webhook / ServiceMonitor / Wake Service）、Manager 与辅助二进制参数 |
+| [部署与配置](./docs/deployment.md) | 前置条件、Helm values（内置 Webhook / ServiceMonitor / Wake Service）、Manager 与辅助二进制参数及生产环境全栈部署示例 |
 | [接入与安全边界](./docs/security.md) | 内置 SSH（Agent/反向转发/非 root）、HTTP/gRPC/TCP 路由、Auto-Wake、租户 NetworkPolicy、零特权安全边界与 RBAC |
 | [运维与排障](./docs/operations.md) | `kubectl-devbox` 日常操作、Prometheus 业务指标、运行时诊断、存储/凭证运维与常见故障排查 |
 | [开发、测试与发布](./docs/development.md) | 目录结构、开发红线、本地单测/Lint/E2E/多架构 buildx 校验与发布流程 |

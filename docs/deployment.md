@@ -3,7 +3,7 @@
 ## 前置条件
 
 1. Kubernetes ≥ 1.28，节点 containerd 开启 NRI（`/var/run/nri/nri.sock`）并部署 [`scclabs/overlay-nri`](https://github.com/scclabs/overlay-nri) DaemonSet。
-2. 一个 `ReadWriteOnce` 块存储 StorageClass（如 Ceph RBD、云厂商 Block CSI，或使用 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)）。根盘**不能**使用节点本地盘，否则节点回收即数据丢失。
+2. 一个 `ReadWriteOnce` 块存储 StorageClass（如 Ceph RBD、云厂商 Block CSI；实验性场景可使用 [`scclabs/loop-csi`](https://github.com/scclabs/loop-csi)，不建议生产环境使用）。根盘**不能**使用节点本地盘，否则节点回收即数据丢失。
 3. 如需在线提交或 `DevBoxOperation` `type: Snapshot` 快照克隆，配置 StorageClass 对应的 `VolumeSnapshotClass`（并在 `defaults.snapshotClassByStorageClass` 中建立映射）。
 4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
 5. 如需让开发机及内置 Docker 容器（`docker run` / `compose` / `buildx`）内 `free` / `lscpu` / `iostat` / `top` / `uptime` 仅展示本 Pod（或内层 `-m` / `--cpus` 子配额）Cgroup v2 规格与归属块盘，在节点部署 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri) DaemonSet 并在 Operator 开启 `resourceView.enabled: true`（`--enable-resource-view`）。
@@ -18,7 +18,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
   --set defaults.rootDiskStorageClass=standard-rwo
 ```
 
-`defaults.rootDiskStorageClass` 必须设置（或每个 `DevBox` / `DevBoxTemplate` 显式写 `rootDisk.storageClassName`），否则根盘创建会以 `RootDiskStorageClassRequired` 失败——Operator 不会静默回退到集群默认 StorageClass。
+`defaults.rootDiskStorageClass` 必须设置（或每个 `DevBox` / `DevBoxTemplate` 显式写 `rootDisk.storageClassName`），否则根盘创建会以 `RootDiskStorageClassRequired` 失败——Operator 不会静默回退到集群默认 StorageClass。包含全部依赖组件的完整生产级配置见下方 [生产环境部署示例](#生产环境部署示例)。
 
 ## Helm values
 
@@ -222,3 +222,530 @@ make helm-install HELM_EXTRA_ARGS='--set defaults.rootDiskStorageClass=standard-
 ```
 
 本地运行时 `make run` 使用当前 kubeconfig，需要已安装 CRD，并显式传入 `--devbox-init-image`、`--devbox-commit-image` 与 `--default-root-disk-storage-class`。
+
+## 生产环境部署示例
+
+以下配置整理自开发集群全栈验证环境（已脱敏域名、IP 与私有镜像标签，并按生产基线调整副本数与告警策略），展示 `devbox` 与其宿主机 NRI 插件、存储后端、北向 SSH/HTTP 网关及可选回收器的完整协同部署方式。
+
+> **说明**：所有示例中的域名（`dev.example.com` / `ssh.dev.example.com` / `cr.example.com`）、LoadBalancer VIP（`203.0.113.10`）、内网白名单 CIDR（`10.96.0.100/32` 等）、StorageClass / VolumeSnapshotClass 名称与 `ClusterIssuer` 名称均需按实际集群环境替换；生产环境建议在 `helm upgrade --install` 时通过 `--version <chart-version>` 固定各组件 Chart 版本并保持默认 `pullPolicy: IfNotPresent`。
+
+### 组件总览与推荐部署顺序
+
+| 顺序 | 组件 | 命名空间 | 必选/可选 | Chart / 资源 | 作用 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `overlay-nri` | `kube-system` | **必选** | `oci://ghcr.io/scclabs/charts/overlay-nri` | 宿主机无特权 OverlayFS 根盘组装 |
+| 2 | `docker-nri` | `kube-system` | 可选 | `oci://ghcr.io/scclabs/charts/docker-nri` | Pod 级平级容器沙箱（内置 Docker / Buildx / Compose） |
+| 3 | `resview-nri` | `kube-system` | 可选 | `oci://ghcr.io/scclabs/charts/resview-nri` | 容器级 `/proc` 与 `/sys` 资源视图虚拟化 |
+| 4 | `loop-csi` | `loop-csi-system` | 可选（**实验性**，不建议生产使用） | `oci://ghcr.io/scclabs/charts/loop-csi` | 无块存储 CSI 时基于共享文件系统提供稀疏 ext4 块盘与在线冻结快照 |
+| 5 | `voltrash` | `voltrash-system` | 可选 | `oci://ghcr.io/scclabs/charts/voltrash` | PV 回收站（仅当 `devbox` 开启 `retention.reclaim: trash` 时需要） |
+| 6 | `sshgw` + `SSHGateway` | `sshgw-system` | 可选 | `oci://ghcr.io/scclabs/charts/sshgw` | 北向 SSH 网关、会话审计、限流防爆破与 Scale-to-Zero Auto-Wake |
+| 7 | HTTP/gRPC `Gateway` | `gateway-system` | 可选 | Gateway API `Gateway`（示例使用 `agentgateway` + `gateway-authz`） | 北向 HTTPS / gRPC 入口与按端口鉴权 |
+| 8 | `devbox` | `devbox-system` | **必选** | `oci://ghcr.io/scclabs/charts/devbox` | DevBox Operator（含 Webhook、NRI VAP、租户 NetworkPolicy、Auto-Wake、Metrics） |
+
+### 1. 宿主机 NRI 插件（`kube-system`）
+
+确保工作节点 containerd 已开启 NRI（`/var/run/nri/nri.sock`）。
+
+#### 1.1 `overlay-nri`（必选）
+
+默认配置即可直接用于生产；NRI 注解防注入策略由下方 `devbox` 的 `admissionPolicy.nri.enabled: true` 统一托管（涵盖 `overlay`/`docker`/`resview` 三个前缀）：
+
+```bash
+helm upgrade --install overlay-nri oci://ghcr.io/scclabs/charts/overlay-nri \
+  --namespace kube-system
+```
+
+#### 1.2 `docker-nri`（可选：内置 Docker）
+
+```yaml
+# docker-nri-values.yaml
+audit:
+  enabled: true
+lifecycle:
+  defaultIdleTimeout: 15m
+  defaultLazyStart: true
+  maintenanceInterval: 15s
+  watchdogMaxRestarts: 5
+  watchdogWindow: 5m
+logging:
+  dockerdLogMaxBytes: 10485760
+  dockerdLogTailBytes: 262144
+  format: json
+  level: info
+metrics:
+  enabled: true
+  port: 9090
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+policy:
+  allowedHostDevices:
+    - /dev/net/tun
+    - /dev/fuse
+  # 禁止内层 docker 容器反向绑定 DevBox 运行时元数据与原始根盘挂载点
+  forbiddenBindPrefixes:
+    - /run/devbox
+    - /run/devbox-ssh
+    - /mnt/.devbox-rootdisk
+storage:
+  buildkitGCEnabled: true
+  defaultLimit: 50Gi
+  maxLimit: 200Gi
+```
+
+```bash
+helm upgrade --install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
+  --namespace kube-system \
+  -f docker-nri-values.yaml
+```
+
+#### 1.3 `resview-nri`（可选：Pod 级资源视图虚拟化）
+
+```yaml
+# resview-nri-values.yaml
+blockDevices:
+  # 允许将 DevBox 根盘与持久化 Docker 块盘透出到 Pod 级块设备视图并优先展示
+  allowHostRootMounts:
+    - /mnt/.devbox-rootdisk
+    - /mnt/.devbox-docker
+  priorityMounts:
+    - /mnt/.devbox-rootdisk
+    - /mnt/.devbox-docker
+policy:
+  # 推荐按需开启模式：将 FUSE 资源视图影响范围收敛至显式 opt-in 的工作负载（由下方 devbox
+  # 开启 resourceView.enabled: true 自动注入 enable 与 single-process-oom 注解）；
+  # 若集群内还有其他命名空间的非 DevBox 工作负载需要虚拟化视图，可按需配置 includeNamespaces。
+  defaultEnabled: false
+  defaultScope: pod
+  includeNamespaces: []
+```
+
+```bash
+helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
+  --namespace kube-system \
+  -f resview-nri-values.yaml
+```
+
+### 2. 存储后端与可选回收器
+
+#### 2.1 `loop-csi`（可选，实验性：共享文件系统块存储后端）
+
+> **警告（实验性）**：`loop-csi` 当前为**实验性组件，不建议在生产环境使用**。生产环境请优先使用原生块存储 CSI（如 Ceph RBD、VAST Block 或云厂商块存储 CSI）。
+
+仅当非生产/验证集群部分节点只有 GPFS / NFS / CephFS 等共享并行文件系统、没有原生块存储 CSI 时，可参考以下配置部署 `loop-csi` 提供 `readOnlyMode: raw` 块盘与宿主机侧 `FIFREEZE`/`FITHAW` 在线快照：
+
+```yaml
+# loop-csi-values.yaml
+controller:
+  replicas: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector:
+    node-role.kubernetes.io/scale: "true" # 替换为挂载共享文件系统的节点标签
+node:
+  nodeSelector:
+    node-role.kubernetes.io/scale: "true"
+enableTopology: true
+storageCapacity: true
+volumeAttributesClass:
+  enabled: false
+pools:
+  - name: gpfs
+    path: /mnt/shared-fs/loop-csi # 宿主机上已挂载的共享文件系统目录
+storageClasses:
+  - name: devbox-loop-gpfs
+    pool: gpfs
+    directIO: "off"
+    readOnlyMode: raw # DevBox 在线/离线 Commit 只读挂载必需
+    trimOnUnmount: true
+    volumeBindingMode: Immediate
+  - name: shared-loop-gpfs
+    pool: gpfs
+    directIO: "off"
+    trimOnUnmount: true
+    volumeBindingMode: Immediate
+  - name: shared-loop-gpfs-wffc
+    pool: gpfs
+    directIO: "off"
+    trimOnUnmount: true
+    volumeBindingMode: WaitForFirstConsumer
+snapshotClasses:
+  - name: loop-csi-snapclass
+    allowLiveCopy: false
+    deletionPolicy: Delete
+    strategy: auto
+  - name: loop-csi-live-snapclass
+    allowLiveCopy: true # 支持 DevBox 运行中在线快照/Commit
+    deletionPolicy: Delete
+    strategy: auto
+metrics:
+  enabled: true
+  port: 9809
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+```
+
+```bash
+helm upgrade --install loop-csi oci://ghcr.io/scclabs/charts/loop-csi \
+  --namespace loop-csi-system --create-namespace \
+  -f loop-csi-values.yaml
+```
+
+#### 2.2 `voltrash`（可选：停机超期卷回收站）
+
+当 `devbox` 配置 `retention.reclaim: trash` 时部署，用于将过期释放的 PV 移入回收站缓冲期后再彻底清理：
+
+```yaml
+# voltrash-values.yaml
+allowPurge: true
+defaultRetention: 168h # 7 天回收站保留期
+expiringSoonThreshold: 24h
+maxRetention: 720h # 最长保留 30 天
+pauseExpiry: false
+metrics:
+  prometheusRule:
+    enabled: true
+  serviceMonitor:
+    enabled: true
+```
+
+```bash
+helm upgrade --install voltrash oci://ghcr.io/scclabs/charts/voltrash \
+  --namespace voltrash-system --create-namespace \
+  -f voltrash-values.yaml
+```
+
+### 3. 北向接入网关（SSH + HTTP/gRPC）与 Auto-Wake 凭证
+
+#### 3.1 准备 Auto-Wake 共享 Token Secret
+
+开启 Scale-to-Zero Auto-Wake 时，在 `devbox-system` 与 `sshgw-system` 创建同名、同值的 Bearer Token Secret（示例键名 `token`）：
+
+```bash
+WAKE_TOKEN="$(openssl rand -hex 32)"
+kubectl create namespace devbox-system --dry-run=client -o yaml | kubectl apply -f -
+kubectl create namespace sshgw-system --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl create secret generic devbox-wake-token \
+  --namespace devbox-system \
+  --from-literal=token="${WAKE_TOKEN}" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl create secret generic devbox-wake-token \
+  --namespace sshgw-system \
+  --from-literal=token="${WAKE_TOKEN}" \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+#### 3.2 `sshgw` 与 `SSHGateway`（可选：北向 SSH 网关）
+
+1. 安装 `sshgw` 控制器：
+
+```yaml
+# sshgw-values.yaml
+gatewayClass:
+  create: true
+prometheus:
+  enabled: true
+  gatewayMonitor:
+    enabled: true
+rbac:
+  helpers:
+    enabled: true
+```
+
+```bash
+helm upgrade --install sshgw oci://ghcr.io/scclabs/charts/sshgw \
+  --namespace sshgw-system --create-namespace \
+  -f sshgw-values.yaml
+```
+
+2. 创建审计存储 PVC 与 `SSHGateway` 实例（对接 `devbox-wake` 实现 SSH 连接自动唤醒，并通过 MetalLB `allow-shared-ip` 与 HTTP 网关共享同一入口 VIP）：
+
+```yaml
+# sshgw-main.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sshgw-main-audit
+  namespace: sshgw-system
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: block-nvme # 替换为集群 RWO StorageClass（多副本共享审计卷时可改用 RWX）
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHGateway
+metadata:
+  name: main
+  namespace: sshgw-system
+spec:
+  gatewayClassName: sshgw
+  replicas: 2 # 生产建议 ≥ 2；若使用 RWO 审计 PVC 则设为 1 或切换为 RWX StorageClass
+  scaleProfile: Standard
+  externalHost: ssh.dev.example.com
+  serviceType: LoadBalancer
+  loadBalancerIP: 203.0.113.10
+  externalTrafficPolicy: Cluster
+  serviceAnnotations:
+    metallb.universe.tf/address-pool: default
+    metallb.universe.tf/allow-shared-ip: devbox-shared-ip
+  listeners:
+    - name: ssh
+      port: 2222
+      protocol: SSH
+      allowedRoutes:
+        namespaces:
+          from: All
+  bannerText: |
+    Authorized access only.
+  idleTimeout: 15m
+  upstreamDialTimeout: 10s
+  terminationGracePeriodSeconds: 300
+  logLevel: info
+  rateLimit:
+    enabled: true
+    maxConnections: 20
+    maxTrackedIPs: 8192
+    window: 1m
+  failToBan:
+    enabled: true
+    maxFailures: 5
+    banDuration: 60m
+    logOnly: false # 初期灰度可先设为 true 观察误封情况
+  audit:
+    enabled: true
+    format: asciicast
+    emptyDirSizeLimit: 256Mi
+    maxSessionSize: 16Mi
+    persistentVolumeClaimName: sshgw-main-audit
+    usernameAsSubdir: true
+  autoWake:
+    enabled: true
+    url: http://devbox-wake.devbox-system.svc:8082
+    authTokenSecretName: devbox-wake-token
+    authTokenSecretKey: token
+    timeout: 150s
+  metrics:
+    enabled: true
+    port: 9000
+```
+
+```bash
+kubectl apply -f sshgw-main.yaml
+```
+
+#### 3.3 HTTP/gRPC 共享网关（可选：`gateway-system/shared`）
+
+以下示例使用 Gateway API（`gatewayClassName: agentgateway`，可按需替换为 Envoy Gateway / Cilium / Istio 等任意支持 Gateway API 的控制器），通过 `AgentgatewayParameters` 与 `SSHGateway` 共享同一 MetalLB IP（HTTPS `2233` 端口与 SSH `2222` 端口互不冲突），并可选通过 `AgentgatewayPolicy` 对接 `scclabs/gateway-authz` 提供 Fail-Closed 的按端口 Basic/Bearer 鉴权。请预先在 `gateway-system` 准备覆盖 `*.dev.example.com` 的 TLS Secret `shared-tls`（如通过 cert-manager DNS-01 签发）：
+
+```yaml
+# shared-http-gateway.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gateway-system
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayParameters
+metadata:
+  name: shared-http-gw
+  namespace: gateway-system
+spec:
+  service:
+    metadata:
+      annotations:
+        metallb.universe.tf/address-pool: default
+        metallb.universe.tf/allow-shared-ip: devbox-shared-ip
+        metallb.universe.tf/loadBalancerIPs: 203.0.113.10
+    spec:
+      externalTrafficPolicy: Cluster
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shared
+  namespace: gateway-system
+spec:
+  gatewayClassName: agentgateway
+  infrastructure:
+    parametersRef:
+      group: agentgateway.dev
+      kind: AgentgatewayParameters
+      name: shared-http-gw
+  listeners:
+    - name: https
+      hostname: "*.dev.example.com"
+      port: 2233
+      protocol: HTTPS
+      allowedRoutes:
+        namespaces:
+          from: All
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: shared-tls
+---
+# 可选：接入 gateway-authz 执行按端口 Basic/Bearer 外部鉴权（FailClosed）
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: shared-gateway-authz
+  namespace: gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: shared
+  traffic:
+    extAuth:
+      backendRef:
+        group: ""
+        kind: Service
+        name: gateway-authz
+        port: 8080
+      failureMode: FailClosed
+      cache:
+        key:
+          - request.host
+          - source.address
+          - '"authorization" in request.headers ? request.headers["authorization"] : ""'
+          - '"x-api-key" in request.headers ? request.headers["x-api-key"] : ""'
+        maxEntries: 4096
+        ttl: 5s
+      http:
+        addRequestHeaders:
+          x-client-ip: source.address
+          x-forwarded-host: request.host
+        allowedRequestHeaders:
+          - authorization
+          - x-api-key
+        allowedResponseHeaders:
+          - x-auth-user
+          - x-auth-key-id
+          - x-auth-namespace
+          - x-auth-route
+```
+
+```bash
+kubectl apply -f shared-http-gateway.yaml
+```
+
+### 4. DevBox Operator（`devbox-system`）
+
+将上述组件接入 `devbox` Operator，同时启用准入 Webhook（cert-manager 自动签发证书）、NRI 注解防注入 `ValidatingAdmissionPolicy`、租户隔离 `NetworkPolicy`（兼容 Cilium + NodeLocal DNSCache）、Scale-to-Zero Auto-Wake 与 Prometheus `ServiceMonitor`：
+
+```yaml
+# devbox-values.yaml
+replicaCount: 2
+
+access:
+  domain: dev.example.com
+  httpGateway: gateway-system/shared
+  httpSection: https
+  scheme: https
+  publicPort: 2233
+  sshGateway: sshgw-system/main
+  sshSection: ssh
+  sshTrustedKeys: "" # 留空自动发现 sshgw-system 下的网关身份公钥并同步轮换
+
+admissionPolicy:
+  nri:
+    enabled: true # K8s >= 1.30：阻止非控制器主体伪造 overlay/docker/resview NRI 注解
+
+defaults:
+  rootDiskStorageClass: block-nvme
+  snapshotClassByStorageClass:
+    block-nvme: csi-rbdplugin-snapclass
+    block-vast-cs: vast-snapshot-cs
+    # 仅启用实验性 loop-csi 时取消注释（不建议生产使用）
+    # devbox-loop-gpfs: loop-csi-live-snapclass
+  allowedInternalRegistries:
+    - cr.example.com
+    - cr.example.com:7443
+  maxIdleShutdownMinutes: 1440 # 最长允许 24 小时无操作后自动关机
+
+diagnostics:
+  interval: 30s # 超大规模集群（数千台以上）可按需调大至 2m~5m
+
+docker:
+  enabled: true
+  storageLimit: 50Gi
+
+# 开启后为 DevBox Pod 注入 resview.nri.scclabs.dev/enable.devbox 与 single-process-oom.devbox
+# （即使 resview-nri 开启全局模式，也建议保持此处为 true 以保留单进程 OOM 保护）
+resourceView:
+  enabled: true
+
+retention:
+  daysAfterStop: 15
+  reclaim: delete # 启用 voltrash 回收站时改为 trash
+
+networkPolicy:
+  tenant:
+    enabled: true
+    # 启用租户 NetworkPolicy 后，放行集群内镜像仓库或私网服务的 IP CIDR
+    allowedInternalCIDRs:
+      - 10.96.0.100/32
+    ciliumNodeLocalDNS:
+      enabled: true # Cilium + NodeLocal DNSCache 集群需开启，非 Cilium 集群保持 false
+
+wake:
+  enabled: true
+  authTokenSecretName: devbox-wake-token
+  networkPolicy:
+    enabled: true
+    allowedNamespaces:
+      - gateway-system
+      - sshgw-system
+
+webhook:
+  enabled: true
+  certManager:
+    enabled: true
+    issuerRef:
+      kind: ClusterIssuer
+      name: selfsigned-cluster-issuer
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+
+extraArgs:
+  # 使用 DevBoxCommit 推送镜像时指定项目命名空间中的 dockerconfigjson Secret 名称
+  - --devbox-registry-secret=devbox-registry-push
+```
+
+```bash
+helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
+  --namespace devbox-system --create-namespace \
+  -f devbox-values.yaml
+```
+
+### 5. 部署后核验
+
+```bash
+# 1. 校验控制器与依赖组件 Pod 就绪
+kubectl get pods -n devbox-system
+kubectl get ds -n kube-system -l 'app.kubernetes.io/name in (overlay-nri,docker-nri,resview-nri)'
+kubectl get pods -n sshgw-system
+kubectl get pods -n gateway-system
+
+# 2. 校验 Webhook 证书、NRI ValidatingAdmissionPolicy 与 Cilium NodeLocalDNS 策略
+kubectl get certificate,networkpolicy,servicemonitor -n devbox-system
+kubectl get validatingadmissionpolicy devbox-nri-annotations
+kubectl get ciliumclusterwidenetworkpolicy devbox-cilium-nodelocaldns
+
+# 3. 校验北向 Gateway 与 SSHGateway 状态为 Programmed / Ready
+kubectl get gateway shared -n gateway-system
+kubectl get sshgateway main -n sshgw-system
+```
+
