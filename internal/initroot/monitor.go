@@ -46,13 +46,17 @@ const (
 
 	defaultCgroupDir        = "/sys/fs/cgroup"
 	defaultDevDir           = "/dev"
+	defaultPTSDir           = "/dev/pts"
 	defaultMonitorInterval  = 15 * time.Second
+	defaultSSHFlushThrottle = 5 * time.Second
 	activeCPUCoreThreshold  = 0.20                     // 20% of one core (above IDE heartbeat noise)
 	activeIOBytesPerSec     = float64(256*1024) / 15.0 // ~17.1 KiB/s (~1 MiB/min)
 	sshActivityThrottleNS   = int64(time.Second)       // coalesce atomic SSH activity updates to >= 1s
 	diskUsedDirtyDeltaBytes = uint64(1 << 20)          // 1 MiB threshold when disk % is unchanged
 	rootDiskWarnThreshold   = 90                       // percentage
 	activeReasonGPU         = "gpu"
+	activeReasonSSH         = "ssh"
+	activeReasonTTY         = "tty"
 	stateUnavailableReason  = "state-unavailable"
 	amdKFDDevicePath        = "/dev/kfd"
 )
@@ -198,18 +202,28 @@ func parseCPUSetCount(raw string) int {
 	return total
 }
 
-// Monitor samples container cgroup activity, open GPU device handles, OOM
-// events, and root disk usage in memory.
-type Monitor struct {
-	StatePath string
-	CgroupDir string
-	ProcDir   string
-	DevDir    string
-	RootPath  string
-	Interval  time.Duration
-	Now       func() time.Time
+type ptsSnapshot struct {
+	ino   uint64
+	atime time.Time
+}
 
-	lastSSHNS atomic.Int64
+// Monitor samples container cgroup activity, open GPU device handles,
+// non-SSH PTY terminal input (/dev/pts atime), OOM events, and root disk usage
+// in memory.
+type Monitor struct {
+	StatePath        string
+	CgroupDir        string
+	ProcDir          string
+	DevDir           string
+	PTSDir           string
+	RootPath         string
+	Interval         time.Duration
+	SSHFlushThrottle time.Duration
+	Now              func() time.Time
+
+	lastSSHNS   atomic.Int64
+	lastFlushNS atomic.Int64
+	flushCh     chan struct{}
 
 	accelOnce sync.Once
 	hasAccel  bool
@@ -223,6 +237,8 @@ type Monitor struct {
 	prevIOBytes  uint64
 	prevSampleAt time.Time
 	hasPrev      bool
+	prevPTS      map[string]ptsSnapshot
+	hasPrevPTS   bool
 }
 
 // NewMonitor builds a Monitor initialized to now.
@@ -232,12 +248,15 @@ func NewMonitor(statePath string) *Monitor {
 	}
 	now := time.Now().UTC()
 	return &Monitor{
-		StatePath: statePath,
-		CgroupDir: defaultCgroupDir,
-		ProcDir:   "/proc",
-		DevDir:    defaultDevDir,
-		RootPath:  "/",
-		Interval:  defaultMonitorInterval,
+		StatePath:        statePath,
+		CgroupDir:        defaultCgroupDir,
+		ProcDir:          "/proc",
+		DevDir:           defaultDevDir,
+		PTSDir:           defaultPTSDir,
+		RootPath:         "/",
+		Interval:         defaultMonitorInterval,
+		SSHFlushThrottle: defaultSSHFlushThrottle,
+		flushCh:          make(chan struct{}, 1),
 		state: RuntimeState{
 			StartedAt:    now,
 			LastActiveAt: now,
@@ -246,9 +265,20 @@ func NewMonitor(statePath string) *Monitor {
 	}
 }
 
+func (m *Monitor) sshFlushThrottleNS() int64 {
+	if m.SSHFlushThrottle < 0 {
+		return 0
+	}
+	if m.SSHFlushThrottle > 0 {
+		return int64(m.SSHFlushThrottle)
+	}
+	return int64(defaultSSHFlushThrottle)
+}
+
 // RecordSSHActivity records interactive SSH/SFTP/port-forward traffic
 // lock-free using an atomic timestamp throttled to at most one update per
-// second.
+// second, and requests an out-of-band state flush when enough time has passed
+// since the last flush.
 func (m *Monitor) RecordSSHActivity() {
 	if m == nil {
 		return
@@ -258,7 +288,18 @@ func (m *Monitor) RecordSSHActivity() {
 	if prev > 0 && nowNS-prev < sshActivityThrottleNS {
 		return
 	}
-	m.lastSSHNS.CompareAndSwap(prev, nowNS)
+	if !m.lastSSHNS.CompareAndSwap(prev, nowNS) {
+		return
+	}
+	if m.flushCh != nil {
+		lastFlush := m.lastFlushNS.Load()
+		if lastFlush == 0 || nowNS-lastFlush >= m.sshFlushThrottleNS() {
+			select {
+			case m.flushCh <- struct{}{}:
+			default:
+			}
+		}
+	}
 }
 
 func (m *Monitor) hasAcceleratorNodes() bool {
@@ -292,12 +333,61 @@ func (m *Monitor) Start(ctx context.Context) {
 				return
 			case <-ticker.C:
 				m.SampleOnce()
+			case <-m.flushCh:
+				m.SampleOnce()
 			}
 		}
 	}()
 }
 
-// SampleOnce refreshes all cgroup, GPU, OOM, and disk metrics and persists
+func readPTSSnapshots(ptsDir string) map[string]ptsSnapshot {
+	if ptsDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(ptsDir)
+	if err != nil {
+		return nil
+	}
+	snaps := make(map[string]ptsSnapshot, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isAllDigits(name) || entry.IsDir() {
+			continue
+		}
+		ino, atime, ok := statPTSEntry(filepath.Join(ptsDir, name))
+		if !ok {
+			continue
+		}
+		snaps[name] = ptsSnapshot{ino: ino, atime: atime}
+	}
+	return snaps
+}
+
+func detectPTSInput(prev, cur map[string]ptsSnapshot, prevSampleAt time.Time) bool {
+	for name, c := range cur {
+		if p, ok := prev[name]; ok {
+			if c.ino == p.ino {
+				if c.atime.After(p.atime) {
+					return true
+				}
+				continue
+			}
+			// Reused pts number with a new inode: treat as active if accessed since previous sample.
+			if !c.atime.IsZero() && c.atime.After(prevSampleAt) {
+				return true
+			}
+			continue
+		}
+		// Newly allocated PTY (e.g. Jupyter Terminal or kubectl exec -it):
+		// count as active only when its atime is newer than the previous sample.
+		if !c.atime.IsZero() && c.atime.After(prevSampleAt) {
+			return true
+		}
+	}
+	return false
+}
+
+// SampleOnce refreshes all cgroup, GPU, PTY, OOM, and disk metrics and persists
 // them atomically to StatePath when state has meaningfully changed.
 func (m *Monitor) SampleOnce() {
 	m.writeMu.Lock()
@@ -312,29 +402,41 @@ func (m *Monitor) SampleOnce() {
 	if m.hasAcceleratorNodes() {
 		gpuActive = hasActiveGPUProcess(m.ProcDir)
 	}
+	curPTS := readPTSSnapshots(m.PTSDir)
 	diskUsed, diskTotal, diskPct := readDiskUsage(m.RootPath)
 
 	m.mu.Lock()
+	sshUpdated := false
 	if sshNS := m.lastSSHNS.Load(); sshNS > 0 {
 		sshTime := time.Unix(0, sshNS).UTC()
 		if sshTime.After(m.state.LastActiveAt) {
 			m.state.LastActiveAt = sshTime
-			m.state.LastActiveBy = "ssh"
+			m.state.LastActiveBy = activeReasonSSH
+			sshUpdated = true
 		}
 	}
+	if m.hasPrevPTS {
+		if detectPTSInput(m.prevPTS, curPTS, m.prevSampleAt.UTC()) && !sshUpdated {
+			m.state.LastActiveAt = now.UTC()
+			m.state.LastActiveBy = activeReasonTTY
+		}
+	}
+	m.prevPTS = curPTS
+	m.hasPrevPTS = true
+
 	if m.hasPrev {
 		elapsedSec := now.Sub(m.prevSampleAt).Seconds()
 		if elapsedSec > 0 && cpuUsec >= m.prevCPUUsec {
 			coresUsed := float64(cpuUsec-m.prevCPUUsec) / (elapsedSec * 1e6)
 			if coresUsed >= activeCPUCoreThreshold {
-				m.state.LastActiveAt = now
+				m.state.LastActiveAt = now.UTC()
 				m.state.LastActiveBy = "cpu"
 			}
 		}
 		if elapsedSec > 0 && ioBytes >= m.prevIOBytes {
 			ioRate := float64(ioBytes-m.prevIOBytes) / elapsedSec
 			if ioRate >= activeIOBytesPerSec {
-				m.state.LastActiveAt = now
+				m.state.LastActiveAt = now.UTC()
 				m.state.LastActiveBy = "io"
 			}
 		}
@@ -346,11 +448,11 @@ func (m *Monitor) SampleOnce() {
 
 	m.state.GPUActive = gpuActive
 	if gpuActive {
-		m.state.LastActiveAt = now
+		m.state.LastActiveAt = now.UTC()
 		m.state.LastActiveBy = activeReasonGPU
 	}
 	if oomKills > m.state.OOMKills {
-		m.state.LastOOMAt = now
+		m.state.LastOOMAt = now.UTC()
 	}
 	m.state.OOMKills = oomKills
 	m.state.MemoryLimitBytes = memMax
@@ -364,6 +466,7 @@ func (m *Monitor) SampleOnce() {
 		if err := writeRuntimeState(m.StatePath, snap); err == nil {
 			m.lastWritten = snap
 			m.hasWritten = true
+			m.lastFlushNS.Store(m.nowUnixNano())
 		}
 	}
 }

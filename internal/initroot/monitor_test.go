@@ -599,7 +599,7 @@ func TestMonitorRecordSSHActivityLockFreeThrottleAndStateDir(t *testing.T) {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.LastActiveBy != "ssh" || !st.LastActiveAt.Equal(t1) {
+	if st.LastActiveBy != activeReasonSSH || !st.LastActiveAt.Equal(t1) {
 		t.Fatalf("persisted state after SSH activity = %+v, want ssh @ %v", st, t1)
 	}
 }
@@ -650,4 +650,144 @@ func BenchmarkMonitorSampleCPUOnly(b *testing.B) {
 	for range b.N {
 		m.SampleOnce()
 	}
+}
+
+func TestMonitorPTSActivityDetectsInputAndIgnoresOutputOnly(t *testing.T) {
+	dir := t.TempDir()
+	ptsDir := filepath.Join(dir, "pts")
+	cg := filepath.Join(dir, "cgroup")
+	proc := filepath.Join(dir, "proc")
+	statePath := filepath.Join(dir, "state.json")
+	for _, p := range []string{ptsDir, cg, proc} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		"cpu.stat":      "usage_usec 1000000\n",
+		"io.stat":       "252:96 rbytes=0 wbytes=0\n",
+		"memory.events": "oom_kill 0\n",
+		"memory.max":    "34359738368\n",
+	} {
+		if err := os.WriteFile(filepath.Join(cg, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pts0 := filepath.Join(ptsDir, "0")
+	ptmx := filepath.Join(ptsDir, "ptmx")
+	if err := os.WriteFile(pts0, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ptmx, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(pts0, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ptmx, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	now := t0
+	m := NewMonitor(statePath)
+	m.CgroupDir = cg
+	m.ProcDir = proc
+	m.DevDir = filepath.Join(dir, "empty-dev")
+	m.PTSDir = ptsDir
+	m.RootPath = ""
+	m.Now = func() time.Time { return now }
+	m.state.StartedAt = t0
+	m.state.LastActiveAt = t0
+	m.state.LastActiveBy = "boot"
+	m.SampleOnce()
+
+	// 1. Output-only terminal activity (mtime advances, atime unchanged) + ptmx change must NOT count as active.
+	now = t0.Add(10 * time.Minute)
+	if err := os.Chtimes(pts0, t0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ptmx, now, now); err != nil {
+		t.Fatal(err)
+	}
+	m.SampleOnce()
+	if res := checkIdleWith(statePath, proc, 5*time.Minute, now); res.Active || res.Reason != "idle" {
+		t.Fatalf("output-only PTY / ptmx update should remain idle, got %+v", res)
+	}
+
+	// 2. Interactive keyboard input on /dev/pts/0 (atime advances) MUST mark active with reason="tty".
+	now = t0.Add(11 * time.Minute)
+	if err := os.Chtimes(pts0, now, now); err != nil {
+		t.Fatal(err)
+	}
+	m.SampleOnce()
+	if res := checkIdleWith(statePath, proc, 5*time.Minute, now.Add(time.Minute)); !res.Active || res.Reason != activeReasonTTY {
+		t.Fatalf("expected active reason=tty after pts/0 atime advance, got %+v", res)
+	}
+
+	// 3. Newly opened PTY /dev/pts/1 with atime after previous sample (e.g. Jupyter Terminal / kubectl exec -it)
+	// MUST mark active with reason="tty".
+	now = t0.Add(20 * time.Minute)
+	pts1 := filepath.Join(ptsDir, "1")
+	if err := os.WriteFile(pts1, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(pts1, now, now); err != nil {
+		t.Fatal(err)
+	}
+	m.SampleOnce()
+	if res := checkIdleWith(statePath, proc, 5*time.Minute, now.Add(time.Minute)); !res.Active || res.Reason != activeReasonTTY {
+		t.Fatalf("expected active reason=tty for newly opened pts/1, got %+v", res)
+	}
+
+	// 4. When both SSH activity and PTS atime advance in the same window, reason stays "ssh".
+	now = t0.Add(21 * time.Minute)
+	m.RecordSSHActivity()
+	if err := os.Chtimes(pts1, now, now); err != nil {
+		t.Fatal(err)
+	}
+	m.SampleOnce()
+	if res := checkIdleWith(statePath, proc, 5*time.Minute, now.Add(time.Minute)); !res.Active || res.Reason != activeReasonSSH {
+		t.Fatalf("expected reason=ssh when SSH activity coincides with PTY atime, got %+v", res)
+	}
+}
+
+func TestMonitorRecordSSHActivityTriggersImmediateFlush(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	emptyDir := filepath.Join(dir, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewMonitor(statePath)
+	m.CgroupDir = emptyDir
+	m.ProcDir = emptyDir
+	m.DevDir = emptyDir
+	m.PTSDir = emptyDir
+	m.RootPath = ""
+	m.Interval = time.Hour // disable periodic tick so only flushCh can persist
+	m.SSHFlushThrottle = 20 * time.Millisecond
+
+	m.Start(t.Context())
+
+	// Wait past SSHFlushThrottle so RecordSSHActivity triggers an immediate flush.
+	time.Sleep(30 * time.Millisecond)
+	m.RecordSSHActivity()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(statePath)
+		if err == nil {
+			var st RuntimeState
+			if json.Unmarshal(raw, &st) == nil && st.LastActiveBy == activeReasonSSH {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	raw, _ := os.ReadFile(statePath)
+	t.Fatalf("expected RecordSSHActivity to trigger immediate state.json flush with reason=ssh, got %s", string(raw))
 }
