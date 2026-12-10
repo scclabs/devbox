@@ -100,7 +100,7 @@ func TestPortAuthSecretLifecycleAndRouteAnnotations(t *testing.T) {
 	}
 
 	// Route annotations for Basic: strip-authorization defaults to false.
-	routeBasic := r.desiredHTTPRoute(box, httpRouteGVK, "ml-box-jupyter", "jupyter.example.com", jupyterPort, secName)
+	routeBasic := r.desiredHTTPRoute(box, httpRouteGVK, "ml-box-jupyter", "jupyter.example.com", jupyterPort, secName, false)
 	ann := routeBasic.GetAnnotations()
 	if ann[devpilotv1alpha1.AnnotationAuthMode] != "basic" ||
 		ann[devpilotv1alpha1.AnnotationAuthSecret] != secName ||
@@ -122,7 +122,7 @@ func TestPortAuthSecretLifecycleAndRouteAnnotations(t *testing.T) {
 	if !managed || vllmSecName != "ml-box-port-vllm-auth" {
 		t.Fatalf("ensurePortAuthSecret(bearer) = (%q, %v)", vllmSecName, managed)
 	}
-	routeBearer := r.desiredHTTPRoute(box, httpRouteGVK, "ml-box-vllm", "vllm.example.com", vllmPort, vllmSecName)
+	routeBearer := r.desiredHTTPRoute(box, httpRouteGVK, "ml-box-vllm", "vllm.example.com", vllmPort, vllmSecName, false)
 	annBearer := routeBearer.GetAnnotations()
 	if annBearer[devpilotv1alpha1.AnnotationAuthMode] != "bearer" ||
 		annBearer[devpilotv1alpha1.AnnotationAuthSecret] != vllmSecName ||

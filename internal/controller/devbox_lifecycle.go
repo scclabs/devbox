@@ -259,6 +259,9 @@ func hasGPURequest(res corev1.ResourceRequirements) bool {
 
 // podReady reports the PodReady condition.
 func podReady(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type == corev1.PodReady {
 			return cond.Status == corev1.ConditionTrue

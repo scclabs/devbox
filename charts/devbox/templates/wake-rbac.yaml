@@ -1,0 +1,36 @@
+{{- $wake := .Values.wake | default dict }}
+{{- if and .Values.rbac.create (eq (toString $wake.enabled) "true") }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "devbox.fullname" . }}-wake-referencegrant
+  namespace: {{ include "devbox.namespace" . }}
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+rules:
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - referencegrants
+    verbs:
+      - get
+      - create
+      - update
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "devbox.fullname" . }}-wake-referencegrant
+  namespace: {{ include "devbox.namespace" . }}
+  labels:
+    {{- include "devbox.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "devbox.fullname" . }}-wake-referencegrant
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "devbox.serviceAccountName" . }}
+    namespace: {{ include "devbox.namespace" . }}
+{{- end }}

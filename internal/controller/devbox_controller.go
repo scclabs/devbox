@@ -119,6 +119,10 @@ type DevBoxReconciler struct {
 	portAuthCacheOnce sync.Once
 	portAuthCache     *boundedLRU[types.UID, portAuthCacheEntry]
 
+	// wakeGrantMu serializes in-process updates to the shared ReferenceGrant
+	// permitting cross-namespace HTTPRoutes to target the WakeServer Service.
+	wakeGrantMu sync.Mutex
+
 	// routeCache holds short-TTL singleflight caches for SSH gateway trusted
 	// keys, SSHGateway addresses, and TCP Gateway endpoint info.
 	routeCacheOnce sync.Once
@@ -442,7 +446,7 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	// the routes and publishes the addresses they serve, so a platform only has
 	// to watch the DevBox. A route failure is reported on AccessReady and
 	// retried; it never holds the workload back.
-	routeErr := r.reconcileRoutesWithHostKey(ctx, box, hostPublicKey)
+	routeErr := r.reconcileRoutesWithHostKey(ctx, box, hostPublicKey, pod)
 	if routeErr != nil {
 		logf.FromContext(ctx).Error(routeErr, "Failed to reconcile northbound routes")
 	}

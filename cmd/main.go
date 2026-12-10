@@ -105,6 +105,9 @@ type managerFlags struct {
 	accessTCPPublicPort   int
 	wakeBindAddress       string
 	wakeAuthToken         string
+	wakeServiceName       string
+	wakeServiceNamespace  string
+	wakeServicePort       int
 
 	defaultIdleShutdownMinutes     int
 	maxIdleShutdownMinutes         int
@@ -266,6 +269,13 @@ func (f *managerFlags) bindAccessFlags(fs *flag.FlagSet) {
 	fs.StringVar(&f.wakeAuthToken, "wake-auth-token", "",
 		"Optional bearer token required on POST /wake requests. Falls back to DEVBOX_WAKE_AUTH_TOKEN "+
 			"(or WAKE_AUTH_TOKEN) when empty. Empty disables token authentication.")
+	fs.StringVar(&f.wakeServiceName, "wake-service-name", "",
+		"ClusterIP Service name fronting the auto-wake proxy for HTTPRoute auto-wake switching. "+
+			"Empty disables automatic HTTPRoute switching.")
+	fs.StringVar(&f.wakeServiceNamespace, "wake-service-namespace", "",
+		"Namespace of --wake-service-name. Defaults to DEVBOX_NAMESPACE when empty.")
+	fs.IntVar(&f.wakeServicePort, "wake-service-port", 8082,
+		"Service port of --wake-service-name for HTTPRoute auto-wake switching.")
 }
 
 func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
@@ -391,6 +401,9 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		AccessTCPPublicPort:              f.accessTCPPublicPort,
 		WakeBindAddress:                  f.wakeBindAddress,
 		WakeAuthToken:                    resolveWakeAuthToken(f.wakeAuthToken),
+		WakeServiceName:                  strings.TrimSpace(f.wakeServiceName),
+		WakeServiceNamespace:             resolveWakeServiceNamespace(f.wakeServiceNamespace),
+		WakeServicePort:                  int32(f.wakeServicePort),
 		DefaultIdleShutdownMinutes:       int32(f.defaultIdleShutdownMinutes),
 		MaxIdleShutdownMinutes:           int32(f.maxIdleShutdownMinutes),
 		AllowedImageRegistries:           controller.ParseStringList(f.allowedImageRegistries),
@@ -452,6 +465,13 @@ func resolveWakeAuthToken(flagVal string) string {
 	return strings.TrimSpace(os.Getenv("WAKE_AUTH_TOKEN"))
 }
 
+func resolveWakeServiceNamespace(flagVal string) string {
+	if ns := strings.TrimSpace(flagVal); ns != "" {
+		return ns
+	}
+	return strings.TrimSpace(os.Getenv("DEVBOX_NAMESPACE"))
+}
+
 func logOperatorConfig(cfg controller.Config) {
 	setupLog.Info("Loaded operator configuration",
 		"initImage", cfg.InitImage,
@@ -477,6 +497,7 @@ func logOperatorConfig(cfg controller.Config) {
 		"sshGatewayTrustedKeysKind", cfg.SSHGatewayTrustedKeysKind,
 		"wakeBindAddress", cfg.WakeBindAddress,
 		"wakeAuthEnabled", cfg.WakeAuthToken != "",
+		"wakeRouteBackend", cfg.WakeRouteBackendEnabled(),
 		"defaultIdleShutdownMinutes", cfg.DefaultIdleShutdownMinutes,
 		"maxIdleShutdownMinutes", cfg.MaxIdleShutdownMinutes,
 		"enableTenantNetworkPolicy", cfg.EnableTenantNetworkPolicy,
@@ -648,6 +669,7 @@ func registerControllers(
 			mgr.GetClient(), mgr.GetAPIReader(), cfg.WakeBindAddress,
 		)
 		wakeServer.AuthToken = cfg.WakeAuthToken
+		wakeServer.AccessDomain = cfg.AccessDomain
 		if err := wakeServer.AttachCache(ctx, mgr.GetCache()); err != nil {
 			return fmt.Errorf("attach wake server to cache: %w", err)
 		}

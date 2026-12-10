@@ -450,3 +450,182 @@ var _ = Describe("DevBox WakeServer", func() {
 		Expect(resp.Message).To(ContainSubstring("timed out"))
 	})
 })
+
+func TestWakeServerHTTPAutoWakeAndProxy(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add corev1 scheme: %v", err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Upstream-Host", r.Host)
+		w.Header().Set("X-Upstream-Path", r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello-from-devbox"))
+	}))
+	defer upstream.Close()
+	upstreamAddr := strings.TrimPrefix(upstream.URL, "http://")
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "web-box",
+			Namespace:  "wake-ns",
+			Generation: 1,
+		},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			DesiredState: devpilotv1alpha1.DesiredStateStopped,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				AutoWake: true,
+				Ports: []devpilotv1alpha1.DevBoxPort{
+					{Name: "web", Port: 8080, Protocol: ProtocolHTTP},
+				},
+			},
+		},
+		Status: devpilotv1alpha1.DevBoxStatus{
+			Phase: devpilotv1alpha1.PhaseStopped,
+		},
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(box).WithObjects(box).Build()
+	srv := NewWakeServer(fc, fc, testWakeAddr)
+	srv.AccessDomain = testAccessDomain
+	srv.PollInterval = 20 * time.Millisecond
+	srv.BackendDialTarget = func(_, _ string, _ int32) string { return upstreamAddr }
+	srv.SyncDevBoxHostIndex(box)
+
+	host := publishedHost(box, "web", testAccessDomain)
+	h := srv.Handler()
+
+	// 1. Browser HTML GET triggers wake asynchronously and returns a 503 auto-refresh HTML page.
+	browserReq := httptest.NewRequest(http.MethodGet, "http://"+host+"/dashboard", nil)
+	browserReq.Host = host
+	browserReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, browserReq)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("browser wake status = %d, want 503", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") != "3" {
+		t.Fatalf("Retry-After = %q, want 3", rec.Header().Get("Retry-After"))
+	}
+	if !strings.Contains(rec.Body.String(), `<meta http-equiv="refresh" content="3">`) {
+		t.Fatalf("browser body missing meta refresh: %s", rec.Body.String())
+	}
+
+	got := &devpilotv1alpha1.DevBox{}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(box), got); err != nil {
+		t.Fatalf("get devbox after browser wake: %v", err)
+	}
+	if got.Spec.DesiredState != devpilotv1alpha1.DesiredStateRunning {
+		t.Fatalf("DesiredState = %q, want Running", got.Spec.DesiredState)
+	}
+
+	// 2. Non-browser API request waits until Ready and proxies to the backend, preserving Host and Path.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		fresh := &devpilotv1alpha1.DevBox{}
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(box), fresh); err != nil {
+			return
+		}
+		fresh.Status.Phase = devpilotv1alpha1.PhaseRunning
+		fresh.Status.ObservedGeneration = fresh.Generation
+		upsertCondition(&fresh.Status.Conditions, ConditionReady, metav1.ConditionTrue, testWakeReadyReason, testWakeReadyMsg, fresh.Generation)
+		_ = fc.Status().Update(context.Background(), fresh)
+	}()
+
+	apiReq := httptest.NewRequest(http.MethodGet, "http://"+host+testWakeHealthzPath, nil)
+	apiReq.Host = host
+	apiReq.Header.Set("Accept", "application/json")
+	apiRec := httptest.NewRecorder()
+	h.ServeHTTP(apiRec, apiReq)
+
+	if apiRec.Code != http.StatusOK || apiRec.Body.String() != "hello-from-devbox" {
+		t.Fatalf("api wake proxy = (%d, %q), want (200, hello-from-devbox)", apiRec.Code, apiRec.Body.String())
+	}
+	if apiRec.Header().Get("X-Upstream-Host") != host || apiRec.Header().Get("X-Upstream-Path") != testWakeHealthzPath {
+		t.Fatalf("proxied host/path = (%q, %q), want (%q, %s)",
+			apiRec.Header().Get("X-Upstream-Host"), apiRec.Header().Get("X-Upstream-Path"), host, testWakeHealthzPath)
+	}
+
+	// 3. Once Ready, even a browser request is proxied directly instead of looping refresh.
+	browserReadyReq := httptest.NewRequest(http.MethodGet, "http://"+host+"/app", nil)
+	browserReadyReq.Host = host
+	browserReadyReq.Header.Set("Accept", "text/html")
+	browserReadyRec := httptest.NewRecorder()
+	h.ServeHTTP(browserReadyRec, browserReadyReq)
+	if browserReadyRec.Code != http.StatusOK || browserReadyRec.Body.String() != "hello-from-devbox" {
+		t.Fatalf("ready browser proxy = (%d, %q), want (200, hello-from-devbox)", browserReadyRec.Code, browserReadyRec.Body.String())
+	}
+
+	// 4. Control-plane /healthz on non-devbox host still answers 200 ok.
+	ctrlReq := httptest.NewRequest(http.MethodGet, testWakeHealthzPath, nil)
+	ctrlRec := httptest.NewRecorder()
+	h.ServeHTTP(ctrlRec, ctrlReq)
+	if ctrlRec.Code != http.StatusOK || ctrlRec.Body.String() != "ok\n" {
+		t.Fatalf("control-plane /healthz = (%d, %q), want (200, ok\\n)", ctrlRec.Code, ctrlRec.Body.String())
+	}
+}
+
+func TestShouldRouteToWakeProxyAndDesiredHTTPRoute(t *testing.T) {
+	t.Parallel()
+
+	cfg := Config{
+		AccessHTTPGateway:    client.ObjectKey{Namespace: "gw-ns", Name: "gw-main"},
+		AccessDomain:         testAccessDomain,
+		WakeBindAddress:      testWakeAddr,
+		WakeServiceName:      "devbox-wake",
+		WakeServiceNamespace: DefaultPrewarmNamespace,
+		WakeServicePort:      8082,
+	}
+	rec := &DevBoxReconciler{Config: cfg}
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "mybox", Namespace: "wake-ns"},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			DesiredState: devpilotv1alpha1.DesiredStateStopped,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				AutoWake: true,
+				Ports:    []devpilotv1alpha1.DevBoxPort{{Name: "web", Port: 8888, Protocol: ProtocolHTTP}},
+			},
+		},
+	}
+
+	if !shouldRouteToWakeProxy(cfg, box, nil) {
+		t.Fatal("expected Stopped autoWake DevBox to route to wake proxy")
+	}
+
+	wakeRoute := rec.desiredHTTPRoute(box, httpRouteGVK, "mybox-web", "web.dev.example.com", box.Spec.Access.Ports[0], "", true)
+	rules := wakeRoute.Object[fieldSpec].(map[string]any)[fieldRules].([]any)
+	backend := rules[0].(map[string]any)[fieldBackendRefs].([]any)[0].(map[string]any)
+	if backend[fieldName] != "devbox-wake" || backend[fieldNamespace] != DefaultPrewarmNamespace || backend[fieldPort] != int64(8082) {
+		t.Fatalf("unexpected wake backendRef: %#v", backend)
+	}
+
+	// Running + nil Pod (just woke, pod not yet created) must still route to wake proxy without panicking.
+	box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
+	if !shouldRouteToWakeProxy(cfg, box, nil) {
+		t.Fatal("expected Running DevBox with nil Pod to route to wake proxy")
+	}
+
+	// Running + Ready Pod switches back to direct DevBox Service.
+	readyPod := &corev1.Pod{
+		Status: corev1.PodStatus{
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	if shouldRouteToWakeProxy(cfg, box, readyPod) {
+		t.Fatal("expected Running Ready DevBox to route directly to DevBox Service")
+	}
+
+	directRoute := rec.desiredHTTPRoute(box, httpRouteGVK, "mybox-web", "web.dev.example.com", box.Spec.Access.Ports[0], "", false)
+	directRules := directRoute.Object[fieldSpec].(map[string]any)[fieldRules].([]any)
+	directBackend := directRules[0].(map[string]any)[fieldBackendRefs].([]any)[0].(map[string]any)
+	if directBackend[fieldName] != "mybox" || directBackend[fieldPort] != int64(8888) {
+		t.Fatalf("unexpected direct backendRef: %#v", directBackend)
+	}
+}
