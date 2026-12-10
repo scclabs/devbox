@@ -18,6 +18,7 @@ package initroot
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -790,4 +791,174 @@ func TestMonitorRecordSSHActivityTriggersImmediateFlush(t *testing.T) {
 	}
 	raw, _ := os.ReadFile(statePath)
 	t.Fatalf("expected RecordSSHActivity to trigger immediate state.json flush with reason=ssh, got %s", string(raw))
+}
+
+func writeProcNetDev(t *testing.T, procDir string, loBytes, dockerBytes, ethRx, ethTx uint64) {
+	t.Helper()
+	netDir := filepath.Join(procDir, "net")
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "Inter-|   Receive                                                |  Transmit\n" +
+		" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n" +
+		fmt.Sprintf("    lo: %d 100 0 0 0 0 0 0 %d 100 0 0 0 0 0 0\n", loBytes, loBytes) +
+		fmt.Sprintf("docker0: %d 50 0 0 0 0 0 0 %d 50 0 0 0 0 0 0\n", dockerBytes, dockerBytes) +
+		fmt.Sprintf("veth1a2b: %d 50 0 0 0 0 0 0 %d 50 0 0 0 0 0 0\n", dockerBytes, dockerBytes) +
+		fmt.Sprintf("  eth0: %d 1000 0 0 0 0 0 0 %d 800 0 0 0 0 0 0\n", ethRx, ethTx)
+	if err := os.WriteFile(filepath.Join(netDir, "dev"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMonitorDetectsPodNetworkTraffic(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	procDir := filepath.Join(dir, "proc")
+	emptyDir := filepath.Join(dir, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	m := NewMonitor(statePath)
+	m.CgroupDir = emptyDir
+	m.ProcDir = procDir
+	m.DevDir = emptyDir
+	m.PTSDir = emptyDir
+	m.RootPath = ""
+	m.Now = func() time.Time { return now }
+	m.state.StartedAt = now
+	m.state.LastActiveAt = now
+	m.state.LastActiveBy = activeReasonBoot
+
+	// Baseline sample.
+	writeProcNetDev(t, procDir, 1000, 1000, 100000, 50000)
+	m.SampleOnce()
+
+	// Huge lo/docker0/veth traffic + tiny eth0 probe noise (4 KiB over 15s) must stay idle.
+	now = now.Add(15 * time.Second)
+	writeProcNetDev(t, procDir, 1000+10<<20, 1000+10<<20, 100000+2048, 50000+2048)
+	m.SampleOnce()
+	if st := m.state; st.LastActiveBy != activeReasonBoot {
+		t.Fatalf("expected lo/docker0/probe noise to be ignored, got LastActiveBy=%q", st.LastActiveBy)
+	}
+
+	// Real download traffic on eth0 (512 KiB over 15s >= 256 KiB/15s) must trigger reason=net.
+	now = now.Add(15 * time.Second)
+	writeProcNetDev(t, procDir, 1000+10<<20, 1000+10<<20, 100000+2048+512*1024, 50000+2048)
+	m.SampleOnce()
+	st := m.state
+	if st.LastActiveBy != activeReasonNet || !st.LastActiveAt.Equal(now) {
+		t.Fatalf("expected LastActiveBy=%q at %v, got %q at %v", activeReasonNet, now, st.LastActiveBy, st.LastActiveAt)
+	}
+}
+
+func TestMonitorDetectsDockerActivity(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	dockerActPath := filepath.Join(dir, DefaultDockerActivityFile)
+	emptyDir := filepath.Join(dir, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	m := NewMonitor(statePath)
+	m.CgroupDir = emptyDir
+	m.ProcDir = emptyDir
+	m.DevDir = emptyDir
+	m.PTSDir = emptyDir
+	m.DockerActivityPath = dockerActPath
+	m.RootPath = ""
+	m.Now = func() time.Time { return now }
+	m.state.StartedAt = now
+	m.state.LastActiveAt = now
+	m.state.LastActiveBy = activeReasonBoot
+
+	// Missing activity.json degrades gracefully.
+	m.SampleOnce()
+	if st := m.state; st.LastActiveBy != activeReasonBoot {
+		t.Fatalf("missing activity.json should not mark active, got %q", st.LastActiveBy)
+	}
+
+	writeAct := func(act dockerActivitySnapshot) {
+		t.Helper()
+		raw, err := json.Marshal(act)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dockerActPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Baseline snapshot establishes prevDockerCPU/IO without triggering activity.
+	now = now.Add(15 * time.Second)
+	writeAct(dockerActivitySnapshot{
+		CPUUsec:   1_000_000,
+		IOBytes:   1_000_000,
+		UpdatedAt: now.Format(time.RFC3339Nano),
+	})
+	m.SampleOnce()
+	if st := m.state; st.LastActiveBy != activeReasonBoot {
+		t.Fatalf("baseline docker snapshot should not mark active, got %q", st.LastActiveBy)
+	}
+
+	// 2. Sibling docker cgroup CPU burst (+5s over 15s = 0.33 cores >= 0.20) -> docker-cpu.
+	now = now.Add(15 * time.Second)
+	writeAct(dockerActivitySnapshot{
+		CPUUsec:   6_000_000,
+		IOBytes:   1_001_000,
+		UpdatedAt: now.Format(time.RFC3339Nano),
+	})
+	m.SampleOnce()
+	if st := m.state; st.LastActiveBy != activeReasonDockerCPU || !st.LastActiveAt.Equal(now) {
+		t.Fatalf("expected docker-cpu at %v, got %q at %v", now, st.LastActiveBy, st.LastActiveAt)
+	}
+
+	// 3. Duplicate read of same snapshot (same updatedAt) must NOT advance LastActiveAt.
+	prevActiveAt := now
+	now = now.Add(10 * time.Second)
+	m.SampleOnce()
+	if st := m.state; !st.LastActiveAt.Equal(prevActiveAt) {
+		t.Fatalf("duplicate read should not advance LastActiveAt: got %v, want %v", st.LastActiveAt, prevActiveAt)
+	}
+
+	// 4. Sibling docker cgroup IO burst (+1 MiB over 15s) -> docker-io.
+	now = now.Add(15 * time.Second)
+	writeAct(dockerActivitySnapshot{
+		CPUUsec:   6_100_000,
+		IOBytes:   1_001_000 + 1<<20,
+		UpdatedAt: now.Format(time.RFC3339Nano),
+	})
+	m.SampleOnce()
+	if st := m.state; st.LastActiveBy != activeReasonDockerIO || !st.LastActiveAt.Equal(now) {
+		t.Fatalf("expected docker-io at %v, got %q at %v", now, st.LastActiveBy, st.LastActiveAt)
+	}
+
+	// 5. Counter reset after dockerd restart must NOT produce a false spike.
+	prevActiveAt = now
+	now = now.Add(15 * time.Second)
+	writeAct(dockerActivitySnapshot{
+		CPUUsec:   100_000,
+		IOBytes:   10_000,
+		UpdatedAt: now.Format(time.RFC3339Nano),
+	})
+	m.SampleOnce()
+	if st := m.state; !st.LastActiveAt.Equal(prevActiveAt) {
+		t.Fatalf("counter reset should not mark active: got %v, want %v", st.LastActiveAt, prevActiveAt)
+	}
+
+	// 6. Active in-flight Docker API request (e.g. docker exec / docker run -it) -> docker-api.
+	now = now.Add(15 * time.Second)
+	writeAct(dockerActivitySnapshot{
+		CPUUsec:        100_000,
+		IOBytes:        10_000,
+		ActiveRequests: 1,
+		UpdatedAt:      now.Format(time.RFC3339Nano),
+	})
+	m.SampleOnce()
+	if st := m.state; st.LastActiveBy != activeReasonDockerAPI || !st.LastActiveAt.Equal(now) {
+		t.Fatalf("expected docker-api at %v, got %q at %v", now, st.LastActiveBy, st.LastActiveAt)
+	}
 }
