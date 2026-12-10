@@ -20,9 +20,18 @@ package initroot
 
 import (
 	"math"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func statPTSEntry(path string) (ino uint64, atime time.Time, ok bool) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return 0, time.Time{}, false
+	}
+	return st.Ino, time.Unix(st.Atim.Sec, st.Atim.Nsec).UTC(), true
+}
 
 func readDiskUsage(path string) (used, total uint64, percent int) {
 	if path == "" {

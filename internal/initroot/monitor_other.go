@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 /*
 Copyright 2026 scclabs.
@@ -18,6 +18,12 @@ limitations under the License.
 
 package initroot
 
+import "time"
+
 func readDiskUsage(string) (used, total uint64, percent int) {
 	return 0, 0, 0
+}
+
+func statPTSEntry(string) (ino uint64, atime time.Time, ok bool) {
+	return 0, time.Time{}, false
 }
