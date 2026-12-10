@@ -219,8 +219,11 @@ spec:
             - --access-ssh-host={{ . }}
             {{- end }}
             {{- $wake := .Values.wake | default dict }}
+            {{- $wakeSvc := $wake.service | default dict }}
             {{- if eq (toString $wake.enabled) "true" }}
             - --wake-bind-address=:{{ $wake.port | default 8082 }}
+            - --wake-service-name={{ include "devbox.fullname" . }}-wake
+            - --wake-service-port={{ $wakeSvc.port | default 8082 }}
             {{- end }}
             {{- if .Values.webhook.enabled }}
             - --webhook-port={{ .Values.webhook.port | default 9443 }}

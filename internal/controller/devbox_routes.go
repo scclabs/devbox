@@ -102,20 +102,27 @@ const (
 	// field* are recurring keys in unstructured route objects.
 	fieldName        = "name"
 	fieldNamespace   = "namespace"
+	fieldGroup       = "group"
+	fieldKind        = "kind"
 	fieldSpec        = "spec"
 	fieldParentRefs  = "parentRefs"
 	fieldRules       = "rules"
 	fieldBackendRefs = "backendRefs"
 	fieldPort        = "port"
+	kindHTTPRoute    = "HTTPRoute"
+	kindService      = "Service"
 )
 
 var (
-	httpRouteGVK  = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "HTTPRoute"}
-	grpcRouteGVK  = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "GRPCRoute"}
-	tcpRouteGVK   = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1alpha2", Kind: "TCPRoute"}
-	gatewayGVK    = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"}
-	sshRouteGVK   = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHRoute"}
-	sshGatewayGVK = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHGateway"}
+	httpRouteGVK      = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: kindHTTPRoute}
+	grpcRouteGVK      = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "GRPCRoute"}
+	tcpRouteGVK       = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1alpha2", Kind: "TCPRoute"}
+	gatewayGVK        = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"}
+	referenceGrantGVK = schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
+	sshRouteGVK       = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHRoute"}
+	sshGatewayGVK     = schema.GroupVersionKind{Group: sshgwGroup, Version: "v1alpha1", Kind: "SSHGateway"}
+
+	wakeReferenceGrantName = "devbox-wake-routes"
 )
 
 type gatewayKeysSnapshot struct {
@@ -193,10 +200,10 @@ type routeOutcome struct {
 // error leaves the workload alone; the caller retries, and AccessReady says
 // what is wrong.
 func (r *DevBoxReconciler) reconcileRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
-	return r.reconcileRoutesWithHostKey(ctx, box, "")
+	return r.reconcileRoutesWithHostKey(ctx, box, "", nil)
 }
 
-func (r *DevBoxReconciler) reconcileRoutesWithHostKey(ctx context.Context, box *devpilotv1alpha1.DevBox, hostPublicKey string) error {
+func (r *DevBoxReconciler) reconcileRoutesWithHostKey(ctx context.Context, box *devpilotv1alpha1.DevBox, hostPublicKey string, pod *corev1.Pod) error {
 	if !r.Config.NorthboundEnabled() {
 		// Someone else may own routing and status.endpoints; touch neither.
 		return nil
@@ -207,7 +214,7 @@ func (r *DevBoxReconciler) reconcileRoutesWithHostKey(ctx context.Context, box *
 	var errs []error
 
 	if r.Config.AccessHTTPGateway.Name != "" {
-		httpPorts, out, err := r.reconcileHTTPRoutes(ctx, box)
+		httpPorts, out, err := r.reconcileHTTPRoutes(ctx, box, pod)
 		outcomes = append(outcomes, out...)
 		errs = append(errs, err)
 		maps.Copy(ports, httpPorts)
@@ -279,15 +286,17 @@ func (r *DevBoxReconciler) routeAPIAvailable(gvk schema.GroupVersionKind) bool {
 
 // reconcileHTTPRoutes applies one route per HTTP/gRPC access port and removes
 // the routes of ports that are gone. It returns the published URL per port.
-func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox) (map[string]string, []routeOutcome, error) {
+func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (map[string]string, []routeOutcome, error) {
 	httpScheme, grpcScheme := publishedSchemes(r.Config.AccessScheme)
 	domain := strings.Trim(strings.TrimSpace(r.Config.AccessDomain), ".")
+	useWakeProxy := shouldRouteToWakeProxy(r.Config, box, pod)
 
 	wanted := map[schema.GroupVersionKind][]string{}
 	var wantedAuthSecrets []string
 	ports := map[string]string{}
 	var outcomes []routeOutcome
 	var errs []error
+	var wakeGrantEnsured bool
 	for _, port := range box.Spec.Access.Ports {
 		if port.Protocol == ProtocolTCP {
 			continue
@@ -313,9 +322,16 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 		if managed {
 			wantedAuthSecrets = append(wantedAuthSecrets, authSecret)
 		}
+		if gvk == httpRouteGVK && useWakeProxy && !wakeGrantEnsured && box.Namespace != r.Config.WakeServiceNamespace {
+			if grantErr := r.ensureWakeReferenceGrant(ctx, box.Namespace); grantErr != nil {
+				errs = append(errs, grantErr)
+			} else {
+				wakeGrantEnsured = true
+			}
+		}
 		wanted[gvk] = append(wanted[gvk], name)
 		host := publishedHost(box, port.Name, domain)
-		route := r.desiredHTTPRoute(box, gvk, name, host, port, authSecret)
+		route := r.desiredHTTPRoute(box, gvk, name, host, port, authSecret, gvk == httpRouteGVK && useWakeProxy)
 		out, err := r.applyRoute(ctx, box, route, r.Config.AccessHTTPGateway, r.Config.AccessHTTPSection)
 		outcomes = append(outcomes, out)
 		if err != nil {
@@ -499,8 +515,8 @@ func routeObject(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind, name
 
 func gatewayParentRef(gw types.NamespacedName, section string) map[string]any {
 	parent := map[string]any{
-		"group":        gatewayAPIGroup,
-		"kind":         "Gateway",
+		fieldGroup:     gatewayAPIGroup,
+		fieldKind:      "Gateway",
 		fieldName:      gw.Name,
 		fieldNamespace: gw.Namespace,
 	}
@@ -512,19 +528,150 @@ func gatewayParentRef(gw types.NamespacedName, section string) map[string]any {
 
 func serviceBackendRef(serviceName string, port int32) map[string]any {
 	return map[string]any{
-		"group":   "",
-		"kind":    "Service",
-		fieldName: serviceName,
-		fieldPort: int64(port),
-		"weight":  int64(1),
+		fieldGroup: "",
+		fieldKind:  kindService,
+		fieldName:  serviceName,
+		fieldPort:  int64(port),
+		"weight":   int64(1),
 	}
+}
+
+// shouldRouteToWakeProxy reports whether HTTP routes of box should temporarily
+// point at the operator's WakeServer Service until the workload Pod is Ready.
+func shouldRouteToWakeProxy(cfg Config, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) bool {
+	if !cfg.WakeRouteBackendEnabled() || !box.Spec.Access.AutoWake {
+		return false
+	}
+	if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		return true
+	}
+	return pod == nil || !podReady(pod)
+}
+
+func wakeServiceBackendRef(cfg Config) map[string]any {
+	return map[string]any{
+		fieldGroup:     "",
+		fieldKind:      kindService,
+		fieldName:      strings.TrimSpace(cfg.WakeServiceName),
+		fieldNamespace: strings.TrimSpace(cfg.WakeServiceNamespace),
+		fieldPort:      int64(cfg.WakeServicePort),
+		"weight":       int64(1),
+	}
+}
+
+// ensureWakeReferenceGrant ensures the shared ReferenceGrant in WakeServiceNamespace
+// permits HTTPRoutes in tenantNS to reference the WakeServer Service.
+func (r *DevBoxReconciler) ensureWakeReferenceGrant(ctx context.Context, tenantNS string) error {
+	if !r.routeAPIAvailable(referenceGrantGVK) {
+		return nil
+	}
+	wakeNS := strings.TrimSpace(r.Config.WakeServiceNamespace)
+	wakeSvc := strings.TrimSpace(r.Config.WakeServiceName)
+	if wakeNS == "" || wakeSvc == "" || tenantNS == "" || tenantNS == wakeNS {
+		return nil
+	}
+
+	r.wakeGrantMu.Lock()
+	defer r.wakeGrantMu.Unlock()
+
+	key := types.NamespacedName{Namespace: wakeNS, Name: wakeReferenceGrantName}
+	for attempt := range 3 {
+		existing := &unstructured.Unstructured{}
+		existing.SetGroupVersionKind(referenceGrantGVK)
+		err := r.reader().Get(ctx, key, existing)
+		if apierrors.IsNotFound(err) {
+			grant := &unstructured.Unstructured{}
+			grant.SetGroupVersionKind(referenceGrantGVK)
+			grant.SetNamespace(wakeNS)
+			grant.SetName(wakeReferenceGrantName)
+			grant.SetLabels(map[string]string{LabelManagedBy: ValueManagedBy})
+			grant.Object[fieldSpec] = map[string]any{
+				"from": []any{
+					map[string]any{
+						fieldGroup:     gatewayAPIGroup,
+						fieldKind:      kindHTTPRoute,
+						fieldNamespace: tenantNS,
+					},
+				},
+				"to": []any{
+					map[string]any{
+						fieldGroup: "",
+						fieldKind:  kindService,
+						fieldName:  wakeSvc,
+					},
+				},
+			}
+			if createErr := r.Create(ctx, grant); createErr != nil {
+				if apierrors.IsAlreadyExists(createErr) && attempt < 2 {
+					continue
+				}
+				return fmt.Errorf("create wake ReferenceGrant %s/%s: %w", wakeNS, wakeReferenceGrantName, createErr)
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get wake ReferenceGrant %s/%s: %w", wakeNS, wakeReferenceGrantName, err)
+		}
+
+		fromList, _, _ := unstructured.NestedSlice(existing.Object, fieldSpec, "from")
+		namespaces := make([]string, 0, len(fromList)+1)
+		hasTenant := false
+		for _, item := range fromList {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if m[fieldGroup] == gatewayAPIGroup && m[fieldKind] == kindHTTPRoute {
+				if ns, _ := m[fieldNamespace].(string); ns != "" {
+					if ns == tenantNS {
+						hasTenant = true
+					}
+					if !slices.Contains(namespaces, ns) {
+						namespaces = append(namespaces, ns)
+					}
+				}
+			}
+		}
+		if hasTenant {
+			return nil
+		}
+		namespaces = append(namespaces, tenantNS)
+		slices.Sort(namespaces)
+
+		newFrom := make([]any, 0, len(namespaces))
+		for _, ns := range namespaces {
+			newFrom = append(newFrom, map[string]any{
+				fieldGroup:     gatewayAPIGroup,
+				fieldKind:      kindHTTPRoute,
+				fieldNamespace: ns,
+			})
+		}
+		existing.Object[fieldSpec] = map[string]any{
+			"from": newFrom,
+			"to": []any{
+				map[string]any{
+					fieldGroup: "",
+					fieldKind:  kindService,
+					fieldName:  wakeSvc,
+				},
+			},
+		}
+		if updateErr := r.Update(ctx, existing); updateErr != nil {
+			if apierrors.IsConflict(updateErr) && attempt < 2 {
+				continue
+			}
+			return fmt.Errorf("update wake ReferenceGrant %s/%s: %w", wakeNS, wakeReferenceGrantName, updateErr)
+		}
+		return nil
+	}
+	return fmt.Errorf("update wake ReferenceGrant %s/%s: exceeded conflict retries", wakeNS, wakeReferenceGrantName)
 }
 
 // desiredHTTPRoute renders the route for one HTTP or gRPC access port. Fields
 // the API server would default (group, kind, weight) are spelled out so the
 // applied intent equals the stored object and a re-apply is a no-op.
 func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk schema.GroupVersionKind,
-	name, host string, port devpilotv1alpha1.DevBoxPort, authSecretName string) *unstructured.Unstructured {
+	name, host string, port devpilotv1alpha1.DevBoxPort, authSecretName string, useWakeProxy bool) *unstructured.Unstructured {
 	obj := routeObject(box, gvk, name, routeVisibility(port.Visibility))
 	if mode := portAuthModeAnnotation(port.Auth); mode != "" && authSecretName != "" {
 		ann := obj.GetAnnotations()
@@ -542,6 +689,9 @@ func (r *DevBoxReconciler) desiredHTTPRoute(box *devpilotv1alpha1.DevBox, gvk sc
 	}
 	parent := gatewayParentRef(r.Config.AccessHTTPGateway, r.Config.AccessHTTPSection)
 	backend := serviceBackendRef(box.Name, port.Port)
+	if useWakeProxy {
+		backend = wakeServiceBackendRef(r.Config)
+	}
 	rule := map[string]any{fieldBackendRefs: []any{backend}}
 	if gvk == httpRouteGVK {
 		rule["matches"] = []any{map[string]any{

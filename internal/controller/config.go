@@ -146,6 +146,13 @@ type Config struct {
 	// WakeAuthToken optionally requires "Authorization: Bearer <token>" on
 	// POST /wake/{namespace}/{name} requests. Empty disables token auth.
 	WakeAuthToken string
+	// WakeServiceName, WakeServiceNamespace, and WakeServicePort identify the
+	// ClusterIP Service fronting WakeServer. When set alongside WakeBindAddress,
+	// HTTPRoutes of non-ready autoWake DevBoxes are routed here so incoming HTTP
+	// traffic wakes the instance automatically.
+	WakeServiceName      string
+	WakeServiceNamespace string
+	WakeServicePort      int32
 
 	// DefaultIdleShutdownMinutes is the cluster-wide default idle shutdown
 	// duration applied when spec.lifecycle.idleShutdownMinutes is omitted or 0.
@@ -908,6 +915,9 @@ func (c Config) validateV090Config() error {
 			errs = append(errs, fmt.Errorf("invalid wake bind address %q: port must be between 1 and 65535", c.WakeBindAddress))
 		}
 	}
+	if strings.TrimSpace(c.WakeServiceName) != "" && (c.WakeServicePort < 1 || c.WakeServicePort > 65535) {
+		errs = append(errs, fmt.Errorf("invalid wake service port %d: must be between 1 and 65535", c.WakeServicePort))
+	}
 	for resName, runtimeClass := range c.GPUResources {
 		rName := string(resName)
 		if strings.TrimSpace(rName) == "" || strings.ContainsAny(rName, whitespaceChars) {
@@ -1244,6 +1254,15 @@ func (c Config) EffectiveIdleShutdownMinutes(specMinutes int32) int32 {
 func (c Config) WakeProxyEnabled() bool {
 	addr := strings.TrimSpace(c.WakeBindAddress)
 	return addr != "" && addr != "0"
+}
+
+// WakeRouteBackendEnabled reports whether HTTPRoutes of non-ready autoWake
+// DevBoxes should be temporarily routed to the WakeServer Service.
+func (c Config) WakeRouteBackendEnabled() bool {
+	return c.WakeProxyEnabled() &&
+		strings.TrimSpace(c.WakeServiceName) != "" &&
+		strings.TrimSpace(c.WakeServiceNamespace) != "" &&
+		c.WakeServicePort > 0
 }
 
 // ImageRegistryAllowed reports whether image is allowed by Config.AllowedImageRegistries.
