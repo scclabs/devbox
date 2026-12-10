@@ -48,6 +48,8 @@ const (
 	testWakeWebURL      = "https://web-dev-1-team-a.dev.example.com/"
 	testWakeReadyReason = "PodReady"
 	testWakeReadyMsg    = "ready"
+	testWakeNS          = "wake-ns"
+	testWakePortName    = "web"
 )
 
 func decodeWakeResponse(t *testing.T, rec *httptest.ResponseRecorder) WakeResponse {
@@ -474,7 +476,7 @@ func TestWakeServerHTTPAutoWakeAndProxy(t *testing.T) {
 	box := &devpilotv1alpha1.DevBox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "web-box",
-			Namespace:  "wake-ns",
+			Namespace:  testWakeNS,
 			Generation: 1,
 		},
 		Spec: devpilotv1alpha1.DevBoxSpec{
@@ -482,7 +484,7 @@ func TestWakeServerHTTPAutoWakeAndProxy(t *testing.T) {
 			Access: devpilotv1alpha1.DevBoxAccess{
 				AutoWake: true,
 				Ports: []devpilotv1alpha1.DevBoxPort{
-					{Name: "web", Port: 8080, Protocol: ProtocolHTTP},
+					{Name: testWakePortName, Port: 8080, Protocol: ProtocolHTTP},
 				},
 			},
 		},
@@ -498,7 +500,7 @@ func TestWakeServerHTTPAutoWakeAndProxy(t *testing.T) {
 	srv.BackendDialTarget = func(_, _ string, _ int32) string { return upstreamAddr }
 	srv.SyncDevBoxHostIndex(box)
 
-	host := publishedHost(box, "web", testAccessDomain)
+	host := publishedHost(box, testWakePortName, testAccessDomain)
 	h := srv.Handler()
 
 	// 1. Browser HTML GET triggers wake asynchronously and returns a 503 auto-refresh HTML page.
@@ -585,12 +587,12 @@ func TestShouldRouteToWakeProxyAndDesiredHTTPRoute(t *testing.T) {
 	}
 	rec := &DevBoxReconciler{Config: cfg}
 	box := &devpilotv1alpha1.DevBox{
-		ObjectMeta: metav1.ObjectMeta{Name: "mybox", Namespace: "wake-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "mybox", Namespace: testWakeNS},
 		Spec: devpilotv1alpha1.DevBoxSpec{
 			DesiredState: devpilotv1alpha1.DesiredStateStopped,
 			Access: devpilotv1alpha1.DevBoxAccess{
 				AutoWake: true,
-				Ports:    []devpilotv1alpha1.DevBoxPort{{Name: "web", Port: 8888, Protocol: ProtocolHTTP}},
+				Ports:    []devpilotv1alpha1.DevBoxPort{{Name: testWakePortName, Port: 8888, Protocol: ProtocolHTTP}},
 			},
 		},
 	}
@@ -627,5 +629,158 @@ func TestShouldRouteToWakeProxyAndDesiredHTTPRoute(t *testing.T) {
 	directBackend := directRules[0].(map[string]any)[fieldBackendRefs].([]any)[0].(map[string]any)
 	if directBackend[fieldName] != "mybox" || directBackend[fieldPort] != int64(8888) {
 		t.Fatalf("unexpected direct backendRef: %#v", directBackend)
+	}
+}
+
+func TestWakeServerGuardrailsUserStoppedBackgroundAndCooldown(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add devbox scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add corev1 scheme: %v", err)
+	}
+
+	// 1. UserStopped must not be woken by POST /wake or HTTP browser navigation.
+	userStopped := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "manual-box", Namespace: testWakeNS, Generation: 1},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			DesiredState: devpilotv1alpha1.DesiredStateStopped,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				AutoWake: true,
+				Ports:    []devpilotv1alpha1.DevBoxPort{{Name: testWakePortName, Port: 8888, Protocol: ProtocolHTTP}},
+			},
+		},
+		Status: devpilotv1alpha1.DevBoxStatus{
+			Phase:      devpilotv1alpha1.PhaseStopped,
+			StopReason: devpilotv1alpha1.StopReasonUserStopped,
+		},
+	}
+
+	// 2. IdleTimeout within stop cooldown must not wake; after cooldown it wakes.
+	recentStop := metav1.NewTime(time.Now().Add(-5 * time.Second))
+	cooldownBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "cool-box", Namespace: testWakeNS, Generation: 1},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			DesiredState: devpilotv1alpha1.DesiredStateStopped,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				AutoWake: true,
+				Ports:    []devpilotv1alpha1.DevBoxPort{{Name: testWakePortName, Port: 8888, Protocol: ProtocolHTTP}},
+			},
+		},
+		Status: devpilotv1alpha1.DevBoxStatus{
+			Phase:      devpilotv1alpha1.PhaseStopped,
+			StopReason: devpilotv1alpha1.StopReasonIdleTimeout,
+			StoppedAt:  &recentStop,
+		},
+	}
+
+	// 3. IdleTimeout past cooldown: background browser requests (Jupyter polling / WS)
+	// must NOT wake, while a real browser navigation wakes it.
+	oldStop := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	idleBox := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "idle-box", Namespace: testWakeNS, Generation: 1},
+		Spec: devpilotv1alpha1.DevBoxSpec{
+			DesiredState: devpilotv1alpha1.DesiredStateStopped,
+			Access: devpilotv1alpha1.DevBoxAccess{
+				AutoWake: true,
+				Ports:    []devpilotv1alpha1.DevBoxPort{{Name: testWakePortName, Port: 8888, Protocol: ProtocolHTTP}},
+			},
+		},
+		Status: devpilotv1alpha1.DevBoxStatus{
+			Phase:      devpilotv1alpha1.PhaseStopped,
+			StopReason: devpilotv1alpha1.StopReasonIdleTimeout,
+			StoppedAt:  &oldStop,
+		},
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(userStopped, cooldownBox, idleBox).
+		WithObjects(userStopped, cooldownBox, idleBox).Build()
+	srv := NewWakeServer(fc, fc, testWakeAddr)
+	srv.AccessDomain = testAccessDomain
+	srv.StopCooldown = 30 * time.Second
+	srv.SyncDevBoxHostIndex(userStopped)
+	srv.SyncDevBoxHostIndex(cooldownBox)
+	srv.SyncDevBoxHostIndex(idleBox)
+	h := srv.Handler()
+
+	// Verify UserStopped rejected on POST /wake and HTTP browser.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/wake/wake-ns/manual-box", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST /wake on UserStopped = %d, want 409", rec.Code)
+	}
+	manualHost := publishedHost(userStopped, testWakePortName, testAccessDomain)
+	manualBrowser := httptest.NewRequest(http.MethodGet, "http://"+manualHost+"/", nil)
+	manualBrowser.Host = manualHost
+	manualBrowser.Header.Set("Accept", "text/html")
+	manualBrowser.Header.Set("Sec-Fetch-Mode", "navigate")
+	manualRec := httptest.NewRecorder()
+	h.ServeHTTP(manualRec, manualBrowser)
+	if manualRec.Code != http.StatusConflict || strings.Contains(manualRec.Body.String(), "http-equiv=\"refresh\"") {
+		t.Fatalf("browser on UserStopped = (%d, %q), want 409 without meta refresh", manualRec.Code, manualRec.Body.String())
+	}
+
+	// Verify StopCooldown defers wake.
+	coolRec := httptest.NewRecorder()
+	h.ServeHTTP(coolRec, httptest.NewRequest(http.MethodPost, "/wake/wake-ns/cool-box", nil))
+	if coolRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /wake during cooldown = %d, want 503", coolRec.Code)
+	}
+
+	// Verify background Jupyter/XHR/WS requests do NOT wake idleBox.
+	idleHost := publishedHost(idleBox, testWakePortName, testAccessDomain)
+	bgRequests := []func() *http.Request{
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodGet, "http://"+idleHost+"/api/sessions", nil)
+			r.Host = idleHost
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+			r.Header.Set("Sec-Fetch-Dest", "empty")
+			return r
+		},
+		func() *http.Request {
+			r := httptest.NewRequest(http.MethodGet, "http://"+idleHost+"/api/kernels/1/channels", nil)
+			r.Host = idleHost
+			r.Header.Set("Upgrade", "websocket")
+			r.Header.Set("Connection", "Upgrade")
+			r.Header.Set("Origin", "https://"+idleHost)
+			return r
+		},
+	}
+	for i, mk := range bgRequests {
+		bgRec := httptest.NewRecorder()
+		h.ServeHTTP(bgRec, mk())
+		if bgRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("background request #%d status = %d, want 503", i, bgRec.Code)
+		}
+	}
+	stillStopped := &devpilotv1alpha1.DevBox{}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(idleBox), stillStopped); err != nil {
+		t.Fatalf("get idleBox: %v", err)
+	}
+	if stillStopped.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped {
+		t.Fatalf("idleBox DesiredState = %q after background requests, want Stopped", stillStopped.Spec.DesiredState)
+	}
+
+	// Verify genuine browser navigation DOES wake idleBox.
+	navReq := httptest.NewRequest(http.MethodGet, "http://"+idleHost+"/lab", nil)
+	navReq.Host = idleHost
+	navReq.Header.Set("Accept", "text/html")
+	navReq.Header.Set("Sec-Fetch-Mode", "navigate")
+	navReq.Header.Set("Sec-Fetch-Dest", "document")
+	navRec := httptest.NewRecorder()
+	h.ServeHTTP(navRec, navReq)
+	if navRec.Code != http.StatusServiceUnavailable || !strings.Contains(navRec.Body.String(), `<meta http-equiv="refresh" content="3">`) {
+		t.Fatalf("genuine browser navigation = (%d, %q), want 503 with meta refresh", navRec.Code, navRec.Body.String())
+	}
+	woken := &devpilotv1alpha1.DevBox{}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(idleBox), woken); err != nil {
+		t.Fatalf("get idleBox after navigation: %v", err)
+	}
+	if woken.Spec.DesiredState != devpilotv1alpha1.DesiredStateRunning {
+		t.Fatalf("idleBox DesiredState = %q after navigation, want Running", woken.Spec.DesiredState)
 	}
 }
