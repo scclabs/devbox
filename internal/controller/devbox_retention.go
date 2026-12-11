@@ -230,10 +230,7 @@ func (r *DevBoxReconciler) shutdownIfIdleWithPod(
 	// is going down: once the pod is gone the phase is Stopped, and settling
 	// the ledger there would record the run as a user stop unless stopReason
 	// is preserved.
-	closeSegment(box, now, devpilotv1alpha1.EndReasonIdleTimeout)
-	// settleMetering already ran for this reconcile, so derive the updated total
-	// here rather than waiting for the next pass.
-	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
+	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonIdleTimeout)
 	message := fmt.Sprintf("No activity for %d minutes; shutting the devbox down", minutes)
 	box.Status.StopReason = devpilotv1alpha1.StopReasonIdleTimeout
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -289,8 +286,7 @@ func (r *DevBoxReconciler) shutdownIfMaxRunDuration(ctx context.Context, box *de
 	if err := r.setDesiredStateStopped(ctx, box); err != nil {
 		return false, err
 	}
-	closeSegment(box, now, devpilotv1alpha1.EndReasonMaxRunDuration)
-	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
+	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonMaxRunDuration)
 	message := fmt.Sprintf("Maximum run duration of %d minutes reached; shutting the devbox down", maxMinutes)
 	box.Status.StopReason = devpilotv1alpha1.StopReasonMaxRunDuration
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -320,8 +316,7 @@ func (r *DevBoxReconciler) shutdownIfAutoStopAt(ctx context.Context, box *devpil
 	if err := r.setDesiredStateStopped(ctx, box); err != nil {
 		return false, err
 	}
-	closeSegment(box, now, devpilotv1alpha1.EndReasonScheduled)
-	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
+	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonScheduled)
 	message := fmt.Sprintf("Scheduled auto-stop time %s reached; shutting the devbox down", autoStop.Format(time.RFC3339))
 	box.Status.StopReason = devpilotv1alpha1.StopReasonScheduled
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -349,8 +344,7 @@ func (r *DevBoxReconciler) shutdownIfStopCron(ctx context.Context, box *devpilot
 		return false, err
 	}
 	r.recordRVFence(box)
-	closeSegment(box, now, devpilotv1alpha1.EndReasonScheduled)
-	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
+	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonScheduled)
 	message := fmt.Sprintf("Scheduled stop window (%s) reached; shutting the devbox down", strings.TrimSpace(box.Spec.Lifecycle.Schedule.StopCron))
 	box.Status.StopReason = devpilotv1alpha1.StopReasonScheduled
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -563,8 +557,7 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	// A devbox that reached its release time without going through settleMetering
 	// still gets a closed ledger line, so downstream metering never sees a run
 	// that never ended.
-	closeSegment(box, now, devpilotv1alpha1.EndReasonReleased)
-	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
+	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonReleased)
 
 	name := fresh.Status.RootDiskPVC
 	if name == "" {

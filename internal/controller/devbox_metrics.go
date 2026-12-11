@@ -79,17 +79,39 @@ var (
 		},
 	}, []string{"mode"})
 
+	devboxMeteringUsageSecondsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "devbox_metering_usage_seconds_total",
+		Help: "Cumulative closed DevBox usage duration in seconds by namespace and end reason.",
+	}, []string{fieldNamespace, "end_reason"})
+
+	devboxMeteringDeliveryTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "devbox_metering_delivery_total",
+		Help: "Total number of external metering segment delivery attempts by sink and result.",
+	}, []string{"sink", "result"})
+
+	devboxMeteringDroppedSegmentsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "devbox_metering_dropped_segments_total",
+		Help: "Total number of closed metering segments dropped when status.pendingSegments exceeded its cap.",
+	}, []string{fieldNamespace})
+
 	devboxInstancesDesc = prometheus.NewDesc(
 		"devbox_instances",
 		"Current number of DevBox instances by namespace, phase, and stop reason.",
-		[]string{"namespace", "phase", "stop_reason"},
+		[]string{fieldNamespace, "phase", "stop_reason"},
 		nil,
 	)
 
 	devboxAllocatedResourcesDesc = prometheus.NewDesc(
 		"devbox_allocated_resources",
 		"Total resources allocated to Running and Starting DevBoxes by namespace and resource.",
-		[]string{"namespace", "resource"},
+		[]string{fieldNamespace, "resource"},
+		nil,
+	)
+
+	devboxMeteringPendingSegmentsDesc = prometheus.NewDesc(
+		"devbox_metering_pending_segments",
+		"Current number of closed metering segments awaiting external sink acknowledgement by namespace.",
+		[]string{fieldNamespace},
 		nil,
 	)
 
@@ -142,6 +164,9 @@ func registerStaticMetrics() {
 			devboxLifecycleEventsTotal,
 			devboxCommitDurationSeconds,
 			devboxCommitLayerBytes,
+			devboxMeteringUsageSecondsTotal,
+			devboxMeteringDeliveryTotal,
+			devboxMeteringDroppedSegmentsTotal,
 		)
 	})
 }
@@ -163,6 +188,45 @@ func RecordLifecycleEvent(event string) {
 		return
 	}
 	devboxLifecycleEventsTotal.WithLabelValues(event).Inc()
+}
+
+// RecordMeteringUsage increments devbox_metering_usage_seconds_total when a segment closes.
+func RecordMeteringUsage(namespace string, reason devpilotv1alpha1.SegmentEndReason, seconds int64) {
+	if seconds <= 0 {
+		return
+	}
+	if namespace == "" {
+		namespace = metricUnknownLabel
+	}
+	endReason := strings.TrimSpace(string(reason))
+	if endReason == "" {
+		endReason = metricUnknownLabel
+	}
+	devboxMeteringUsageSecondsTotal.WithLabelValues(namespace, endReason).Add(float64(seconds))
+}
+
+// RecordMeteringDelivery increments devbox_metering_delivery_total for sink delivery attempts.
+func RecordMeteringDelivery(sinkName string, err error) {
+	sinkName = strings.TrimSpace(sinkName)
+	if sinkName == "" {
+		sinkName = metricUnknownLabel
+	}
+	result := "success"
+	if err != nil {
+		result = "error"
+	}
+	devboxMeteringDeliveryTotal.WithLabelValues(sinkName, result).Inc()
+}
+
+// RecordMeteringDropped increments devbox_metering_dropped_segments_total when outbox overflows.
+func RecordMeteringDropped(namespace string, count int) {
+	if count <= 0 {
+		return
+	}
+	if namespace == "" {
+		namespace = metricUnknownLabel
+	}
+	devboxMeteringDroppedSegmentsTotal.WithLabelValues(namespace).Add(float64(count))
 }
 
 // ObserveStartupDuration records a DevBox startup duration labeled by image cache state.
@@ -209,6 +273,7 @@ type DevBoxStateCollector struct {
 	boxes           map[types.NamespacedName]boxMetricState
 	instanceCounts  map[instanceMetricKey]int64
 	allocatedTotals map[resourceMetricKey]*resourceMetricTotal
+	pendingSegments map[string]int64
 	templates       map[string]map[corev1.ResourceName]float64
 	byTemplate      map[string]map[types.NamespacedName]struct{}
 	prewarms        map[string][4]int32
@@ -219,6 +284,7 @@ type boxMetricState struct {
 	active         bool
 	hasExplicitRes bool
 	templateName   string
+	pendingCount   int64
 	explicitAlloc  map[corev1.ResourceName]float64
 	appliedAlloc   map[corev1.ResourceName]float64
 }
@@ -242,6 +308,7 @@ func NewEventDrivenDevBoxStateCollector() *DevBoxStateCollector {
 		boxes:           make(map[types.NamespacedName]boxMetricState),
 		instanceCounts:  make(map[instanceMetricKey]int64),
 		allocatedTotals: make(map[resourceMetricKey]*resourceMetricTotal),
+		pendingSegments: make(map[string]int64),
 		templates:       make(map[string]map[corev1.ResourceName]float64),
 		byTemplate:      make(map[string]map[types.NamespacedName]struct{}),
 		prewarms:        make(map[string][4]int32),
@@ -398,6 +465,7 @@ func (c *DevBoxStateCollector) OnDevBoxAddOrUpdate(box *devpilotv1alpha1.DevBox)
 		active:         active,
 		hasExplicitRes: hasExplicit,
 		templateName:   tplName,
+		pendingCount:   int64(len(box.Status.PendingSegments)),
 		explicitAlloc:  explicitAlloc,
 	}
 	if active {
@@ -423,6 +491,7 @@ func boxMetricStateEqual(a, b boxMetricState) bool {
 		a.active == b.active &&
 		a.hasExplicitRes == b.hasExplicitRes &&
 		a.templateName == b.templateName &&
+		a.pendingCount == b.pendingCount &&
 		maps.Equal(a.explicitAlloc, b.explicitAlloc) &&
 		maps.Equal(a.appliedAlloc, b.appliedAlloc)
 }
@@ -497,6 +566,9 @@ func (c *DevBoxStateCollector) refreshTemplateDependentsLocked(tplName string) {
 func (c *DevBoxStateCollector) addBoxLocked(key types.NamespacedName, st boxMetricState) {
 	c.boxes[key] = st
 	c.instanceCounts[st.ik]++
+	if st.pendingCount > 0 {
+		c.pendingSegments[key.Namespace] += st.pendingCount
+	}
 	if st.templateName != "" {
 		if c.byTemplate[st.templateName] == nil {
 			c.byTemplate[st.templateName] = make(map[types.NamespacedName]struct{})
@@ -511,6 +583,13 @@ func (c *DevBoxStateCollector) removeBoxLocked(key types.NamespacedName, st boxM
 		delete(c.instanceCounts, st.ik)
 	} else {
 		c.instanceCounts[st.ik] = n
+	}
+	if st.pendingCount > 0 {
+		if rem := c.pendingSegments[key.Namespace] - st.pendingCount; rem <= 0 {
+			delete(c.pendingSegments, key.Namespace)
+		} else {
+			c.pendingSegments[key.Namespace] = rem
+		}
 	}
 	if st.templateName != "" {
 		if deps := c.byTemplate[st.templateName]; deps != nil {
@@ -573,6 +652,7 @@ func (c *DevBoxStateCollector) OnImagePrewarmDelete(name string) {
 func (c *DevBoxStateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- devboxInstancesDesc
 	ch <- devboxAllocatedResourcesDesc
+	ch <- devboxMeteringPendingSegmentsDesc
 	ch <- devboxImagePrewarmNodesDesc
 }
 
@@ -607,11 +687,18 @@ func (c *DevBoxStateCollector) collectFromCache(ch chan<- prometheus.Metric) {
 			allocated[k] = tot.sum
 		}
 	}
+	pending := make(map[string]float64, len(c.pendingSegments))
+	for ns, n := range c.pendingSegments {
+		if n > 0 {
+			pending[ns] = float64(n)
+		}
+	}
 	prewarms := make(map[string][4]int32, len(c.prewarms))
 	maps.Copy(prewarms, c.prewarms)
 	c.mu.RUnlock()
 
 	emitDevBoxGauges(ch, instances, allocated)
+	emitPendingSegmentsGauges(ch, pending)
 	emitImagePrewarmGauges(ch, prewarms)
 }
 
@@ -635,6 +722,7 @@ func (c *DevBoxStateCollector) collectDevBoxes(ctx context.Context, ch chan<- pr
 
 	instances := make(map[instanceMetricKey]float64)
 	allocated := make(map[resourceMetricKey]float64)
+	pending := make(map[string]float64)
 	tplCache := map[string]corev1.ResourceList{}
 
 	for i := range list.Items {
@@ -649,6 +737,9 @@ func (c *DevBoxStateCollector) collectDevBoxes(ctx context.Context, ch chan<- pr
 			stopReason: string(box.Status.StopReason),
 		}
 		instances[ik]++
+		if n := len(box.Status.PendingSegments); n > 0 {
+			pending[box.Namespace] += float64(n)
+		}
 
 		if box.Status.Phase != devpilotv1alpha1.PhaseRunning && box.Status.Phase != devpilotv1alpha1.PhaseStarting {
 			continue
@@ -680,6 +771,26 @@ func (c *DevBoxStateCollector) collectDevBoxes(ctx context.Context, ch chan<- pr
 	}
 
 	emitDevBoxGauges(ch, instances, allocated)
+	emitPendingSegmentsGauges(ch, pending)
+}
+
+func emitPendingSegmentsGauges(ch chan<- prometheus.Metric, pending map[string]float64) {
+	if len(pending) == 0 {
+		return
+	}
+	namespaces := make([]string, 0, len(pending))
+	for ns := range pending {
+		namespaces = append(namespaces, ns)
+	}
+	slices.Sort(namespaces)
+	for _, ns := range namespaces {
+		ch <- prometheus.MustNewConstMetric(
+			devboxMeteringPendingSegmentsDesc,
+			prometheus.GaugeValue,
+			pending[ns],
+			ns,
+		)
+	}
 }
 
 func emitDevBoxGauges(

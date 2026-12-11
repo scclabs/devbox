@@ -2449,11 +2449,62 @@ spec:
               activeImageDigest:
                 description: activeImageDigest pins the immutable base digest (repo@sha256:...).
                 type: string
+              activeSegment:
+                description: |-
+                  activeSegment holds the currently running metering interval. It is nil
+                  whenever the DevBox is not running.
+                properties:
+                  durationSeconds:
+                    description: durationSeconds is the closed duration in seconds.
+                    format: int64
+                    type: integer
+                  endReason:
+                    description: endReason closes the segment.
+                    enum:
+                    - UserStopped
+                    - IdleTimeout
+                    - Preempted
+                    - MaxRunDuration
+                    - Scheduled
+                    - NodeFailure
+                    - Released
+                    type: string
+                  endTime:
+                    description: endTime is when the segment closed; empty while running.
+                    format: date-time
+                    type: string
+                  id:
+                    description: id is monotonically increasing per DevBox.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  nodeName:
+                    description: nodeName is the node the segment ran on.
+                    type: string
+                  resources:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      resources snapshots the effective container resource limits (or requests)
+                      allocated during this running segment so billing remains accurate across resizes.
+                    type: object
+                  startTime:
+                    description: startTime is when the segment opened.
+                    format: date-time
+                    type: string
+                required:
+                - id
+                - startTime
+                type: object
               archivedUsageSeconds:
                 description: |-
-                  archivedUsageSeconds accumulates the closed durations of usage segments
-                  trimmed from status.segments once the 32-entry window is exceeded, so
-                  totalUsageSeconds remains strictly monotonic over the DevBox lifetime.
+                  archivedUsageSeconds is deprecated; closed segment durations are now
+                  accumulated directly into totalUsageSeconds. Retained for backward
+                  compatibility with legacy status.segments trimming.
                 format: int64
                 type: integer
               conditions:
@@ -2619,6 +2670,13 @@ spec:
                   can prefer the node with a warm containerd image cache. It is retained
                   across stops and cleared on root disk reset.
                 type: string
+              lastSegmentID:
+                description: |-
+                  lastSegmentID is the monotonically increasing sequence number of the
+                  most recently opened metering segment, preserved even after closed
+                  segments are flushed to an external sink.
+                format: int64
+                type: integer
               message:
                 description: message explains the current phase.
                 type: string
@@ -2639,6 +2697,64 @@ spec:
                 description: pendingRebaseImage is applied and upper/ cleared on the
                   next start.
                 type: string
+              pendingSegments:
+                description: |-
+                  pendingSegments is a bounded outbox of closed metering segments awaiting
+                  acknowledgement from the configured external metering sink. In steady
+                  state (or when no external sink is configured) it is empty.
+                items:
+                  description: UsageSegment is one running interval recorded for resource
+                    metering.
+                  properties:
+                    durationSeconds:
+                      description: durationSeconds is the closed duration in seconds.
+                      format: int64
+                      type: integer
+                    endReason:
+                      description: endReason closes the segment.
+                      enum:
+                      - UserStopped
+                      - IdleTimeout
+                      - Preempted
+                      - MaxRunDuration
+                      - Scheduled
+                      - NodeFailure
+                      - Released
+                      type: string
+                    endTime:
+                      description: endTime is when the segment closed; empty while
+                        running.
+                      format: date-time
+                      type: string
+                    id:
+                      description: id is monotonically increasing per DevBox.
+                      format: int64
+                      minimum: 1
+                      type: integer
+                    nodeName:
+                      description: nodeName is the node the segment ran on.
+                      type: string
+                    resources:
+                      additionalProperties:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      description: |-
+                        resources snapshots the effective container resource limits (or requests)
+                        allocated during this running segment so billing remains accurate across resizes.
+                      type: object
+                    startTime:
+                      description: startTime is when the segment opened.
+                      format: date-time
+                      type: string
+                  required:
+                  - id
+                  - startTime
+                  type: object
+                maxItems: 16
+                type: array
               phase:
                 description: phase is the lifecycle phase.
                 enum:
@@ -2685,9 +2801,9 @@ spec:
                 type: string
               segments:
                 description: |-
-                  segments is the metering ledger, newest last. At most 32 recent usage
-                  segments are retained (older closed segments are folded into
-                  archivedUsageSeconds for scale and memory efficiency).
+                  segments is deprecated and retained only during migration when
+                  --metering-legacy-segments-max > 0. Prefer activeSegment and the
+                  external metering sink (webhook/event) for billing ledgers.
                 items:
                   description: UsageSegment is one running interval recorded for resource
                     metering.
@@ -2775,8 +2891,9 @@ spec:
                 format: date-time
                 type: string
               totalUsageSeconds:
-                description: totalUsageSeconds aggregates archivedUsageSeconds plus
-                  closed usage segments.
+                description: |-
+                  totalUsageSeconds is the strictly monotonic cumulative duration in
+                  seconds of all closed running segments over the DevBox lifetime.
                 format: int64
                 type: integer
             type: object

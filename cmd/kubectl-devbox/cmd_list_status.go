@@ -435,8 +435,17 @@ func renderMeteringSection(writeKV func(k, v string), box *devpilotv1alpha1.DevB
 	if box.Status.ArchivedUsageSeconds > 0 {
 		details = append(details, "archived="+formatUsageSeconds(box.Status.ArchivedUsageSeconds))
 	}
-	if n := len(box.Status.Segments); n > 0 {
+	if box.Status.LastSegmentID > 0 {
+		details = append(details, fmt.Sprintf("segments=%d", box.Status.LastSegmentID))
+	} else if n := len(box.Status.Segments); n > 0 {
 		details = append(details, fmt.Sprintf("segments=%d", n))
+	}
+	if n := len(box.Status.PendingSegments); n > 0 {
+		details = append(details, fmt.Sprintf("pending=%d", n))
+	}
+	if seg := box.Status.ActiveSegment; seg != nil && seg.EndTime == nil && !seg.StartTime.IsZero() {
+		details = append(details, "active since "+seg.StartTime.UTC().Format(time.RFC3339))
+	} else if n := len(box.Status.Segments); n > 0 {
 		last := box.Status.Segments[n-1]
 		if last.EndTime == nil && !last.StartTime.IsZero() {
 			details = append(details, "active since "+last.StartTime.UTC().Format(time.RFC3339))

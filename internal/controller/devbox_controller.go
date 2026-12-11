@@ -45,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/metering"
 )
 
 const (
@@ -88,6 +89,9 @@ type DevBoxReconciler struct {
 	// DiagnosticsPool executes runtime diagnostics probes asynchronously off the
 	// reconcile goroutines. Nil falls back to synchronous DiagnosticsChecker.
 	DiagnosticsPool *DiagnosticsPool
+	// MeteringDispatcher drains status.pendingSegments asynchronously into an
+	// external metering sink. Nil disables external delivery.
+	MeteringDispatcher *metering.Dispatcher
 	// NodeIndex provides O(1) image locality lookups across cluster nodes. Nil
 	// falls back to listing nodes from the cache.
 	NodeIndex *NodeImageIndex
@@ -234,22 +238,7 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !box.DeletionTimestamp.IsZero() {
-		r.DiagnosticsPool.Forget(req.NamespacedName)
-		r.clearSSHSecretCache(box)
-		if err := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); err != nil {
-			return ctrl.Result{}, err
-		}
-		if len(box.Finalizers) > 0 {
-			original := box.DeepCopy()
-			box.Status.Message = "Deleting devbox resources"
-			r.setCondition(box, ConditionReady, metav1ConditionFalse, "Terminating", box.Status.Message)
-			if err := r.patchStatus(ctx, original, box); err != nil && !isNotFound(err) {
-				return ctrl.Result{}, err
-			}
-		}
-		// The pod and the claim carry owner references, so garbage collection
-		// releases the disk without help from the controller.
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.handleDeletion(ctx, req.NamespacedName, box)
 	}
 
 	effective, err := ResolveEffectiveDevBox(ctx, r.Client, box)
@@ -263,6 +252,9 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			r.settleMetering(ctx, box, timeNow())
 			if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
 				return ctrl.Result{}, statusErr
+			}
+			if len(box.Status.PendingSegments) > 0 {
+				r.MeteringDispatcher.Enqueue(req.NamespacedName)
 			}
 		}
 		return ctrl.Result{}, err
@@ -323,8 +315,7 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if released {
 		// Record the closed segment and release message before persisting
 		// status so an incomplete release still leaves an accurate audit trail.
-		closeSegment(effective, now, devpilotv1alpha1.EndReasonReleased)
-		effective.Status.TotalUsageSeconds = totalUsageSeconds(effective)
+		r.closeMeteringSegment(effective, now, devpilotv1alpha1.EndReasonReleased)
 		effective.Status.Message = "The devbox was not started within its retention window and is released"
 	}
 
@@ -333,11 +324,48 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return result, statusErr
 	}
 	if released {
+		if flushErr := r.MeteringDispatcher.FlushBox(ctx, box); flushErr != nil {
+			log.Error(flushErr, "Failed to flush DevBox metering segments before release", "devbox", box.Name)
+		}
 		// The countdown is persisted before the devbox goes, so a release that
 		// fails leaves an expired devbox behind instead of one that vanished.
 		return result, r.releaseRetention(ctx, box, now)
 	}
+	if len(box.Status.PendingSegments) > 0 {
+		r.MeteringDispatcher.Enqueue(req.NamespacedName)
+	}
 	return result, err
+}
+
+func (r *DevBoxReconciler) handleDeletion(
+	ctx context.Context,
+	key types.NamespacedName,
+	box *devpilotv1alpha1.DevBox,
+) error {
+	r.DiagnosticsPool.Forget(key)
+	r.clearSSHSecretCache(box)
+	if openUsageSegment(box) != nil {
+		r.closeMeteringSegment(box, timeNow(), devpilotv1alpha1.EndReasonReleased)
+	}
+	if len(box.Status.PendingSegments) > 0 {
+		if flushErr := r.MeteringDispatcher.FlushBox(ctx, box); flushErr != nil {
+			logf.FromContext(ctx).Error(flushErr, "Failed to flush DevBox metering segments during deletion", "devbox", box.Name)
+		}
+	}
+	if err := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); err != nil {
+		return err
+	}
+	if len(box.Finalizers) > 0 {
+		original := box.DeepCopy()
+		box.Status.Message = "Deleting devbox resources"
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Terminating", box.Status.Message)
+		if err := r.patchStatus(ctx, original, box); err != nil && !isNotFound(err) {
+			return err
+		}
+	}
+	// The pod and the claim carry owner references, so garbage collection
+	// releases the disk without help from the controller.
+	return nil
 }
 
 func syncEffectiveToBox(box, effective *devpilotv1alpha1.DevBox) {

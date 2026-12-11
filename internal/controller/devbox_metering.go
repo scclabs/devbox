@@ -27,15 +27,21 @@ import (
 )
 
 const (
-	// maxUsageSegments caps status.segments. A devbox that starts and stops
-	// for months would otherwise grow the object past the etcd request limit
-	// and bloat informer memory; the oldest closed segment is folded into
-	// status.archivedUsageSeconds first, keeping totalUsageSeconds monotonic.
+	// maxUsageSegments is the upper bound for the deprecated status.segments
+	// mirror when --metering-legacy-segments-max is enabled during migration.
 	maxUsageSegments = 32
+
+	// defaultPendingSegmentsMax bounds the status.pendingSegments outbox so a
+	// prolonged external sink outage cannot bloat etcd objects.
+	defaultPendingSegmentsMax = 8
+
+	// maxPendingSegmentsCap matches the CRD OpenAPI MaxItems=16 validation on
+	// status.pendingSegments.
+	maxPendingSegmentsCap = 16
 )
 
-// settleMetering keeps status.segments in step with the phase: a running devbox
-// has exactly one open segment, and a devbox that stops or fails closes it.
+// settleMetering keeps metering status in step with the phase: a running devbox
+// has exactly one activeSegment, and a devbox that stops or fails closes it.
 // Pending, Starting and Stopping leave the segment alone: a pod replaced to
 // apply a new spec is a restart of the same allocation, not the end of it, and
 // closing it would split one continuous run.
@@ -48,10 +54,13 @@ func (r *DevBoxReconciler) settleMetering(ctx context.Context, box *devpilotv1al
 func (r *DevBoxReconciler) settleMeteringWithPod(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, now time.Time,
 ) {
+	legacyMax := r.Config.EffectiveMeteringLegacySegmentsMax()
+	migrateLegacySegments(box, legacyMax)
+
 	switch box.Status.Phase {
 	case devpilotv1alpha1.PhaseRunning:
 		if openUsageSegment(box) == nil {
-			openSegment(box, now, r.segmentResourcesWithPod(ctx, box, pod))
+			openSegmentWithLegacy(box, now, r.segmentResourcesWithPod(ctx, box, pod), legacyMax)
 		}
 	case devpilotv1alpha1.PhaseStopped:
 		reason := devpilotv1alpha1.EndReasonUserStopped
@@ -65,18 +74,69 @@ func (r *DevBoxReconciler) settleMeteringWithPod(
 		case devpilotv1alpha1.StopReasonScheduled:
 			reason = devpilotv1alpha1.EndReasonScheduled
 		}
-		closeSegment(box, now, reason)
+		r.closeMeteringSegment(box, now, reason)
 	case devpilotv1alpha1.PhaseFailed:
-		closeSegment(box, now, devpilotv1alpha1.EndReasonNodeFailure)
+		r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonNodeFailure)
 	case devpilotv1alpha1.PhasePending, devpilotv1alpha1.PhaseStarting, devpilotv1alpha1.PhaseStopping:
 	}
-	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
 }
 
-// totalUsageSeconds sums archivedUsageSeconds plus closed segments in the
-// active ledger window, keeping totalUsageSeconds strictly monotonic even after
-// older segments are trimmed past maxUsageSegments.
-func totalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
+// closeMeteringSegment closes the active usage segment using the reconciler's
+// configured outbox and legacy mirror settings.
+func (r *DevBoxReconciler) closeMeteringSegment(
+	box *devpilotv1alpha1.DevBox, now time.Time, reason devpilotv1alpha1.SegmentEndReason,
+) {
+	enqueuePending := r.MeteringDispatcher != nil && r.MeteringDispatcher.Enabled()
+	closeSegmentWithOptions(
+		box,
+		now,
+		reason,
+		enqueuePending,
+		r.Config.EffectiveMeteringPendingMax(),
+		r.Config.EffectiveMeteringLegacySegmentsMax(),
+	)
+}
+
+// migrateLegacySegments upgrades DevBox objects populated by older controller
+// versions that stored history in status.segments. It preserves active runs,
+// keeps lastSegmentID and totalUsageSeconds strictly monotonic, and clears
+// deprecated status.segments / archivedUsageSeconds once legacyMax == 0.
+func migrateLegacySegments(box *devpilotv1alpha1.DevBox, legacyMax int) {
+	if box == nil {
+		return
+	}
+	if id := highestSegmentID(box); id > box.Status.LastSegmentID {
+		box.Status.LastSegmentID = id
+	}
+
+	// Promote any open legacy segment to activeSegment.
+	if box.Status.ActiveSegment == nil {
+		for i := len(box.Status.Segments) - 1; i >= 0; i-- {
+			if box.Status.Segments[i].EndTime == nil {
+				box.Status.ActiveSegment = box.Status.Segments[i].DeepCopy()
+				break
+			}
+		}
+	}
+
+	// Ensure totalUsageSeconds is at least archivedUsageSeconds + closed legacy segments.
+	if legacyTotal := legacyTotalUsageSeconds(box); legacyTotal > box.Status.TotalUsageSeconds {
+		box.Status.TotalUsageSeconds = legacyTotal
+	}
+
+	if legacyMax <= 0 {
+		if len(box.Status.Segments) > 0 {
+			box.Status.Segments = nil
+		}
+		if box.Status.ArchivedUsageSeconds > 0 {
+			box.Status.ArchivedUsageSeconds = 0
+		}
+		return
+	}
+	trimLegacySegments(box, legacyMax)
+}
+
+func legacyTotalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
 	total := box.Status.ArchivedUsageSeconds
 	for _, segment := range box.Status.Segments {
 		if segment.EndTime == nil || segment.DurationSeconds <= 0 {
@@ -85,6 +145,14 @@ func totalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
 		total += segment.DurationSeconds
 	}
 	return total
+}
+
+// totalUsageSeconds returns the monotonic cumulative closed usage seconds.
+func totalUsageSeconds(box *devpilotv1alpha1.DevBox) int64 {
+	if legacy := legacyTotalUsageSeconds(box); legacy > box.Status.TotalUsageSeconds {
+		return legacy
+	}
+	return box.Status.TotalUsageSeconds
 }
 
 // segmentResources snapshots what the running pod was actually allocated. The
@@ -128,40 +196,123 @@ func effectiveSegmentResources(res corev1.ResourceRequirements) corev1.ResourceL
 // left open by a controller that died mid-reconcile is adopted rather than
 // duplicated, so a restart cannot double count an interval.
 func openSegment(box *devpilotv1alpha1.DevBox, now time.Time, resources corev1.ResourceList) {
+	openSegmentWithLegacy(box, now, resources, 0)
+}
+
+func openSegmentWithLegacy(
+	box *devpilotv1alpha1.DevBox, now time.Time, resources corev1.ResourceList, legacyMax int,
+) {
 	if current := openUsageSegment(box); current != nil {
+		if box.Status.ActiveSegment == nil {
+			box.Status.ActiveSegment = current.DeepCopy()
+		}
 		return
 	}
+	id := nextSegmentID(box)
 	segment := devpilotv1alpha1.UsageSegment{
-		ID:        nextSegmentID(box),
+		ID:        id,
 		NodeName:  box.Status.NodeName,
 		StartTime: metav1.NewTime(now.UTC()),
 		Resources: resources,
 	}
-	box.Status.Segments = append(box.Status.Segments, segment)
-	trimSegments(box)
+	box.Status.ActiveSegment = segment.DeepCopy()
+	box.Status.LastSegmentID = id
+
+	if legacyMax > 0 {
+		box.Status.Segments = append(box.Status.Segments, segment)
+		trimLegacySegments(box, legacyMax)
+	}
 }
 
 // closeSegment stamps the open segment with its end time, duration and reason.
 // A devbox that never ran has nothing to close, and closing twice is a no-op.
 func closeSegment(box *devpilotv1alpha1.DevBox, now time.Time, reason devpilotv1alpha1.SegmentEndReason) {
-	segment := openUsageSegment(box)
-	if segment == nil {
+	closeSegmentWithOptions(box, now, reason, false, defaultPendingSegmentsMax, 0)
+}
+
+func closeSegmentWithOptions(
+	box *devpilotv1alpha1.DevBox,
+	now time.Time,
+	reason devpilotv1alpha1.SegmentEndReason,
+	enqueuePending bool,
+	pendingMax int,
+	legacyMax int,
+) {
+	current := openUsageSegment(box)
+	if current == nil {
 		return
 	}
+	closed := *current.DeepCopy()
 	end := now.UTC()
 	// The clock is reported, not trusted: a clock that stepped backwards must
 	// not produce a negative usage duration.
-	seconds := end.Sub(segment.StartTime.Time).Seconds()
+	seconds := end.Sub(closed.StartTime.Time).Seconds()
 	if seconds < 0 {
 		seconds = 0
 	}
-	segment.EndTime = new(metav1.NewTime(end))
-	segment.DurationSeconds = int64(seconds)
-	segment.EndReason = reason
+	closed.EndTime = new(metav1.NewTime(end))
+	closed.DurationSeconds = int64(seconds)
+	closed.EndReason = reason
+
+	if closed.ID > box.Status.LastSegmentID {
+		box.Status.LastSegmentID = closed.ID
+	}
+	if closed.DurationSeconds > 0 {
+		box.Status.TotalUsageSeconds += closed.DurationSeconds
+		RecordMeteringUsage(box.Namespace, reason, closed.DurationSeconds)
+	}
+	box.Status.ActiveSegment = nil
+
+	if enqueuePending {
+		appendPendingSegment(box, closed, pendingMax)
+	}
+
+	if legacyMax > 0 {
+		upsertLegacySegment(box, closed)
+		trimLegacySegments(box, legacyMax)
+	} else if len(box.Status.Segments) > 0 || box.Status.ArchivedUsageSeconds > 0 {
+		box.Status.Segments = nil
+		box.Status.ArchivedUsageSeconds = 0
+	}
+}
+
+func appendPendingSegment(box *devpilotv1alpha1.DevBox, closed devpilotv1alpha1.UsageSegment, pendingMax int) {
+	if pendingMax <= 0 {
+		pendingMax = defaultPendingSegmentsMax
+	}
+	if pendingMax > maxPendingSegmentsCap {
+		pendingMax = maxPendingSegmentsCap
+	}
+	for _, existing := range box.Status.PendingSegments {
+		if existing.ID == closed.ID {
+			return
+		}
+	}
+	box.Status.PendingSegments = append(box.Status.PendingSegments, closed)
+	if over := len(box.Status.PendingSegments) - pendingMax; over > 0 {
+		box.Status.PendingSegments = append([]devpilotv1alpha1.UsageSegment(nil), box.Status.PendingSegments[over:]...)
+		RecordMeteringDropped(box.Namespace, over)
+	}
+}
+
+func upsertLegacySegment(box *devpilotv1alpha1.DevBox, closed devpilotv1alpha1.UsageSegment) {
+	for i := len(box.Status.Segments) - 1; i >= 0; i-- {
+		if box.Status.Segments[i].ID == closed.ID {
+			box.Status.Segments[i] = closed
+			return
+		}
+	}
+	box.Status.Segments = append(box.Status.Segments, closed)
 }
 
 // openUsageSegment returns the segment still running, or nil.
 func openUsageSegment(box *devpilotv1alpha1.DevBox) *devpilotv1alpha1.UsageSegment {
+	if box == nil {
+		return nil
+	}
+	if box.Status.ActiveSegment != nil && box.Status.ActiveSegment.EndTime == nil {
+		return box.Status.ActiveSegment
+	}
 	for i := len(box.Status.Segments) - 1; i >= 0; i-- {
 		if box.Status.Segments[i].EndTime == nil {
 			return &box.Status.Segments[i]
@@ -170,24 +321,38 @@ func openUsageSegment(box *devpilotv1alpha1.DevBox) *devpilotv1alpha1.UsageSegme
 	return nil
 }
 
-// nextSegmentID continues the sequence, which is what makes an out-of-order
-// status patch detectable downstream.
-func nextSegmentID(box *devpilotv1alpha1.DevBox) int64 {
-	var highest int64
+func highestSegmentID(box *devpilotv1alpha1.DevBox) int64 {
+	highest := box.Status.LastSegmentID
+	if box.Status.ActiveSegment != nil && box.Status.ActiveSegment.ID > highest {
+		highest = box.Status.ActiveSegment.ID
+	}
+	for _, segment := range box.Status.PendingSegments {
+		if segment.ID > highest {
+			highest = segment.ID
+		}
+	}
 	for _, segment := range box.Status.Segments {
 		if segment.ID > highest {
 			highest = segment.ID
 		}
 	}
-	return highest + 1
+	return highest
 }
 
-// trimSegments drops the oldest closed segments once the ledger is over its
-// cap, folding their durations into status.archivedUsageSeconds so
-// status.totalUsageSeconds never decreases. An open segment is never dropped:
-// it is the one the next close needs.
-func trimSegments(box *devpilotv1alpha1.DevBox) {
-	over := len(box.Status.Segments) - maxUsageSegments
+// nextSegmentID continues the sequence, which is what makes an out-of-order
+// status patch detectable downstream.
+func nextSegmentID(box *devpilotv1alpha1.DevBox) int64 {
+	return highestSegmentID(box) + 1
+}
+
+// trimLegacySegments drops the oldest closed segments once the deprecated
+// status.segments mirror exceeds legacyMax, folding their durations into
+// status.archivedUsageSeconds. An open segment is never dropped.
+func trimLegacySegments(box *devpilotv1alpha1.DevBox, legacyMax int) {
+	if legacyMax <= 0 {
+		return
+	}
+	over := len(box.Status.Segments) - legacyMax
 	for ; over > 0; over-- {
 		if box.Status.Segments[0].EndTime == nil {
 			return

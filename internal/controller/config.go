@@ -260,6 +260,53 @@ type Config struct {
 	CommitMemoryRequest    string
 	CommitMemoryLimit      string
 	CommitScratchSizeLimit string
+
+	// MeteringSink selects the external metering destination: "none" (default),
+	// "webhook", or "event".
+	MeteringSink string
+	// MeteringCluster optionally tags outbound metering events with a cluster name.
+	MeteringCluster string
+	// MeteringWebhookURL is the HTTP endpoint for --metering-sink=webhook.
+	MeteringWebhookURL string
+	// MeteringWebhookToken is an optional static Bearer token for the webhook sink.
+	MeteringWebhookToken string
+	// MeteringWebhookTokenFile reads the Bearer token from a mounted Secret file.
+	MeteringWebhookTokenFile string
+	// MeteringWebhookHMACSecret optionally signs webhook payloads with HMAC-SHA256.
+	MeteringWebhookHMACSecret string
+	// MeteringWebhookTimeout bounds each HTTP delivery attempt.
+	MeteringWebhookTimeout time.Duration
+	// MeteringWorkers sets the number of async delivery workers (default 4).
+	MeteringWorkers int
+	// MeteringPendingMax bounds status.pendingSegments outbox size (default 8, max 16).
+	MeteringPendingMax int
+	// MeteringLegacySegmentsMax controls backward-compatible mirroring into the
+	// deprecated status.segments slice during migration. Nil or 0 disables legacy
+	// writes and migrates existing DevBox objects off status.segments.
+	MeteringLegacySegmentsMax *int
+}
+
+// EffectiveMeteringPendingMax returns the bounded outbox cap for pendingSegments.
+func (c Config) EffectiveMeteringPendingMax() int {
+	if c.MeteringPendingMax <= 0 {
+		return defaultPendingSegmentsMax
+	}
+	if c.MeteringPendingMax > maxPendingSegmentsCap {
+		return maxPendingSegmentsCap
+	}
+	return c.MeteringPendingMax
+}
+
+// EffectiveMeteringLegacySegmentsMax returns the retention cap for deprecated
+// status.segments (0 means disabled).
+func (c Config) EffectiveMeteringLegacySegmentsMax() int {
+	if c.MeteringLegacySegmentsMax == nil || *c.MeteringLegacySegmentsMax <= 0 {
+		return 0
+	}
+	if *c.MeteringLegacySegmentsMax > maxUsageSegments {
+		return maxUsageSegments
+	}
+	return *c.MeteringLegacySegmentsMax
 }
 
 // NorthboundEnabled reports whether the operator owns any northbound route.
@@ -702,7 +749,36 @@ func (c Config) Validate() error {
 	if err := c.validateHardeningConfig(); err != nil {
 		errs = append(errs, err)
 	}
+	errs = append(errs, c.validateMeteringConfig()...)
 	return errors.Join(errs...)
+}
+
+func (c Config) validateMeteringConfig() []error {
+	var errs []error
+	sink := strings.ToLower(strings.TrimSpace(c.MeteringSink))
+	switch sink {
+	case "", "none", "event":
+	case "webhook":
+		u := strings.TrimSpace(c.MeteringWebhookURL)
+		if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) {
+			errs = append(errs, fmt.Errorf("metering webhook URL %q must be an http:// or https:// URL when metering sink is webhook", c.MeteringWebhookURL))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("metering sink %q must be none, webhook, or event", c.MeteringSink))
+	}
+	if c.MeteringWebhookTimeout < 0 {
+		errs = append(errs, fmt.Errorf("metering webhook timeout %s must not be negative", c.MeteringWebhookTimeout))
+	}
+	if c.MeteringWorkers < 0 {
+		errs = append(errs, fmt.Errorf("metering workers %d must not be negative", c.MeteringWorkers))
+	}
+	if c.MeteringPendingMax < 0 || c.MeteringPendingMax > maxPendingSegmentsCap {
+		errs = append(errs, fmt.Errorf("metering pending max %d must be between 0 and %d", c.MeteringPendingMax, maxPendingSegmentsCap))
+	}
+	if c.MeteringLegacySegmentsMax != nil && (*c.MeteringLegacySegmentsMax < 0 || *c.MeteringLegacySegmentsMax > maxUsageSegments) {
+		errs = append(errs, fmt.Errorf("metering legacy segments max %d must be between 0 and %d", *c.MeteringLegacySegmentsMax, maxUsageSegments))
+	}
+	return errs
 }
 
 func (c Config) validateAccessConfig() []error {

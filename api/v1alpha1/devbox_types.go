@@ -838,19 +838,38 @@ type DevBoxStatus struct {
 	// +optional
 	ScheduledReleaseTime *metav1.Time `json:"scheduledReleaseTime,omitempty"`
 
-	// archivedUsageSeconds accumulates the closed durations of usage segments
-	// trimmed from status.segments once the 32-entry window is exceeded, so
-	// totalUsageSeconds remains strictly monotonic over the DevBox lifetime.
+	// activeSegment holds the currently running metering interval. It is nil
+	// whenever the DevBox is not running.
+	// +optional
+	ActiveSegment *UsageSegment `json:"activeSegment,omitempty"`
+
+	// lastSegmentID is the monotonically increasing sequence number of the
+	// most recently opened metering segment, preserved even after closed
+	// segments are flushed to an external sink.
+	// +optional
+	LastSegmentID int64 `json:"lastSegmentID,omitempty"`
+
+	// pendingSegments is a bounded outbox of closed metering segments awaiting
+	// acknowledgement from the configured external metering sink. In steady
+	// state (or when no external sink is configured) it is empty.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	PendingSegments []UsageSegment `json:"pendingSegments,omitempty"`
+
+	// archivedUsageSeconds is deprecated; closed segment durations are now
+	// accumulated directly into totalUsageSeconds. Retained for backward
+	// compatibility with legacy status.segments trimming.
 	// +optional
 	ArchivedUsageSeconds int64 `json:"archivedUsageSeconds,omitempty"`
 
-	// totalUsageSeconds aggregates archivedUsageSeconds plus closed usage segments.
+	// totalUsageSeconds is the strictly monotonic cumulative duration in
+	// seconds of all closed running segments over the DevBox lifetime.
 	// +optional
 	TotalUsageSeconds int64 `json:"totalUsageSeconds,omitempty"`
 
-	// segments is the metering ledger, newest last. At most 32 recent usage
-	// segments are retained (older closed segments are folded into
-	// archivedUsageSeconds for scale and memory efficiency).
+	// segments is deprecated and retained only during migration when
+	// --metering-legacy-segments-max > 0. Prefer activeSegment and the
+	// external metering sink (webhook/event) for billing ledgers.
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	Segments []UsageSegment `json:"segments,omitempty"`

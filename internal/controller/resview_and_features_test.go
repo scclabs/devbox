@@ -287,7 +287,8 @@ var _ = Describe("ResourceView, Secret Volumes, Snapshot Clone/Restore, and Idle
 
 		// Backdate segment start past 10m idle threshold.
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Status.Segments[0].StartTime = metav1.NewTime(timeNow().Add(-15 * time.Minute))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		box.Status.ActiveSegment.StartTime = metav1.NewTime(timeNow().Add(-15 * time.Minute))
 		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
 		// 1. Active GPU workload -> IdleChecker defers shutdown and refreshes last-active.

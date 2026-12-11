@@ -343,6 +343,27 @@ webhook:
       group: ""
     annotations: {}
 
+# External metering sink for closed usage segments.
+# History is no longer accumulated in status.segments by default to keep etcd
+# objects small and avoid MVCC write amplification.
+metering:
+  # Delivery sink: "none" (default), "webhook", or "event".
+  sink: none
+  # Optional cluster identifier attached to outbound metering events.
+  cluster: ""
+  webhook:
+    url: ""
+    timeout: 5s
+    # Optional existing Secret name containing "token" and/or "hmacSecret" keys
+    # exposed via DEVBOX_METERING_WEBHOOK_TOKEN / DEVBOX_METERING_WEBHOOK_HMAC_SECRET.
+    secretName: ""
+  # Background delivery workers draining status.pendingSegments.
+  workers: 4
+  # Bounded outbox cap for status.pendingSegments (max 16).
+  pendingMax: 8
+  # Deprecated status.segments retention cap during migration (0 disables legacy writes).
+  legacySegmentsMax: 0
+
 # Namespace where the operator runs. Empty means the release namespace.
 namespaceOverride: ""
 
