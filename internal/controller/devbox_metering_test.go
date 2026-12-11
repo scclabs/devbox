@@ -18,7 +18,11 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -32,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/metering"
 )
 
 const (
@@ -66,7 +71,7 @@ func metaCondition(box *devpilotv1alpha1.DevBox, condType string) *metav1.Condit
 }
 
 var _ = Describe("Metering arithmetic", func() {
-	It("drops the oldest closed segments, preserves their duration in archivedUsageSeconds, and snapshots resources", func() {
+	It("drops the oldest closed segments in legacy mirror mode, preserves their duration in archivedUsageSeconds, and snapshots resources", func() {
 		box := &devpilotv1alpha1.DevBox{
 			Spec: devpilotv1alpha1.DevBoxSpec{
 				Resources: corev1.ResourceRequirements{
@@ -86,37 +91,82 @@ var _ = Describe("Metering arithmetic", func() {
 		}
 		Expect(totalUsageSeconds(box)).To(Equal(int64(maxUsageSegments * 10)))
 
-		openSegment(box, time.Unix(100_000, 0), effectiveSegmentResources(containerResources(box)))
+		openSegmentWithLegacy(box, time.Unix(100_000, 0), effectiveSegmentResources(containerResources(box)), maxUsageSegments)
 
 		Expect(box.Status.Segments).To(HaveLen(maxUsageSegments))
 		Expect(box.Status.Segments[0].ID).To(Equal(int64(2)), "the oldest closed segment goes first")
 		Expect(box.Status.ArchivedUsageSeconds).To(Equal(int64(10)))
 		Expect(totalUsageSeconds(box)).To(Equal(int64(maxUsageSegments*10)), "totalUsageSeconds stays monotonic across trims")
-		last := box.Status.Segments[len(box.Status.Segments)-1]
-		Expect(last.EndTime).To(BeNil())
-		Expect(last.Resources).To(HaveKeyWithValue(corev1.ResourceCPU, apiresource.MustParse("8")))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.ID).To(Equal(int64(maxUsageSegments + 1)))
+		Expect(box.Status.ActiveSegment.EndTime).To(BeNil())
+		Expect(box.Status.ActiveSegment.Resources).To(HaveKeyWithValue(corev1.ResourceCPU, apiresource.MustParse("8")))
 	})
 
 	It("adopts an open segment instead of opening a second one", func() {
 		box := &devpilotv1alpha1.DevBox{}
-		openSegment(box, time.Unix(100, 0), nil)
+		res := corev1.ResourceList{corev1.ResourceCPU: apiresource.MustParse("2")}
+		openSegment(box, time.Unix(100, 0), res)
 		openSegment(box, time.Unix(200, 0), nil)
 
-		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].StartTime.Time.Unix()).To(Equal(int64(100)))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.StartTime.Time.Unix()).To(Equal(int64(100)))
+		Expect(box.Status.ActiveSegment.Resources).To(HaveKeyWithValue(corev1.ResourceCPU, apiresource.MustParse("2")))
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
+		Expect(box.Status.Segments).To(BeEmpty())
 	})
 
 	It("sums closed segments and clamps negative durations", func() {
 		box := &devpilotv1alpha1.DevBox{}
 		openSegment(box, time.Unix(500, 0), nil)
 		closeSegment(box, time.Unix(400, 0), devpilotv1alpha1.EndReasonUserStopped)
-		Expect(box.Status.Segments[0].DurationSeconds).To(Equal(int64(0)))
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.TotalUsageSeconds).To(Equal(int64(0)))
 
 		openSegment(box, time.Unix(1000, 0), nil)
 		closeSegment(box, time.Unix(1120, 0), devpilotv1alpha1.EndReasonUserStopped)
 		openSegment(box, time.Unix(2000, 0), nil)
 
+		Expect(box.Status.LastSegmentID).To(Equal(int64(3)))
 		Expect(totalUsageSeconds(box)).To(Equal(int64(120)))
+		Expect(box.Status.Segments).To(BeEmpty())
+	})
+
+	It("migrates legacy status.segments into activeSegment, lastSegmentID, and totalUsageSeconds then clears deprecated fields", func() {
+		end1 := metav1.NewTime(time.Unix(200, 0))
+		box := &devpilotv1alpha1.DevBox{
+			Status: devpilotv1alpha1.DevBoxStatus{
+				ArchivedUsageSeconds: 500,
+				Segments: []devpilotv1alpha1.UsageSegment{
+					{ID: 5, StartTime: metav1.NewTime(time.Unix(100, 0)), EndTime: &end1, DurationSeconds: 100},
+					{ID: 6, StartTime: metav1.NewTime(time.Unix(300, 0)), NodeName: "gpu-1"},
+				},
+			},
+		}
+
+		migrateLegacySegments(box, 0)
+
+		Expect(box.Status.Segments).To(BeNil())
+		Expect(box.Status.ArchivedUsageSeconds).To(BeZero())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(6)))
+		Expect(box.Status.TotalUsageSeconds).To(Equal(int64(600)))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.ID).To(Equal(int64(6)))
+		Expect(box.Status.ActiveSegment.NodeName).To(Equal("gpu-1"))
+	})
+
+	It("bounds status.pendingSegments outbox size when external sink is unavailable", func() {
+		box := &devpilotv1alpha1.DevBox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default"},
+		}
+		for i := range 5 {
+			openSegment(box, time.Unix(int64(i*100), 0), nil)
+			closeSegmentWithOptions(box, time.Unix(int64(i*100+30), 0), devpilotv1alpha1.EndReasonUserStopped, true, 3, 0)
+		}
+		Expect(box.Status.PendingSegments).To(HaveLen(3))
+		Expect(box.Status.PendingSegments[0].ID).To(Equal(int64(3)))
+		Expect(box.Status.PendingSegments[2].ID).To(Equal(int64(5)))
+		Expect(box.Status.TotalUsageSeconds).To(Equal(int64(150)))
 	})
 })
 
@@ -198,21 +248,23 @@ var _ = Describe("DevBox metering ledger", func() {
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
-		Expect(box.Status.Segments).To(HaveLen(1))
-		segment := box.Status.Segments[0]
+		Expect(box.Status.Segments).To(BeEmpty())
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		segment := box.Status.ActiveSegment
 		Expect(segment.ID).To(Equal(int64(1)))
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 		Expect(segment.StartTime.IsZero()).To(BeFalse())
 		Expect(segment.EndTime).To(BeNil())
 		Expect(segment.DurationSeconds).To(BeZero())
 		Expect(box.Status.TotalUsageSeconds).To(BeZero())
 
-		By("not rewriting the ledger on an unchanged run")
-		first := box.Status.Segments[0].StartTime
+		By("not rewriting the active segment on an unchanged run")
+		first := box.Status.ActiveSegment.StartTime
 		_, err := reconcileOnce(r, key)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].StartTime.Equal(&first)).To(BeTrue())
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.StartTime.Equal(&first)).To(BeTrue())
 	})
 
 	It("closes the segment when the devbox stops and aggregates totalUsageSeconds across runs", func() {
@@ -221,7 +273,8 @@ var _ = Describe("DevBox metering ledger", func() {
 
 		By("backdating segment start so duration is non-zero")
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		box.Status.Segments[0].StartTime = metav1.NewTime(timeNow().Add(-2 * time.Minute))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		box.Status.ActiveSegment.StartTime = metav1.NewTime(timeNow().Add(-2 * time.Minute))
 		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 
 		By("stopping")
@@ -246,12 +299,11 @@ var _ = Describe("DevBox metering ledger", func() {
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
-		Expect(box.Status.Segments).To(HaveLen(1))
-		segment := box.Status.Segments[0]
-		Expect(segment.EndTime).NotTo(BeNil())
-		Expect(segment.EndReason).To(Equal(devpilotv1alpha1.EndReasonUserStopped))
-		Expect(segment.DurationSeconds).To(BeNumerically(">=", 120))
-		Expect(box.Status.TotalUsageSeconds).To(Equal(segment.DurationSeconds))
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
+		Expect(box.Status.TotalUsageSeconds).To(BeNumerically(">=", 120))
+		Expect(box.Status.Segments).To(BeEmpty())
+		firstRunTotal := box.Status.TotalUsageSeconds
 
 		By("starting again")
 		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
@@ -263,12 +315,11 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Segments).To(HaveLen(2))
-		Expect(box.Status.Segments[1].ID).To(Equal(int64(2)))
-		Expect(box.Status.Segments[1].StartTime.Before(box.Status.Segments[0].EndTime)).To(BeFalse(),
-			"the new segment starts at or after the one it follows")
-		Expect(box.Status.Segments[1].EndTime).To(BeNil())
-		Expect(box.Status.TotalUsageSeconds).To(Equal(box.Status.Segments[0].DurationSeconds))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.ID).To(Equal(int64(2)))
+		Expect(box.Status.LastSegmentID).To(Equal(int64(2)))
+		Expect(box.Status.ActiveSegment.EndTime).To(BeNil())
+		Expect(box.Status.TotalUsageSeconds).To(Equal(firstRunTotal))
 	})
 
 	It("stops a preemptible devbox the platform evicted, sets desiredState=Stopped, and closes the segment as preempted", func() {
@@ -302,10 +353,8 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(preempt.Status).To(Equal(metav1.ConditionTrue))
 
 		By("closing the ledger segment")
-		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
-		Expect(box.Status.Segments[0].EndTime).NotTo(BeNil())
-		Expect(box.Status.TotalUsageSeconds).To(Equal(box.Status.Segments[0].DurationSeconds))
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 
 		By("publishing an Event")
 		Eventually(recorder.Events).Should(Receive(ContainSubstring("Warning Preempted")))
@@ -385,8 +434,8 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
 		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
-		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 	})
 
 	It("resumes a preempted devbox only when the user sets desiredState=Running", func() {
@@ -432,8 +481,9 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
 		Expect(box.Status.StoppedAt).To(BeNil())
-		Expect(box.Status.Segments).To(HaveLen(2))
-		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.ID).To(Equal(int64(2)))
+		Expect(box.Status.LastSegmentID).To(Equal(int64(2)))
 	})
 
 	It("does not relaunch a preempted devbox from a stale cached status", func() {
@@ -465,7 +515,8 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
 		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
-		Expect(box.Status.Segments).To(HaveLen(1))
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 		Expect(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{})).NotTo(Succeed(),
 			"a preempted devbox is not relaunched from a stale cache")
 	})
@@ -492,7 +543,89 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
 		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
 		Expect(box.Status.StoppedAt).NotTo(BeNil())
-		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonPreempted))
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
+	})
+
+	It("delivers closed segments asynchronously to a webhook sink and clears status.pendingSegments", func() {
+		var mu sync.Mutex
+		var received []metering.Event
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			var ev metering.Event
+			Expect(json.NewDecoder(req.Body).Decode(&ev)).To(Succeed())
+			mu.Lock()
+			received = append(received, ev)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		DeferCleanup(srv.Close)
+
+		sink, err := metering.NewWebhookSink(metering.WebhookSinkConfig{URL: srv.URL})
+		Expect(err).NotTo(HaveOccurred())
+		disp := &metering.Dispatcher{
+			Client:          k8sClient,
+			Sink:            sink,
+			Cluster:         "bz1-dev1",
+			Workers:         1,
+			OnStatusPatched: r.RecordRVFence,
+		}
+		dispCtx, cancel := context.WithCancel(ctx)
+		dispDone := make(chan error, 1)
+		go func() { dispDone <- disp.Start(dispCtx) }()
+		DeferCleanup(func() {
+			cancel()
+			Eventually(dispDone, "5s").Should(Receive(BeNil()))
+		})
+		r.MeteringDispatcher = disp
+
+		box := newTestDevBox("webhook-metered", namespace)
+		key := runUntilRunning(box)
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		box.Status.ActiveSegment.StartTime = metav1.NewTime(timeNow().Add(-3 * time.Minute))
+		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		box.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
+		Expect(k8sClient.Update(ctx, box)).To(Succeed())
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+		pod := &corev1.Pod{}
+		if k8sClient.Get(ctx, podKey(box.Name), pod) == nil {
+			Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		}
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{}))
+		}, "10s").Should(BeTrue())
+		_, err = reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func() int {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(received)
+		}, "10s").Should(Equal(1))
+
+		mu.Lock()
+		ev := received[0]
+		mu.Unlock()
+		Expect(ev.Cluster).To(Equal("bz1-dev1"))
+		Expect(ev.DevBoxName).To(Equal("webhook-metered"))
+		Expect(ev.Segment.ID).To(Equal(int64(1)))
+		Expect(ev.Segment.EndReason).To(Equal(devpilotv1alpha1.EndReasonUserStopped))
+		Expect(ev.Segment.DurationSeconds).To(BeNumerically(">=", 180))
+
+		Eventually(func() []devpilotv1alpha1.UsageSegment {
+			latest := &devpilotv1alpha1.DevBox{}
+			if err := k8sClient.Get(ctx, key, latest); err != nil {
+				return nil
+			}
+			return latest.Status.PendingSegments
+		}, "10s").Should(BeEmpty())
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Status.Segments).To(BeEmpty())
+		Expect(box.Status.TotalUsageSeconds).To(BeNumerically(">=", 180))
 	})
 })

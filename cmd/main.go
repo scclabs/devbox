@@ -45,6 +45,7 @@ import (
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 	"github.com/scclabs/devbox/internal/controller"
+	"github.com/scclabs/devbox/internal/metering"
 	webhookv1alpha1 "github.com/scclabs/devbox/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -137,6 +138,15 @@ type managerFlags struct {
 	commitMemoryRequest            string
 	commitMemoryLimit              string
 	commitScratchSizeLimit         string
+	meteringSink                   string
+	meteringCluster                string
+	meteringWebhookURL             string
+	meteringWebhookTokenFile       string
+	meteringWebhookHMACSecret      string
+	meteringWebhookTimeout         time.Duration
+	meteringWorkers                int
+	meteringPendingMax             int
+	meteringLegacySegmentsMax      int
 	kubeAPIQPS                     float64
 	kubeAPIBurst                   int
 	maxConcurrentReconciles        int
@@ -333,6 +343,24 @@ func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
 			"during staged docker-nri rollout.")
 	fs.BoolVar(&f.enableResourceView, "enable-resource-view", false,
 		"Opt DevBox pods into host-side resview-nri for container-scoped free/lscpu/iostat resource views.")
+	fs.StringVar(&f.meteringSink, "metering-sink", metering.SinkNone,
+		"External metering sink for closed usage segments: none (default), webhook, or event.")
+	fs.StringVar(&f.meteringCluster, "metering-cluster", "",
+		"Optional cluster identifier attached to outbound metering events.")
+	fs.StringVar(&f.meteringWebhookURL, "metering-webhook-url", "",
+		"HTTP/HTTPS endpoint receiving canonical JSON metering events when --metering-sink=webhook.")
+	fs.StringVar(&f.meteringWebhookTokenFile, "metering-webhook-token-file", "",
+		"Optional file path containing a Bearer token for --metering-sink=webhook (or set DEVBOX_METERING_WEBHOOK_TOKEN).")
+	fs.StringVar(&f.meteringWebhookHMACSecret, "metering-webhook-hmac-secret", "",
+		"Optional HMAC-SHA256 signing secret for --metering-sink=webhook (or set DEVBOX_METERING_WEBHOOK_HMAC_SECRET).")
+	fs.DurationVar(&f.meteringWebhookTimeout, "metering-webhook-timeout", metering.DefaultWebhookTimeout,
+		"Per-request timeout for --metering-sink=webhook deliveries.")
+	fs.IntVar(&f.meteringWorkers, "metering-workers", metering.DefaultWorkers,
+		"Number of asynchronous background workers draining status.pendingSegments.")
+	fs.IntVar(&f.meteringPendingMax, "metering-pending-max", 8,
+		"Maximum number of unacknowledged closed segments retained in status.pendingSegments (max 16).")
+	fs.IntVar(&f.meteringLegacySegmentsMax, "metering-legacy-segments-max", 0,
+		"Deprecated status.segments retention cap during migration (0 disables legacy writes and clears old segments).")
 }
 
 func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
@@ -432,6 +460,16 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		CommitMemoryRequest:              f.commitMemoryRequest,
 		CommitMemoryLimit:                f.commitMemoryLimit,
 		CommitScratchSizeLimit:           f.commitScratchSizeLimit,
+		MeteringSink:                     strings.ToLower(strings.TrimSpace(f.meteringSink)),
+		MeteringCluster:                  strings.TrimSpace(f.meteringCluster),
+		MeteringWebhookURL:               strings.TrimSpace(f.meteringWebhookURL),
+		MeteringWebhookToken:             strings.TrimSpace(os.Getenv("DEVBOX_METERING_WEBHOOK_TOKEN")),
+		MeteringWebhookTokenFile:         strings.TrimSpace(f.meteringWebhookTokenFile),
+		MeteringWebhookHMACSecret:        resolveMeteringHMACSecret(f.meteringWebhookHMACSecret),
+		MeteringWebhookTimeout:           f.meteringWebhookTimeout,
+		MeteringWorkers:                  f.meteringWorkers,
+		MeteringPendingMax:               f.meteringPendingMax,
+		MeteringLegacySegmentsMax:        new(f.meteringLegacySegmentsMax),
 	}
 	if err := cfg.Validate(); err != nil {
 		return controller.Config{}, fmt.Errorf("validate operator configuration: %w", err)
@@ -508,7 +546,18 @@ func logOperatorConfig(cfg controller.Config) {
 		"pingGroupRange", cfg.EffectivePingGroupRange(),
 		"enableDocker", cfg.EnableDocker,
 		"dockerStorageLimit", cfg.EffectiveDockerStorageLimit(),
-		"enableResourceView", cfg.EnableResourceView)
+		"enableResourceView", cfg.EnableResourceView,
+		"meteringSink", cfg.MeteringSink,
+		"meteringCluster", cfg.MeteringCluster,
+		"meteringPendingMax", cfg.EffectiveMeteringPendingMax(),
+		"meteringLegacySegmentsMax", cfg.EffectiveMeteringLegacySegmentsMax())
+}
+
+func resolveMeteringHMACSecret(flagVal string) string {
+	if s := strings.TrimSpace(flagVal); s != "" {
+		return s
+	}
+	return strings.TrimSpace(os.Getenv("DEVBOX_METERING_WEBHOOK_HMAC_SECRET"))
 }
 
 func buildTLSOpts(enableHTTP2 bool) []func(*tls.Config) {
@@ -607,6 +656,25 @@ func registerControllers(
 		devBoxRec.DiagnosticsPool = diagPool
 		if err := mgr.Add(diagPool); err != nil {
 			return fmt.Errorf("register diagnostics worker pool: %w", err)
+		}
+	}
+	meteringSink, err := buildMeteringSink(cfg, mgr)
+	if err != nil {
+		return fmt.Errorf("configure metering sink: %w", err)
+	}
+	if meteringSink != nil && meteringSink.Name() != metering.SinkNone {
+		meteringDispatcher := &metering.Dispatcher{
+			Client:          mgr.GetClient(),
+			APIReader:       mgr.GetAPIReader(),
+			Sink:            meteringSink,
+			Cluster:         cfg.MeteringCluster,
+			Workers:         cfg.MeteringWorkers,
+			OnStatusPatched: devBoxRec.RecordRVFence,
+			OnDelivery:      controller.RecordMeteringDelivery,
+		}
+		devBoxRec.MeteringDispatcher = meteringDispatcher
+		if err := mgr.Add(meteringDispatcher); err != nil {
+			return fmt.Errorf("register metering dispatcher: %w", err)
 		}
 	}
 	if err := devBoxRec.SetupWithManager(mgr); err != nil {
@@ -757,5 +825,26 @@ func main() {
 	if err := mgr.Start(rootCtx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
+	}
+}
+
+func buildMeteringSink(cfg controller.Config, mgr ctrl.Manager) (metering.Sink, error) {
+	switch strings.ToLower(strings.TrimSpace(cfg.MeteringSink)) {
+	case "", metering.SinkNone:
+		return metering.NoopSink{}, nil
+	case metering.SinkEvent:
+		return &metering.EventSink{
+			Recorder: mgr.GetEventRecorder("devbox-metering"),
+		}, nil
+	case metering.SinkWebhook:
+		return metering.NewWebhookSink(metering.WebhookSinkConfig{
+			URL:             cfg.MeteringWebhookURL,
+			BearerToken:     cfg.MeteringWebhookToken,
+			BearerTokenFile: cfg.MeteringWebhookTokenFile,
+			HMACSecret:      cfg.MeteringWebhookHMACSecret,
+			Timeout:         cfg.MeteringWebhookTimeout,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported metering sink %q", cfg.MeteringSink)
 	}
 }

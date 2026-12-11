@@ -134,8 +134,7 @@ func (r *DevBoxReconciler) markPreempting(box *devpilotv1alpha1.DevBox, reason, 
 	box.Status.PrepulledNode = ""
 	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
 	box.Status.Message = message
-	closeSegment(box, now, devpilotv1alpha1.EndReasonPreempted)
-	box.Status.TotalUsageSeconds = totalUsageSeconds(box)
+	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonPreempted)
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 	r.setCondition(box, ConditionPreempted, metav1ConditionTrue, reason, message)
 	if !alreadyPreempting {

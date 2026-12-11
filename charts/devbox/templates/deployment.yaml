@@ -231,6 +231,29 @@ spec:
             {{- else }}
             - --webhook-port=0
             {{- end }}
+            {{- $metering := .Values.metering | default dict }}
+            {{- $meteringWebhook := $metering.webhook | default dict }}
+            {{- with $metering.sink }}
+            - --metering-sink={{ . }}
+            {{- end }}
+            {{- with $metering.cluster }}
+            - --metering-cluster={{ . }}
+            {{- end }}
+            {{- with $meteringWebhook.url }}
+            - --metering-webhook-url={{ . }}
+            {{- end }}
+            {{- with $meteringWebhook.timeout }}
+            - --metering-webhook-timeout={{ . }}
+            {{- end }}
+            {{- if $metering.workers }}
+            - --metering-workers={{ $metering.workers }}
+            {{- end }}
+            {{- if $metering.pendingMax }}
+            - --metering-pending-max={{ $metering.pendingMax }}
+            {{- end }}
+            {{- if hasKey $metering "legacySegmentsMax" }}
+            - --metering-legacy-segments-max={{ $metering.legacySegmentsMax }}
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -250,6 +273,20 @@ spec:
                 secretKeyRef:
                   name: {{ $wake.authTokenSecretName }}
                   key: {{ default "token" $wake.authTokenSecretKey }}
+            {{- end }}
+            {{- if $meteringWebhook.secretName }}
+            - name: DEVBOX_METERING_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $meteringWebhook.secretName }}
+                  key: token
+                  optional: true
+            - name: DEVBOX_METERING_WEBHOOK_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $meteringWebhook.secretName }}
+                  key: hmacSecret
+                  optional: true
             {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}

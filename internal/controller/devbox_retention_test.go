@@ -109,9 +109,9 @@ var _ = Describe("DevBox automation", func() {
 	backdateStart := func(key types.NamespacedName, d time.Duration) *devpilotv1alpha1.DevBox {
 		box := &devpilotv1alpha1.DevBox{}
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-		Expect(box.Status.Segments).NotTo(BeEmpty())
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
 		start := metav1.NewTime(timeNow().Add(-d))
-		box.Status.Segments[len(box.Status.Segments)-1].StartTime = start
+		box.Status.ActiveSegment.StartTime = start
 		Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
 		return box
 	}
@@ -176,11 +176,10 @@ var _ = Describe("DevBox automation", func() {
 			Expect(box.Status.Message).To(ContainSubstring("No activity for 10 minutes"))
 
 			By("closing the segment as an idle timeout, not a user stop")
-			Expect(box.Status.Segments).To(HaveLen(1))
-			Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonIdleTimeout))
-			Expect(box.Status.Segments[0].EndTime).NotTo(BeNil())
-			Expect(box.Status.Segments[0].DurationSeconds).To(BeNumerically(">=", 600))
-			Expect(box.Status.TotalUsageSeconds).To(Equal(box.Status.Segments[0].DurationSeconds))
+			Expect(box.Status.ActiveSegment).To(BeNil())
+			Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
+			Expect(box.Status.TotalUsageSeconds).To(BeNumerically(">=", 600))
+			firstTotal := box.Status.TotalUsageSeconds
 
 			By("reporting what happened")
 			ready := metaCondition(box, ConditionReady)
@@ -199,7 +198,8 @@ var _ = Describe("DevBox automation", func() {
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
 			Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonIdleTimeout))
-			Expect(box.Status.Segments).To(HaveLen(1), "the stop does not close the segment twice")
+			Expect(box.Status.ActiveSegment).To(BeNil())
+			Expect(box.Status.TotalUsageSeconds).To(Equal(firstTotal), "the stop does not close the segment twice")
 
 			By("resuming when the user sets spec.desiredState=Running")
 			box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
@@ -246,8 +246,8 @@ var _ = Describe("DevBox automation", func() {
 
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning), "the segment start outranks a stale heartbeat")
-			Expect(box.Status.Segments).To(HaveLen(1))
-			Expect(box.Status.Segments[0].EndTime).To(BeNil())
+			Expect(box.Status.ActiveSegment).NotTo(BeNil())
+			Expect(box.Status.ActiveSegment.EndTime).To(BeNil())
 
 			backdateStart(key, 11*time.Minute)
 			_, err := reconcileOnce(r, key)
@@ -255,9 +255,8 @@ var _ = Describe("DevBox automation", func() {
 
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopping))
-			Expect(box.Status.Segments).To(HaveLen(1))
-			Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonIdleTimeout))
-			Expect(box.Status.Segments[0].DurationSeconds).To(BeNumerically(">=", 600))
+			Expect(box.Status.ActiveSegment).To(BeNil())
+			Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 			Expect(box.Status.TotalUsageSeconds).To(BeNumerically(">=", 600), "an idle timeout is still a run to meter")
 		})
 
@@ -345,8 +344,9 @@ var _ = Describe("DevBox automation", func() {
 			Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
 			Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonMaxRunDuration))
 			Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopping))
-			Expect(box.Status.Segments).To(HaveLen(1))
-			Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonMaxRunDuration))
+			Expect(box.Status.ActiveSegment).To(BeNil())
+			Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
+			Expect(box.Status.TotalUsageSeconds).To(BeNumerically(">=", 1800))
 			ready := metaCondition(box, ConditionReady)
 			Expect(ready).NotTo(BeNil())
 			Expect(ready.Reason).To(Equal(reasonMaxRunDuration))
@@ -364,7 +364,8 @@ var _ = Describe("DevBox automation", func() {
 
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 			// Segment started BEFORE autoStopAt -> must stop.
-			box.Status.Segments[0].StartTime = metav1.NewTime(stopAt.Add(-30 * time.Minute))
+			Expect(box.Status.ActiveSegment).NotTo(BeNil())
+			box.Status.ActiveSegment.StartTime = metav1.NewTime(stopAt.Add(-30 * time.Minute))
 			beforeMetric := testutil.ToFloat64(devboxLifecycleEventsTotal.WithLabelValues(lifecycleEventScheduledStop))
 
 			changed, err := r.ReconcileLifecycleLimitsAndSchedule(ctx, box, now)
@@ -372,17 +373,18 @@ var _ = Describe("DevBox automation", func() {
 			Expect(changed).To(BeTrue())
 			Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
 			Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonScheduled))
-			Expect(box.Status.Segments[0].EndReason).To(Equal(devpilotv1alpha1.EndReasonScheduled))
+			Expect(box.Status.ActiveSegment).To(BeNil())
+			Expect(box.Status.TotalUsageSeconds).To(BeNumerically(">=", 1800))
 			Eventually(recorder.Events).Should(Receive(ContainSubstring("ScheduledShutdown")))
 			Expect(testutil.ToFloat64(devboxLifecycleEventsTotal.WithLabelValues(lifecycleEventScheduledStop))).To(Equal(beforeMetric + 1))
 
 			// Simulating a manual restart AFTER autoStopAt -> must NOT immediately stop again.
 			box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 			box.Status.Phase = devpilotv1alpha1.PhaseRunning
-			box.Status.Segments = append(box.Status.Segments, devpilotv1alpha1.UsageSegment{
+			box.Status.ActiveSegment = &devpilotv1alpha1.UsageSegment{
 				ID:        2,
 				StartTime: metav1.NewTime(stopAt.Add(2 * time.Minute)),
-			})
+			}
 			changed, err = r.ReconcileLifecycleLimitsAndSchedule(ctx, box, now)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(changed).To(BeFalse())
@@ -404,7 +406,8 @@ var _ = Describe("DevBox automation", func() {
 			// Wednesday 2026-07-08 22:01 Asia/Shanghai: started at 09:05 -> stopCron triggers!
 			stopNow := time.Date(2026, 7, 8, 22, 1, 0, 0, loc)
 			Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
-			box.Status.Segments[0].StartTime = metav1.NewTime(time.Date(2026, 7, 8, 9, 5, 0, 0, loc).UTC())
+			Expect(box.Status.ActiveSegment).NotTo(BeNil())
+			box.Status.ActiveSegment.StartTime = metav1.NewTime(time.Date(2026, 7, 8, 9, 5, 0, 0, loc).UTC())
 
 			beforeStop := testutil.ToFloat64(devboxLifecycleEventsTotal.WithLabelValues(lifecycleEventScheduledStop))
 			changed, err := r.ReconcileLifecycleLimitsAndSchedule(ctx, box, stopNow)
@@ -419,10 +422,10 @@ var _ = Describe("DevBox automation", func() {
 			// Manual restart at 22:05 Asia/Shanghai must NOT re-stop at 22:06.
 			box.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
 			box.Status.Phase = devpilotv1alpha1.PhaseRunning
-			box.Status.Segments = append(box.Status.Segments, devpilotv1alpha1.UsageSegment{
+			box.Status.ActiveSegment = &devpilotv1alpha1.UsageSegment{
 				ID:        2,
 				StartTime: metav1.NewTime(time.Date(2026, 7, 8, 22, 5, 0, 0, loc).UTC()),
-			})
+			}
 			changed, err = r.ReconcileLifecycleLimitsAndSchedule(ctx, box, time.Date(2026, 7, 8, 22, 6, 0, 0, loc))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(changed).To(BeFalse())

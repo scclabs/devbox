@@ -679,7 +679,8 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
-		Expect(box.Status.Segments).To(HaveLen(1))
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 
 		By("deleting the pod (as Restart does) while a finalizer holds it in Terminating")
 		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
@@ -703,8 +704,8 @@ var _ = Describe("DevBox Controller", func() {
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStarting))
 		Expect(meta.FindStatusCondition(box.Status.Conditions, ConditionReady).Reason).To(Equal("Restarting"))
-		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].EndTime).To(BeNil(), "the restart must not close the segment as NodeFailure")
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.EndTime).To(BeNil(), "the restart must not close the segment as NodeFailure")
 	})
 
 	It("relaunches the pod with --rebase once PendingRebaseImage is scheduled by DevBoxOperation", func() {

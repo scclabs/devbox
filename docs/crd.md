@@ -79,7 +79,7 @@
 | `serviceName` | 共享 ClusterIP Service 名（有接入端口时等于 DevBox 名），跨开关机保留 |
 | `endpoints.ssh` / `endpoints.ports` | 北向访问地址（含 `tcp://`）；仅在 Operator 配置了网关时由它单写 |
 | `stoppedAt` / `nonRunningSince` / `scheduledReleaseTime` | 停机时间、连续非运行起点、预计回收时间 |
-| `archivedUsageSeconds` / `totalUsageSeconds` / `segments[]` | 计量台账；`segments` 最多 32 条（`maxUsageSegments = 32`），超出部分归档到 `archivedUsageSeconds` |
+| `activeSegment` / `lastSegmentID` / `pendingSegments[]` / `totalUsageSeconds` | 计量状态：`activeSegment` 记录当前运行段，`lastSegmentID` 单调递增，`totalUsageSeconds` 累计已闭合时长；启用外部 Sink（`--metering-sink=webhook\|event`）时，未确认的闭合段暂存 `pendingSegments[]`（有界 Outbox，投递确认后立即清空）。历史字段 `segments[]` 与 `archivedUsageSeconds` 已废弃（仅在 `--metering-legacy-segments-max > 0` 迁移过渡期写入） |
 | `diagnostics` | 周期性运行时诊断快照：`rootDiskPercent`、`rootDiskUsedBytes`、`rootDiskTotalBytes`、`oomKills`、`lastOOMAt`、`gpuActive`、`sampledAt` |
 | `conditions[]` | `Ready`、`RootDiskReady`、`AccessReady`（仅配置网关时）、`Preempted`、`RetentionExpiring`、`DiskPressure`（根盘 ≥ 90%）、`OOMKilled`（检测到子进程 OOM） |
 
@@ -277,8 +277,8 @@ kubectl devbox start pytorch-dev --wait
 - **抢占与故障**：抢占/驱逐以 `fieldManager: devbox-lifecycle` 改写 `desiredState=Stopped` 并记 `Preempted=True`；真实故障保持 `desiredState=Running` 与 `Phase=Failed` 并闭合计量段（`NodeFailure`），保留现场 Pod 供排障。
 - **停机保留与豁免**：由 `--retention-days-after-stop`（默认 15 天，`0` 关闭）控制；`retentionExempt: true` 或 `deletionProtection: true` 均可豁免单台实例自动释放。到期前 72h / 24h 发出 `RetentionExpiring=True` 预警，到期后按 `retention.reclaim` 默认直接删除卷（`delete`），或按需开启 `trash`（通过 `--retention-trash-label` 标注交由外部 `voltrash` 回收站处理）。
 - **删除保护**：`deletionProtection` 为 `*bool`（三态，可显式置 `false` 覆盖模板默认值）；生效为 `true` 时同时启用模板感知 Webhook `ValidateDelete` 拦截与控制器 `devbox.scclabs.dev/deletion-protection` Finalizer，即使未部署 Webhook 也能防止实例被误删并豁免停机自动释放。
-- **计量台账**：每次进入 `Running` 开启一条 `status.segments[]`，停机/故障/释放时闭合，记录 `nodeName`、`startTime`、`endTime`、`durationSeconds`、`endReason`（`UserStopped` / `IdleTimeout` / `Preempted` / `MaxRunDuration` / `Scheduled` / `NodeFailure` / `Released`）与资源快照。`segments` 最多保留 32 条（`maxUsageSegments = 32`），更早的已闭合段自动归档至 `archivedUsageSeconds`，`totalUsageSeconds` 严格单调递增。
+- **计量台账**：每次进入 `Running` 开启 `status.activeSegment` 并递增 `status.lastSegmentID`，停机/故障/释放时闭合，记录 `nodeName`、`startTime`、`endTime`、`durationSeconds`、`endReason`（`UserStopped` / `IdleTimeout` / `Preempted` / `MaxRunDuration` / `Scheduled` / `NodeFailure` / `Released`）与资源快照，并严格单调累加至 `status.totalUsageSeconds` 及 Prometheus 指标 `devbox_metering_usage_seconds_total`。默认不再将历史段堆积在 `status.segments[]` 中以节省 etcd 空间；配置 `--metering-sink=webhook`（支持 Bearer Token 与 HMAC-SHA256 签名，幂等键 `eventId=<uid>:<segmentID>:segment.closed`）或 `--metering-sink=event` 后，闭合段通过 `status.pendingSegments[]` 有界 Outbox 异步可靠投递，确认后自动清空。过渡期如需兼容旧消费者，可设置 `--metering-legacy-segments-max=4`。
 
 ```bash
-kubectl get devbox pytorch-dev -o jsonpath='{range .status.segments[*]}{.id}{"\t"}{.startTime}{"\t"}{.endTime}{"\t"}{.durationSeconds}s{"\t"}{.endReason}{"\n"}{end}'
+kubectl get devbox pytorch-dev -o jsonpath='total={.status.totalUsageSeconds}s lastId={.status.lastSegmentID} active={.status.activeSegment.startTime} pending={.status.pendingSegments}{"\n"}'
 ```

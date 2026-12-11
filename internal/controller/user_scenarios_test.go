@@ -146,6 +146,7 @@ var _ = Describe("User Perspective Scenarios", func() {
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
 		Expect(box.Status.StoppedAt).NotTo(BeNil())
 		Expect(box.Status.NonRunningSince).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment).To(BeNil())
 		Expect(box.Status.Segments).To(BeEmpty())
 
 		By("starting on demand via spec.desiredState=Running")
@@ -161,8 +162,9 @@ var _ = Describe("User Perspective Scenarios", func() {
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
-		Expect(box.Status.Segments).To(HaveLen(1))
-		Expect(box.Status.Segments[0].EndTime).To(BeNil())
+		Expect(box.Status.ActiveSegment).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment.EndTime).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 	})
 
 	It("mounts shared PVCs into the main container and forwards custom command, env, zone, nodeSelector and tolerations", func() {

@@ -760,6 +760,18 @@ func (in *DevBoxStatus) DeepCopyInto(out *DevBoxStatus) {
 		in, out := &in.ScheduledReleaseTime, &out.ScheduledReleaseTime
 		*out = (*in).DeepCopy()
 	}
+	if in.ActiveSegment != nil {
+		in, out := &in.ActiveSegment, &out.ActiveSegment
+		*out = new(UsageSegment)
+		(*in).DeepCopyInto(*out)
+	}
+	if in.PendingSegments != nil {
+		in, out := &in.PendingSegments, &out.PendingSegments
+		*out = make([]UsageSegment, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
+	}
 	if in.Segments != nil {
 		in, out := &in.Segments, &out.Segments
 		*out = make([]UsageSegment, len(*in))
