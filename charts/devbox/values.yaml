@@ -39,7 +39,8 @@ commit:
   systemCredentialsSecret: ""
   # Optional ConfigMap name in the controller namespace holding a PEM CA
   # certificate bundle for private registry TLS verification during token
-  # exchange and devbox-commit pushes.
+  # exchange, devbox-commit pushes, and controller-side defaults.registryMirrors
+  # manifest resolution.
   registryCAConfigMap: ""
   # ConfigMap key containing the PEM CA bundle when commit.registryCAConfigMap
   # is set.

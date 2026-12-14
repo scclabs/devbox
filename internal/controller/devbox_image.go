@@ -18,11 +18,14 @@ package controller
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -39,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/commitauth"
 	"github.com/scclabs/devbox/internal/netutil"
 	"github.com/scclabs/devbox/internal/policy"
 )
@@ -107,6 +111,9 @@ type RegistryResolver struct {
 	// AllowedInternalHosts lists operator-configured registry hosts allowed to
 	// resolve to RFC1918/private/cluster-internal endpoints when Transport is nil.
 	AllowedInternalHosts []string
+	// CAFile optionally points to a PEM CA certificate bundle appended to the
+	// system root pool when verifying private registries and pull-through mirrors.
+	CAFile string
 }
 
 // Resolve implements ImageResolver.
@@ -126,7 +133,10 @@ func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo,
 	}
 	tr := r.Transport
 	if tr == nil {
-		tr = safeRegistryTransportFor(r.AllowedInternalHosts)
+		tr, err = safeRegistryTransportFor(r.AllowedInternalHosts, r.CAFile)
+		if err != nil {
+			return ImageInfo{}, fmt.Errorf("configure registry transport for %q: %w", image, err)
+		}
 	}
 	platform := r.Platform
 	if platform.OS == "" {
@@ -199,8 +209,9 @@ var (
 )
 
 // safeRegistryTransportFor returns a cached SSRF-hardened HTTP transport whose
-// internal-host allowlist is scoped strictly to operator-configured registries.
-func safeRegistryTransportFor(allowedInternalHosts []string) http.RoundTripper {
+// internal-host allowlist is scoped strictly to operator-configured registries
+// and whose TLS pool optionally trusts an operator-supplied CA bundle file.
+func safeRegistryTransportFor(allowedInternalHosts []string, caFile string) (http.RoundTripper, error) {
 	normalized := make([]string, 0, len(allowedInternalHosts))
 	for _, h := range allowedInternalHosts {
 		if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" && !slices.Contains(normalized, trimmed) {
@@ -208,19 +219,59 @@ func safeRegistryTransportFor(allowedInternalHosts []string) http.RoundTripper {
 		}
 	}
 	slices.Sort(normalized)
-	cacheKey := strings.Join(normalized, ",")
+
+	cleanCA := strings.TrimSpace(caFile)
+	caKey := ""
+	if cleanCA != "" {
+		st, err := os.Stat(cleanCA)
+		if err != nil {
+			return nil, fmt.Errorf("stat registry CA file %q: %w", cleanCA, err)
+		}
+		caKey = fmt.Sprintf("|ca=%s@%d:%d", cleanCA, st.Size(), st.ModTime().UnixNano())
+	}
+	cacheKey := strings.Join(normalized, ",") + caKey
 
 	sharedRegistryTransportMu.Lock()
-	defer sharedRegistryTransportMu.Unlock()
 	if tr, ok := sharedRegistryTransports[cacheKey]; ok {
-		return tr
+		sharedRegistryTransportMu.Unlock()
+		return tr, nil
 	}
+	sharedRegistryTransportMu.Unlock()
+
+	var tlsCfg *tls.Config
+	if cleanCA != "" {
+		pemData, err := commitauth.LoadCAPEM(cleanCA)
+		if err != nil {
+			return nil, err
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		pool.AppendCertsFromPEM(pemData)
+		tlsCfg = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    pool,
+		}
+	}
+
 	tr := netutil.NewSafeRoundTripper(netutil.SafeTransportOptions{
 		AllowedInternalHosts:  normalized,
+		TLSClientConfig:       tlsCfg,
 		ResponseHeaderTimeout: 20 * time.Second,
 	})
+
+	sharedRegistryTransportMu.Lock()
+	if existing, ok := sharedRegistryTransports[cacheKey]; ok {
+		sharedRegistryTransportMu.Unlock()
+		return existing, nil
+	}
+	if len(sharedRegistryTransports) >= 32 {
+		clear(sharedRegistryTransports)
+	}
 	sharedRegistryTransports[cacheKey] = tr
-	return tr
+	sharedRegistryTransportMu.Unlock()
+	return tr, nil
 }
 
 type dockerAuthEntry struct {
@@ -412,7 +463,7 @@ func imageRepoFromRef(raw string) string {
 }
 
 func resolveWithKeychain(ctx context.Context, resolver ImageResolver, image string, keychainFn func() authn.Keychain) (ImageInfo, error) {
-	return resolveWithOptions(ctx, resolver, image, "", nil, keychainFn)
+	return resolveWithOptions(ctx, resolver, image, "", nil, "", keychainFn)
 }
 
 func resolveWithOptions(
@@ -420,6 +471,7 @@ func resolveWithOptions(
 	resolver ImageResolver,
 	image, targetArch string,
 	allowedInternalHosts []string,
+	caFile string,
 	keychainFn func() authn.Keychain,
 ) (ImageInfo, error) {
 	configure := func(rr RegistryResolver) RegistryResolver {
@@ -431,6 +483,9 @@ func resolveWithOptions(
 		}
 		if len(rr.AllowedInternalHosts) == 0 && len(allowedInternalHosts) > 0 {
 			rr.AllowedInternalHosts = allowedInternalHosts
+		}
+		if strings.TrimSpace(rr.CAFile) == "" && strings.TrimSpace(caFile) != "" {
+			rr.CAFile = strings.TrimSpace(caFile)
 		}
 		return rr
 	}

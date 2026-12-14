@@ -30,7 +30,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `commit.image.repository` / `commit.image.tag` | `ghcr.io/scclabs/devbox-commit` / Chart `appVersion` | 构建镜像（`repository` 置空时省略 `--devbox-commit-image` 并禁用提交） |
 | `commit.pushAuthMode` | `namespace-secret` | `--commit-push-auth-mode`（`namespace-secret` 挂载租户静态 Secret；`token-exchange` 启用控制器独立 System Robot + OCI Distribution v2 Bearer Token Exchange，签发单仓库短效 Token，Job 结束即删） |
 | `commit.systemCredentialsSecret` | `""` | `token-exchange` 模式必填：控制器命名空间（`devbox-system`）内 `kubernetes.io/dockerconfigjson` Secret 名，只读挂载至 `/etc/devbox/commit-push/.dockerconfigjson`，密码永不离开系统命名空间 |
-| `commit.registryCAConfigMap` / `registryCAConfigMapKey` | `""` / `"ca.crt"` | 可选：控制器命名空间内私有仓库 PEM CA ConfigMap 名及键名，通过 `--commit-registry-ca-file` 用于 Token Exchange 与 `devbox-commit` TLS 校验 |
+| `commit.registryCAConfigMap` / `registryCAConfigMapKey` | `""` / `"ca.crt"` | 可选：控制器命名空间内私有仓库 PEM CA ConfigMap 名及键名，通过 `--commit-registry-ca-file` 同时用于控制面镜像解析（含 `defaults.registryMirrors` 私有 CA 代理）、Token Exchange 与 `devbox-commit` TLS 校验 |
 | `commit.pullSecret` | `""` | `--commit-pull-secret`（可选：租户命名空间中用于拉取私有基础镜像的只读 pull Secret 名，如 `imgbuild-registry-pull`，与推送凭证隔离挂载） |
 | `commit.allowedRepositories` | `[]` | `--commit-allowed-repositories`（允许的目标仓库前缀，支持 `{namespace}` 占位符；`token-exchange` 模式**强制非空且所有规则必须包含 `{namespace}`**） |
 | `commit.tokenExchangePublicPrefixes` | `[]` | `--commit-token-exchange-public-prefixes`（可选：允许同仓库域基础镜像在 Token Exchange 中附加只读 `:pull` scope 的公共仓库前缀，如 `["cr.example.com/public/"]`） |
@@ -62,7 +62,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `rdma.enabled` / `rdma.resources` / `rdma.allowedNetworks` | `false` / `"rdma/hca"` / `[]` | `--enable-rdma` / `--rdma-resources` / `--rdma-allowed-networks`（启用后严格仅对申请对应资源的 DevBox 授予 `IPC_LOCK` 并按白名单透传 `k8s.v1.cni.cncf.io/networks`） |
 | `diagnostics.interval` | `""` | `--diagnostics-interval`（周期采样根盘水位、OOM 与 GPU 活跃状态，如 `"5m"`；空或 `"0"` 关闭） |
 | `networkPolicy.tenant.enabled` | `false` | `--enable-tenant-network-policy`（为 DevBox Pod 与隔离 Commit 构建命名空间托管 `NetworkPolicy`：默认阻断 IMDS、回环、RFC 1918/CGNAT/ULA/NAT64/`0.0.0.0/8` 私网段及 K8s API Server IP，限制 DNS 仅访问 `kube-system` CoreDNS/kube-dns，Ingress 严格限定同命名空间与网关命名空间；访问内网仓库/服务需配置 `allowedInternalCIDRs`） |
-| `networkPolicy.tenant.gatewayNamespaces` / `gatewayPodSelector` / `blockedCIDRs` / `allowedInternalCIDRs` | `[]` / `{}` / `[]` / `[]` | `--tenant-netpol-gateway-namespaces` / `--tenant-netpol-gateway-pod-selector` / `--tenant-netpol-blocked-cidrs` / `--tenant-netpol-allowed-internal-cidrs` |
+| `networkPolicy.tenant.gatewayNamespaces` / `gatewayPodSelector` / `blockedCIDRs` / `allowedInternalCIDRs` / `allowedEgressNamespaces` | `[]` / `{}` / `[]` / `[]` / `[]` | `--tenant-netpol-gateway-namespaces` / `--tenant-netpol-gateway-pod-selector` / `--tenant-netpol-blocked-cidrs` / `--tenant-netpol-allowed-internal-cidrs` / `--tenant-netpol-allowed-egress-namespaces`（开启内置 `docker-nri` 且配置内网镜像代理时，`dockerd` 共享 DevBox Pod 网络命名空间，须通过 `allowedInternalCIDRs` 和/或 `allowedEgressNamespaces` 放行内网镜像代理地址） |
 | `networkPolicy.tenant.ciliumNodeLocalDNS.enabled` | `false` | 仅在 `networkPolicy.tenant.enabled: true` 且集群具备 `cilium.io/v2` `CiliumClusterwideNetworkPolicy` CRD 时生效；渲染仅放行带 `app.kubernetes.io/managed-by=devbox` 与 `devbox.scclabs.dev/devbox` 标签 Pod 访问本机 `host` 实体 UDP/TCP `53` 端口的策略，以兼容 Cilium + NodeLocal DNSCache（如 `169.254.25.10:53`） |
 | `wake.enabled` / `wake.port` / `wake.service.port` | `false` / `8082` / `8082` | 启用 Scale-to-Zero 自动唤醒代理（`--wake-bind-address=:8082`，仅接受 `POST /wake/{namespace}/{name}`）并创建 ClusterIP Service `<fullname>-wake` |
 | `wake.authTokenSecretName` / `wake.authTokenSecretKey` | `""` / `"token"` | 从操作命名空间 Secret 注入 `DEVBOX_WAKE_AUTH_TOKEN` 环境变量（不经 CLI 参数暴露）开启 Bearer Token 鉴权 |
@@ -146,13 +146,15 @@ extraArgs:
 | `--max-idle-shutdown-minutes` | `0` | 集群最大允许闲置关机分钟数，`0` 不限制 |
 | `--allowed-image-registries` | 空 | 逗号分隔的允许基础镜像仓库域名或前缀（如 `nvcr.io,ghcr.io/scclabs/`） |
 | `--allowed-internal-registries` | 空 | 逗号分隔的允许解析到私网 IP / 集群内 DNS 的内部镜像仓库模式（如 `registry.devbox.svc:5000,*.corp.internal`） |
+| `--registry-mirrors` | 空 | 逗号分隔的 `<upstreamHost>=<mirrorPrefix>` 映射（如 `docker.io=cr.example.com/proxy/docker.io,nvcr.io=cr.example.com/proxy/nvcr.io`）；透明作用于镜像解析、Pod/Prewarm 拉取与 `devbox commit` 基础层，带上游私有凭据时自动跳过 |
 | `--allowed-pod-labels` | 空 | 逗号分隔的允许透传至工作负载 Pod 的额外 DevBox 标签键（空则仅透传 `--instance-type-label`） |
 | `--instance-type-label` | `workspace.scclabs.dev/instance-type` | 透传至工作负载 Pod 供外部 flavor-injection Webhook 使用的标签/注解键 |
 | `--enable-tenant-network-policy` | `false` | 为 DevBox Pod 与隔离 Commit 构建命名空间托管租户隔离 `NetworkPolicy` |
 | `--tenant-netpol-gateway-namespaces` | 空 | 租户 `NetworkPolicy` 允许访问接入端口的网关命名空间列表；空则从已配置网关自动推导 |
 | `--tenant-netpol-gateway-pod-selector` | 空 | 网关 Ingress 对端 Pod 标签选择器（`k=v[,k=v...]`） |
 | `--tenant-netpol-blocked-cidrs` | 空 | 租户与构建命名空间 `NetworkPolicy` 额外屏蔽的 IPv4/IPv6 CIDR 列表 |
-| `--tenant-netpol-allowed-internal-cidrs` | 空 | 租户与构建命名空间 `NetworkPolicy` 显式放行的内部 IPv4/IPv6 CIDR 列表（启用租户 NetworkPolicy 时访问集群内镜像仓库或私网服务必填） |
+| `--tenant-netpol-allowed-internal-cidrs` | 空 | 租户与构建命名空间 `NetworkPolicy` 显式放行的内部 IPv4/IPv6 CIDR 列表（启用租户 NetworkPolicy 时访问集群内镜像仓库、内网 Docker 镜像代理或私网服务必填） |
+| `--tenant-netpol-allowed-egress-namespaces` | 空 | 租户与构建命名空间 `NetworkPolicy` 通过 `namespaceSelector` 显式放行的集群命名空间列表（如 `harbor,ingress-nginx`，Cilium 集群上访问集群内 Harbor Proxy Cache 必填） |
 | `--gpu-resources` | `nvidia.com/gpu=nvidia` | 逗号分隔的 `resourceName[=runtimeClass]` 加速器映射 |
 | `--enable-rdma` / `--rdma-resources` / `--rdma-allowed-networks` | `false` / `rdma/hca` / 空 | 开启 RDMA 支持、RDMA 扩展资源名列表及允许透传的 Multus NAD 白名单 |
 | `--diagnostics-interval` | `0` | 周期性容器内诊断采样间隔（如 `5m`），`0` 关闭 |
@@ -318,6 +320,21 @@ storage:
   buildkitGCEnabled: true
   defaultLimit: 50Gi
   maxLimit: 200Gi
+# 与下方 devbox defaults.registryMirrors 对齐的多上游透明镜像代理（覆盖 docker pull/run/compose/build/buildx）
+daemon:
+  registryMirrors:
+    docker.io: cr.example.com/proxy/docker.io
+    nvcr.io: cr.example.com/proxy/nvcr.io
+    ghcr.io: cr.example.com/proxy/ghcr.io
+    quay.io: cr.example.com/proxy/quay.io
+  registryMirrorFallback: true # 纯离线环境可设为 false 快速失败
+# 若内网镜像代理使用私有 CA，取消注释配置对应仓库 CA：
+# registryCerts:
+#   cr.example.com:
+#     ca.crt: |
+#       -----BEGIN CERTIFICATE-----
+#       ...
+#       -----END CERTIFICATE-----
 ```
 
 ```bash
@@ -697,6 +714,12 @@ defaults:
   allowedInternalRegistries:
     - cr.example.com
     - cr.example.com:7443
+  # 与上方 docker-nri daemon.registryMirrors 对齐，加速 DevBox 基础镜像、Prewarm 与 Commit 基础层
+  registryMirrors:
+    docker.io: cr.example.com/proxy/docker.io
+    nvcr.io: cr.example.com/proxy/nvcr.io
+    ghcr.io: cr.example.com/proxy/ghcr.io
+    quay.io: cr.example.com/proxy/quay.io
   maxIdleShutdownMinutes: 1440 # 最长允许 24 小时无操作后自动关机
 
 diagnostics:
@@ -718,9 +741,12 @@ retention:
 networkPolicy:
   tenant:
     enabled: true
-    # 启用租户 NetworkPolicy 后，放行集群内镜像仓库或私网服务的 IP CIDR
+    # 启用租户 NetworkPolicy 后，放行集群内镜像仓库、内网 Docker 镜像代理（docker-nri 共享 Pod NetNS）或私网服务
     allowedInternalCIDRs:
       - 10.96.0.100/32
+    allowedEgressNamespaces:
+      - harbor
+      - ingress-nginx
     ciliumNodeLocalDNS:
       enabled: true # Cilium + NodeLocal DNSCache 集群需开启，非 Cilium 集群保持 false
 

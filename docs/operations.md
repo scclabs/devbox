@@ -112,3 +112,10 @@ kubectl delete devbox <name>
 
 **集群没有块存储 CSI**
 部署 `scclabs/loop-csi`，使用它的 StorageClass，并把对应 `VolumeSnapshotClass` 加入 `defaults.snapshotClassByStorageClass`，见 [架构与持久化](./architecture.md#共享存储根盘)。
+
+**开发机内 `docker pull` / `docker build` 未命中内网镜像代理、超时或报证书错误**
+1. 核对 `kube-system` ConfigMap `docker-nri-config` 中的 `daemon.registryMirrors` 与 `devbox` 的 `defaults.registryMirrors` 是否一致（需使用 map 形态 `<upstreamHost>: <mirrorPrefix>`）。
+2. 在开发机内查看 `/run/devbox-docker/status.json` 的 `lastLogTail` 或宿主机 `/run/docker-nri/<podKey>/private/dockerd.log`，确认 `--mirror-proxy` 是否报错或回退上游。
+3. 若出现 `x509: certificate signed by unknown authority`，确认私有代理仓库 CA 已同步配置在 `docker-nri` 的 `registryCerts.<mirrorHost>.ca.crt`（内层 Docker 使用）及 `devbox` 的 `commit.registryCAConfigMap`（控制面解析与 Commit 使用）。
+4. 若启用了 `networkPolicy.tenant.enabled: true` 且访问内网 Harbor 超时，因 `docker-nri` 的 `dockerd` 与 `--mirror-proxy` 共享 DevBox Pod 网络命名空间，须确认 `networkPolicy.tenant.allowedInternalCIDRs`（VIP/VPC IP）与 `allowedEgressNamespaces`（如 Cilium 下的 `harbor`/`ingress-nginx`）已放行目标代理地址。
+5. 若容器内 `~/.docker/config.json` 配置了目标上游仓库的 `docker login` 凭据，或正在执行 `docker push`，`docker-nri` 按设计自动绕过公共代理直连真实上游。

@@ -596,6 +596,12 @@ func logOperatorConfig(cfg controller.Config) {
 		"meteringCluster", cfg.MeteringCluster,
 		"meteringPendingMax", cfg.EffectiveMeteringPendingMax(),
 		"meteringLegacySegmentsMax", cfg.EffectiveMeteringLegacySegmentsMax())
+	if cfg.EnableDocker && cfg.EnableTenantNetworkPolicy && len(cfg.RegistryMirrors) > 0 &&
+		len(cfg.TenantNetPolAllowedInternalCIDRs) == 0 && len(cfg.TenantNetPolAllowedEgressNamespaces) == 0 {
+		setupLog.Info("Detected Docker and tenant NetworkPolicy with registryMirrors but no internal egress allowlist",
+			"registryMirrors", cfg.RegistryMirrorsMapping(),
+			"hint", "configure allowedInternalCIDRs or allowedEgressNamespaces for in-DevBox mirror pulls")
+	}
 }
 
 func resolveMeteringHMACSecret(flagVal string) string {

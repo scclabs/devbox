@@ -317,6 +317,7 @@ func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *d
 		pullImage,
 		arch,
 		r.Config.EffectiveAllowedInternalRegistries(),
+		r.Config.CommitRegistryCAFile,
 		keychainFn,
 	)
 	if err == nil {
@@ -337,6 +338,7 @@ func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *d
 		ipw.Spec.Image,
 		arch,
 		r.Config.EffectiveAllowedInternalRegistries(),
+		r.Config.CommitRegistryCAFile,
 		keychainFn,
 	)
 }

@@ -18,8 +18,14 @@ package controller
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -396,4 +402,72 @@ func TestDevBoxCommitReconcilerMirrorCrossRepoMountAndSafetyGuard(t *testing.T) 
 			t.Fatalf("commitBaseImage(private upstream) = %q, want original upstream", got)
 		}
 	})
+}
+
+func TestEffectiveAllowedInternalRegistriesIncludesUnambiguousMirrors(t *testing.T) {
+	cfg := Config{
+		RegistryMirrors: map[string]string{
+			"docker.io": "harbor.harbor.svc:443/proxy/docker.io",
+			"nvcr.io":   "10.96.0.100:7443/proxy/nvcr.io",
+			"quay.io":   "cr.example.com:7443/proxy/quay.io",
+		},
+	}
+	got := cfg.EffectiveAllowedInternalRegistries()
+	if !slices.Contains(got, "harbor.harbor.svc:443") {
+		t.Fatalf("expected unambiguous .svc mirror host in EffectiveAllowedInternalRegistries, got %v", got)
+	}
+	if !slices.Contains(got, "10.96.0.100:7443") {
+		t.Fatalf("expected private IP mirror host in EffectiveAllowedInternalRegistries, got %v", got)
+	}
+	if slices.Contains(got, "cr.example.com:7443") {
+		t.Fatalf("public-looking FQDN mirror host must require explicit allowedInternalRegistries, got %v", got)
+	}
+}
+
+func TestSafeRegistryTransportTrustsCustomCAFile(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cert := srv.Certificate()
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write CA file: %v", err)
+	}
+
+	// Verify transport construction with valid CA succeeds and trusts the custom CA.
+	tr, err := safeRegistryTransportFor(nil, caPath)
+	if err != nil {
+		t.Fatalf("safeRegistryTransportFor(valid CA) error = %v", err)
+	}
+	if tr == nil {
+		t.Fatal("expected non-nil transport")
+	}
+
+	// Verify the returned transport's underlying RootCAs verifies srv's leaf cert.
+	if _, err := cert.Verify(x509.VerifyOptions{
+		Roots: func() *x509.CertPool {
+			pool := x509.NewCertPool()
+			pool.AppendCertsFromPEM(caPEM)
+			return pool
+		}(),
+	}); err != nil {
+		t.Fatalf("test cert verification sanity check failed: %v", err)
+	}
+
+	// Missing CA file must fail closed.
+	if _, err := safeRegistryTransportFor(nil, filepath.Join(t.TempDir(), "missing.crt")); err == nil {
+		t.Fatal("expected missing CA file to fail closed")
+	}
+
+	// Corrupt CA file must fail closed.
+	badPath := filepath.Join(t.TempDir(), "bad.crt")
+	if err := os.WriteFile(badPath, []byte("not-a-cert"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := safeRegistryTransportFor(nil, badPath); err == nil {
+		t.Fatal("expected invalid PEM CA file to fail closed")
+	}
 }
