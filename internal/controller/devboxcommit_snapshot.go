@@ -577,6 +577,9 @@ func (r *DevBoxCommitReconciler) releaseEphemeralBestEffort(
 	if err := r.releaseBuildJob(ctx, commit); err != nil {
 		logf.FromContext(ctx).Error(err, "Could not release the commit build Job", "commit", commit.Name)
 	}
+	if err := r.releaseCommitAuthSecret(ctx, commit); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not release the ephemeral commit auth Secret", "commit", commit.Name)
+	}
 	if commit.Status.SnapshotName == "" && commit.Status.Mode != devpilotv1alpha1.CommitModeOnlineSnapshot {
 		return
 	}

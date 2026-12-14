@@ -81,6 +81,7 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 		"--tenant-netpol-gateway-pod-selector=app=gateway,tier=edge",
 		"--tenant-netpol-blocked-cidrs=10.96.0.0/12",
 		"--tenant-netpol-allowed-internal-cidrs=10.243.147.247/32",
+		"--tenant-netpol-allowed-egress-namespaces=ingress-nginx,harbor",
 		"--allowed-pod-labels=kueue.x-k8s.io/queue-name,team.example.com/tier",
 		"--instance-type-label=flavor.example.com/type",
 		"--rdma-allowed-networks=rdma-net,kube-system/roce-net",
@@ -105,6 +106,7 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 		cfg2.TenantNetPolGatewayPodSelector["app"] != "gateway" ||
 		!slices.Equal(cfg2.TenantNetPolBlockedCIDRs, []string{"10.96.0.0/12"}) ||
 		!slices.Equal(cfg2.TenantNetPolAllowedInternalCIDRs, []string{"10.243.147.247/32"}) ||
+		!slices.Equal(cfg2.TenantNetPolAllowedEgressNamespaces, []string{"ingress-nginx", "harbor"}) ||
 		!slices.Equal(cfg2.AllowedPodLabels, []string{"kueue.x-k8s.io/queue-name", "team.example.com/tier"}) ||
 		!slices.Equal(cfg2.RDMAAllowedNetworks, []string{"rdma-net", "kube-system/roce-net"}) {
 		t.Fatalf("unexpected custom config: %+v", cfg2)
@@ -195,5 +197,53 @@ func TestManagerFlagsSSHGatewaySectionAndTrustedKeys(t *testing.T) {
 					tc.wantSec, tc.wantKind, tc.wantRef)
 			}
 		})
+	}
+}
+
+func TestManagerFlagsCommitTokenExchange(t *testing.T) {
+	t.Parallel()
+
+	fs := flag.NewFlagSet("manager-token-exchange", flag.ContinueOnError)
+	var f managerFlags
+	f.bind(fs)
+	err := fs.Parse([]string{
+		testInitImageArg,
+		"--commit-push-auth-mode=token-exchange",
+		"--commit-system-credentials-file=/etc/devbox/commit-push/.dockerconfigjson",
+		"--commit-registry-ca-file=/etc/devbox/commit-ca/ca.crt",
+		"--commit-pull-secret=imgbuild-registry-pull",
+		"--commit-allowed-repositories=cr.example.com:7443/{namespace}/",
+		"--commit-token-exchange-public-prefixes=cr.example.com:7443/public/",
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	cfg, err := f.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig() error = %v", err)
+	}
+	if cfg.EffectiveCommitPushAuthMode() != controller.CommitPushAuthModeTokenExchange ||
+		cfg.CommitSystemCredentialsFile != "/etc/devbox/commit-push/.dockerconfigjson" ||
+		cfg.CommitRegistryCAFile != "/etc/devbox/commit-ca/ca.crt" ||
+		cfg.CommitPullSecret != "imgbuild-registry-pull" ||
+		!slices.Equal(cfg.CommitAllowedRepositories, []string{"cr.example.com:7443/{namespace}/"}) ||
+		!slices.Equal(cfg.CommitTokenExchangePublicPrefixes, []string{"cr.example.com:7443/public/"}) {
+		t.Fatalf("unexpected token-exchange config: %+v", cfg)
+	}
+
+	// Fail-closed: token-exchange without {namespace} must fail startup validation.
+	fsBad := flag.NewFlagSet("manager-token-exchange-bad", flag.ContinueOnError)
+	var fBad managerFlags
+	fBad.bind(fsBad)
+	if err := fsBad.Parse([]string{
+		testInitImageArg,
+		"--commit-push-auth-mode=token-exchange",
+		"--commit-system-credentials-file=/etc/devbox/commit-push/.dockerconfigjson",
+		"--commit-allowed-repositories=cr.example.com:7443/shared/",
+	}); err != nil {
+		t.Fatalf("Parse(bad) error = %v", err)
+	}
+	if _, err := fBad.buildOperatorConfig(); err == nil {
+		t.Fatal("expected buildOperatorConfig() to reject token-exchange without {namespace}")
 	}
 }

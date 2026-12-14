@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/commitauth"
 	"github.com/scclabs/devbox/internal/initroot"
 	"github.com/scclabs/devbox/internal/policy"
 )
@@ -68,6 +69,10 @@ type DevBoxCommitReconciler struct {
 	// OnDevBoxPatched notifies DevBoxReconciler's rvFence after out-of-band
 	// DevBox status patches (e.g. scheduleRebase).
 	OnDevBoxPatched func(*devpilotv1alpha1.DevBox)
+	// TokenExchanger mints short-lived, single-repository OCI Bearer tokens when
+	// Config.CommitPushAuthMode is "token-exchange". Nil lazily constructs one
+	// from Config on first use.
+	TokenExchanger commitauth.Exchanger
 	// UseFieldIndex enables O(1) indexed lookups via RegisterFieldIndexes.
 	UseFieldIndex bool
 	// MaxConcurrentReconciles controls worker concurrency; <=0 defaults to 10.
@@ -104,6 +109,20 @@ const (
 	CommitScratchMount = "/scratch"
 	// CommitRegistryMount holds a docker config so the binary can authenticate.
 	CommitRegistryMount = "/registry"
+	// CommitPullMount holds an optional read-only tenant pull Secret
+	// (--commit-pull-secret) isolated from destination push credentials.
+	CommitPullMount = "/pull-registry"
+	// CommitAuthSecretPrefix and CommitAuthSecretSuffix bound ephemeral
+	// token-exchange Secrets ("devbox-commit-<commitNameHash>-auth").
+	CommitAuthSecretPrefix = "devbox-commit-"
+	CommitAuthSecretSuffix = "-auth"
+	// CommitAuthLabel marks ephemeral token-exchange Secrets created by the
+	// commit controller.
+	CommitAuthLabel = devpilotv1alpha1.LabelCommitAuth
+	// commitRegistryCAKey is the optional PEM CA bundle key stored alongside
+	// .dockerconfigjson in the ephemeral auth Secret when --commit-registry-ca-file
+	// is configured.
+	commitRegistryCAKey = "ca.crt"
 	// CommitResultPath is the termination message path the binary writes and
 	// the kubelet copies into the container's terminated state.
 	CommitResultPath = "/dev/termination-log"
@@ -318,7 +337,14 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 
 // validateDestinationRepository validates the repository syntax and enforces
 // any operator-configured per-namespace prefix policy (--commit-allowed-repositories).
+// In token-exchange mode this fails closed if --commit-allowed-repositories is
+// empty or if any rule omits {namespace}.
 func (r *DevBoxCommitReconciler) validateDestinationRepository(commit *devpilotv1alpha1.DevBoxCommit) error {
+	if r.Config.EffectiveCommitPushAuthMode() == CommitPushAuthModeTokenExchange {
+		if err := r.Config.ValidateTokenExchangePolicy(); err != nil {
+			return err
+		}
+	}
 	repo := strings.TrimSpace(commit.Spec.Destination.Repository)
 	if repo == "" {
 		return errors.New("destination.repository must not be empty")
@@ -398,15 +424,23 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 		return nil, fmt.Errorf("get root disk claim %s/%s: %w", commit.Namespace, pvcName, err)
 	}
 
-	credential, err := r.resolveRegistryCredential(ctx, commit)
+	cred, err := r.resolveCommitCredentials(ctx, commit, box)
 	if err != nil {
-		if isPermanentCommitError(err) {
+		switch {
+		case errors.Is(err, errResourceNotOwned):
+			return nil, r.failCommit(ctx, commit, reasonResourceConflict, err)
+		case errors.Is(err, commitauth.ErrRegistryProjectNotFound):
+			return nil, r.failCommit(ctx, commit, "RegistryProjectNotFound", err)
+		case errors.Is(err, commitauth.ErrRegistryAuthFailed):
+			return nil, r.failCommit(ctx, commit, "RegistryAuthFailed", err)
+		case isPermanentCommitError(err):
 			return nil, r.failCommit(ctx, commit, "RegistryCredentialFailed", err)
+		default:
+			return nil, err
 		}
-		return nil, err
 	}
 	arch := r.commitTargetArch(ctx, box)
-	job, err := r.buildJobWithArch(commit, box, source, credential, arch)
+	job, err := r.buildJobWithCredentials(commit, box, source, cred, arch)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +492,77 @@ func (r *DevBoxCommitReconciler) commitTargetArch(ctx context.Context, box *devp
 	return r.Config.EffectiveArch()
 }
 
+type commitCredentials struct {
+	PushSecret  string
+	HasCustomCA bool
+	PullSecret  string
+}
+
+func (r *DevBoxCommitReconciler) resolveCommitCredentials(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
+) (commitCredentials, error) {
+	var cred commitCredentials
+	if pullName := strings.TrimSpace(r.Config.CommitPullSecret); pullName != "" {
+		resolvedPull, err := r.resolveOptionalPullSecret(ctx, commit.Namespace, pullName)
+		if err != nil {
+			return commitCredentials{}, err
+		}
+		cred.PullSecret = resolvedPull
+	}
+
+	switch r.Config.EffectiveCommitPushAuthMode() {
+	case CommitPushAuthModeNamespaceSecret:
+		pushSecret, err := r.resolveRegistryCredential(ctx, commit)
+		if err != nil {
+			return commitCredentials{}, err
+		}
+		cred.PushSecret = pushSecret
+		if cred.PullSecret == cred.PushSecret {
+			cred.PullSecret = ""
+		}
+		return cred, nil
+	case CommitPushAuthModeTokenExchange:
+		pushSecret, hasCA, err := r.ensureTokenExchangeAuthSecret(ctx, commit, box)
+		if err != nil {
+			return commitCredentials{}, err
+		}
+		cred.PushSecret = pushSecret
+		cred.HasCustomCA = hasCA
+		return cred, nil
+	default:
+		return commitCredentials{}, fmt.Errorf("%w: unsupported commit push auth mode %q",
+			errRegistryCredentialPermanent, r.Config.CommitPushAuthMode)
+	}
+}
+
+func (r *DevBoxCommitReconciler) resolveOptionalPullSecret(
+	ctx context.Context, namespace, secretName string,
+) (string, error) {
+	if policy.IsManagedSecretName(secretName) {
+		return "", fmt.Errorf("%w: commit pull secret %q must not reference a managed DevBox secret",
+			errRegistryCredentialPermanent, secretName)
+	}
+	secret := &corev1.Secret{}
+	key := types.NamespacedName{Namespace: namespace, Name: secretName}
+	if err := r.reader().Get(ctx, key, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			// Pull secret is optional in the tenant namespace (base image may be
+			// public or covered by the multi-scope Bearer token).
+			return "", nil
+		}
+		return "", fmt.Errorf("read commit pull secret %s: %w", key, err)
+	}
+	if isManagedDevBoxSecret(secret) {
+		return "", fmt.Errorf("%w: commit pull secret %s references an operator-managed Secret",
+			errRegistryCredentialPermanent, key)
+	}
+	if secret.Type != corev1.SecretTypeDockerConfigJson {
+		return "", fmt.Errorf("%w: commit pull secret %s has unsupported type %q; expected %s",
+			errRegistryCredentialPermanent, key, secret.Type, corev1.SecretTypeDockerConfigJson)
+	}
+	return secretName, nil
+}
+
 // resolveRegistryCredential validates that the configured registry push Secret
 // exists in the commit's namespace and carries dockerconfigjson data.
 func (r *DevBoxCommitReconciler) resolveRegistryCredential(
@@ -482,12 +587,240 @@ func (r *DevBoxCommitReconciler) resolveRegistryCredential(
 	return r.Config.RegistrySecret, nil
 }
 
-// buildJobWithArch assembles the build Job in the commit's namespace. It mounts
-// the source claim read-only and gives the container no credentials beyond the
-// registry secret, so a compromised commit binary cannot write the source or
-// assume a cluster role.
-func (r *DevBoxCommitReconciler) buildJobWithArch(
-	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, credential, arch string,
+func (r *DevBoxCommitReconciler) commitTokenExchanger() (commitauth.Exchanger, error) {
+	if r.TokenExchanger != nil {
+		return r.TokenExchanger, nil
+	}
+	ex, err := commitauth.NewTokenExchanger(commitauth.ExchangeOptions{
+		CredentialsFile:      r.Config.CommitSystemCredentialsFile,
+		CAFile:               r.Config.CommitRegistryCAFile,
+		AllowedInternalHosts: r.Config.EffectiveAllowedInternalRegistries(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: initialize commit token exchanger: %v", errRegistryCredentialPermanent, err)
+	}
+	return ex, nil
+}
+
+// ensureTokenExchangeAuthSecret exchanges the controller-only System Robot
+// credential for a single-repository short-lived OCI Bearer JWT and writes it
+// to a strictly guarded, DevBoxCommit-owned ephemeral Secret in commit.Namespace.
+func (r *DevBoxCommitReconciler) ensureTokenExchangeAuthSecret(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
+) (secretName string, hasCustomCA bool, err error) {
+	if err := r.Config.ValidateTokenExchangePolicy(); err != nil {
+		return "", false, fmt.Errorf("%w: %v", errRegistryCredentialPermanent, err)
+	}
+	destRepo := strings.TrimSpace(commit.Spec.Destination.Repository)
+	if !r.Config.RepositoryAllowed(commit.Namespace, destRepo) {
+		return "", false, fmt.Errorf("%w: destination repository %q is not permitted for namespace %s",
+			errRegistryCredentialPermanent, destRepo, commit.Namespace)
+	}
+
+	secretName = commitAuthSecretName(commit)
+	existing := &corev1.Secret{}
+	key := types.NamespacedName{Namespace: commit.Namespace, Name: secretName}
+	if getErr := r.reader().Get(ctx, key, existing); getErr == nil {
+		if guardErr := validateCommitAuthSecret(existing, commit); guardErr != nil {
+			return "", false, fmt.Errorf("%w: commit auth secret %s/%s: %v",
+				errResourceNotOwned, existing.Namespace, existing.Name, guardErr)
+		}
+		return existing.Name, len(existing.Data[commitRegistryCAKey]) > 0, nil
+	} else if !isNotFound(getErr) {
+		return "", false, fmt.Errorf("read ephemeral commit auth secret %s/%s: %w", commit.Namespace, secretName, getErr)
+	}
+
+	exchanger, err := r.commitTokenExchanger()
+	if err != nil {
+		return "", false, err
+	}
+	extraPullRepos := r.authorizedSameRegistryBasePullRepos(commit, box)
+	tokRes, err := exchanger.MintRepoPushToken(ctx, commitauth.TokenRequest{
+		Repository:            destRepo,
+		ExtraPullRepositories: extraPullRepos,
+	})
+	if err != nil {
+		if errors.Is(err, commitauth.ErrRegistryProjectNotFound) {
+			return "", false, fmt.Errorf(
+				"target registry project for %s is not initialized; provision the tenant registry project before committing: %w",
+				destRepo, err,
+			)
+		}
+		return "", false, err
+	}
+
+	dockerCfg, err := commitauth.MarshalDockerConfigJSON(tokRes.Registry, tokRes.Token)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: encode ephemeral registry token config: %v", errRegistryCredentialPermanent, err)
+	}
+	secretData := map[string][]byte{
+		corev1.DockerConfigJsonKey: dockerCfg,
+	}
+	if caFile := strings.TrimSpace(r.Config.CommitRegistryCAFile); caFile != "" {
+		caPEM, caErr := commitauth.LoadCAPEM(caFile)
+		if caErr != nil {
+			return "", false, fmt.Errorf("%w: load commit registry CA file: %v", errRegistryCredentialPermanent, caErr)
+		}
+		secretData[commitRegistryCAKey] = caPEM
+		hasCustomCA = true
+	}
+
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      secretName,
+			Namespace: commit.Namespace,
+			Labels: map[string]string{
+				LabelManagedBy:  ValueManagedBy,
+				LabelDevBoxName: commit.Spec.DevBoxName,
+				CommitJobLabel:  boundedCommitLabelValue(commit.Name),
+				CommitAuthLabel: "true",
+			},
+		},
+		Type:      corev1.SecretTypeDockerConfigJson,
+		Immutable: new(true),
+		Data:      secretData,
+	}
+	if err := controllerutil.SetControllerReference(commit, sec, r.Scheme); err != nil {
+		return "", false, fmt.Errorf("set owner reference on commit auth secret: %w", err)
+	}
+	if err := r.createGuardedCommitAuthSecret(ctx, commit, sec); err != nil {
+		if isAlreadyExists(err) {
+			if getErr := r.reader().Get(ctx, key, existing); getErr != nil {
+				return "", false, fmt.Errorf("read existing commit auth secret %s/%s: %w", commit.Namespace, secretName, getErr)
+			}
+			if guardErr := validateCommitAuthSecret(existing, commit); guardErr != nil {
+				return "", false, fmt.Errorf("%w: commit auth secret %s/%s: %v",
+					errResourceNotOwned, existing.Namespace, existing.Name, guardErr)
+			}
+			return existing.Name, len(existing.Data[commitRegistryCAKey]) > 0, nil
+		}
+		return "", false, fmt.Errorf("create ephemeral commit auth secret %s/%s: %w", commit.Namespace, secretName, err)
+	}
+	logf.FromContext(ctx).Info("Created ephemeral commit auth Secret",
+		"namespace", sec.Namespace, "secret", sec.Name, "commit", commit.Name, "scopeCount", len(tokRes.Scopes))
+	return sec.Name, hasCustomCA, nil
+}
+
+// authorizedSameRegistryBasePullRepos returns the base image repository when it
+// lives on the same registry host as commit.Spec.Destination.Repository AND is
+// strictly authorized for commit.Namespace (matching CommitAllowedRepositories
+// with {namespace} or explicit CommitTokenExchangePublicPrefixes). Cross-tenant
+// repositories on the same registry are never requested.
+func (r *DevBoxCommitReconciler) authorizedSameRegistryBasePullRepos(
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
+) []string {
+	if commit == nil || box == nil {
+		return nil
+	}
+	baseImage := strings.TrimSpace(box.Status.ActiveImage)
+	if baseImage == "" {
+		baseImage = strings.TrimSpace(box.Spec.Image)
+	}
+	if baseImage == "" {
+		return nil
+	}
+	baseRef, err := name.ParseReference(baseImage)
+	if err != nil {
+		return nil
+	}
+	destRegistry, destRepoPath, err := commitauth.SplitRepository(commit.Spec.Destination.Repository)
+	if err != nil {
+		return nil
+	}
+	if policy.NormalizeRegistry(baseRef.Context().RegistryStr()) != policy.NormalizeRegistry(destRegistry) {
+		return nil
+	}
+	baseRepoPath := strings.Trim(baseRef.Context().RepositoryStr(), "/")
+	if baseRepoPath == "" || baseRepoPath == destRepoPath || strings.Contains(baseRepoPath, "..") {
+		return nil
+	}
+	baseFullRepo := destRegistry + "/" + baseRepoPath
+	if r.Config.RepositoryAllowed(commit.Namespace, baseFullRepo) ||
+		r.Config.TokenExchangePublicPrefixAllowed(destRegistry, baseRepoPath) {
+		return []string{baseFullRepo}
+	}
+	return nil
+}
+
+// commitAuthSecretName returns the deterministic ephemeral auth Secret name
+// "devbox-commit-<commitNameHash>-auth" (35 chars, DNS-1123 safe).
+func commitAuthSecretName(commit *devpilotv1alpha1.DevBoxCommit) string {
+	sum := sha256.Sum256([]byte(commit.Namespace + "/" + commit.Name))
+	return CommitAuthSecretPrefix + hex.EncodeToString(sum[:8]) + CommitAuthSecretSuffix
+}
+
+// validateCommitAuthSecret enforces the controller-side Secret write guard:
+// DevBoxCommitReconciler may only create or delete Secrets matching the exact
+// "devbox-commit-<hash>-auth" naming pattern, owned by commit, and carrying
+// app.kubernetes.io/managed-by=devbox and devbox.scclabs.dev/commit-auth=true.
+func validateCommitAuthSecret(sec *corev1.Secret, commit *devpilotv1alpha1.DevBoxCommit) error {
+	if sec == nil || commit == nil {
+		return errors.New("secret and commit must be non-nil")
+	}
+	if sec.Namespace != commit.Namespace {
+		return fmt.Errorf("secret namespace %q does not match commit namespace %q", sec.Namespace, commit.Namespace)
+	}
+	if !strings.HasPrefix(sec.Name, CommitAuthSecretPrefix) || !strings.HasSuffix(sec.Name, CommitAuthSecretSuffix) ||
+		sec.Name != commitAuthSecretName(commit) {
+		return fmt.Errorf("secret name %q does not match guarded commit auth secret name %q", sec.Name, commitAuthSecretName(commit))
+	}
+	if sec.Labels[LabelManagedBy] != ValueManagedBy {
+		return fmt.Errorf("secret %s/%s is missing %s=%s label", sec.Namespace, sec.Name, LabelManagedBy, ValueManagedBy)
+	}
+	if sec.Labels[CommitAuthLabel] != "true" {
+		return fmt.Errorf("secret %s/%s is missing %s=true label", sec.Namespace, sec.Name, CommitAuthLabel)
+	}
+	if !isOwnedByCommit(sec, commit) {
+		return fmt.Errorf("secret %s/%s is not owned by DevBoxCommit %s", sec.Namespace, sec.Name, commit.Name)
+	}
+	return nil
+}
+
+func (r *DevBoxCommitReconciler) createGuardedCommitAuthSecret(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, sec *corev1.Secret,
+) error {
+	if err := validateCommitAuthSecret(sec, commit); err != nil {
+		return fmt.Errorf("%w: commit secret write guard rejected create: %v", errRegistryCredentialPermanent, err)
+	}
+	return r.Create(ctx, sec)
+}
+
+// releaseCommitAuthSecret explicitly deletes the ephemeral token-exchange
+// Secret once a commit finishes or is deleted, verifying ownership and labels
+// through the Secret write guard before issuing Delete.
+func (r *DevBoxCommitReconciler) releaseCommitAuthSecret(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
+) error {
+	if r.Config.EffectiveCommitPushAuthMode() != CommitPushAuthModeTokenExchange {
+		return nil
+	}
+	key := types.NamespacedName{Namespace: commit.Namespace, Name: commitAuthSecretName(commit)}
+	existing := &corev1.Secret{}
+	if err := r.reader().Get(ctx, key, existing); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("read ephemeral commit auth secret %s: %w", key, err)
+	}
+	if err := validateCommitAuthSecret(existing, commit); err != nil {
+		logf.FromContext(ctx).Info("Skipped deleting unguarded Secret matching commit auth name",
+			"namespace", existing.Namespace, "secret", existing.Name, "reason", err.Error())
+		return nil
+	}
+	if err := r.Delete(ctx, existing); err != nil && !isNotFound(err) {
+		return fmt.Errorf("delete ephemeral commit auth secret %s: %w", key, err)
+	}
+	logf.FromContext(ctx).Info("Deleted ephemeral commit auth Secret",
+		"namespace", existing.Namespace, "secret", existing.Name, "commit", commit.Name)
+	return nil
+}
+
+// buildJobWithCredentials assembles the build Job in the commit's namespace. It
+// mounts the source claim read-only and gives the container no credentials
+// beyond the scoped registry secret(s), so a compromised commit binary cannot
+// write the source or assume a cluster role.
+func (r *DevBoxCommitReconciler) buildJobWithCredentials(
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, cred commitCredentials, arch string,
 ) (*batchv1.Job, error) {
 	backoff := int32(0)
 	runAsNonRoot := false
@@ -531,8 +864,8 @@ func (r *DevBoxCommitReconciler) buildJobWithArch(
 							Type: corev1.SeccompProfileTypeRuntimeDefault,
 						},
 					},
-					Volumes:    r.commitVolumes(source.PVCName, credential),
-					Containers: []corev1.Container{r.commitContainer(commit, box, credential, arch)},
+					Volumes:    r.commitVolumesWithCredentials(source.PVCName, cred),
+					Containers: []corev1.Container{r.commitContainerWithCredentials(commit, box, cred, arch)},
 				},
 			},
 		},
@@ -550,7 +883,7 @@ func (r *DevBoxCommitReconciler) buildJobWithArch(
 // still declares USER nonroot; only the pod overrides it.
 const commitUserID = 0
 
-func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []corev1.Volume {
+func (r *DevBoxCommitReconciler) commitVolumesWithCredentials(pvcName string, cred commitCredentials) []corev1.Volume {
 	scratchLimit := r.Config.EffectiveCommitScratchSizeLimit()
 	vols := []corev1.Volume{
 		{
@@ -571,12 +904,31 @@ func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []cor
 			},
 		},
 	}
-	if credential != "" {
+	if cred.PushSecret != "" {
+		items := []corev1.KeyToPath{
+			{Key: corev1.DockerConfigJsonKey, Path: "config.json"},
+		}
+		if cred.HasCustomCA {
+			items = append(items, corev1.KeyToPath{
+				Key: commitRegistryCAKey, Path: commitRegistryCAKey,
+			})
+		}
 		vols = append(vols, corev1.Volume{
 			Name: "registry",
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
-					SecretName: credential,
+					SecretName: cred.PushSecret,
+					Items:      items,
+				},
+			},
+		})
+	}
+	if cred.PullSecret != "" {
+		vols = append(vols, corev1.Volume{
+			Name: "pull-registry",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: cred.PullSecret,
 					Items: []corev1.KeyToPath{
 						{Key: corev1.DockerConfigJsonKey, Path: "config.json"},
 					},
@@ -591,6 +943,12 @@ func (r *DevBoxCommitReconciler) commitVolumes(pvcName, credential string) []cor
 // the binary never has to read the DevBox API itself.
 func (r *DevBoxCommitReconciler) commitContainer(
 	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, credential, arch string,
+) corev1.Container {
+	return r.commitContainerWithCredentials(commit, box, commitCredentials{PushSecret: credential}, arch)
+}
+
+func (r *DevBoxCommitReconciler) commitContainerWithCredentials(
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, cred commitCredentials, arch string,
 ) corev1.Container {
 	spec := commit.Spec
 	if strings.TrimSpace(arch) == "" {
@@ -664,11 +1022,20 @@ func (r *DevBoxCommitReconciler) commitContainer(
 		{Name: RootDiskVolumeName, MountPath: initroot.DefaultRootDisk, ReadOnly: true},
 		{Name: "scratch", MountPath: CommitScratchMount},
 	}
-	if credential != "" {
+	if cred.PushSecret != "" {
 		env = append(env, corev1.EnvVar{Name: "DOCKER_CONFIG", Value: CommitRegistryMount})
 		mounts = append(mounts, corev1.VolumeMount{
 			Name: "registry", MountPath: CommitRegistryMount, ReadOnly: true,
 		})
+		if cred.HasCustomCA {
+			args = append(args, "--registry-ca-file="+CommitRegistryMount+"/"+commitRegistryCAKey)
+		}
+	}
+	if cred.PullSecret != "" {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name: "pull-registry", MountPath: CommitPullMount, ReadOnly: true,
+		})
+		args = append(args, "--base-docker-config="+CommitPullMount+"/config.json")
 	}
 
 	allowPrivilege := false
@@ -712,7 +1079,8 @@ func (r *DevBoxCommitReconciler) observeBuildJob(
 		if detail := r.terminationMessage(ctx, job); detail != "" {
 			message = detail
 		}
-		return ctrl.Result{}, r.failCommit(ctx, commit, "BuildFailed", errors.New(message))
+		reason, formatted := classifyCommitBuildError(commit.Spec.Destination.Repository, message)
+		return ctrl.Result{}, r.failCommit(ctx, commit, reason, errors.New(formatted))
 	default:
 		commit.Status.Phase = devpilotv1alpha1.CommitPhaseBuilding
 		commit.Status.BuildJobName = job.Name
@@ -737,7 +1105,8 @@ func (r *DevBoxCommitReconciler) finishBuild(
 			fmt.Errorf("parse the build Job result: %w", err))
 	}
 	if result.Error != "" {
-		return r.failCommit(ctx, commit, "BuildFailed", errors.New(result.Error))
+		reason, formatted := classifyCommitBuildError(commit.Spec.Destination.Repository, result.Error)
+		return r.failCommit(ctx, commit, reason, errors.New(formatted))
 	}
 	if result.ManifestDigest == "" || len(result.Images) == 0 {
 		return r.failCommit(ctx, commit, "ResultIncomplete",
@@ -1033,6 +1402,9 @@ func (r *DevBoxCommitReconciler) finalize(ctx context.Context, commit *devpilotv
 	if err := r.releaseBuildJob(ctx, commit); err != nil {
 		return err
 	}
+	if err := r.releaseCommitAuthSecret(ctx, commit); err != nil {
+		return err
+	}
 	// A commit deleted mid-flight still holds a clone claim and a snapshot.
 	// Releasing them is part of the finalizer contract, so an error here keeps
 	// the commit around for a retry instead of leaking the storage.
@@ -1212,4 +1584,51 @@ func envPairs(env []devpilotv1alpha1.NameValue) string {
 		return ""
 	}
 	return string(data)
+}
+
+// classifyCommitBuildError unwraps JSON termination payloads ({"error":"..."})
+// written by devbox-commit and maps Harbor/OCI destination 404 / project-not-
+// found push failures to a clear, actionable status message without ever
+// attempting to auto-create the Harbor project.
+func classifyCommitBuildError(destinationRepo, raw string) (reason, message string) {
+	detail := strings.TrimSpace(raw)
+	if detail == "" {
+		return "BuildFailed", "the build Job failed"
+	}
+	if strings.HasPrefix(detail, "{") {
+		var parsed buildResult
+		if err := json.Unmarshal([]byte(detail), &parsed); err == nil && strings.TrimSpace(parsed.Error) != "" {
+			detail = strings.TrimSpace(parsed.Error)
+		}
+	}
+	if isDestinationProjectNotFoundError(detail) {
+		return "RegistryProjectNotFound", fmt.Sprintf(
+			"target registry project for %s is not initialized (Harbor 404 / project not found); "+
+				"provision the tenant registry project before retrying: %s",
+			strings.TrimSpace(destinationRepo), detail,
+		)
+	}
+	return "BuildFailed", detail
+}
+
+func isDestinationProjectNotFoundError(detail string) bool {
+	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "read base image") {
+		return false
+	}
+	if strings.Contains(lower, "project") && strings.Contains(lower, "not found") {
+		return true
+	}
+	if strings.Contains(lower, "name_unknown") {
+		return true
+	}
+	hasNotFound := strings.Contains(lower, "404") || strings.Contains(lower, "not_found")
+	if !hasNotFound {
+		return false
+	}
+	return strings.Contains(lower, "push ") ||
+		strings.Contains(lower, "upload") ||
+		strings.Contains(lower, "blobs/uploads") ||
+		strings.Contains(lower, "manifests/") ||
+		strings.Contains(lower, "tag ")
 }

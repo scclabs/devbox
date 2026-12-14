@@ -512,12 +512,12 @@ func TestEnvAndTolerationHelpers(t *testing.T) {
 func TestManagedResourceAndVolumeHelpers(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"box-hostkey", "box-registry", " box-hostkey "} {
+	for _, name := range []string{"box-hostkey", "box-registry", " box-hostkey ", "devbox-commit-0123456789abcdef-auth", "devbox-commit-anything"} {
 		if !IsManagedSecretName(name) {
 			t.Errorf("IsManagedSecretName(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"", "my-secret", "hostkey", "registry-creds"} {
+	for _, name := range []string{"", "my-secret", "hostkey", "registry-creds", "imgbuild-registry-pull"} {
 		if IsManagedSecretName(name) {
 			t.Errorf("IsManagedSecretName(%q) = true, want false", name)
 		}

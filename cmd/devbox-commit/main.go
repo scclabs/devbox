@@ -28,6 +28,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -85,6 +88,8 @@ type cliOptions struct {
 	username                  string
 	password                  string
 	passwordFile              string
+	baseDockerConfig          string
+	registryCAFile            string
 	plainHTTP                 bool
 	allowInsecureCreds        bool
 	allowedInternalRegistries string
@@ -132,6 +137,11 @@ func parseCLI(args []string, stderr io.Writer) (*cliOptions, error) {
 		"Registry password or bearer token; prefer --password-file or the environment.")
 	flags.StringVar(&opts.passwordFile, "password-file", "",
 		"Read the registry password or token from this file. A mounted secret avoids a password on the command line.")
+	flags.StringVar(&opts.baseDockerConfig, "base-docker-config", "",
+		"Optional path to a docker config.json file used exclusively to authenticate base image reads, "+
+			"isolating pull credentials from destination push credentials.")
+	flags.StringVar(&opts.registryCAFile, "registry-ca-file", "",
+		"Optional path to a PEM CA certificate bundle appended to system root CAs for registry TLS verification.")
 	flags.BoolVar(&opts.plainHTTP, "plain-http", false,
 		"Talk to the registry over plain HTTP; for a local test registry.")
 	flags.BoolVar(&opts.allowInsecureCreds, "allow-insecure-credentials", false,
@@ -247,10 +257,17 @@ func run(args []string, stdout, stderr *os.File) int {
 		return fail(2, "Could not read the registry password", err.Error())
 	}
 
-	regCfg, err := configureRegistryClientsWithAllowed(
-		opts.baseImage, opts.repository, opts.username, secrets,
-		opts.plainHTTP, opts.allowInsecureCreds, splitList(opts.allowedInternalRegistries),
-	)
+	regCfg, err := configureRegistryClientsWithOptions(registryClientOptions{
+		baseImage:          opts.baseImage,
+		repository:         opts.repository,
+		username:           opts.username,
+		password:           secrets,
+		baseDockerConfig:   opts.baseDockerConfig,
+		registryCAFile:     opts.registryCAFile,
+		plainHTTP:          opts.plainHTTP,
+		allowInsecureCreds: opts.allowInsecureCreds,
+		allowedInternal:    splitList(opts.allowedInternalRegistries),
+	})
 	if err != nil {
 		return fail(2, "Could not configure the registry client", err.Error())
 	}
@@ -332,6 +349,19 @@ type registryClientConfig struct {
 	baseNameOptions []name.Option
 }
 
+type registryClientOptions struct {
+	baseImage          string
+	repository         string
+	username           string
+	password           string
+	baseDockerConfig   string
+	registryCAFile     string
+	plainHTTP          bool
+	allowInsecureCreds bool
+	allowedInternal    []string
+	allowLoopback      bool
+}
+
 func configureRegistryClients(
 	baseImage, repository, username, password string,
 	plainHTTP, allowInsecureCreds bool,
@@ -346,37 +376,71 @@ func configureRegistryClientsWithAllowed(
 	plainHTTP, allowInsecureCreds bool,
 	allowedInternal []string,
 ) (*registryClientConfig, error) {
-	destNameOpts := nameOptions(plainHTTP)
-	destRepo, err := name.NewRepository(repository, destNameOpts...)
+	return configureRegistryClientsWithOptions(registryClientOptions{
+		baseImage:          baseImage,
+		repository:         repository,
+		username:           username,
+		password:           password,
+		plainHTTP:          plainHTTP,
+		allowInsecureCreds: allowInsecureCreds,
+		allowedInternal:    allowedInternal,
+	})
+}
+
+func configureRegistryClientsWithOptions(opts registryClientOptions) (*registryClientConfig, error) {
+	destNameOpts := nameOptions(opts.plainHTTP)
+	destRepo, err := name.NewRepository(opts.repository, destNameOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("parse destination repository %q: %w", repository, err)
+		return nil, fmt.Errorf("parse destination repository %q: %w", opts.repository, err)
 	}
-	baseRef, err := name.ParseReference(baseImage)
+	baseRef, err := name.ParseReference(opts.baseImage)
 	if err != nil {
-		return nil, fmt.Errorf("parse base image %q: %w", baseImage, err)
+		return nil, fmt.Errorf("parse base image %q: %w", opts.baseImage, err)
+	}
+
+	tlsCfg, err := loadTLSConfigWithCA(opts.registryCAFile)
+	if err != nil {
+		return nil, err
+	}
+
+	destKeychain, err := defaultDockerConfigKeychain()
+	if err != nil {
+		return nil, err
+	}
+	var baseFileKeychain authn.Keychain
+	if strings.TrimSpace(opts.baseDockerConfig) != "" {
+		baseFileKeychain, err = loadDockerConfigKeychain(opts.baseDockerConfig)
+		if err != nil {
+			return nil, fmt.Errorf("load --base-docker-config %q: %w", opts.baseDockerConfig, err)
+		}
 	}
 
 	destHost := destRepo.RegistryStr()
 	baseHost := baseRef.Context().RegistryStr()
 	sameRegistry := policy.NormalizeRegistry(baseHost) == policy.NormalizeRegistry(destHost)
-	basePlainHTTP := plainHTTP && sameRegistry
+	basePlainHTTP := opts.plainHTTP && sameRegistry
 	baseNameOpts := []name.Option{}
 	if basePlainHTTP {
 		baseNameOpts = nameOptions(true)
-		baseRef, err = name.ParseReference(baseImage, baseNameOpts...)
+		baseRef, err = name.ParseReference(opts.baseImage, baseNameOpts...)
 		if err != nil {
-			return nil, fmt.Errorf("parse base image %q: %w", baseImage, err)
+			return nil, fmt.Errorf("parse base image %q: %w", opts.baseImage, err)
 		}
 	}
 
-	destAuth, err := registryAuthenticator(username, password, repository, plainHTTP)
+	destAuth, err := registryAuthenticatorWithKeychain(
+		opts.username, opts.password, opts.repository, opts.plainHTTP, destKeychain,
+	)
 	if err != nil {
 		return nil, err
 	}
-	destTransport := safeRegistryTransportWithAllowed(destHost, plainHTTP, allowedInternal)
-	destOpts, err := registryOptions(
-		username, password,
+	destTransport := safeRegistryTransportWithTLS(
+		destHost, opts.plainHTTP, opts.allowedInternal, tlsCfg, opts.allowLoopback,
+	)
+	destOpts, err := registryOptionsWithKeychain(
+		opts.username, opts.password,
 		commit.NewNonHeadCappedTransport(destTransport, commit.MaxRegistryMetadataBytes),
+		destKeychain,
 	)
 	if err != nil {
 		return nil, err
@@ -389,9 +453,15 @@ func configureRegistryClientsWithAllowed(
 	if sameRegistry {
 		baseTransport = destTransport
 		if !strings.EqualFold(baseHost, destHost) {
-			baseTransport = safeRegistryTransportWithAllowed(baseHost, basePlainHTTP, allowedInternal)
+			baseTransport = safeRegistryTransportWithTLS(
+				baseHost, basePlainHTTP, opts.allowedInternal, tlsCfg, opts.allowLoopback,
+			)
 		}
-		baseOpts, err = registryOptions(username, password, nil)
+		effectiveBaseKC := destKeychain
+		if baseFileKeychain != nil && opts.username == "" && opts.password == "" {
+			effectiveBaseKC = authn.NewMultiKeychain(baseFileKeychain, destKeychain)
+		}
+		baseOpts, err = registryOptionsWithKeychain(opts.username, opts.password, nil, effectiveBaseKC)
 		if err != nil {
 			return nil, err
 		}
@@ -400,16 +470,20 @@ func configureRegistryClientsWithAllowed(
 		// destination --plain-http so pulling an upstream HTTPS base image
 		// (e.g. ubuntu:24.04) while pushing to a plain-HTTP in-cluster registry
 		// still uses HTTPS and never sends destination credentials upstream.
-		baseTransport = safeRegistryTransportWithAllowed(baseHost, false, allowedInternal)
-		if _, err := authn.DefaultKeychain.Resolve(baseRef.Context()); err != nil {
+		baseTransport = safeRegistryTransportWithTLS(baseHost, false, opts.allowedInternal, tlsCfg, opts.allowLoopback)
+		effectiveBaseKC := destKeychain
+		if baseFileKeychain != nil {
+			effectiveBaseKC = authn.NewMultiKeychain(baseFileKeychain, destKeychain)
+		}
+		if _, err := effectiveBaseKC.Resolve(baseRef.Context()); err != nil {
 			return nil, fmt.Errorf("resolve base registry credentials for %q: %w", baseHost, err)
 		}
 		baseOpts = []remote.Option{
-			remote.WithAuthFromKeychain(authn.DefaultKeychain),
+			remote.WithAuthFromKeychain(effectiveBaseKC),
 		}
 	}
 
-	if plainHTTP && !allowInsecureCreds {
+	if opts.plainHTTP && !opts.allowInsecureCreds {
 		if err := checkPlainHTTPCredentials(destHost, destAuth); err != nil {
 			return nil, err
 		}
@@ -431,6 +505,12 @@ func safeRegistryTransport(registryHost string, plainHTTP bool) http.RoundTrippe
 }
 
 func safeRegistryTransportWithAllowed(registryHost string, plainHTTP bool, allowedInternal []string) http.RoundTripper {
+	return safeRegistryTransportWithTLS(registryHost, plainHTTP, allowedInternal, nil, false)
+}
+
+func safeRegistryTransportWithTLS(
+	registryHost string, plainHTTP bool, allowedInternal []string, tlsCfg *tls.Config, allowLoopback bool,
+) http.RoundTripper {
 	// Never trust an untrusted user-supplied destination/base host as an internal
 	// SSRF exemption in cluster HTTPS mode; only operator-configured
 	// --allowed-internal-registries may resolve to private/cluster IPs.
@@ -441,10 +521,139 @@ func safeRegistryTransportWithAllowed(registryHost string, plainHTTP bool, allow
 		allowed = []string{registryHost}
 	}
 	return netutil.NewSafeRoundTripper(netutil.SafeTransportOptions{
-		AllowedHosts:  allowed,
-		AllowLoopback: false,
-		RequireHTTPS:  !plainHTTP,
+		AllowedHosts:    allowed,
+		AllowLoopback:   allowLoopback,
+		RequireHTTPS:    !plainHTTP,
+		TLSClientConfig: tlsCfg,
 	})
+}
+
+const (
+	maxDockerConfigFileBytes = 1 << 20
+	maxRegistryCAFileBytes   = 4 << 20
+)
+
+func loadTLSConfigWithCA(caFile string) (*tls.Config, error) {
+	caPath := strings.TrimSpace(caFile)
+	if caPath == "" {
+		return nil, nil
+	}
+	f, err := os.Open(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("open --registry-ca-file %q: %w", caPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	pemBytes, err := io.ReadAll(io.LimitReader(f, maxRegistryCAFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read --registry-ca-file %q: %w", caPath, err)
+	}
+	if int64(len(pemBytes)) > maxRegistryCAFileBytes {
+		return nil, fmt.Errorf(
+			"--registry-ca-file %q exceeds maximum allowed size of %d bytes",
+			caPath, maxRegistryCAFileBytes,
+		)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("--registry-ca-file %q contains no valid PEM certificates", caPath)
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+	}, nil
+}
+
+type dockerConfigFileKeychain struct {
+	auths map[string]authn.AuthConfig
+}
+
+func (k *dockerConfigFileKeychain) Resolve(target authn.Resource) (authn.Authenticator, error) {
+	if k == nil || len(k.auths) == 0 || target == nil {
+		return authn.Anonymous, nil
+	}
+	if cfg, ok := k.auths[policy.NormalizeRegistry(target.RegistryStr())]; ok {
+		return authn.FromConfig(cfg), nil
+	}
+	return authn.Anonymous, nil
+}
+
+// defaultDockerConfigKeychain reads $DOCKER_CONFIG/config.json directly when
+// present (preserving registrytoken / identitytoken / auth with canonical host
+// matching) and falls back to authn.DefaultKeychain for credential helpers and
+// standard workstation configs.
+func defaultDockerConfigKeychain() (authn.Keychain, error) {
+	if dir := strings.TrimSpace(os.Getenv("DOCKER_CONFIG")); dir != "" {
+		cfgPath := filepath.Join(dir, "config.json")
+		if info, err := os.Stat(cfgPath); err == nil && !info.IsDir() {
+			fk, loadErr := loadDockerConfigKeychain(cfgPath)
+			if loadErr != nil {
+				return nil, fmt.Errorf("load DOCKER_CONFIG %q: %w", cfgPath, loadErr)
+			}
+			return authn.NewMultiKeychain(fk, authn.DefaultKeychain), nil
+		}
+	}
+	return authn.DefaultKeychain, nil
+}
+
+func loadDockerConfigKeychain(configPath string) (authn.Keychain, error) {
+	f, err := os.Open(configPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxDockerConfigFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxDockerConfigFileBytes {
+		return nil, fmt.Errorf(
+			"docker config %q exceeds maximum allowed size of %d bytes",
+			configPath, maxDockerConfigFileBytes,
+		)
+	}
+	var payload struct {
+		Auths map[string]struct {
+			Username      string `json:"username"`
+			Password      string `json:"password"`
+			Auth          string `json:"auth"`
+			IdentityToken string `json:"identitytoken"`
+			RegistryToken string `json:"registrytoken"`
+		} `json:"auths"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("parse docker config JSON: %w", err)
+	}
+	auths := make(map[string]authn.AuthConfig, len(payload.Auths))
+	for rawHost, entry := range payload.Auths {
+		norm := policy.NormalizeRegistry(rawHost)
+		if norm == "" {
+			continue
+		}
+		cfg := authn.AuthConfig{
+			Username:      entry.Username,
+			Password:      entry.Password,
+			IdentityToken: entry.IdentityToken,
+			RegistryToken: entry.RegistryToken,
+		}
+		if cfg.Username == "" && cfg.Password == "" && strings.TrimSpace(entry.Auth) != "" {
+			decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(entry.Auth))
+			if decErr != nil {
+				return nil, fmt.Errorf("decode auth entry for %q: %w", rawHost, decErr)
+			}
+			if u, p, ok := strings.Cut(string(decoded), ":"); ok {
+				cfg.Username = u
+				cfg.Password = p
+			}
+		}
+		if cfg.Username == "" && cfg.Password == "" && cfg.IdentityToken == "" && cfg.RegistryToken == "" {
+			continue
+		}
+		auths[norm] = cfg
+	}
+	return &dockerConfigFileKeychain{auths: auths}, nil
 }
 
 func checkPlainHTTPCredentials(host string, auth authn.Authenticator) error {
@@ -785,6 +994,12 @@ func nameOptions(plainHTTP bool) []name.Option {
 // It mirrors registryOptions so explicit basic credentials, password/token-only
 // bearer credentials, and default keychain lookups behave consistently.
 func registryAuthenticator(username, password, repository string, plainHTTP bool) (authn.Authenticator, error) {
+	return registryAuthenticatorWithKeychain(username, password, repository, plainHTTP, authn.DefaultKeychain)
+}
+
+func registryAuthenticatorWithKeychain(
+	username, password, repository string, plainHTTP bool, kc authn.Keychain,
+) (authn.Authenticator, error) {
 	switch {
 	case username != "" && password != "":
 		return &authn.Basic{Username: username, Password: password}, nil
@@ -797,12 +1012,21 @@ func registryAuthenticator(username, password, repository string, plainHTTP bool
 		if err != nil {
 			return nil, fmt.Errorf("parse destination repository %q: %w", repository, err)
 		}
-		return authn.DefaultKeychain.Resolve(repo)
+		if kc == nil {
+			kc = authn.DefaultKeychain
+		}
+		return kc.Resolve(repo)
 	}
 }
 
 // registryOptions builds the request options shared with the destination registry.
 func registryOptions(username, password string, rt http.RoundTripper) ([]remote.Option, error) {
+	return registryOptionsWithKeychain(username, password, rt, authn.DefaultKeychain)
+}
+
+func registryOptionsWithKeychain(
+	username, password string, rt http.RoundTripper, kc authn.Keychain,
+) ([]remote.Option, error) {
 	var opts []remote.Option
 	switch {
 	case username != "" && password != "":
@@ -812,9 +1036,12 @@ func registryOptions(username, password string, rt http.RoundTripper) ([]remote.
 	case password != "":
 		opts = append(opts, remote.WithAuth(&authn.Bearer{Token: password}))
 	default:
-		// A build Job mounts the destination pull secret; go-containerregistry
-		// reads it from DOCKER_CONFIG through the default keychain.
-		opts = append(opts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
+		// A build Job mounts the destination pull/push secret; go-containerregistry
+		// reads it from DOCKER_CONFIG (or the supplied keychain).
+		if kc == nil {
+			kc = authn.DefaultKeychain
+		}
+		opts = append(opts, remote.WithAuthFromKeychain(kc))
 	}
 	if rt != nil {
 		opts = append(opts, remote.WithTransport(rt))

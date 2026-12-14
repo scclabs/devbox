@@ -17,8 +17,20 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -34,6 +46,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/commitauth"
 )
 
 const (
@@ -695,4 +708,437 @@ var _ = Describe("DevBoxCommit Controller", func() {
 			Expect(ipw.Spec.TTLHoursAfterComplete).To(Equal(int32(1)))
 		})
 	})
+
+	Context("token-exchange push auth mode", func() {
+		var namespace string
+
+		BeforeEach(func() {
+			namespace = fmt.Sprintf("commit-tx-%d", specCounter)
+			specCounter++
+			Expect(k8sClient.Create(ctx, &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: namespace},
+			})).To(Succeed())
+		})
+
+		AfterEach(func() {
+			cleanupOfflineCommit(namespace)
+			_ = k8sClient.DeleteAllOf(ctx, &corev1.Secret{}, client.InNamespace(namespace))
+			_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+		})
+
+		It("mints a scoped Bearer token Secret, mounts pull/push separately, and deletes it on Succeeded", func() {
+			const (
+				regHost    = "cr.example.com:7443"
+				pullSecret = "imgbuild-registry-pull"
+				mintedJWT  = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJkZXZib3gifQ.sig"
+			)
+			// Provision tenant read-only pull secret (as workspace would).
+			Expect(k8sClient.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: pullSecret, Namespace: namespace},
+				Type:       corev1.SecretTypeDockerConfigJson,
+				Data: map[string][]byte{
+					corev1.DockerConfigJsonKey: []byte(`{"auths":{"cr.example.com:7443":{"auth":"cHVsbDpyZWFk"}}}`),
+				},
+			})).To(Succeed())
+
+			destRepo := fmt.Sprintf("%s/%s/my-devbox", regHost, namespace)
+			sameTenantBase := fmt.Sprintf("%s/%s/base-img:v1", regHost, namespace)
+			key := newOfflineCommitWith(namespace, "devbox-tx-ok", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = destRepo
+			})
+			// Point the DevBox at a same-tenant private base image to verify multi-scope pull exchange.
+			box := &devpilotv1alpha1.DevBox{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "devbox-tx-ok"}, box)).To(Succeed())
+			box.Status.ActiveImage = sameTenantBase
+			Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
+
+			fakeEx := &fakeCommitTokenExchanger{
+				res: &commitauth.TokenResult{
+					Registry: regHost,
+					Token:    mintedJWT,
+					Scopes:   []string{"repository:" + namespace + "/my-devbox:pull,push", "repository:" + namespace + "/base-img:pull"},
+				},
+			}
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                   testInit,
+					CommitImage:                 testCommitImage,
+					CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile: testCommitSystemCredsFile,
+					CommitPullSecret:            pullSecret,
+					CommitAllowedRepositories:   []string{regHost + "/{namespace}/"},
+				},
+				TokenExchanger: fakeEx,
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseBuilding))
+			Expect(fakeEx.calls).To(HaveLen(1))
+			Expect(fakeEx.calls[0].Repository).To(Equal(destRepo))
+			Expect(fakeEx.calls[0].ExtraPullRepositories).To(Equal([]string{fmt.Sprintf("%s/%s/base-img", regHost, namespace)}))
+
+			// Verify ephemeral auth Secret metadata, labels, OwnerReference, and registrytoken payload.
+			secName := commitAuthSecretName(commit)
+			Expect(secName).To(HavePrefix(CommitAuthSecretPrefix))
+			Expect(secName).To(HaveSuffix(CommitAuthSecretSuffix))
+
+			sec := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secName}, sec)).To(Succeed())
+			Expect(sec.Type).To(Equal(corev1.SecretTypeDockerConfigJson))
+			Expect(sec.Immutable).To(HaveValue(BeTrue()))
+			Expect(sec.Labels).To(HaveKeyWithValue(LabelManagedBy, ValueManagedBy))
+			Expect(sec.Labels).To(HaveKeyWithValue(CommitAuthLabel, "true"))
+			Expect(metav1.IsControlledBy(sec, commit)).To(BeTrue())
+
+			var cfgPayload struct {
+				Auths map[string]map[string]string `json:"auths"`
+			}
+			Expect(json.Unmarshal(sec.Data[corev1.DockerConfigJsonKey], &cfgPayload)).To(Succeed())
+			Expect(cfgPayload.Auths).To(HaveKey(regHost))
+			Expect(cfgPayload.Auths[regHost]).To(Equal(map[string]string{"registrytoken": mintedJWT}))
+
+			// Verify build Job mounts ephemeral auth Secret at /registry and pull Secret at /pull-registry.
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: testCommitName + CommitJobSuffix}, job)).To(Succeed())
+			container := job.Spec.Template.Spec.Containers[0]
+			Expect(container.Env).To(ContainElement(corev1.EnvVar{Name: "DOCKER_CONFIG", Value: CommitRegistryMount}))
+			Expect(container.Args).To(ContainElement("--base-docker-config=" + CommitPullMount + "/config.json"))
+			Expect(container.VolumeMounts).To(ContainElements(
+				corev1.VolumeMount{Name: "registry", MountPath: CommitRegistryMount, ReadOnly: true},
+				corev1.VolumeMount{Name: "pull-registry", MountPath: CommitPullMount, ReadOnly: true},
+			))
+
+			// Complete Job -> terminal Succeeded must immediately delete the ephemeral Secret while preserving pullSecret.
+			completeBuildJob(job, buildResultMessage(testDigest, destRepo+":"+testCommitTag+"@"+testCommitDigest))
+			commit = reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseSucceeded))
+
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secName}, &corev1.Secret{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "ephemeral commit auth Secret must be deleted on Succeeded")
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: pullSecret}, &corev1.Secret{})).To(Succeed())
+		})
+
+		It("never requests cross-tenant base image pull scope on the same registry", func() {
+			const regHost = "cr.example.com:7443"
+			destRepo := fmt.Sprintf("%s/%s/my-devbox", regHost, namespace)
+			key := newOfflineCommitWith(namespace, "devbox-tx-xtenant-base", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = destRepo
+			})
+			box := &devpilotv1alpha1.DevBox{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "devbox-tx-xtenant-base"}, box)).To(Succeed())
+			box.Status.ActiveImage = regHost + "/other-tenant/private-img:v1"
+			Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
+
+			fakeEx := &fakeCommitTokenExchanger{
+				res: &commitauth.TokenResult{Registry: regHost, Token: "scoped-jwt"},
+			}
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                         testInit,
+					CommitImage:                       testCommitImage,
+					CommitPushAuthMode:                CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile:       "/etc/devbox/commit-push/.dockerconfigjson",
+					CommitAllowedRepositories:         []string{regHost + "/{namespace}/"},
+					CommitTokenExchangePublicPrefixes: []string{regHost + "/public/"},
+				},
+				TokenExchanger: fakeEx,
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseBuilding))
+			Expect(fakeEx.calls).To(HaveLen(1))
+			Expect(fakeEx.calls[0].ExtraPullRepositories).To(BeEmpty(), "cross-tenant base image must never be requested in token exchange")
+		})
+
+		It("rejects token-exchange when --commit-allowed-repositories lacks {namespace}", func() {
+			key := newOfflineCommitWith(namespace, "devbox-tx-no-ns", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = "cr.example.com:7443/shared/app"
+			})
+			fakeEx := &fakeCommitTokenExchanger{
+				res: &commitauth.TokenResult{Registry: "cr.example.com:7443", Token: "should-not-mint"},
+			}
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                   testInit,
+					CommitImage:                 testCommitImage,
+					CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile: testCommitSystemCredsFile,
+					CommitAllowedRepositories:   []string{"cr.example.com:7443/shared/"},
+				},
+				TokenExchanger: fakeEx,
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
+			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "RepositoryForbidden")))
+			Expect(commit.Status.Message).To(ContainSubstring("{namespace}"))
+			Expect(fakeEx.calls).To(BeEmpty())
+		})
+
+		It("rejects cross-tenant destination repositories in token-exchange mode", func() {
+			key := newOfflineCommitWith(namespace, "devbox-tx-cross-tenant", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = "cr.example.com:7443/other-tenant/app"
+			})
+			fakeEx := &fakeCommitTokenExchanger{
+				res: &commitauth.TokenResult{Registry: "cr.example.com:7443", Token: "should-not-mint"},
+			}
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                   testInit,
+					CommitImage:                 testCommitImage,
+					CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile: testCommitSystemCredsFile,
+					CommitAllowedRepositories:   []string{"cr.example.com:7443/{namespace}/"},
+				},
+				TokenExchanger: fakeEx,
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
+			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "RepositoryForbidden")))
+			Expect(fakeEx.calls).To(BeEmpty())
+		})
+
+		It("reports RegistryProjectNotFound when token exchange hits Harbor 404 project not found", func() {
+			const regHost = "cr.example.com:7443"
+			destRepo := fmt.Sprintf("%s/%s/my-devbox", regHost, namespace)
+			key := newOfflineCommitWith(namespace, "devbox-tx-404", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = destRepo
+			})
+			fakeEx := &fakeCommitTokenExchanger{
+				err: fmt.Errorf("%w: HTTP 404 project %s not found", commitauth.ErrRegistryProjectNotFound, namespace),
+			}
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                   testInit,
+					CommitImage:                 testCommitImage,
+					CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile: testCommitSystemCredsFile,
+					CommitAllowedRepositories:   []string{regHost + "/{namespace}/"},
+				},
+				TokenExchanger: fakeEx,
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
+			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "RegistryProjectNotFound")))
+			Expect(commit.Status.Message).To(ContainSubstring("not initialized"))
+
+			// No ephemeral Secret or Job should have been created.
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: commitAuthSecretName(commit)}, &corev1.Secret{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("classifies Harbor 404 push failure from Job termination log and deletes ephemeral Secret on Failed", func() {
+			const regHost = "cr.example.com:7443"
+			destRepo := fmt.Sprintf("%s/%s/my-devbox", regHost, namespace)
+			key := newOfflineCommitWith(namespace, "devbox-tx-job-404", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = destRepo
+			})
+			fakeEx := &fakeCommitTokenExchanger{
+				res: &commitauth.TokenResult{Registry: regHost, Token: "short-lived-jwt"},
+			}
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                   testInit,
+					CommitImage:                 testCommitImage,
+					CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile: testCommitSystemCredsFile,
+					CommitAllowedRepositories:   []string{regHost + "/{namespace}/"},
+				},
+				TokenExchanger: fakeEx,
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			secName := commitAuthSecretName(commit)
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secName}, &corev1.Secret{})).To(Succeed())
+
+			// Mark the Job Failed with a Harbor 404 project not found termination message.
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: testCommitName + CommitJobSuffix}, job)).To(Succeed())
+			job.Status.Failed = 1
+			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      job.Name + "-pod",
+					Namespace: job.Namespace,
+					Labels:    map[string]string{batchv1.JobNameLabel: job.Name},
+				},
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers:    []corev1.Container{{Name: CommitContainerName, Image: testCommitImage}},
+				},
+			}
+			Expect(controllerutil.SetControllerReference(job, pod, k8sClient.Scheme())).To(Succeed())
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: CommitContainerName,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1,
+						Message:  `{"error":"start the layer upload: POST https://cr.example.com:7443/v2/team/app/blobs/uploads/: NOT_FOUND: project team not found"}`,
+					},
+				},
+			}}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+			commit = reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
+			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", "RegistryProjectNotFound")))
+			Expect(commit.Status.Message).To(ContainSubstring("not initialized"))
+
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secName}, &corev1.Secret{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "ephemeral commit auth Secret must be deleted on Failed")
+		})
+
+		It("refuses to adopt or delete an unowned Secret colliding with the commit auth name", func() {
+			const regHost = "cr.example.com:7443"
+			destRepo := fmt.Sprintf("%s/%s/my-devbox", regHost, namespace)
+			key := newOfflineCommitWith(namespace, "devbox-tx-guard", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = destRepo
+			})
+			commitObj := &devpilotv1alpha1.DevBoxCommit{}
+			Expect(k8sClient.Get(ctx, key, commitObj)).To(Succeed())
+
+			// Pre-create an unowned Secret with the exact target name (missing labels & OwnerReference).
+			collidingName := commitAuthSecretName(commitObj)
+			Expect(k8sClient.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: collidingName, Namespace: namespace},
+				Type:       corev1.SecretTypeOpaque,
+				Data:       map[string][]byte{"keep": []byte("user-data")},
+			})).To(Succeed())
+
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                   testInit,
+					CommitImage:                 testCommitImage,
+					CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile: testCommitSystemCredsFile,
+					CommitAllowedRepositories:   []string{regHost + "/{namespace}/"},
+				},
+				TokenExchanger: &fakeCommitTokenExchanger{
+					res: &commitauth.TokenResult{Registry: regHost, Token: "unused"},
+				},
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseFailed))
+			Expect(commit.Status.Conditions).To(ContainElement(HaveField("Reason", reasonResourceConflict)))
+
+			// Verify write guard did NOT overwrite or delete the unowned Secret.
+			preserved := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: collidingName}, preserved)).To(Succeed())
+			Expect(preserved.Data["keep"]).To(Equal([]byte("user-data")))
+
+			// Also verify direct write guard checks reject invalid Secret names and labels.
+			Expect(validateCommitAuthSecret(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "arbitrary-secret",
+					Namespace: namespace,
+					Labels:    map[string]string{LabelManagedBy: ValueManagedBy, CommitAuthLabel: "true"},
+				},
+			}, commitObj)).To(HaveOccurred())
+			Expect(errors.Is(errResourceNotOwned, errResourceNotOwned)).To(BeTrue())
+		})
+
+		It("embeds custom registry CA, allows configured public base prefix, and cleans up Secret on mid-flight delete", func() {
+			const regHost = "cr.example.com:7443"
+			destRepo := fmt.Sprintf("%s/%s/my-devbox", regHost, namespace)
+			key := newOfflineCommitWith(namespace, "devbox-tx-ca-del", func(c *devpilotv1alpha1.DevBoxCommit) {
+				c.Spec.Destination.Repository = destRepo
+			})
+			box := &devpilotv1alpha1.DevBox{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "devbox-tx-ca-del"}, box)).To(Succeed())
+			box.Status.ActiveImage = regHost + "/public/pytorch:2.4"
+			Expect(k8sClient.Status().Update(ctx, box)).To(Succeed())
+
+			// Generate a valid self-signed test CA PEM file.
+			priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			Expect(err).NotTo(HaveOccurred())
+			tmpl := &x509.Certificate{
+				SerialNumber:          big.NewInt(1),
+				Subject:               pkix.Name{CommonName: "test-harbor-ca"},
+				NotBefore:             time.Now().Add(-time.Hour),
+				NotAfter:              time.Now().Add(time.Hour),
+				IsCA:                  true,
+				BasicConstraintsValid: true,
+			}
+			der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+			Expect(err).NotTo(HaveOccurred())
+			caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+			tmpDir, err := os.MkdirTemp("", "devbox-test-ca-*")
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() { _ = os.RemoveAll(tmpDir) })
+			caPath := filepath.Join(tmpDir, "ca.crt")
+			Expect(os.WriteFile(caPath, caPEM, 0o600)).To(Succeed())
+
+			fakeEx := &fakeCommitTokenExchanger{
+				res: &commitauth.TokenResult{Registry: regHost, Token: "ca-jwt"},
+			}
+			reconciler := &DevBoxCommitReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+				Config: Config{
+					InitImage:                         testInit,
+					CommitImage:                       testCommitImage,
+					CommitPushAuthMode:                CommitPushAuthModeTokenExchange,
+					CommitSystemCredentialsFile:       "/etc/devbox/commit-push/.dockerconfigjson",
+					CommitRegistryCAFile:              caPath,
+					CommitAllowedRepositories:         []string{regHost + "/{namespace}/"},
+					CommitTokenExchangePublicPrefixes: []string{regHost + "/public/"},
+				},
+				TokenExchanger: fakeEx,
+			}
+
+			commit := reconcileCommit(reconciler, key)
+			Expect(commit.Status.Phase).To(Equal(devpilotv1alpha1.CommitPhaseBuilding))
+			Expect(fakeEx.calls).To(HaveLen(1))
+			Expect(fakeEx.calls[0].ExtraPullRepositories).To(Equal([]string{regHost + "/public/pytorch"}))
+
+			secName := commitAuthSecretName(commit)
+			sec := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secName}, sec)).To(Succeed())
+			Expect(sec.Data[commitRegistryCAKey]).To(Equal(caPEM))
+
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: testCommitName + CommitJobSuffix}, job)).To(Succeed())
+			Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--registry-ca-file=" + CommitRegistryMount + "/" + commitRegistryCAKey))
+
+			// Delete DevBoxCommit mid-flight -> finalize must delete the ephemeral auth Secret.
+			Expect(k8sClient.Delete(ctx, commit)).To(Succeed())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			err = k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secName}, &corev1.Secret{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "finalize must delete ephemeral commit auth Secret")
+		})
+	})
 })
+
+type fakeCommitTokenExchanger struct {
+	calls []commitauth.TokenRequest
+	res   *commitauth.TokenResult
+	err   error
+}
+
+func (f *fakeCommitTokenExchanger) MintRepoPushToken(_ context.Context, req commitauth.TokenRequest) (*commitauth.TokenResult, error) {
+	f.calls = append(f.calls, req)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.res, nil
+}

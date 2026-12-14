@@ -18,21 +18,37 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	v1empty "github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 
 	"github.com/scclabs/devbox/internal/commit"
+	"github.com/scclabs/devbox/internal/commitauth"
 	"github.com/scclabs/devbox/internal/ext4"
 	"github.com/scclabs/devbox/internal/initroot"
 )
@@ -729,5 +745,268 @@ func TestSafeRegistryTransportEnforcesLoopbackPortScopeAndLocalHTTPS(t *testing.
 	plainLocalReq, _ := http.NewRequest(http.MethodGet, "http://zot.llmdev.svc.cluster.local:5000/v2/", nil)
 	if _, err := localRT.RoundTrip(plainLocalReq); err == nil || !strings.Contains(err.Error(), "must use https") {
 		t.Fatalf("expected *.local transport without plainHTTP to require HTTPS, got %v", err)
+	}
+}
+
+type bearerPushTestServer struct {
+	srv                 *httptest.Server
+	host                string
+	caFile              string
+	seedPhase           atomic.Bool
+	forbidTokenEndpoint atomic.Bool
+	tokenHitsDuringPush atomic.Int32
+	basicHitsDuringPush atomic.Int32
+	destBearerHits      atomic.Int32
+	basePullBearerHits  atomic.Int32
+	mu                  sync.Mutex
+	seenAuthByPath      map[string]string
+}
+
+func newBearerPushTestServer(
+	t *testing.T,
+	robotUser, robotPass, expectedPushJWT, pullToken, destRepoPath, baseRepoPath string,
+) *bearerPushTestServer {
+	t.Helper()
+	regHandler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	ts := &bearerPushTestServer{seenAuthByPath: map[string]string{}}
+	ts.seedPhase.Store(true)
+
+	ts.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ts.seedPhase.Load() {
+			regHandler.ServeHTTP(w, r)
+			return
+		}
+		challenge := fmt.Sprintf(`Bearer realm="%s/service/token",service="harbor-registry"`, ts.srv.URL)
+		switch r.URL.Path {
+		case "/service/token":
+			if ts.forbidTokenEndpoint.Load() {
+				ts.tokenHitsDuringPush.Add(1)
+				http.Error(w, "must not call /service/token with registrytoken", http.StatusInternalServerError)
+				return
+			}
+			u, p, ok := r.BasicAuth()
+			if !ok || u != robotUser || p != robotPass {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": expectedPushJWT, "expires_in": 1800})
+			return
+		case "/v2/":
+			w.Header().Set("WWW-Authenticate", challenge)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		authHdr := r.Header.Get("Authorization")
+		if strings.HasPrefix(authHdr, "Basic ") {
+			ts.basicHitsDuringPush.Add(1)
+			http.Error(w, "Basic auth must never be sent during registrytoken push", http.StatusForbidden)
+			return
+		}
+		ts.mu.Lock()
+		ts.seenAuthByPath[r.Method+" "+r.URL.Path] = authHdr
+		ts.mu.Unlock()
+
+		if strings.HasPrefix(r.URL.Path, "/v2/"+destRepoPath+"/") {
+			if authHdr != "Bearer "+expectedPushJWT {
+				w.Header().Set("WWW-Authenticate", challenge)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			ts.destBearerHits.Add(1)
+		} else if strings.HasPrefix(r.URL.Path, "/v2/"+baseRepoPath+"/") {
+			if authHdr != "Bearer "+pullToken && authHdr != "Bearer "+expectedPushJWT {
+				w.Header().Set("WWW-Authenticate", challenge)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if authHdr == "Bearer "+pullToken {
+				ts.basePullBearerHits.Add(1)
+			}
+		}
+		regHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.srv.Close)
+
+	ts.host = strings.TrimPrefix(ts.srv.URL, "https://")
+	ts.caFile = filepath.Join(t.TempDir(), "ca.crt")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.srv.Certificate().Raw})
+	if err := os.WriteFile(ts.caFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return ts
+}
+
+func seedTestBaseOCIImage(t *testing.T, ts *bearerPushTestServer, baseRepoPath string) (baseRefStr, baseDigest string) {
+	t.Helper()
+	baseLayer, err := random.Layer(512, types.OCILayer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseImg, err := mutate.Append(v1empty.Image, mutate.Addendum{Layer: baseLayer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseImg = mutate.MediaType(baseImg, types.OCIManifestSchema1)
+	baseRefStr = ts.host + "/" + baseRepoPath + ":v1"
+	baseRef, err := name.ParseReference(baseRefStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(baseRef, baseImg, remote.WithTransport(ts.srv.Client().Transport)); err != nil {
+		t.Fatalf("seed base image: %v", err)
+	}
+	digest, err := baseImg.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return baseRefStr, digest.String()
+}
+
+func TestRegistryTokenDirectBearerPushWithoutBasicAuthLogin(t *testing.T) {
+	const (
+		robotUser    = "robot$devbox-commit-robot"
+		robotPass    = "super-secret-robot-pass"
+		pullToken    = "readonly-pull-bearer-jwt"
+		destRepoPath = "team-a/my-devbox"
+		baseRepoPath = "team-a/base-img"
+	)
+
+	jwtHeader := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	jwtPayloadBytes, err := json.Marshal(map[string]any{
+		"sub": robotUser,
+		"access": []map[string]any{
+			{"type": "repository", "name": destRepoPath, "actions": []string{"pull", "push"}},
+			{"type": "repository", "name": baseRepoPath, "actions": []string{"pull"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedPushJWT := jwtHeader + "." + base64.RawURLEncoding.EncodeToString(jwtPayloadBytes) + ".sig"
+
+	ts := newBearerPushTestServer(t, robotUser, robotPass, expectedPushJWT, pullToken, destRepoPath, baseRepoPath)
+	baseRefStr, baseDigest := seedTestBaseOCIImage(t, ts, baseRepoPath)
+	ts.seedPhase.Store(false)
+
+	// Step 1: Controller exchanges System Robot credentials for a scoped Bearer JWT.
+	robotCredsPath := filepath.Join(t.TempDir(), ".dockerconfigjson")
+	robotCfg, err := json.Marshal(map[string]any{
+		"auths": map[string]any{
+			ts.host: map[string]string{
+				"auth": base64.StdEncoding.EncodeToString([]byte(robotUser + ":" + robotPass)),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(robotCredsPath, robotCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exchanger, err := commitauth.NewTokenExchanger(commitauth.ExchangeOptions{
+		CredentialsFile: robotCredsPath,
+		CAFile:          ts.caFile,
+		AllowLoopback:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewTokenExchanger: %v", err)
+	}
+	tokRes, err := exchanger.MintRepoPushToken(context.Background(), commitauth.TokenRequest{
+		Repository:            ts.host + "/" + destRepoPath,
+		ExtraPullRepositories: []string{ts.host + "/" + baseRepoPath},
+	})
+	if err != nil {
+		t.Fatalf("MintRepoPushToken: %v", err)
+	}
+
+	// From here on, devbox-commit runs with ONLY the marshaled registrytoken
+	// dockerconfigjson and must NEVER contact /service/token or send Basic auth.
+	ts.forbidTokenEndpoint.Store(true)
+
+	dockerCfgDir := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", dockerCfgDir)
+	t.Setenv("HOME", t.TempDir())
+	pushCfgBytes, err := commitauth.MarshalDockerConfigJSON(tokRes.Registry, tokRes.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dockerCfgDir, "config.json"), pushCfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also supply a separate read-only --base-docker-config to verify base/push isolation.
+	baseCfgPath := filepath.Join(t.TempDir(), "pull-config.json")
+	pullCfgBytes, err := commitauth.MarshalDockerConfigJSON(ts.host, pullToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(baseCfgPath, pullCfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	regCfg, err := configureRegistryClientsWithOptions(registryClientOptions{
+		baseImage:        baseRefStr,
+		repository:       ts.host + "/" + destRepoPath,
+		baseDockerConfig: baseCfgPath,
+		registryCAFile:   ts.caFile,
+		allowLoopback:    true,
+	})
+	if err != nil {
+		t.Fatalf("configureRegistryClientsWithOptions: %v", err)
+	}
+	authCfg, err := regCfg.destAuth.Authorization()
+	if err != nil {
+		t.Fatalf("destAuth.Authorization: %v", err)
+	}
+	if authCfg.RegistryToken != expectedPushJWT || authCfg.Username != "" || authCfg.Password != "" {
+		t.Fatalf("unexpected destAuth config: %+v", authCfg)
+	}
+
+	upperDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(upperDir, "hello.txt"), []byte("hello bearer push\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	uploader := &commit.RegistryUploader{
+		ChunkSize:   commit.ChunkSize,
+		Auth:        regCfg.destAuth,
+		Transport:   regCfg.destTransport,
+		NameOptions: regCfg.destNameOptions,
+	}
+	pushRes, err := commit.Push(context.Background(), commit.PushRequest{
+		BaseReference:   baseRefStr,
+		BaseDigest:      baseDigest,
+		Repository:      ts.host + "/" + destRepoPath,
+		Tags:            []string{"v1"},
+		Platform:        &v1.Platform{OS: "linux", Architecture: "amd64"},
+		UpperDir:        upperDir,
+		Compression:     commit.CompressionZstd,
+		ScratchDir:      t.TempDir(),
+		Options:         regCfg.destOptions,
+		BaseOptions:     regCfg.baseOptions,
+		BaseTransport:   regCfg.baseTransport,
+		NameOptions:     regCfg.destNameOptions,
+		BaseNameOptions: regCfg.baseNameOptions,
+		Uploader:        uploader,
+	})
+	if err != nil {
+		t.Fatalf("commit.Push with registrytoken failed: %v", err)
+	}
+	if len(pushRes.Images) != 1 || !strings.HasPrefix(pushRes.Images[0], ts.host+"/"+destRepoPath+":v1@sha256:") {
+		t.Fatalf("unexpected pushed images: %v", pushRes.Images)
+	}
+	if hits := ts.tokenHitsDuringPush.Load(); hits != 0 {
+		t.Fatalf("devbox-commit contacted /service/token %d times; expected 0 with registrytoken", hits)
+	}
+	if hits := ts.basicHitsDuringPush.Load(); hits != 0 {
+		t.Fatalf("devbox-commit sent Basic auth %d times; expected Bearer token only", hits)
+	}
+	if ts.destBearerHits.Load() == 0 {
+		t.Fatal("expected destination registry requests to carry Authorization: Bearer <jwt>")
+	}
+	if ts.basePullBearerHits.Load() == 0 {
+		t.Fatal("expected base image reads to use isolated --base-docker-config pull credential")
 	}
 }

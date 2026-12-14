@@ -29,6 +29,9 @@ const (
 	LabelDevBoxName = "devbox.scclabs.dev/devbox"
 	// LabelCommit links build Jobs, snapshots, and helper resources to a DevBoxCommit.
 	LabelCommit = "devbox.scclabs.dev/commit"
+	// LabelCommitAuth marks ephemeral OCI Bearer token Secrets created for a
+	// DevBoxCommit build Job in token-exchange mode.
+	LabelCommitAuth = "devbox.scclabs.dev/commit-auth"
 	// LabelImagePrewarm links pre-warm Pods and synced pull Secrets to an ImagePrewarm.
 	LabelImagePrewarm = "devbox.scclabs.dev/imageprewarm"
 	// LabelPodRole distinguishes auxiliary helper Pods (prepull, prewarm) from workload Pods.

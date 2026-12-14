@@ -520,3 +520,126 @@ func TestConfigImageRegistryAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigCommitPushAuthModeAndTokenExchangeValidation(t *testing.T) {
+	t.Parallel()
+
+	// Default mode is namespace-secret.
+	if got := (Config{InitImage: testInitImage}).EffectiveCommitPushAuthMode(); got != CommitPushAuthModeNamespaceSecret {
+		t.Fatalf("default EffectiveCommitPushAuthMode = %q, want %q", got, CommitPushAuthModeNamespaceSecret)
+	}
+
+	// Valid token-exchange configuration.
+	valid := Config{
+		InitImage:                         testInitImage,
+		CommitPushAuthMode:                CommitPushAuthModeTokenExchange,
+		CommitSystemCredentialsFile:       testCommitSystemCredsFile,
+		CommitRegistryCAFile:              "/etc/devbox/commit-ca/ca.crt",
+		CommitPullSecret:                  "imgbuild-registry-pull",
+		CommitAllowedRepositories:         []string{"cr.example.com:7443/{namespace}/", "cr.example.com:7443/devbox-{namespace}"},
+		CommitTokenExchangePublicPrefixes: []string{"cr.example.com:7443/public/", "library/"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid token-exchange Config.Validate() error = %v", err)
+	}
+
+	if !valid.TokenExchangePublicPrefixAllowed("cr.example.com:7443", "public/pytorch") {
+		t.Fatal("expected cr.example.com:7443/public/pytorch to match public prefix")
+	}
+	if !valid.TokenExchangePublicPrefixAllowed("cr.example.com:7443", "library/ubuntu") {
+		t.Fatal("expected bare public prefix library/ to match")
+	}
+	if valid.TokenExchangePublicPrefixAllowed("cr.example.com:7443", "public-evil/pytorch") {
+		t.Fatal("public/ must not match public-evil/")
+	}
+	if valid.TokenExchangePublicPrefixAllowed("other.example.com", "public/pytorch") {
+		t.Fatal("registry-scoped public prefix must not match another registry")
+	}
+	if (Config{CommitPushAuthMode: CommitPushAuthModeTokenExchange}).RepositoryAllowed("team-a", "cr.example.com/team-a/app") {
+		t.Fatal("RepositoryAllowed must fail closed in token-exchange mode when CommitAllowedRepositories is empty")
+	}
+
+	invalidCases := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "unsupported push auth mode",
+			cfg:  Config{InitImage: testInitImage, CommitPushAuthMode: "static"},
+		},
+		{
+			name: "token-exchange missing credentials file",
+			cfg: Config{
+				InitImage:                 testInitImage,
+				CommitPushAuthMode:        CommitPushAuthModeTokenExchange,
+				CommitAllowedRepositories: []string{testAllowedNSRepoPattern},
+			},
+		},
+		{
+			name: "token-exchange empty allowed repositories",
+			cfg: Config{
+				InitImage:                   testInitImage,
+				CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+				CommitSystemCredentialsFile: testCommitSystemCredsFile,
+			},
+		},
+		{
+			name: "token-exchange allowed repository missing namespace placeholder",
+			cfg: Config{
+				InitImage:                   testInitImage,
+				CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+				CommitSystemCredentialsFile: testCommitSystemCredsFile,
+				CommitAllowedRepositories:   []string{"cr.example.com/shared/"},
+			},
+		},
+		{
+			name: "token-exchange mixed allowed repositories where second misses namespace",
+			cfg: Config{
+				InitImage:                   testInitImage,
+				CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+				CommitSystemCredentialsFile: testCommitSystemCredsFile,
+				CommitAllowedRepositories:   []string{testAllowedNSRepoPattern, "cr.example.com/shared/"},
+			},
+		},
+		{
+			name: "token-exchange namespace only in hostname without repo path",
+			cfg: Config{
+				InitImage:                   testInitImage,
+				CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+				CommitSystemCredentialsFile: testCommitSystemCredsFile,
+				CommitAllowedRepositories:   []string{"{namespace}.example.com/app"},
+			},
+		},
+		{
+			name: "token-exchange scheme in allowed repository",
+			cfg: Config{
+				InitImage:                   testInitImage,
+				CommitPushAuthMode:          CommitPushAuthModeTokenExchange,
+				CommitSystemCredentialsFile: testCommitSystemCredsFile,
+				CommitAllowedRepositories:   []string{"https://cr.example.com/{namespace}/"},
+			},
+		},
+		{
+			name: "commit pull secret uses managed secret name",
+			cfg: Config{
+				InitImage:        testInitImage,
+				CommitPullSecret: "devbox-commit-1234-auth",
+			},
+		},
+		{
+			name: "invalid commit token-exchange public prefix with wildcard",
+			cfg: Config{
+				InitImage:                         testInitImage,
+				CommitTokenExchangePublicPrefixes: []string{"cr.example.com/*/"},
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("expected Config.Validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

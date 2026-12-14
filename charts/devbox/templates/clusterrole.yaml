@@ -81,6 +81,12 @@ rules:
       - patch
       - update
       - watch
+  # Secrets bypass the informer cache (no watch/patch). Used by DevBoxReconciler
+  # for SSH hostkey/port-auth Secrets, ImagePrewarmReconciler for pull Secret
+  # mirroring, and — when commit.pushAuthMode is "token-exchange" — by
+  # DevBoxCommitReconciler strictly through its name/label/owner write guard
+  # (devbox-commit-<hash>-auth, managed-by=devbox, commit-auth=true). The
+  # controller's System Robot Secret is Pod-mounted read-only in devbox-system.
   - apiGroups:
       - ""
     resources:

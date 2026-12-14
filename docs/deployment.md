@@ -28,7 +28,12 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `image.repository` / `image.tag` | `ghcr.io/scclabs/devbox` / Chart `appVersion` | 管理器镜像 |
 | `init.image.repository` / `init.image.tag` | `ghcr.io/scclabs/devbox-init` / Chart `appVersion` | 注入镜像 |
 | `commit.image.repository` / `commit.image.tag` | `ghcr.io/scclabs/devbox-commit` / Chart `appVersion` | 构建镜像（`repository` 置空时省略 `--devbox-commit-image` 并禁用提交） |
-| `commit.allowedRepositories` | `[]` | `--commit-allowed-repositories`（允许的目标仓库前缀，支持 `{namespace}` 占位符） |
+| `commit.pushAuthMode` | `namespace-secret` | `--commit-push-auth-mode`（`namespace-secret` 挂载租户静态 Secret；`token-exchange` 启用控制器独立 System Robot + OCI Distribution v2 Bearer Token Exchange，签发单仓库短效 Token，Job 结束即删） |
+| `commit.systemCredentialsSecret` | `""` | `token-exchange` 模式必填：控制器命名空间（`devbox-system`）内 `kubernetes.io/dockerconfigjson` Secret 名，只读挂载至 `/etc/devbox/commit-push/.dockerconfigjson`，密码永不离开系统命名空间 |
+| `commit.registryCAConfigMap` / `registryCAConfigMapKey` | `""` / `"ca.crt"` | 可选：控制器命名空间内私有仓库 PEM CA ConfigMap 名及键名，通过 `--commit-registry-ca-file` 用于 Token Exchange 与 `devbox-commit` TLS 校验 |
+| `commit.pullSecret` | `""` | `--commit-pull-secret`（可选：租户命名空间中用于拉取私有基础镜像的只读 pull Secret 名，如 `imgbuild-registry-pull`，与推送凭证隔离挂载） |
+| `commit.allowedRepositories` | `[]` | `--commit-allowed-repositories`（允许的目标仓库前缀，支持 `{namespace}` 占位符；`token-exchange` 模式**强制非空且所有规则必须包含 `{namespace}`**） |
+| `commit.tokenExchangePublicPrefixes` | `[]` | `--commit-token-exchange-public-prefixes`（可选：允许同仓库域基础镜像在 Token Exchange 中附加只读 `:pull` scope 的公共仓库前缀，如 `["cr.example.com/public/"]`） |
 | `commit.resources` | requests `500m/512Mi`、limits `2/2Gi` | `--commit-cpu-*` / `--commit-memory-*`（Commit 构建 Job 资源上下限） |
 | `commit.scratchSizeLimit` | `"64Gi"` | `--commit-scratch-size-limit`（`/scratch` emptyDir 与临时存储上限） |
 | `retention.daysAfterStop` | `15` | `--retention-days-after-stop`，`0` 关闭 |
@@ -83,14 +88,28 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `resources` | limits 500m/256Mi，requests 50m/128Mi | 控制器资源（默认自动推导 `GOMEMLIMIT=204MiB`；10k 规模建议 `2/1Gi`，100k 规模建议 `4/4Gi`） |
 | `nodeSelector` / `tolerations` / `affinity` | 空 | 控制器调度 |
 
-Chart 自身不设置 `--devbox-registry-secret`。使用 `DevBoxCommit` 推送时，需要通过 `extraArgs` 传入，例如：
+Chart 默认采用 `commit.pushAuthMode: namespace-secret`（向后兼容独立部署），不在默认 values 中设置 `--devbox-registry-secret`。推送镜像支持两种模式：
+
+1. **多租户平台推荐（`token-exchange` 模式）**：在 `devbox-system` 创建独立 System Robot（仅 `repository: pull, push` 权限，无 `project: create/delete` 或删除权限）的 `kubernetes.io/dockerconfigjson` Secret，业务命名空间**零常驻推送凭证**：
+
+```yaml
+commit:
+  pushAuthMode: token-exchange
+  systemCredentialsSecret: devbox-commit-robot
+  registryCAConfigMap: harbor-ca # 可选，私有 CA 时配置
+  pullSecret: imgbuild-registry-pull # 可选，租户只读基础镜像拉取 Secret
+  allowedRepositories:
+    - cr.example.com/{namespace}/
+  tokenExchangePublicPrefixes:
+    - cr.example.com/public/
+```
+
+2. **独立静态 Secret 模式（`namespace-secret`，默认）**：通过 `extraArgs` 指定业务命名空间内的推送 Secret（类型 `kubernetes.io/dockerconfigjson`）：
 
 ```yaml
 extraArgs:
   - --devbox-registry-secret=devbox-push
 ```
-
-该 Secret（docker config，键 `.dockerconfigjson`）需存在于 `DevBoxCommit` 所在的项目命名空间。
 
 ## Manager 参数
 
@@ -110,7 +129,12 @@ extraArgs:
 | `--default-root-disk-storage-class` | 空 | 新根盘 PVC 的默认 StorageClass |
 | `--root-disk-access-mode` | `ReadWriteOnce` | 新根盘与持久化 Docker PVC 的访问模式（`ReadWriteOnce` / `ReadWriteOncePod`） |
 | `--registry-default-snapshot-class` | 空 | `storageClass=snapshotClass,...` |
-| `--commit-allowed-repositories` | 空 | 逗号分隔的允许提交目标仓库前缀（支持 `{namespace}` 占位符） |
+| `--commit-push-auth-mode` | `namespace-secret` | `DevBoxCommit` 推送鉴权模式：`namespace-secret`（静态租户 Secret）或 `token-exchange`（OCI Distribution v2 单仓库短效 Bearer Token Exchange） |
+| `--commit-system-credentials-file` | 空 | `token-exchange` 模式必填：只读挂载于系统命名空间中的 System Robot `dockerconfigjson` 文件路径（如 `/etc/devbox/commit-push/.dockerconfigjson`） |
+| `--commit-registry-ca-file` | 空 | 可选：私有仓库 PEM CA 证书路径，用于 Token Exchange 与构建 Job TLS 校验 |
+| `--commit-pull-secret` | 空 | 可选：租户命名空间中用于拉取私有基础镜像的只读 pull Secret 名（如 `imgbuild-registry-pull`） |
+| `--commit-token-exchange-public-prefixes` | 空 | 可选：逗号分隔的同仓库域公共基础镜像前缀白名单（如 `cr.example.com/public/`），允许在 Token Exchange 中附加只读 `:pull` scope |
+| `--commit-allowed-repositories` | 空 | 逗号分隔的允许提交目标仓库前缀（支持 `{namespace}` 占位符；`token-exchange` 模式下强制非空且所有规则包含 `{namespace}`） |
 | `--commit-cpu-request` / `--commit-cpu-limit` | `500m` / `2` | Commit 构建 Job CPU 请求与上限 |
 | `--commit-memory-request` / `--commit-memory-limit` | `512Mi` / `2Gi` | Commit 构建 Job 内存请求与上限 |
 | `--commit-scratch-size-limit` | `64Gi` | Commit 构建 Job `/scratch` emptyDir 与临时存储上限 |
@@ -196,6 +220,8 @@ extraArgs:
 | `--clean-package-cache` | `true` | 剔除包缓存 |
 | `--scratch-dir` | `$TMPDIR` | 暂存目录 |
 | `--username` / `--password` / `--password-file` | 环境变量 / 空 / 空 | 仓库凭证，优先文件 |
+| `--base-docker-config` | 空 | 可选：专用于拉取基础镜像的只读 `config.json` 路径，将拉取凭证与推送凭证隔离 |
+| `--registry-ca-file` | 空 | 可选：追加至系统信任根的私有仓库 PEM CA 证书路径 |
 | `--plain-http` | `false` | 本地测试仓库 |
 | `--allow-insecure-credentials` | `false` | 允许向非回环明文 HTTP 仓库发送凭证（默认 `false` fail-closed） |
 | `--author` / `--comment` | 空 | OCI config 元数据 |
