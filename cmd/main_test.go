@@ -247,3 +247,43 @@ func TestManagerFlagsCommitTokenExchange(t *testing.T) {
 		t.Fatal("expected buildOperatorConfig() to reject token-exchange without {namespace}")
 	}
 }
+
+func TestManagerFlagsRegistryMirrors(t *testing.T) {
+	t.Parallel()
+
+	fs := flag.NewFlagSet("manager-mirrors", flag.ContinueOnError)
+	var f managerFlags
+	f.bind(fs)
+	err := fs.Parse([]string{
+		testInitImageArg,
+		"--registry-mirrors=docker.io=cr.example.com:7443/proxy/docker.io,nvcr.io=https://cr.example.com:7443/proxy/nvcr.io/",
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	cfg, err := f.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig() error = %v", err)
+	}
+	got, mirrored := cfg.RewriteMirrorImage("nvcr.io/nvidia/pytorch:25.08-py3", false)
+	if !mirrored || got != "cr.example.com:7443/proxy/nvcr.io/nvidia/pytorch:25.08-py3" {
+		t.Fatalf("RewriteMirrorImage(nvcr) = (%q, %v)", got, mirrored)
+	}
+	gotDocker, mirroredDocker := cfg.RewriteMirrorImage("ubuntu:22.04", false)
+	if !mirroredDocker || gotDocker != "cr.example.com:7443/proxy/docker.io/library/ubuntu:22.04" {
+		t.Fatalf("RewriteMirrorImage(docker) = (%q, %v)", gotDocker, mirroredDocker)
+	}
+
+	fsBad := flag.NewFlagSet("manager-mirrors-bad", flag.ContinueOnError)
+	var fBad managerFlags
+	fBad.bind(fsBad)
+	if err := fsBad.Parse([]string{
+		testInitImageArg,
+		"--registry-mirrors=nvcr.io=http://insecure.local/proxy/nvcr.io",
+	}); err != nil {
+		t.Fatalf("Parse(bad) error = %v", err)
+	}
+	if _, err := fBad.buildOperatorConfig(); err == nil {
+		t.Fatal("expected buildOperatorConfig() to reject plain http:// registry mirror")
+	}
+}

@@ -1084,8 +1084,9 @@ func mainContainer(
 	}
 	return corev1.Container{
 		Name: MainContainerName,
-		// The pod pulls the pinned digest, never a tag that may have moved.
-		Image:           pinnedImageRef(info.ImageRef, info.Digest),
+		// The pod pulls the pinned digest (via configured pull mirror when
+		// active), never a tag that may have moved.
+		Image:           pinnedImageRef(info.EffectivePullImageRef(), info.Digest),
 		ImagePullPolicy: pullPolicy,
 		Command:         append([]string{InitBinaryPath}, devBoxCommand(box, info)...),
 		WorkingDir:      strings.TrimSpace(box.Spec.WorkingDir),

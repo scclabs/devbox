@@ -113,9 +113,12 @@ spec:
                   an explicit false survives the omitempty round trip against the default.
                 type: boolean
               compression:
-                default: zstd
-                description: compression is the layer compression algorithm.
+                default: auto
+                description: |-
+                  compression is the layer compression algorithm. "auto" selects zstd for
+                  OCI base images and gzip for Docker Schema 2 base images.
                 enum:
+                - auto
                 - zstd
                 - gzip
                 - zstd:chunked

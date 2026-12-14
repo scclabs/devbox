@@ -87,7 +87,8 @@ type PushRequest struct {
 	ExcludePaths []string
 	// CleanPackageCache drops package manager caches.
 	CleanPackageCache bool
-	// Compression is CompressionZstd or CompressionGzip.
+	// Compression is CompressionAuto, CompressionZstd, CompressionGzip, or
+	// CompressionZstdChunked. Empty defaults to CompressionAuto.
 	Compression string
 	// Changes are config overlays.
 	Changes Changes
@@ -171,7 +172,7 @@ func preparePush(req PushRequest) (*preparedPush, error) {
 	}
 	compression := req.Compression
 	if compression == "" {
-		compression = CompressionZstd
+		compression = CompressionAuto
 	}
 
 	destRepo, err := name.NewRepository(req.Repository, req.NameOptions...)
@@ -252,11 +253,12 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 	baseMetaTransport.allowStreaming()
 
 	docker := base.media == types.DockerManifestSchema2
-	media, err := layerMediaType(prep.compression, docker)
+	effectiveCompression := resolveCompression(prep.compression, docker)
+	media, err := layerMediaType(effectiveCompression, docker)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkLayerMedia(docker, media, base.ref, prep.compression); err != nil {
+	if err := checkLayerMedia(docker, media, base.ref, effectiveCompression); err != nil {
 		return nil, err
 	}
 
@@ -266,7 +268,7 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 		OpaqueDirs:        req.OpaqueDirs,
 		ExcludePaths:      req.ExcludePaths,
 		CleanPackageCache: req.CleanPackageCache,
-	}, prep.compression, req.ScratchDir)
+	}, effectiveCompression, req.ScratchDir)
 	if err != nil {
 		return nil, err
 	}

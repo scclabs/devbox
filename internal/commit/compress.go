@@ -35,6 +35,9 @@ import (
 
 // Compression names the layer encodings devbox-commit can produce.
 const (
+	// CompressionAuto picks CompressionGzip for Docker Schema 2 base manifests
+	// (which forbid zstd layers) and CompressionZstd for OCI base manifests.
+	CompressionAuto = "auto"
 	// CompressionNone writes the tar through unchanged. It exists for tests;
 	// registries reject an uncompressed layer whose media type claims gzip.
 	CompressionNone = "none"
@@ -51,6 +54,20 @@ const (
 	pgzipBlockSize = 1 << 20  // 1 MiB per parallel DEFLATE block
 	pgzipDictSize  = 32 << 10 // 32 KiB sliding-window preset dictionary
 )
+
+// resolveCompression maps CompressionAuto (or empty) to the concrete layer
+// encoding compatible with the base manifest format.
+func resolveCompression(compression string, docker bool) string {
+	switch compression {
+	case "", CompressionAuto:
+		if docker {
+			return CompressionGzip
+		}
+		return CompressionZstd
+	default:
+		return compression
+	}
+}
 
 // layerMediaType reports the OCI media type for a compressed layer. The layer
 // format follows the manifest format of the image it is appended to, because a

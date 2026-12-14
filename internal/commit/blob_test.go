@@ -915,8 +915,111 @@ func TestStreamLayerChunksRejectsShortRead(t *testing.T) {
 		actual:      bytes.Repeat([]byte("a"), 100),
 	}
 	u := uploaderFor(512)
+	u.ReadRetryBackoff = -1
 	err := u.Upload(context.Background(), server.Listener.Addr().String()+"/repo", badLayer)
 	if err == nil || !strings.Contains(err.Error(), "short read on layer: read 100 of 1024 bytes") {
 		t.Fatalf("expected short read error, got %v", err)
+	}
+}
+
+type flakyOpenLayer struct {
+	v1.Layer
+	data           []byte
+	failOpenCount  int
+	openErr        error
+	dropAfterBytes int
+	opens          atomic.Int32
+}
+
+func (l *flakyOpenLayer) Size() (int64, error) { return int64(len(l.data)), nil }
+func (l *flakyOpenLayer) Compressed() (io.ReadCloser, error) {
+	n := int(l.opens.Add(1))
+	if n <= l.failOpenCount {
+		return nil, l.openErr
+	}
+	// First successful open optionally drops mid-stream to exercise reopen+skip recovery.
+	if l.dropAfterBytes > 0 && n == l.failOpenCount+1 {
+		return &dropMidStreamReader{data: l.data, failAt: l.dropAfterBytes}, nil
+	}
+	// Wrap in struct{ io.Reader } so it is non-seekable and exercises pipelined streaming.
+	type readerOnly struct{ io.Reader }
+	return io.NopCloser(readerOnly{bytes.NewReader(l.data)}), nil
+}
+
+type dropMidStreamReader struct {
+	data   []byte
+	pos    int
+	failAt int
+}
+
+func (r *dropMidStreamReader) Read(p []byte) (int, error) {
+	if r.pos >= r.failAt {
+		return 0, errors.New("http2: client connection lost")
+	}
+	remain := min(r.failAt-r.pos, len(p))
+	n := copy(p[:remain], r.data[r.pos:r.pos+remain])
+	r.pos += n
+	if r.pos >= r.failAt {
+		return n, errors.New("http2: client connection lost")
+	}
+	return n, nil
+}
+
+func (r *dropMidStreamReader) Close() error { return nil }
+
+func TestUploadRetriesTransientOpenAndMidStreamReadWithPipelining(t *testing.T) {
+	fake := newFakeRegistry()
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 256) // 4 KiB
+	base := layerOf(t, payload)
+	flaky := &flakyOpenLayer{
+		Layer:          base,
+		data:           payload,
+		failOpenCount:  2,
+		openErr:        errors.New("http2: timeout awaiting response headers"),
+		dropAfterBytes: 1500, // drops during chunk 2 of 4 (chunkSize=1024)
+	}
+
+	u := uploaderFor(1024)
+	u.ReadRetryBackoff = -1
+	if err := u.Upload(context.Background(), server.Listener.Addr().String()+"/repo", flaky); err != nil {
+		t.Fatalf("Upload(flaky) failed: %v", err)
+	}
+	if got := flaky.opens.Load(); got != 4 {
+		t.Fatalf("opens = %d, want 4 (2 open retries + 1 mid-stream drop + 1 recovery)", got)
+	}
+	digest, err := base.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, ok := fake.blobs[digest.String()]
+	if !ok || !bytes.Equal(stored, payload) {
+		t.Fatalf("stored blob mismatch: ok=%v len=%d want=%d", ok, len(stored), len(payload))
+	}
+}
+
+func TestUploadDoesNotRetryNonRetryableOpenError(t *testing.T) {
+	fake := newFakeRegistry()
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	payload := []byte("hello-non-retryable")
+	base := layerOf(t, payload)
+	flaky := &flakyOpenLayer{
+		Layer:         base,
+		data:          payload,
+		failOpenCount: 10,
+		openErr:       &transport.Error{StatusCode: http.StatusUnauthorized},
+	}
+
+	u := uploaderFor(1024)
+	u.ReadRetryBackoff = -1
+	if err := u.Upload(context.Background(), server.Listener.Addr().String()+"/repo", flaky); err == nil {
+		t.Fatal("expected error for 401 open failure, got nil")
+	}
+	if got := flaky.opens.Load(); got != 1 {
+		t.Fatalf("opens = %d, want 1 (must not retry 401)", got)
 	}
 }

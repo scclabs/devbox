@@ -32,10 +32,13 @@ const (
 )
 
 // CommitCompression selects the layer compression algorithm.
-// +kubebuilder:validation:Enum=zstd;gzip;zstd:chunked
+// +kubebuilder:validation:Enum=auto;zstd;gzip;zstd:chunked
 type CommitCompression string
 
 const (
+	// CompressionAuto selects zstd for OCI manifests and gzip for Docker
+	// Schema 2 manifests automatically.
+	CompressionAuto        CommitCompression = "auto"
 	CompressionZstd        CommitCompression = "zstd"
 	CompressionGzip        CommitCompression = "gzip"
 	CompressionZstdChunked CommitCompression = "zstd:chunked"
@@ -79,9 +82,10 @@ type DevBoxCommitSpec struct {
 	// +kubebuilder:default=Sync
 	Consistency CommitConsistency `json:"consistency,omitempty"`
 
-	// compression is the layer compression algorithm.
+	// compression is the layer compression algorithm. "auto" selects zstd for
+	// OCI base images and gzip for Docker Schema 2 base images.
 	// +optional
-	// +kubebuilder:default=zstd
+	// +kubebuilder:default=auto
 	Compression CommitCompression `json:"compression,omitempty"`
 
 	// cleanPackageCache strips apt archives and pip http caches. A pointer so

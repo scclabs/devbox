@@ -476,6 +476,14 @@ defaults:
   # ["registry.devbox.svc:5000", "*.corp.internal"]) permitted to resolve to
   # private IPs or cluster-internal DNS during manifest inspection.
   allowedInternalRegistries: []
+  # Optional map of upstream public registry hosts to pull-through mirror
+  # prefixes (e.g. an in-cluster Harbor Proxy Cache):
+  #   docker.io: cr.example.com/proxy/docker.io
+  #   nvcr.io: cr.example.com/proxy/nvcr.io
+  # When pointing mirrors at the same Harbor host used by commit.allowedRepositories
+  # in token-exchange mode, add the proxy project prefix (e.g. "proxy/") to
+  # commit.tokenExchangePublicPrefixes so commits trigger same-registry blob mounts.
+  registryMirrors: {}
   # Optional list of DevBox label keys permitted to propagate onto workload Pods
   # (e.g. ["kueue.x-k8s.io/queue-name"]). Reserved operator/NRI prefixes are
   # always rejected. Empty propagates only instanceTypeLabel.

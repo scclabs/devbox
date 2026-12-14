@@ -51,6 +51,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `defaults.maxIdleShutdownMinutes` | `0` | `--max-idle-shutdown-minutes`（集群最大允许闲置关机分钟数，`0` 不限制） |
 | `defaults.allowedImageRegistries` | `[]` | `--allowed-image-registries`（允许拉取的镜像仓库域名或前缀列表，如 `["nvcr.io","ghcr.io/scclabs/"]`） |
 | `defaults.allowedInternalRegistries` | `[]` | `--allowed-internal-registries`（允许解析到私网 IP 或集群内部 DNS 的内部镜像仓库模式，如 `["registry.devbox.svc:5000","*.corp.internal"]`） |
+| `defaults.registryMirrors` | `{}` | `--registry-mirrors`（上游公共仓库到内网拉取代理的映射，如 `docker.io: cr.example.com/proxy/docker.io`；透明作用于镜像解析、Pod/Prewarm 拉取与 `devbox commit` 基础层，带上游私有 `imagePullSecrets` 时自动跳过；配合 `commit.tokenExchangePublicPrefixes` 可在同 Harbor 触发零拷贝 cross-repo blob mount） |
 | `defaults.allowedPodLabels` | `[]` | `--allowed-pod-labels`（允许透传至工作负载 Pod 的额外 DevBox 标签键列表，如 `["kueue.x-k8s.io/queue-name"]`；保留前缀始终拒绝） |
 | `defaults.instanceTypeLabel` | `""` | `--instance-type-label`（透传至 Pod 供外部 flavor-injection Webhook 读取的标签/注解键；空则默认 `workspace.scclabs.dev/instance-type`） |
 | `defaults.gpuResources` | `"nvidia.com/gpu=nvidia"` | `--gpu-resources`（逗号分隔的 `resourceName[=runtimeClass]` 映射，支持多厂商 GPU/NPU） |
@@ -215,7 +216,7 @@ extraArgs:
 | `--base-image` / `--base-digest` | 空 | 覆盖 `.meta/base-image.json` |
 | `--repository` / `--tags` | 必填 | 目标仓库（不含 tag）与逗号分隔标签 |
 | `--arch` | `runtime.GOARCH` | 解析多架构基础镜像 Manifest 的目标 CPU 架构（由控制器按 `--target-arch` 透传） |
-| `--compression` | `zstd` | `zstd` / `zstd:chunked` / `gzip` |
+| `--compression` | `auto` | `auto` / `zstd` / `zstd:chunked` / `gzip`（`auto` 遇 Docker Schema 2 基础镜像自动选 `gzip`，OCI 基础镜像选 `zstd`） |
 | `--exclude` | 空 | 追加 glob，JSON 数组或逗号分隔 |
 | `--clean-package-cache` | `true` | 剔除包缓存 |
 | `--scratch-dir` | `$TMPDIR` | 暂存目录 |

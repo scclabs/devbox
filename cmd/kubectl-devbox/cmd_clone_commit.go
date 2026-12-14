@@ -285,7 +285,7 @@ func (a *app) cmdCommit(ctx context.Context, opts globalOptions, args []string) 
 	fs.StringVar(&repo, "repo", "", "Destination image repository without tag or digest (required)")
 	fs.Var(&tagsFlag, "tag", "Destination image tag (repeatable or comma-separated, required)")
 	fs.StringVar(&consistency, flagConsistency, "", "Snapshot consistency mode: Sync, Freeze, or OfflineOnly")
-	fs.StringVar(&compression, "compression", "", "Layer compression: zstd, gzip, or zstd:chunked")
+	fs.StringVar(&compression, "compression", "", "Layer compression: auto, zstd, gzip, or zstd:chunked")
 	fs.BoolVar(&rebase, subcmdRebase, false, "Rebase DevBox onto the committed image after push")
 	fs.BoolVar(&noCleanCache, "no-clean-package-cache", false, "Keep apt/pip/uv/npm caches in the committed layer")
 	fs.IntVar(&ttl, "ttl", -1, "Optional ttlSecondsAfterFinished for the DevBoxCommit (>= 0)")
@@ -414,12 +414,13 @@ func validateRepository(repo string) error {
 func validateCompression(compression string) error {
 	switch devpilotv1alpha1.CommitCompression(compression) {
 	case "",
+		devpilotv1alpha1.CompressionAuto,
 		devpilotv1alpha1.CompressionZstd,
 		devpilotv1alpha1.CompressionGzip,
 		devpilotv1alpha1.CompressionZstdChunked:
 		return nil
 	default:
-		return errUsage("invalid --compression %q: must be zstd, gzip, or zstd:chunked", compression)
+		return errUsage("invalid --compression %q: must be auto, zstd, gzip, or zstd:chunked", compression)
 	}
 }
 

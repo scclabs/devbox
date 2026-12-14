@@ -126,7 +126,7 @@
 | `destination.repository` | string，必填 | — | `registry/project/repo`，不得带 tag 或 digest |
 | `destination.tags` | []string，1–16 | — | 推送标签，匹配 `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$` |
 | `consistency` | `Sync` \| `Freeze` \| `OfflineOnly` | `Sync` | `Sync`：容器内 `syncfs` 刷盘后打 CSI 快照；`Freeze`：仅限支持宿主机侧快照冻结的 CSI 驱动（如 `loop.csi.scclabs.dev`）；`OfflineOnly`：等 DevBox 停机后离线构建 |
-| `compression` | `zstd` \| `gzip` \| `zstd:chunked` | `zstd` | docker 基础镜像只接受 `gzip` |
+| `compression` | `auto` \| `zstd` \| `gzip` \| `zstd:chunked` | `auto` | `auto` 按基础镜像 Manifest 类型自动选 `zstd`（OCI）或 `gzip`（Docker Schema 2）；docker 基础镜像显式指定 `zstd` 会报错 |
 | `cleanPackageCache` | *bool | `true` | 剔除 apt archives 与 pip / uv / npm 缓存 |
 | `excludePaths` | []string，≤128 | — | 追加的 upper 相对 glob |
 | `changes` | object | — | 覆盖 OCI config：`author`、`comment`、`env`、`workingDir`、`cmd`；禁配 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH` |

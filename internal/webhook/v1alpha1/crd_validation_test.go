@@ -937,7 +937,7 @@ var _ = Describe("CRD OpenAPI, CEL and Shipped Examples Admission", func() {
 			got := &devpilotv1alpha1.DevBoxCommit{}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(commit), got)).To(Succeed())
 			Expect(got.Spec.Consistency).To(Equal(devpilotv1alpha1.ConsistencySync))
-			Expect(got.Spec.Compression).To(Equal(devpilotv1alpha1.CompressionZstd))
+			Expect(got.Spec.Compression).To(Equal(devpilotv1alpha1.CompressionAuto))
 			Expect(got.Spec.CleanPackageCache).NotTo(BeNil())
 			Expect(*got.Spec.CleanPackageCache).To(BeTrue())
 

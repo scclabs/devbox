@@ -65,6 +65,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end }}
 
+{{/* Rendered "host=mirror,..." mapping for pull-through registry mirrors. */}}
+{{- define "devbox.registryMirrors" -}}
+{{- $m := (.Values.defaults | default dict).registryMirrors -}}
+{{- if kindIs "map" $m -}}
+{{- $pairs := list -}}
+{{- range $host := keys $m | sortAlpha -}}
+{{- $mirror := index $m $host -}}
+{{- if and $host $mirror (not (kindIs "invalid" $mirror)) -}}
+{{- $pairs = append $pairs (printf "%s=%s" $host (toString $mirror)) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $pairs -}}
+{{- end -}}
+{{- end }}
+
 {{/* Effective GOMEMLIMIT value derived from controller.goMemLimit or ~80% of resources.limits.memory. */}}
 {{- define "devbox.goMemLimit" -}}
 {{- $ctrl := .Values.controller | default dict -}}

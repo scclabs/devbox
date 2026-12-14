@@ -733,6 +733,7 @@ func verifyGrantedJWTAccess(token, destRepo, targetRepoPath string) error {
 		}
 	}
 	foundRepo := false
+	hasAnyAction := false
 	hasPull := false
 	hasPush := false
 	for _, entry := range entries {
@@ -741,6 +742,9 @@ func verifyGrantedJWTAccess(token, destRepo, targetRepoPath string) error {
 		}
 		foundRepo = true
 		for _, act := range entry.Actions {
+			if strings.TrimSpace(act) != "" {
+				hasAnyAction = true
+			}
 			switch act {
 			case "*":
 				hasPull = true
@@ -752,7 +756,9 @@ func verifyGrantedJWTAccess(token, destRepo, targetRepoPath string) error {
 			}
 		}
 	}
-	if !foundRepo {
+	// Harbor v2.x returns either an empty access list or an entry for
+	// targetRepoPath with actions: [] when the target project does not exist.
+	if !foundRepo || !hasAnyAction {
 		return fmt.Errorf("%w: token server granted no access for repository %q (target registry project may not be initialized)",
 			ErrRegistryProjectNotFound, destRepo)
 	}

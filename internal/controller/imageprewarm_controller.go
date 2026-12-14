@@ -177,7 +177,8 @@ func (r *ImagePrewarmReconciler) reconcilePrewarm(
 		return ctrl.Result{}, false, err
 	}
 
-	targetImage := pinnedImageRef(ipw.Spec.Image, ipw.Status.ResolvedDigest)
+	pullImage, _ := r.mirrorImageForPrewarm(ctx, ipw, prewarmNS, ipw.Spec.Image)
+	targetImage := pinnedImageRef(pullImage, ipw.Status.ResolvedDigest)
 	counts, pendingNodes, err := r.evaluateNodes(ctx, ipw, eligible, cachedByNode, podsByNode, targetImage)
 	if err != nil {
 		return ctrl.Result{}, false, err
@@ -280,16 +281,63 @@ func (r *ImagePrewarmReconciler) imageResolver() ImageResolver {
 	return RegistryResolver{}
 }
 
+func (r *ImagePrewarmReconciler) mirrorImageForPrewarm(
+	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS, image string,
+) (string, bool) {
+	if len(r.Config.RegistryMirrors) == 0 {
+		return strings.TrimSpace(image), false
+	}
+	upstreamHost := imageRegistryHost(image)
+	hasUpstreamAuth := false
+	if ipw != nil && upstreamHost != "" && len(ipw.Spec.ImagePullSecrets) > 0 {
+		refs := make([]types.NamespacedName, 0, len(ipw.Spec.ImagePullSecrets))
+		for _, ref := range ipw.Spec.ImagePullSecrets {
+			ns := strings.TrimSpace(ref.Namespace)
+			if ns == "" {
+				ns = prewarmNS
+			}
+			if name := strings.TrimSpace(ref.Name); name != "" {
+				refs = append(refs, types.NamespacedName{Namespace: ns, Name: name})
+			}
+		}
+		hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+	}
+	return r.Config.RewriteMirrorImage(image, hasUpstreamAuth)
+}
+
 func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) (ImageInfo, error) {
+	pullImage, mirrored := r.mirrorImageForPrewarm(ctx, ipw, prewarmNS, ipw.Spec.Image)
+	arch := targetArchForSelector(r.Config, ipw.Spec.NodeSelector)
+	keychainFn := func() authn.Keychain {
+		return r.prewarmKeychain(ctx, ipw, prewarmNS)
+	}
+	info, err := resolveWithOptions(
+		ctx,
+		r.imageResolver(),
+		pullImage,
+		arch,
+		r.Config.EffectiveAllowedInternalRegistries(),
+		keychainFn,
+	)
+	if err == nil {
+		info.ImageRef = ipw.Spec.Image
+		if mirrored {
+			info.PullImageRef = pullImage
+		}
+		return info, nil
+	}
+	if !mirrored || pullImage == ipw.Spec.Image || strings.Contains(err.Error(), "defines forbidden environment variable") {
+		return ImageInfo{}, err
+	}
+	logf.FromContext(ctx).Info("Mirror prewarm image resolution failed, falling back to upstream",
+		"image", ipw.Spec.Image, "mirror", pullImage, "error", err.Error())
 	return resolveWithOptions(
 		ctx,
 		r.imageResolver(),
 		ipw.Spec.Image,
-		targetArchForSelector(r.Config, ipw.Spec.NodeSelector),
+		arch,
 		r.Config.EffectiveAllowedInternalRegistries(),
-		func() authn.Keychain {
-			return r.prewarmKeychain(ctx, ipw, prewarmNS)
-		},
+		keychainFn,
 	)
 }
 

@@ -586,9 +586,10 @@ func (r *DevBoxReconciler) inspectImageCache(
 ) (imageCacheSummary, error) {
 	selector := r.effectiveNodeSelectors(box)
 	prepullNever := box.Spec.Scheduling.Prepull == devpilotv1alpha1.PrepullPolicyNever
+	pullRef := info.EffectivePullImageRef()
 	if r.NodeIndex != nil {
 		return r.NodeIndex.InspectImageCache(
-			info.ImageRef,
+			pullRef,
 			info.Digest,
 			scheduledNode,
 			box.Status.LastNodeName,
@@ -602,7 +603,7 @@ func (r *DevBoxReconciler) inspectImageCache(
 	if scheduledNode != "" {
 		target := &corev1.Node{}
 		if err := r.Get(ctx, client.ObjectKey{Name: scheduledNode}, target); err == nil {
-			if nodeHasImageWithSuffix(target, info.ImageRef, info.Digest, digestSuffix) {
+			if nodeHasImageWithSuffix(target, pullRef, info.Digest, digestSuffix) {
 				return imageCacheSummary{
 					TargetNodeCached:  true,
 					AnyClusterCached:  true,
@@ -621,7 +622,7 @@ func (r *DevBoxReconciler) inspectImageCache(
 	var summary imageCacheSummary
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		cached := nodeHasImageWithSuffix(node, info.ImageRef, info.Digest, digestSuffix)
+		cached := nodeHasImageWithSuffix(node, pullRef, info.Digest, digestSuffix)
 		if !cached {
 			continue
 		}
@@ -869,7 +870,7 @@ func prepullSpecHash(box *devpilotv1alpha1.DevBox, info ImageInfo, selectors map
 		Tolerations []corev1.Toleration
 		Affinity    *corev1.Affinity `json:",omitempty"`
 	}{
-		Image:       pinnedImageRef(info.ImageRef, info.Digest),
+		Image:       pinnedImageRef(info.EffectivePullImageRef(), info.Digest),
 		PullSecrets: box.Spec.ImagePullSecrets,
 		NodeSelect:  selectors,
 		Tolerations: box.Spec.Tolerations,
@@ -921,7 +922,7 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 			Containers: []corev1.Container{
 				{
 					Name:            "prepull",
-					Image:           pinnedImageRef(info.ImageRef, info.Digest),
+					Image:           pinnedImageRef(info.EffectivePullImageRef(), info.Digest),
 					ImagePullPolicy: corev1.PullIfNotPresent,
 					Command:         []string{InitBinaryPath},
 					Args:            []string{"--noop"},

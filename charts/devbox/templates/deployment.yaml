@@ -140,6 +140,10 @@ spec:
             {{- if $allowedInternalRegistries }}
             - {{ printf "--allowed-internal-registries=%s" $allowedInternalRegistries | quote }}
             {{- end }}
+            {{- $registryMirrors := include "devbox.registryMirrors" . }}
+            {{- if $registryMirrors }}
+            - {{ printf "--registry-mirrors=%s" $registryMirrors | quote }}
+            {{- end }}
             {{- $allowedPodLabels := include "devbox.csvList" $defaults.allowedPodLabels }}
             {{- if $allowedPodLabels }}
             - {{ printf "--allowed-pod-labels=%s" $allowedPodLabels | quote }}

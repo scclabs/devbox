@@ -440,7 +440,8 @@ func (r *DevBoxCommitReconciler) ensureBuildJob(
 		}
 	}
 	arch := r.commitTargetArch(ctx, box)
-	job, err := r.buildJobWithCredentials(commit, box, source, cred, arch)
+	baseImage := r.commitBaseImage(ctx, commit, box)
+	job, err := r.buildJobWithCredentials(commit, box, source, cred, arch, baseImage)
 	if err != nil {
 		return nil, err
 	}
@@ -634,7 +635,7 @@ func (r *DevBoxCommitReconciler) ensureTokenExchangeAuthSecret(
 	if err != nil {
 		return "", false, err
 	}
-	extraPullRepos := r.authorizedSameRegistryBasePullRepos(commit, box)
+	extraPullRepos := r.authorizedSameRegistryBasePullRepos(ctx, commit, box)
 	tokRes, err := exchanger.MintRepoPushToken(ctx, commitauth.TokenRequest{
 		Repository:            destRepo,
 		ExtraPullRepositories: extraPullRepos,
@@ -701,21 +702,77 @@ func (r *DevBoxCommitReconciler) ensureTokenExchangeAuthSecret(
 	return sec.Name, hasCustomCA, nil
 }
 
+// commitBaseImage resolves the effective base image reference passed to
+// devbox-commit and token-exchange scope calculation. When --registry-mirrors
+// matches the DevBox's base image (and no tenant pull Secret provides explicit
+// credentials for the upstream registry), it rewrites to the mirror so commits
+// pull from the local mirror and trigger OCI cross-repository blob mounts when
+// the mirror lives on the destination registry.
+//
+// In token-exchange mode, a same-registry mirror rewrite is only activated if
+// the mirrored repository is authorized for commit.Namespace (via
+// CommitAllowedRepositories or CommitTokenExchangePublicPrefixes), ensuring an
+// unconfigured public prefix never breaks token-scoped commits.
+func (r *DevBoxCommitReconciler) commitBaseImage(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
+) string {
+	if box == nil {
+		return ""
+	}
+	baseImage := strings.TrimSpace(box.Status.ActiveImage)
+	if baseImage == "" {
+		baseImage = strings.TrimSpace(box.Spec.Image)
+	}
+	if baseImage == "" || len(r.Config.RegistryMirrors) == 0 {
+		return baseImage
+	}
+	upstreamHost := imageRegistryHost(baseImage)
+	hasUpstreamAuth := false
+	if commit != nil && upstreamHost != "" {
+		var refs []types.NamespacedName
+		for _, s := range box.Spec.ImagePullSecrets {
+			if secName := strings.TrimSpace(s.Name); secName != "" {
+				refs = append(refs, types.NamespacedName{Namespace: commit.Namespace, Name: secName})
+			}
+		}
+		if pullName := strings.TrimSpace(r.Config.CommitPullSecret); pullName != "" {
+			refs = append(refs, types.NamespacedName{Namespace: commit.Namespace, Name: pullName})
+		}
+		hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+	}
+	mirroredRef, mirrored := r.Config.RewriteMirrorImage(baseImage, hasUpstreamAuth)
+	if !mirrored || mirroredRef == baseImage {
+		return baseImage
+	}
+	if commit != nil && r.Config.EffectiveCommitPushAuthMode() == CommitPushAuthModeTokenExchange {
+		destRegistry, _, destErr := commitauth.SplitRepository(commit.Spec.Destination.Repository)
+		if destErr == nil {
+			if mRef, parseErr := name.ParseReference(mirroredRef); parseErr == nil &&
+				policy.NormalizeRegistry(mRef.Context().RegistryStr()) == policy.NormalizeRegistry(destRegistry) {
+				mRepoPath := strings.Trim(mRef.Context().RepositoryStr(), "/")
+				mFullRepo := destRegistry + "/" + mRepoPath
+				if !r.Config.RepositoryAllowed(commit.Namespace, mFullRepo) &&
+					!r.Config.TokenExchangePublicPrefixAllowed(destRegistry, mRepoPath) {
+					return baseImage
+				}
+			}
+		}
+	}
+	return mirroredRef
+}
+
 // authorizedSameRegistryBasePullRepos returns the base image repository when it
 // lives on the same registry host as commit.Spec.Destination.Repository AND is
 // strictly authorized for commit.Namespace (matching CommitAllowedRepositories
 // with {namespace} or explicit CommitTokenExchangePublicPrefixes). Cross-tenant
 // repositories on the same registry are never requested.
 func (r *DevBoxCommitReconciler) authorizedSameRegistryBasePullRepos(
-	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox,
 ) []string {
 	if commit == nil || box == nil {
 		return nil
 	}
-	baseImage := strings.TrimSpace(box.Status.ActiveImage)
-	if baseImage == "" {
-		baseImage = strings.TrimSpace(box.Spec.Image)
-	}
+	baseImage := r.commitBaseImage(ctx, commit, box)
 	if baseImage == "" {
 		return nil
 	}
@@ -820,7 +877,7 @@ func (r *DevBoxCommitReconciler) releaseCommitAuthSecret(
 // beyond the scoped registry secret(s), so a compromised commit binary cannot
 // write the source or assume a cluster role.
 func (r *DevBoxCommitReconciler) buildJobWithCredentials(
-	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, cred commitCredentials, arch string,
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, source commitSource, cred commitCredentials, arch, baseImage string,
 ) (*batchv1.Job, error) {
 	backoff := int32(0)
 	runAsNonRoot := false
@@ -865,7 +922,7 @@ func (r *DevBoxCommitReconciler) buildJobWithCredentials(
 						},
 					},
 					Volumes:    r.commitVolumesWithCredentials(source.PVCName, cred),
-					Containers: []corev1.Container{r.commitContainerWithCredentials(commit, box, cred, arch)},
+					Containers: []corev1.Container{r.commitContainerWithCredentials(commit, box, cred, arch, baseImage)},
 				},
 			},
 		},
@@ -944,11 +1001,12 @@ func (r *DevBoxCommitReconciler) commitVolumesWithCredentials(pvcName string, cr
 func (r *DevBoxCommitReconciler) commitContainer(
 	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, credential, arch string,
 ) corev1.Container {
-	return r.commitContainerWithCredentials(commit, box, commitCredentials{PushSecret: credential}, arch)
+	baseImage := r.commitBaseImage(context.Background(), commit, box)
+	return r.commitContainerWithCredentials(commit, box, commitCredentials{PushSecret: credential}, arch, baseImage)
 }
 
 func (r *DevBoxCommitReconciler) commitContainerWithCredentials(
-	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, cred commitCredentials, arch string,
+	commit *devpilotv1alpha1.DevBoxCommit, box *devpilotv1alpha1.DevBox, cred commitCredentials, arch, baseImage string,
 ) corev1.Container {
 	spec := commit.Spec
 	if strings.TrimSpace(arch) == "" {
@@ -970,16 +1028,19 @@ func (r *DevBoxCommitReconciler) commitContainerWithCredentials(
 	// Pass the operator-tracked base image and digest explicitly so devbox-commit
 	// does not trust a user-tamperable .meta/base-image.json on the root disk.
 	if box != nil {
-		baseImage := strings.TrimSpace(box.Status.ActiveImage)
-		if baseImage == "" {
-			baseImage = strings.TrimSpace(box.Spec.Image)
+		effectiveBase := strings.TrimSpace(baseImage)
+		if effectiveBase == "" {
+			effectiveBase = strings.TrimSpace(box.Status.ActiveImage)
+			if effectiveBase == "" {
+				effectiveBase = strings.TrimSpace(box.Spec.Image)
+			}
 		}
-		if baseImage != "" {
-			args = append(args, "--base-image="+baseImage)
+		if effectiveBase != "" {
+			args = append(args, "--base-image="+effectiveBase)
 		}
 		if baseDigest := strings.TrimSpace(box.Status.ActiveImageDigest); baseDigest != "" {
 			args = append(args, "--base-digest="+baseDigest)
-			if baseImage != "" {
+			if effectiveBase != "" {
 				args = append(args, "--require-explicit-base=true")
 			}
 		}
