@@ -661,6 +661,18 @@ func (c Config) EffectiveAllowedInternalRegistries() []string {
 			}
 		}
 	}
+	if len(c.RegistryMirrors) > 0 {
+		keys := make([]string, 0, len(c.RegistryMirrors))
+		for k := range c.RegistryMirrors {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if h := extractRegistryHostPattern(c.RegistryMirrors[k]); isUnambiguousInternalRegistryHost(h) {
+				addHost(h)
+			}
+		}
+	}
 	return out
 }
 

@@ -1001,6 +1001,7 @@ func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *de
 		pullImage,
 		arch,
 		r.Config.EffectiveAllowedInternalRegistries(),
+		r.Config.CommitRegistryCAFile,
 		keychainFn,
 	)
 	if err == nil {
@@ -1021,6 +1022,7 @@ func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *de
 		image,
 		arch,
 		r.Config.EffectiveAllowedInternalRegistries(),
+		r.Config.CommitRegistryCAFile,
 		keychainFn,
 	)
 	if fallbackErr != nil {
