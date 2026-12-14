@@ -251,6 +251,16 @@ func TestTokenExchangerErrorClassifications(t *testing.T) {
 			wantSentinel: ErrRegistryProjectNotFound,
 		},
 		{
+			name:        "http 200 harbor target repo with empty actions means project not found",
+			tokenStatus: http.StatusOK,
+			tokenBody: fmt.Sprintf(`{"token":%q}`, makeFakeJWT(t, map[string]any{
+				testClaimAccess: []map[string]any{
+					{testClaimType: testScopeRepo, testClaimName: testRepoPath, testClaimActions: []string{}},
+				},
+			})),
+			wantSentinel: ErrRegistryProjectNotFound,
+		},
+		{
 			name:        "http 200 multi-scope jwt missing target repo means project not found",
 			tokenStatus: http.StatusOK,
 			tokenBody: fmt.Sprintf(`{"token":%q}`, makeFakeJWT(t, map[string]any{

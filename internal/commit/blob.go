@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -70,8 +71,11 @@ type batchBlobUploader interface {
 const ChunkSize int64 = 64 << 20
 
 const (
-	defaultUploadConcurrency = 4
-	maxResumeRetries         = 8
+	defaultUploadConcurrency  = 4
+	maxResumeRetries          = 8
+	maxLayerReadRetries       = 4
+	defaultReadRetryBackoff   = time.Second
+	maxNonSeekableReopenBytes = 256 << 20
 )
 
 // RegistryUploader uploads blobs over the OCI distribution protocol in chunks.
@@ -92,6 +96,10 @@ type RegistryUploader struct {
 	MountFrom string
 	// Logf receives progress lines. Nil is silent.
 	Logf func(msg string, kv ...any)
+	// ReadRetryBackoff sets the initial backoff between retries when opening or
+	// reading a remote compressed layer stream fails transiently. Zero defaults
+	// to 1s; negative disables sleeping between retries (useful in tests).
+	ReadRetryBackoff time.Duration
 	// extraAllowedHosts optionally allowlists additional exact host:port targets
 	// (used by unit tests that intentionally redirect between two loopback
 	// httptest servers without relaxing production AllowLoopback: false).
@@ -302,11 +310,15 @@ func (u *RegistryUploader) uploadLayerWithSession(
 		}
 	}
 
-	file, err := blob.Compressed()
+	file, err := u.openCompressedWithRetry(ctx, sess, blob, digest)
 	if err != nil {
 		return fmt.Errorf("read compressed layer: %w", sanitizeHTTPError(err))
 	}
-	defer func() { _ = file.Close() }()
+	defer func() {
+		if file != nil {
+			_ = file.Close()
+		}
+	}()
 	size, err := blob.Size()
 	if err != nil {
 		return fmt.Errorf("read layer size: %w", err)
@@ -315,7 +327,7 @@ func (u *RegistryUploader) uploadLayerWithSession(
 		return fmt.Errorf("invalid negative layer size %d", size)
 	}
 
-	location, err = u.streamLayerChunks(ctx, sess, location, file, size)
+	location, file, err = u.streamLayerChunks(ctx, sess, location, blob, digest, file, size)
 	if err != nil {
 		return err
 	}
@@ -335,11 +347,160 @@ func (u *RegistryUploader) uploadLayerWithSession(
 	return nil
 }
 
+func (u *RegistryUploader) retryDelay(attempt int) time.Duration {
+	if u.ReadRetryBackoff < 0 {
+		return 0
+	}
+	base := u.ReadRetryBackoff
+	if base == 0 {
+		base = defaultReadRetryBackoff
+	}
+	delay := min(base<<min(attempt, 4), 15*time.Second)
+	return delay
+}
+
+func waitRetryBackoff(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func isRetryableLayerReadError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if diagErr, ok := errors.AsType[*transport.Error](err); ok {
+		switch diagErr.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusBadRequest:
+			return false
+		case http.StatusTooManyRequests, http.StatusRequestTimeout,
+			http.StatusInternalServerError, http.StatusBadGateway,
+			http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return true
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"timeout",
+		"temporary",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"stream error",
+		"client connection lost",
+		"tls handshake",
+		"http2:",
+		"502", "503", "504", "429",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *RegistryUploader) openCompressedWithRetry(
+	ctx context.Context, sess *uploadSession, blob v1.Layer, digest v1.Hash,
+) (io.ReadCloser, error) {
+	var lastErr error
+	for attempt := range maxLayerReadRetries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rc, err := blob.Compressed()
+		if err == nil {
+			return rc, nil
+		}
+		lastErr = err
+		if !isRetryableLayerReadError(err) || attempt+1 >= maxLayerReadRetries {
+			return nil, err
+		}
+		u.logf(sess, "Retrying upstream layer stream open",
+			"digest", digest.String(), "attempt", attempt+1, "err", sanitizeHTTPError(err).Error())
+		if waitErr := waitRetryBackoff(ctx, u.retryDelay(attempt)); waitErr != nil {
+			return nil, waitErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (u *RegistryUploader) reopenCompressedAtOffset(
+	ctx context.Context, sess *uploadSession, blob v1.Layer, digest v1.Hash, offset int64,
+) (io.ReadCloser, error) {
+	rc, err := u.openCompressedWithRetry(ctx, sess, blob, digest)
+	if err != nil {
+		return nil, err
+	}
+	if offset > 0 {
+		if _, err := io.CopyN(io.Discard, rc, offset); err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+	}
+	return rc, nil
+}
+
+func (u *RegistryUploader) readChunkWithRetry(
+	ctx context.Context, sess *uploadSession, blob v1.Layer, digest v1.Hash,
+	file io.ReadCloser, seeker io.ReadSeeker, offset int64, buf []byte,
+) (int, io.ReadCloser, io.ReadSeeker, error) {
+	for attempt := range maxLayerReadRetries {
+		n, readErr := io.ReadFull(file, buf)
+		if readErr == nil || readErr == io.EOF || (readErr == io.ErrUnexpectedEOF && n == len(buf)) {
+			return n, file, seeker, nil
+		}
+		if readErr == io.ErrUnexpectedEOF && n > 0 && !isRetryableLayerReadError(readErr) {
+			return n, file, seeker, nil
+		}
+		if !isRetryableLayerReadError(readErr) || attempt+1 >= maxLayerReadRetries {
+			return n, file, seeker, readErr
+		}
+		if seeker != nil {
+			if _, seekErr := seeker.Seek(offset, io.SeekStart); seekErr != nil {
+				return n, file, seeker, readErr
+			}
+		} else {
+			if offset > maxNonSeekableReopenBytes {
+				return n, file, seeker, readErr
+			}
+			u.logf(sess, "Retrying upstream layer stream read",
+				"digest", digest.String(), "offset", offset, "attempt", attempt+1,
+				"err", sanitizeHTTPError(readErr).Error())
+			if waitErr := waitRetryBackoff(ctx, u.retryDelay(attempt)); waitErr != nil {
+				return n, file, seeker, waitErr
+			}
+			_ = file.Close()
+			reopened, reopenErr := u.reopenCompressedAtOffset(ctx, sess, blob, digest, offset)
+			if reopenErr != nil {
+				return n, nil, nil, reopenErr
+			}
+			file = reopened
+			seeker, _ = file.(io.ReadSeeker)
+		}
+	}
+	return 0, file, seeker, io.ErrUnexpectedEOF
+}
+
 func (u *RegistryUploader) streamLayerChunks(
-	ctx context.Context, sess *uploadSession, location string, file io.Reader, size int64,
-) (string, error) {
+	ctx context.Context, sess *uploadSession, location string, blob v1.Layer, digest v1.Hash,
+	file io.ReadCloser, size int64,
+) (string, io.ReadCloser, error) {
 	if size == 0 {
-		return location, nil
+		return location, file, nil
 	}
 
 	// Layers may come from a non-seekable reader (e.g. a remote stream), so
@@ -352,6 +513,13 @@ func (u *RegistryUploader) streamLayerChunks(
 		chunkSize = ChunkSize
 	}
 
+	// For multi-chunk non-seekable remote streams, overlap reading chunk N+1
+	// from upstream with PATCHing chunk N to the destination registry using
+	// two bounded buffers so network download and upload run in parallel.
+	if seeker == nil && size > chunkSize {
+		return u.streamNonSeekablePipelined(ctx, sess, location, blob, digest, file, size, chunkSize)
+	}
+
 	// Size the chunk buffer to min(chunkSize, size) so small layers never
 	// allocate a 64 MiB buffer.
 	buf := make([]byte, min(chunkSize, size))
@@ -359,76 +527,179 @@ func (u *RegistryUploader) streamLayerChunks(
 	var sent int64
 	var seekBackRetries int
 	for sent < size {
-		end := min(sent+chunkSize, size)
-		n, readErr := io.ReadFull(file, buf[:end-sent])
+		want := min(chunkSize, size-sent)
+		var n int
+		var readErr error
+		n, file, seeker, readErr = u.readChunkWithRetry(ctx, sess, blob, digest, file, seeker, sent, buf[:want])
 		if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
-			return "", fmt.Errorf("read the staged layer at %d: %w", sent, readErr)
+			return "", file, fmt.Errorf("read the staged layer at %d: %w", sent, sanitizeHTTPError(readErr))
 		}
 		if n == 0 {
 			break
 		}
 		start := sent
-		end = start + int64(n)
-		sent = end
+		end := start + int64(n)
 
-		// next is only adopted on success: a failed PATCH returns no location,
-		// and the session from before it is what a resume has to talk to.
-		next, err := u.patchChunk(ctx, sess.clientFor(location), sess.repo, sess.safeOpts, location, buf[:n], start, end)
-		if err == nil {
-			location = next
-			u.logf(sess, "Uploaded layer chunk", "offset", sent, "total", size)
-			continue
-		}
-
-		// A cut connection is the failure this design exists for: ask the
-		// registry how much it kept and continue from there instead of
-		// throwing away everything already sent.
-		resumed, nextLoc, resumeErr := u.resumeAt(ctx, sess.clientFor(location), sess.repo, sess.safeOpts, location)
-		if resumeErr != nil {
-			return "", fmt.Errorf("%w (and the upload offset could not be recovered: %v)", err, resumeErr)
-		}
-		location = nextLoc
-		u.logf(sess, "Resuming the layer upload", "offset", resumed, "total", size)
-
-		switch {
-		case resumed == sent:
-			// It stored the chunk; only the answer was lost.
-		case resumed > sent:
-			return "", fmt.Errorf("the registry reports %d bytes of a %d-byte layer, past the %d sent",
-				resumed, size, sent)
-		case resumed >= start:
-			// It kept part (or none, when resumed == start) of this chunk.
-			// The rest is still in buf[:n], so resend from there rather than
-			// re-reading the layer.
-			resend, resendErr := u.patchChunk(
-				ctx, sess.clientFor(location), sess.repo, sess.safeOpts,
-				location, buf[resumed-start:n], resumed, sent,
-			)
-			if resendErr != nil {
-				return "", resendErr
-			}
-			location = resend
-		default:
-			// It kept less than this chunk started with, so those bytes have
-			// already been read past and only a seekable layer can supply them.
-			seekBackRetries++
-			if seekBackRetries > maxResumeRetries {
-				return "", fmt.Errorf("%w (exceeded maximum resume retries %d)", err, maxResumeRetries)
-			}
-			if seeker == nil {
-				return "", fmt.Errorf("%w (and the upload can only be resumed at byte %d, behind a layer that cannot seek)",
-					err, resumed)
-			}
-			if _, seekErr := seeker.Seek(resumed, io.SeekStart); seekErr != nil {
-				return "", fmt.Errorf("seek the staged layer to %d: %w", resumed, seekErr)
-			}
-			sent = resumed
+		var err error
+		location, sent, seekBackRetries, err = u.sendOrResumeChunk(
+			ctx, sess, location, buf[:n], start, end, size, seeker, seekBackRetries,
+		)
+		if err != nil {
+			return "", file, err
 		}
 	}
 	if sent != size {
-		return "", fmt.Errorf("short read on layer: read %d of %d bytes", sent, size)
+		return "", file, fmt.Errorf("short read on layer: read %d of %d bytes", sent, size)
 	}
-	return location, nil
+	return location, file, nil
+}
+
+func (u *RegistryUploader) streamNonSeekablePipelined(
+	ctx context.Context, sess *uploadSession, location string, blob v1.Layer, digest v1.Hash,
+	file io.ReadCloser, size, chunkSize int64,
+) (string, io.ReadCloser, error) {
+	type prefetchedChunk struct {
+		buf []byte
+		n   int
+		err error
+	}
+	readCtx, cancelRead := context.WithCancel(ctx)
+	freeBufs := make(chan []byte, 2)
+	freeBufs <- make([]byte, chunkSize)
+	freeBufs <- make([]byte, chunkSize)
+	ready := make(chan prefetchedChunk, 1)
+
+	readerFile := file
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(ready)
+		var readOffset int64
+		for readOffset < size {
+			var buf []byte
+			select {
+			case <-readCtx.Done():
+				return
+			case buf = <-freeBufs:
+			}
+			want := min(chunkSize, size-readOffset)
+			n, nextFile, _, readErr := u.readChunkWithRetry(
+				readCtx, sess, blob, digest, readerFile, nil, readOffset, buf[:want],
+			)
+			readerFile = nextFile
+			if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+				select {
+				case ready <- prefetchedChunk{buf: buf, n: n, err: fmt.Errorf("read the staged layer at %d: %w", readOffset, sanitizeHTTPError(readErr))}:
+				case <-readCtx.Done():
+				}
+				return
+			}
+			if n == 0 {
+				return
+			}
+			readOffset += int64(n)
+			select {
+			case ready <- prefetchedChunk{buf: buf, n: n}:
+			case <-readCtx.Done():
+				return
+			}
+		}
+	}()
+
+	finishReader := func() io.ReadCloser {
+		cancelRead()
+		<-readerDone
+		return readerFile
+	}
+
+	var sent int64
+	for chunk := range ready {
+		if chunk.err != nil {
+			return "", finishReader(), chunk.err
+		}
+		start := sent
+		end := start + int64(chunk.n)
+		var err error
+		location, sent, _, err = u.sendOrResumeChunk(
+			ctx, sess, location, chunk.buf[:chunk.n], start, end, size, nil, 0,
+		)
+		if err != nil {
+			return "", finishReader(), err
+		}
+		select {
+		case freeBufs <- chunk.buf:
+		case <-readCtx.Done():
+		}
+	}
+	finalFile := finishReader()
+	if err := ctx.Err(); err != nil {
+		return "", finalFile, err
+	}
+	if sent != size {
+		return "", finalFile, fmt.Errorf("short read on layer: read %d of %d bytes", sent, size)
+	}
+	return location, finalFile, nil
+}
+
+func (u *RegistryUploader) sendOrResumeChunk(
+	ctx context.Context, sess *uploadSession, location string, chunk []byte,
+	start, end, size int64, seeker io.ReadSeeker, seekBackRetries int,
+) (string, int64, int, error) {
+	sent := end
+	// next is only adopted on success: a failed PATCH returns no location,
+	// and the session from before it is what a resume has to talk to.
+	next, err := u.patchChunk(ctx, sess.clientFor(location), sess.repo, sess.safeOpts, location, chunk, start, end)
+	if err == nil {
+		location = next
+		u.logf(sess, "Uploaded layer chunk", "offset", sent, "total", size)
+		return location, sent, seekBackRetries, nil
+	}
+
+	// A cut connection is the failure this design exists for: ask the
+	// registry how much it kept and continue from there instead of
+	// throwing away everything already sent.
+	resumed, nextLoc, resumeErr := u.resumeAt(ctx, sess.clientFor(location), sess.repo, sess.safeOpts, location)
+	if resumeErr != nil {
+		return "", sent, seekBackRetries, fmt.Errorf("%w (and the upload offset could not be recovered: %v)", err, resumeErr)
+	}
+	location = nextLoc
+	u.logf(sess, "Resuming the layer upload", "offset", resumed, "total", size)
+
+	switch {
+	case resumed == sent:
+		// It stored the chunk; only the answer was lost.
+	case resumed > sent:
+		return "", sent, seekBackRetries, fmt.Errorf("the registry reports %d bytes of a %d-byte layer, past the %d sent",
+			resumed, size, sent)
+	case resumed >= start:
+		// It kept part (or none, when resumed == start) of this chunk.
+		// The rest is still in chunk, so resend from there rather than
+		// re-reading the layer.
+		resend, resendErr := u.patchChunk(
+			ctx, sess.clientFor(location), sess.repo, sess.safeOpts,
+			location, chunk[resumed-start:], resumed, sent,
+		)
+		if resendErr != nil {
+			return "", sent, seekBackRetries, resendErr
+		}
+		location = resend
+	default:
+		// It kept less than this chunk started with, so those bytes have
+		// already been read past and only a seekable layer can supply them.
+		seekBackRetries++
+		if seekBackRetries > maxResumeRetries {
+			return "", sent, seekBackRetries, fmt.Errorf("%w (exceeded maximum resume retries %d)", err, maxResumeRetries)
+		}
+		if seeker == nil {
+			return "", sent, seekBackRetries, fmt.Errorf("%w (and the upload can only be resumed at byte %d, behind a layer that cannot seek)",
+				err, resumed)
+		}
+		if _, seekErr := seeker.Seek(resumed, io.SeekStart); seekErr != nil {
+			return "", sent, seekBackRetries, fmt.Errorf("seek the staged layer to %d: %w", resumed, seekErr)
+		}
+		sent = resumed
+	}
+	return location, sent, seekBackRetries, nil
 }
 
 // blobExists asks the registry whether the digest is already stored.

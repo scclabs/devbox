@@ -170,6 +170,14 @@ type Config struct {
 	// wildcards (e.g. "harbor.corp.internal", "registry.devbox.svc:5000")
 	// permitted to resolve to RFC1918/ULA private IPs or cluster-internal DNS.
 	AllowedInternalRegistries []string
+	// RegistryMirrors optionally maps upstream public registry hosts (e.g.
+	// "docker.io", "nvcr.io", "ghcr.io") to pull-through mirror prefixes such as
+	// an in-cluster Harbor Proxy Cache ("cr.example.com/proxy/nvcr.io").
+	// Rewriting is applied transparently during image resolution, Pod/Prewarm
+	// pulls, and DevBoxCommit base reads while keeping DevBox.spec.image and
+	// status.activeImage unchanged. Private upstream images with explicit
+	// user pull credentials for the upstream host bypass mirror rewriting.
+	RegistryMirrors map[string]string
 
 	// EnableTenantNetworkPolicy enables operator-managed NetworkPolicy isolation
 	// for DevBox workload Pods and isolated Commit build namespaces.
@@ -1028,6 +1036,9 @@ func (c Config) validateHardeningConfig() error {
 		if err := validateAllowedRDMANetworkEntry(raw); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := c.validateRegistryMirrors(); err != nil {
+		errs = append(errs, err)
 	}
 	if err := c.validateNetworkPolicyConfig(); err != nil {
 		errs = append(errs, err)

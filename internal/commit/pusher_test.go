@@ -364,6 +364,85 @@ func TestPushUsesTheDockerLayerTypeForADockerBase(t *testing.T) {
 	}
 }
 
+func TestPushAutoCompressionSelectsGzipForDockerAndZstdForOCI(t *testing.T) {
+	host := testRegistry(t)
+	ociBase := seedBase(t, host)
+
+	// 1. OCI base with CompressionAuto -> zstd OCI layer.
+	if _, err := Push(context.Background(), PushRequest{
+		BaseReference: ociBase,
+		Repository:    host + "/library/devbox-auto-oci",
+		Tags:          []string{"v1"},
+		UpperDir:      writeTree(t, map[string]string{testModelPath: testModelBody}),
+		Compression:   CompressionAuto,
+	}); err != nil {
+		t.Fatalf("Push(auto, OCI): %v", err)
+	}
+	ociRef, err := name.ParseReference(host + "/library/devbox-auto-oci:v1")
+	if err != nil {
+		t.Fatalf("parse oci result: %v", err)
+	}
+	ociImg, err := remote.Image(ociRef)
+	if err != nil {
+		t.Fatalf("read oci result: %v", err)
+	}
+	ociManifest, err := ociImg.Manifest()
+	if err != nil {
+		t.Fatalf("read oci manifest: %v", err)
+	}
+	if got := ociManifest.Layers[len(ociManifest.Layers)-1].MediaType; got != types.OCILayerZStd {
+		t.Errorf("OCI auto compression media type = %v, want OCILayerZStd", got)
+	}
+
+	// 2. Docker Schema 2 base with CompressionAuto (and empty default) -> Docker gzip layer.
+	dockerBaseRef, err := name.ParseReference(host + "/library/docker-base:v1")
+	if err != nil {
+		t.Fatalf("parse docker base: %v", err)
+	}
+	baseRef, err := name.ParseReference(ociBase)
+	if err != nil {
+		t.Fatalf("parse oci base: %v", err)
+	}
+	baseImg, err := remote.Image(baseRef)
+	if err != nil {
+		t.Fatalf("read base: %v", err)
+	}
+	if err := remote.Write(dockerBaseRef, mutate.MediaType(baseImg, types.DockerManifestSchema2)); err != nil {
+		t.Fatalf("write docker base: %v", err)
+	}
+
+	for _, comp := range []string{CompressionAuto, ""} {
+		tag := "auto"
+		if comp == "" {
+			tag = "empty"
+		}
+		if _, err := Push(context.Background(), PushRequest{
+			BaseReference: dockerBaseRef.Name(),
+			Repository:    host + "/library/devbox-auto-docker",
+			Tags:          []string{tag},
+			UpperDir:      writeTree(t, map[string]string{testModelPath: testModelBody}),
+			Compression:   comp,
+		}); err != nil {
+			t.Fatalf("Push(%q, Docker): %v", comp, err)
+		}
+		ref, err := name.ParseReference(host + "/library/devbox-auto-docker:" + tag)
+		if err != nil {
+			t.Fatalf("parse result: %v", err)
+		}
+		pushed, err := remote.Image(ref)
+		if err != nil {
+			t.Fatalf("read result: %v", err)
+		}
+		manifest, err := pushed.Manifest()
+		if err != nil {
+			t.Fatalf("read manifest: %v", err)
+		}
+		if got := manifest.Layers[len(manifest.Layers)-1].MediaType; got != types.DockerLayer {
+			t.Errorf("Docker %q compression media type = %v, want DockerLayer", comp, got)
+		}
+	}
+}
+
 func TestPushRejectsInvalidRequests(t *testing.T) {
 	cases := map[string]PushRequest{
 		"no base":       {Repository: testRepository, Tags: []string{"v1"}, UpperDir: t.TempDir()},

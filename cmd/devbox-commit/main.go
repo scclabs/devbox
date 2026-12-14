@@ -123,8 +123,9 @@ func parseCLI(args []string, stderr io.Writer) (*cliOptions, error) {
 		"Comma separated tags to push.")
 	flags.StringVar(&opts.arch, "arch", runtime.GOARCH,
 		"Target image CPU architecture when resolving a multi-platform base image (defaults to runtime.GOARCH).")
-	flags.StringVar(&opts.compression, "compression", commit.CompressionZstd,
-		"Layer compression: zstd, zstd:chunked, or gzip. A docker base image accepts gzip only.")
+	flags.StringVar(&opts.compression, "compression", commit.CompressionAuto,
+		"Layer compression: auto, zstd, zstd:chunked, or gzip. "+
+			"auto selects zstd for OCI bases and gzip for Docker Schema 2 bases.")
 	flags.StringVar(&opts.excludes, "exclude", "",
 		"Extra globs to skip, relative to the layer root: a JSON string array, or a comma separated list.")
 	flags.BoolVar(&opts.cleanCache, "clean-package-cache", true,

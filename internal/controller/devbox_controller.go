@@ -971,18 +971,64 @@ func (r *DevBoxReconciler) imageResolver() ImageResolver {
 	return RegistryResolver{}
 }
 
+func (r *DevBoxReconciler) mirrorImageForBox(ctx context.Context, box *devpilotv1alpha1.DevBox, image string) (string, bool) {
+	if len(r.Config.RegistryMirrors) == 0 {
+		return strings.TrimSpace(image), false
+	}
+	upstreamHost := imageRegistryHost(image)
+	hasUpstreamAuth := false
+	if box != nil && upstreamHost != "" && len(box.Spec.ImagePullSecrets) > 0 {
+		refs := make([]types.NamespacedName, 0, len(box.Spec.ImagePullSecrets))
+		for _, s := range box.Spec.ImagePullSecrets {
+			if name := strings.TrimSpace(s.Name); name != "" {
+				refs = append(refs, types.NamespacedName{Namespace: box.Namespace, Name: name})
+			}
+		}
+		hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+	}
+	return r.Config.RewriteMirrorImage(image, hasUpstreamAuth)
+}
+
 func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox, image string) (ImageInfo, error) {
 	arch := targetArchForSelector(r.Config, r.effectiveNodeSelectors(box))
-	return resolveWithOptions(
+	pullImage, mirrored := r.mirrorImageForBox(ctx, box, image)
+	keychainFn := func() authn.Keychain {
+		return r.imageKeychain(ctx, box)
+	}
+	info, err := resolveWithOptions(
+		ctx,
+		r.imageResolver(),
+		pullImage,
+		arch,
+		r.Config.EffectiveAllowedInternalRegistries(),
+		keychainFn,
+	)
+	if err == nil {
+		info.ImageRef = image
+		if mirrored {
+			info.PullImageRef = pullImage
+		}
+		return info, nil
+	}
+	if !mirrored || pullImage == image || strings.Contains(err.Error(), "defines forbidden environment variable") {
+		return ImageInfo{}, err
+	}
+	logf.FromContext(ctx).Info("Mirror image resolution failed, falling back to upstream",
+		"image", image, "mirror", pullImage, "error", err.Error())
+	info, fallbackErr := resolveWithOptions(
 		ctx,
 		r.imageResolver(),
 		image,
 		arch,
 		r.Config.EffectiveAllowedInternalRegistries(),
-		func() authn.Keychain {
-			return r.imageKeychain(ctx, box)
-		},
+		keychainFn,
 	)
+	if fallbackErr != nil {
+		return ImageInfo{}, fallbackErr
+	}
+	info.ImageRef = image
+	info.PullImageRef = ""
+	return info, nil
 }
 
 func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alpha1.DevBox) (ImageInfo, error) {
@@ -1057,8 +1103,9 @@ func (r *DevBoxReconciler) resolvePinnedImage(ctx context.Context, box *devpilot
 		imageRef = strings.TrimSpace(box.Status.ActiveImage)
 	}
 	ref := pinnedImageRef(imageRef, digest)
+	pullRef, _ := r.mirrorImageForBox(ctx, box, ref)
 	arch := targetArchForSelector(r.Config, r.effectiveNodeSelectors(box))
-	cacheKey := arch + "|" + box.Namespace + "|" + pullSecretsCacheKey(box.Spec.ImagePullSecrets) + "|" + ref
+	cacheKey := arch + "|" + box.Namespace + "|" + pullSecretsCacheKey(box.Spec.ImagePullSecrets) + "|" + pullRef
 	if cached, ok := r.pinnedImageCache().Get(cacheKey); ok {
 		cached.ImageRef = imageRef
 		cached.Digest = digest

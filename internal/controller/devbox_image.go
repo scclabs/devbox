@@ -61,9 +61,13 @@ var DevBoxPlatform = v1.Platform{OS: "linux", Architecture: runtime.GOARCH}
 
 // ImageInfo is everything the pod template needs from the base image.
 type ImageInfo struct {
-	// ImageRef is the reference the user asked for, recorded in the root disk
-	// metadata so a later rebase can tell what upper/ was built from.
+	// ImageRef is the reference the user asked for, recorded in status.activeImage
+	// and the root disk metadata so a later rebase can tell what upper/ was built from.
 	ImageRef string
+	// PullImageRef is the optional mirror-rewritten reference used to pull the
+	// image from a cluster-local mirror (e.g. Harbor Proxy Cache). Empty means
+	// pull ImageRef directly.
+	PullImageRef string
 	// Digest is the platform specific manifest digest.
 	Digest string
 	// TotalSizeBytes is the sum of compressed layer sizes plus config blob size
@@ -72,6 +76,15 @@ type ImageInfo struct {
 	// Entrypoint and Cmd reproduce the image's own start command.
 	Entrypoint []string
 	Cmd        []string
+}
+
+// EffectivePullImageRef returns PullImageRef when mirror rewriting is active,
+// otherwise ImageRef.
+func (i ImageInfo) EffectivePullImageRef() string {
+	if s := strings.TrimSpace(i.PullImageRef); s != "" {
+		return s
+	}
+	return i.ImageRef
 }
 
 // ImageResolver resolves an image reference to its digest and config.

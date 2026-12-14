@@ -115,6 +115,7 @@ type managerFlags struct {
 	maxIdleShutdownMinutes              int
 	allowedImageRegistries              string
 	allowedInternalRegistries           string
+	registryMirrors                     string
 	enableTenantNetworkPolicy           bool
 	tenantNetPolGatewayNamespaces       string
 	tenantNetPolGatewayPodSelector      string
@@ -323,6 +324,10 @@ func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
 	fs.StringVar(&f.allowedInternalRegistries, "allowed-internal-registries", "",
 		"Optional comma-separated internal registry host patterns (e.g. registry.devbox.svc:5000,*.corp.internal) "+
 			"permitted to resolve to private IPs or cluster-internal DNS during manifest inspection.")
+	fs.StringVar(&f.registryMirrors, "registry-mirrors", "",
+		"Optional comma-separated upstream registry mirror mappings (<host>=<mirror>, e.g. "+
+			"docker.io=cr.example.com/proxy/docker.io,nvcr.io=cr.example.com/proxy/nvcr.io) for transparent "+
+			"pull-through caching and same-registry commit blob mounting.")
 	fs.BoolVar(&f.enableTenantNetworkPolicy, "enable-tenant-network-policy", false,
 		"Manage a tenant isolation NetworkPolicy for each DevBox workload Pod and isolated build namespace.")
 	fs.StringVar(&f.tenantNetPolGatewayNamespaces, "tenant-netpol-gateway-namespaces", "",
@@ -424,6 +429,10 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 	if err != nil {
 		return controller.Config{}, fmt.Errorf("parse --gpu-resources: %w", err)
 	}
+	parsedRegistryMirrors, err := controller.ParseRegistryMirrors(f.registryMirrors)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --registry-mirrors: %w", err)
+	}
 
 	retentionDays := int32(f.retentionDaysAfterStop)
 	cfg := controller.Config{
@@ -462,6 +471,7 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		MaxIdleShutdownMinutes:              int32(f.maxIdleShutdownMinutes),
 		AllowedImageRegistries:              controller.ParseStringList(f.allowedImageRegistries),
 		AllowedInternalRegistries:           controller.ParseStringList(f.allowedInternalRegistries),
+		RegistryMirrors:                     parsedRegistryMirrors,
 		EnableTenantNetworkPolicy:           f.enableTenantNetworkPolicy,
 		TenantNetPolGatewayNamespaces:       controller.ParseStringList(f.tenantNetPolGatewayNamespaces),
 		TenantNetPolGatewayPodSelector:      parsedGatewayPodSelector,
@@ -555,6 +565,7 @@ func logOperatorConfig(cfg controller.Config) {
 		"prewarmNamespace", cfg.PrewarmNamespaceOrDefault(),
 		"prepullThresholdBytes", cfg.PrepullThresholdBytes,
 		"defaultSnapshotClasses", cfg.SnapshotClassMapping(),
+		"registryMirrors", cfg.RegistryMirrorsMapping(),
 		"targetArch", cfg.EffectiveArch(),
 		"accessDomain", cfg.AccessDomain,
 		"accessScheme", cfg.AccessScheme,
