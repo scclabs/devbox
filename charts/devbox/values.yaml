@@ -24,10 +24,40 @@ commit:
     repository: ghcr.io/scclabs/devbox-commit
     tag: ""
     pullPolicy: IfNotPresent
+  # Push credential mode for DevBoxCommit build Jobs:
+  # - "namespace-secret" (default): mount a static dockerconfigjson Secret
+  #   from the commit namespace (--devbox-registry-secret).
+  # - "token-exchange": exchange controller-only System Robot credentials in
+  #   devbox-system for a short-lived, single-repository OCI Bearer JWT written
+  #   to an ephemeral Secret (devbox-commit-<hash>-auth) that is deleted once
+  #   the Job reaches a terminal phase.
+  pushAuthMode: namespace-secret
+  # Optional Secret name in the controller namespace (type
+  # kubernetes.io/dockerconfigjson) holding the System Robot credentials when
+  # commit.pushAuthMode is "token-exchange". Mounted read-only at
+  # /etc/devbox/commit-push and never copied into tenant namespaces.
+  systemCredentialsSecret: ""
+  # Optional ConfigMap name in the controller namespace holding a PEM CA
+  # certificate bundle for private registry TLS verification during token
+  # exchange and devbox-commit pushes.
+  registryCAConfigMap: ""
+  # ConfigMap key containing the PEM CA bundle when commit.registryCAConfigMap
+  # is set.
+  registryCAConfigMapKey: "ca.crt"
+  # Optional read-only pull Secret name in tenant namespaces (e.g.
+  # "imgbuild-registry-pull") mounted separately to pull private base images.
+  pullSecret: ""
   # Optional list of allowed destination repository prefixes for DevBoxCommit.
   # Supports "{namespace}" substitution, e.g. ["cr.example.com/{namespace}/"].
-  # Empty permits any syntactically valid repository.
+  # Empty permits any syntactically valid repository in namespace-secret mode;
+  # required (with "{namespace}" in every entry) when commit.pushAuthMode is
+  # "token-exchange".
   allowedRepositories: []
+  # Optional list of same-registry public repository prefixes (e.g.
+  # ["cr.example.com/public/"] or ["public/"]) permitted to receive a
+  # read-only ":pull" scope during token exchange when a base image lives on
+  # the same registry as the destination.
+  tokenExchangePublicPrefixes: []
   # Resource bounds applied to DevBoxCommit build Job containers.
   resources:
     requests:
@@ -120,6 +150,11 @@ networkPolicy:
     # and commit-build NetworkPolicy egress (required to reach in-cluster/VPC
     # registries or private services when tenant NetworkPolicy is enabled).
     allowedInternalCIDRs: []
+    # Optional cluster namespaces explicitly permitted in tenant and
+    # commit-build NetworkPolicy egress via namespaceSelector (required on
+    # Cilium clusters where ipBlock rules do not match in-cluster Pod endpoints
+    # such as ingress-nginx or harbor).
+    allowedEgressNamespaces: []
     # Optional CiliumClusterwideNetworkPolicy permitting DevBox workload and
     # commit-build Pods to reach host-networked NodeLocal DNSCache (e.g.
     # 169.254.25.10:53) on Cilium clusters, where standard Kubernetes

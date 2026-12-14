@@ -189,7 +189,7 @@ func TestExecFlusherRefusesUnmanagedPod(t *testing.T) {
 func TestConfigRepositoryAllowedBoundaries(t *testing.T) {
 	cfg := Config{
 		CommitAllowedRepositories: []string{
-			"cr.example.com/{namespace}/",
+			testAllowedNSRepoPattern,
 			"harbor.local/shared-{namespace}",
 		},
 	}

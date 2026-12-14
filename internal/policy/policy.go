@@ -37,11 +37,12 @@ const (
 	envLDAudit              = "LD_AUDIT"
 	envLDLibraryPath        = "LD_LIBRARY_PATH"
 
-	managedHostKeySecretSuffix  = "-hostkey"
-	managedRegistrySecretSuffix = "-registry"
-	managedAuthSecretSuffix     = "-auth"
-	managedRootDiskPVCSuffix    = "-rootdisk"
-	managedDockerPVCSuffix      = "-docker"
+	managedHostKeySecretSuffix    = "-hostkey"
+	managedRegistrySecretSuffix   = "-registry"
+	managedAuthSecretSuffix       = "-auth"
+	managedCommitAuthSecretPrefix = "devbox-commit-"
+	managedRootDiskPVCSuffix      = "-rootdisk"
+	managedDockerPVCSuffix        = "-docker"
 
 	maxAuthorizedKeyLength = 16384
 	minSSHRSABits          = 2048
@@ -225,10 +226,11 @@ func IsForbiddenToleration(key, _ string) bool {
 }
 
 // IsManagedSecretName reports whether name matches a managed DevBox Secret
-// naming suffix (*-hostkey, *-registry, or *-auth).
+// naming convention (devbox-commit-*, *-hostkey, *-registry, or *-auth).
 func IsManagedSecretName(name string) bool {
 	trimmed := strings.TrimSpace(name)
-	return strings.HasSuffix(trimmed, managedHostKeySecretSuffix) ||
+	return strings.HasPrefix(trimmed, managedCommitAuthSecretPrefix) ||
+		strings.HasSuffix(trimmed, managedHostKeySecretSuffix) ||
 		strings.HasSuffix(trimmed, managedRegistrySecretSuffix) ||
 		strings.HasSuffix(trimmed, managedAuthSecretSuffix)
 }

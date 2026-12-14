@@ -188,6 +188,11 @@ type Config struct {
 	// TenantNetPolAllowedInternalCIDRs lists explicit internal IPv4/IPv6 CIDR
 	// blocks permitted for tenant and build-namespace NetworkPolicy egress.
 	TenantNetPolAllowedInternalCIDRs []string
+	// TenantNetPolAllowedEgressNamespaces lists explicit cluster namespaces
+	// permitted for tenant and commit-build NetworkPolicy egress (e.g.
+	// ingress-nginx, harbor) so Cilium and other CNI plugins can reach in-cluster
+	// registries via namespaceSelector rather than Pod IP CIDRs.
+	TenantNetPolAllowedEgressNamespaces []string
 
 	// AllowedPodLabels lists additional DevBox label keys permitted to propagate
 	// onto workload Pods (e.g. "kueue.x-k8s.io/queue-name"). Reserved operator
@@ -247,10 +252,35 @@ type Config struct {
 	// ReadWriteOncePod (for CSI drivers supporting SINGLE_NODE_SINGLE_WRITER).
 	RootDiskAccessMode corev1.PersistentVolumeAccessMode
 
+	// CommitPushAuthMode selects how DevBoxCommit Jobs authenticate when pushing
+	// images: "namespace-secret" (default, mounts RegistrySecret from the commit
+	// namespace) or "token-exchange" (controller exchanges a devbox-system System
+	// Robot credential for a short-lived, single-repository OCI Bearer token).
+	CommitPushAuthMode string
+	// CommitSystemCredentialsFile points to a read-only mounted dockerconfigjson
+	// file in devbox-system holding the devbox-commit System Robot credentials
+	// (required when CommitPushAuthMode is "token-exchange").
+	CommitSystemCredentialsFile string
+	// CommitRegistryCAFile optionally points to a PEM CA certificate bundle used
+	// to verify private registry TLS certificates during token exchange and
+	// devbox-commit pushes.
+	CommitRegistryCAFile string
+	// CommitPullSecret optionally names a read-only dockerconfigjson Secret in
+	// the tenant namespace (for example "imgbuild-registry-pull") mounted into
+	// commit Jobs to pull private base images separately from push credentials.
+	CommitPullSecret string
+	// CommitTokenExchangePublicPrefixes optionally lists same-registry public
+	// repository prefixes (for example "cr.example.com/public/" or "public/")
+	// permitted to receive a read-only ":pull" scope during token exchange when
+	// a DevBoxCommit's base image lives on the same registry as its destination.
+	CommitTokenExchangePublicPrefixes []string
+
 	// CommitAllowedRepositories optionally restricts DevBoxCommit destination
 	// repositories to matching prefixes. Entries may include "{namespace}",
 	// which is expanded to the commit's namespace at reconcile time (for
-	// example "cr.example.com/{namespace}/"). Empty allows any valid repository.
+	// example "cr.example.com/{namespace}/"). Empty allows any valid repository
+	// in namespace-secret mode; required with "{namespace}" in every entry when
+	// CommitPushAuthMode is "token-exchange".
 	CommitAllowedRepositories []string
 	// CommitCPURequest, CommitCPULimit, CommitMemoryRequest, CommitMemoryLimit
 	// and CommitScratchSizeLimit bound the resources consumed by DevBoxCommit
@@ -431,6 +461,17 @@ const DefaultPrepullThreshold = "20Gi"
 // DefaultDockerStorageLimit is the default per-DevBox Docker storage quota
 // enforced by docker-nri when --docker-storage-limit is omitted.
 const DefaultDockerStorageLimit = "50Gi"
+
+// CommitPushAuthMode values selecting how DevBoxCommit authenticates pushes.
+const (
+	// CommitPushAuthModeNamespaceSecret mounts a static dockerconfigjson Secret
+	// (--devbox-registry-secret) from the commit namespace (default).
+	CommitPushAuthModeNamespaceSecret = "namespace-secret"
+	// CommitPushAuthModeTokenExchange exchanges a controller-only System Robot
+	// credential in devbox-system for a short-lived, single-repository OCI
+	// Bearer JWT written to an ephemeral Secret that is deleted on Job finish.
+	CommitPushAuthModeTokenExchange = "token-exchange"
+)
 
 // Default resource bounds for DevBoxCommit build Jobs.
 const (
@@ -854,7 +895,92 @@ func (c Config) validateStorageAndCommitConfig() []error {
 			}
 		}
 	}
+	errs = append(errs, c.validateCommitAuthConfig()...)
 	return errs
+}
+
+func (c Config) validateCommitAuthConfig() []error {
+	var errs []error
+	mode := c.EffectiveCommitPushAuthMode()
+	switch mode {
+	case CommitPushAuthModeNamespaceSecret, CommitPushAuthModeTokenExchange:
+	default:
+		errs = append(errs, fmt.Errorf("commit push auth mode %q must be %q or %q",
+			c.CommitPushAuthMode, CommitPushAuthModeNamespaceSecret, CommitPushAuthModeTokenExchange))
+	}
+	if caFile := strings.TrimSpace(c.CommitRegistryCAFile); caFile != "" && policy.HasControlChar(caFile) {
+		errs = append(errs, fmt.Errorf("commit registry CA file %q contains control characters", c.CommitRegistryCAFile))
+	}
+	if pullSec := strings.TrimSpace(c.CommitPullSecret); pullSec != "" {
+		if msgs := validation.IsDNS1123Subdomain(pullSec); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid commit pull secret %q: %s", c.CommitPullSecret, strings.Join(msgs, "; ")))
+		} else if policy.IsManagedSecretName(pullSec) {
+			errs = append(errs, fmt.Errorf("commit pull secret %q must not reference a managed DevBox secret name", c.CommitPullSecret))
+		}
+	}
+	for _, raw := range c.CommitTokenExchangePublicPrefixes {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "://") || strings.Contains(entry, "..") ||
+			strings.Contains(entry, "*") || strings.Contains(entry, "{") ||
+			policy.HasWhitespaceOrControl(entry) {
+			errs = append(errs, fmt.Errorf("invalid commit token-exchange public prefix %q", raw))
+		}
+	}
+	if mode == CommitPushAuthModeTokenExchange {
+		credsFile := strings.TrimSpace(c.CommitSystemCredentialsFile)
+		if credsFile == "" {
+			errs = append(errs, errors.New("--commit-system-credentials-file is required when --commit-push-auth-mode=token-exchange"))
+		} else if policy.HasControlChar(credsFile) {
+			errs = append(errs, fmt.Errorf("commit system credentials file %q contains control characters", c.CommitSystemCredentialsFile))
+		}
+		if err := c.ValidateTokenExchangePolicy(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// EffectiveCommitPushAuthMode returns the canonical commit push auth mode,
+// defaulting to CommitPushAuthModeNamespaceSecret when unset.
+func (c Config) EffectiveCommitPushAuthMode() string {
+	mode := strings.ToLower(strings.TrimSpace(c.CommitPushAuthMode))
+	if mode == "" {
+		return CommitPushAuthModeNamespaceSecret
+	}
+	return mode
+}
+
+// ValidateTokenExchangePolicy enforces the fail-closed repository allowlist
+// invariant required by token-exchange mode: --commit-allowed-repositories must
+// be non-empty and every rule must include "{namespace}" in its repository path
+// so a tenant can never mint a push token for another tenant's Harbor project.
+func (c Config) ValidateTokenExchangePolicy() error {
+	if len(c.CommitAllowedRepositories) == 0 {
+		return errors.New("--commit-allowed-repositories must be non-empty and include {namespace} in every entry when --commit-push-auth-mode=token-exchange")
+	}
+	validCount := 0
+	for _, raw := range c.CommitAllowedRepositories {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		validCount++
+		if strings.Contains(entry, "://") || strings.Contains(entry, "..") ||
+			strings.Contains(entry, "*") || policy.HasWhitespaceOrControl(entry) {
+			return fmt.Errorf("invalid --commit-allowed-repositories entry %q for token-exchange mode", raw)
+		}
+		host, repoPath, hasSlash := strings.Cut(entry, "/")
+		if !hasSlash || host == "" || !strings.Contains(repoPath, "{namespace}") {
+			return fmt.Errorf("--commit-allowed-repositories entry %q must include a registry host and {namespace} in the repository path when --commit-push-auth-mode=token-exchange", raw)
+		}
+	}
+	if validCount == 0 {
+		return errors.New("--commit-allowed-repositories must be non-empty and include {namespace} in every entry when --commit-push-auth-mode=token-exchange")
+	}
+	return nil
 }
 
 func validatePositiveQuantity(label, raw string) error {
@@ -1076,9 +1202,10 @@ func ParseStringList(raw string) []string {
 // namespace under CommitAllowedRepositories. Each entry may contain
 // "{namespace}" and matches either an exact repository or a "/"-delimited
 // prefix (so "cr.local/team-a/" never matches "cr.local/team-a-evil/img").
+// In token-exchange mode, an empty allowlist fails closed.
 func (c Config) RepositoryAllowed(namespace, repository string) bool {
 	if len(c.CommitAllowedRepositories) == 0 {
-		return true
+		return c.EffectiveCommitPushAuthMode() != CommitPushAuthModeTokenExchange
 	}
 	repo := strings.TrimSpace(repository)
 	for _, rawPattern := range c.CommitAllowedRepositories {
@@ -1093,6 +1220,47 @@ func (c Config) RepositoryAllowed(namespace, repository string) bool {
 			continue
 		}
 		if repo == pattern || strings.HasPrefix(repo, pattern+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// TokenExchangePublicPrefixAllowed reports whether a same-registry base image
+// repository (registryHost + repoPath) matches an operator-configured entry in
+// CommitTokenExchangePublicPrefixes. An empty allowlist fails closed.
+func (c Config) TokenExchangePublicPrefixAllowed(registryHost, repoPath string) bool {
+	if len(c.CommitTokenExchangePublicPrefixes) == 0 {
+		return false
+	}
+	normHost := policy.NormalizeRegistry(registryHost)
+	normPath := strings.ToLower(strings.Trim(strings.TrimSpace(repoPath), "/"))
+	if normHost == "" || normPath == "" {
+		return false
+	}
+	for _, raw := range c.CommitTokenExchangePublicPrefixes {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		first, rest, hasSlash := strings.Cut(pat, "/")
+		targetPath := pat
+		if hasSlash && (strings.ContainsAny(first, ".:") || first == "localhost") {
+			if policy.NormalizeRegistry(first) != normHost {
+				continue
+			}
+			targetPath = rest
+		}
+		if targetPath == "" {
+			continue
+		}
+		if strings.HasSuffix(targetPath, "/") {
+			if strings.HasPrefix(normPath, targetPath) && len(normPath) > len(targetPath) {
+				return true
+			}
+			continue
+		}
+		if normPath == targetPath || strings.HasPrefix(normPath, targetPath+"/") {
 			return true
 		}
 	}

@@ -78,6 +78,35 @@ spec:
             {{- if $commitAllowedRepos }}
             - {{ printf "--commit-allowed-repositories=%s" $commitAllowedRepos | quote }}
             {{- end }}
+            {{- $commitPushAuthMode := default "namespace-secret" $commit.pushAuthMode }}
+            {{- if and (ne $commitPushAuthMode "namespace-secret") (ne $commitPushAuthMode "token-exchange") }}
+            {{- fail (printf "commit.pushAuthMode must be 'namespace-secret' or 'token-exchange', got %q" $commitPushAuthMode) }}
+            {{- end }}
+            - --commit-push-auth-mode={{ $commitPushAuthMode }}
+            {{- if eq $commitPushAuthMode "token-exchange" }}
+            {{- if not $commit.systemCredentialsSecret }}
+            {{- fail "commit.systemCredentialsSecret is required when commit.pushAuthMode is 'token-exchange'" }}
+            {{- end }}
+            {{- if not $commitAllowedRepos }}
+            {{- fail "commit.allowedRepositories must be non-empty (and every entry must contain {namespace}) when commit.pushAuthMode is 'token-exchange'" }}
+            {{- end }}
+            {{- range $repo := (splitList "," $commitAllowedRepos) }}
+            {{- if not (contains "{namespace}" $repo) }}
+            {{- fail (printf "commit.allowedRepositories entry %q must contain {namespace} when commit.pushAuthMode is 'token-exchange'" $repo) }}
+            {{- end }}
+            {{- end }}
+            - --commit-system-credentials-file=/etc/devbox/commit-push/.dockerconfigjson
+            {{- end }}
+            {{- if $commit.registryCAConfigMap }}
+            - --commit-registry-ca-file=/etc/devbox/commit-ca/{{ default "ca.crt" $commit.registryCAConfigMapKey }}
+            {{- end }}
+            {{- with $commit.pullSecret }}
+            - --commit-pull-secret={{ . }}
+            {{- end }}
+            {{- $commitPublicPrefixes := include "devbox.csvList" $commit.tokenExchangePublicPrefixes }}
+            {{- if $commitPublicPrefixes }}
+            - {{ printf "--commit-token-exchange-public-prefixes=%s" $commitPublicPrefixes | quote }}
+            {{- end }}
             {{- with (($commit.resources).requests).cpu }}
             - --commit-cpu-request={{ . }}
             {{- end }}
@@ -174,6 +203,10 @@ spec:
             {{- $netPolAllowedInternal := include "devbox.csvList" $tenantNetPol.allowedInternalCIDRs }}
             {{- if $netPolAllowedInternal }}
             - {{ printf "--tenant-netpol-allowed-internal-cidrs=%s" $netPolAllowedInternal | quote }}
+            {{- end }}
+            {{- $netPolAllowedEgressNS := include "devbox.csvList" $tenantNetPol.allowedEgressNamespaces }}
+            {{- if $netPolAllowedEgressNS }}
+            - {{ printf "--tenant-netpol-allowed-egress-namespaces=%s" $netPolAllowedEgressNS | quote }}
             {{- end }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
             {{- with $httpGateway }}
@@ -338,6 +371,16 @@ spec:
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
             {{- end }}
+            {{- if and (eq $commitPushAuthMode "token-exchange") $commit.systemCredentialsSecret }}
+            - name: commit-push-credentials
+              mountPath: /etc/devbox/commit-push
+              readOnly: true
+            {{- end }}
+            {{- if $commit.registryCAConfigMap }}
+            - name: commit-registry-ca
+              mountPath: /etc/devbox/commit-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -346,6 +389,22 @@ spec:
         - name: webhook-certs
           secret:
             secretName: {{ .Values.webhook.secretName }}
+        {{- end }}
+        {{- if and (eq $commitPushAuthMode "token-exchange") $commit.systemCredentialsSecret }}
+        - name: commit-push-credentials
+          secret:
+            secretName: {{ $commit.systemCredentialsSecret }}
+            items:
+              - key: .dockerconfigjson
+                path: .dockerconfigjson
+        {{- end }}
+        {{- if $commit.registryCAConfigMap }}
+        - name: commit-registry-ca
+          configMap:
+            name: {{ $commit.registryCAConfigMap }}
+            items:
+              - key: {{ default "ca.crt" $commit.registryCAConfigMapKey }}
+                path: {{ default "ca.crt" $commit.registryCAConfigMapKey }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

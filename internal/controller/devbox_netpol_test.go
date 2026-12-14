@@ -48,12 +48,14 @@ func newNetpolTestScheme(t *testing.T) *runtime.Scheme {
 }
 
 const (
-	testNetPolGWHTTP    = "gw-http"
-	testNetPolGWSSH     = "gw-ssh"
-	testNetPolAppLabel  = "app"
-	testNetPolGWVal     = "gateway"
-	testNetPolBlockedV4 = "10.96.0.0/12"
-	testNetPolBlockedV6 = "fd00:1234::/32"
+	testNetPolGWHTTP        = "gw-http"
+	testNetPolGWSSH         = "gw-ssh"
+	testNetPolAppLabel      = "app"
+	testNetPolGWVal         = "gateway"
+	testNetPolBlockedV4     = "10.96.0.0/12"
+	testNetPolEgressHarbor  = "harbor"
+	testNetPolEgressIngress = "ingress-nginx"
+	testNetPolBlockedV6     = "fd00:1234::/32"
 )
 
 func TestTenantNetworkPolicyRules(t *testing.T) {
@@ -78,11 +80,12 @@ func TestTenantNetworkPolicyRules(t *testing.T) {
 	}
 
 	cfg := Config{
-		AccessHTTPGateway:                types.NamespacedName{Namespace: testNetPolGWHTTP, Name: "main"},
-		AccessSSHGateway:                 types.NamespacedName{Namespace: testNetPolGWSSH, Name: AppProtocolSSH},
-		TenantNetPolGatewayPodSelector:   map[string]string{testNetPolAppLabel: testNetPolGWVal},
-		TenantNetPolBlockedCIDRs:         []string{testNetPolBlockedV4, testNetPolBlockedV6},
-		TenantNetPolAllowedInternalCIDRs: []string{"10.243.147.247/32"},
+		AccessHTTPGateway:                   types.NamespacedName{Namespace: testNetPolGWHTTP, Name: "main"},
+		AccessSSHGateway:                    types.NamespacedName{Namespace: testNetPolGWSSH, Name: AppProtocolSSH},
+		TenantNetPolGatewayPodSelector:      map[string]string{testNetPolAppLabel: testNetPolGWVal},
+		TenantNetPolBlockedCIDRs:            []string{testNetPolBlockedV4, testNetPolBlockedV6},
+		TenantNetPolAllowedInternalCIDRs:    []string{"10.243.147.247/32"},
+		TenantNetPolAllowedEgressNamespaces: []string{testNetPolEgressIngress, testNetPolEgressHarbor, testNetPolEgressIngress},
 	}
 
 	np := tenantNetworkPolicy(box, cfg)
@@ -145,9 +148,10 @@ func assertTenantNetpolIngress(t *testing.T, np *networkingv1.NetworkPolicy) {
 func assertTenantNetpolEgress(t *testing.T, np *networkingv1.NetworkPolicy) {
 	t.Helper()
 	// Egress: rule 0 = kube-system DNS (53/5353); rule 1 = same-namespace pods;
-	// rule 2 = IPv4 external; rule 3 = IPv6 external; rule 4 = allowed internal CIDR.
-	if len(np.Spec.Egress) != 5 {
-		t.Fatalf("Egress rule count = %d, want 5: %+v", len(np.Spec.Egress), np.Spec.Egress)
+	// rule 2 = IPv4 external; rule 3 = IPv6 external; rule 4 = allowed internal CIDR;
+	// rule 5 = allowed egress namespaces.
+	if len(np.Spec.Egress) != 6 {
+		t.Fatalf("Egress rule count = %d, want 6: %+v", len(np.Spec.Egress), np.Spec.Egress)
 	}
 	dnsRule := np.Spec.Egress[0]
 	if len(dnsRule.To) != 1 || dnsRule.To[0].NamespaceSelector == nil ||
@@ -193,6 +197,15 @@ func assertTenantNetpolEgress(t *testing.T, np *networkingv1.NetworkPolicy) {
 	allowedInternalBlock := np.Spec.Egress[4].To[0].IPBlock
 	if allowedInternalBlock == nil || allowedInternalBlock.CIDR != "10.243.147.247/32" {
 		t.Fatalf("Egress[4] allowed internal IPBlock = %+v, want 10.243.147.247/32", allowedInternalBlock)
+	}
+	if len(np.Spec.Egress[5].To) != 2 {
+		t.Fatalf("Egress[5] allowed egress namespaces peer count = %d, want 2: %+v", len(np.Spec.Egress[5].To), np.Spec.Egress[5].To)
+	}
+	for i, wantNS := range []string{testNetPolEgressHarbor, testNetPolEgressIngress} {
+		peer := np.Spec.Egress[5].To[i]
+		if peer.NamespaceSelector == nil || peer.NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != wantNS {
+			t.Fatalf("Egress[5].To[%d] = %+v, want namespaceSelector %s", i, peer, wantNS)
+		}
 	}
 }
 

@@ -371,6 +371,9 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 			addCandidate(box.Namespace, r.Config.RegistrySecret, false)
 		}
 	}
+	if pullSecret := strings.TrimSpace(r.Config.CommitPullSecret); pullSecret != "" && !policy.IsManagedSecretName(pullSecret) {
+		addCandidate(box.Namespace, pullSecret, false)
+	}
 	if len(candidates) == 0 {
 		return authn.DefaultKeychain
 	}

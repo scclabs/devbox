@@ -156,7 +156,7 @@
   - 包管理缓存（`cleanPackageCache: true` 时）：`var/cache/apt/archives/**`、`{root,home/*}/.cache/pip/**`、`{root,home/*}/.cache/uv/**`、`{root,home/*}/.npm/_cacache/**`。
   - 扫描器保留文件真实数字 UID/GID 属主，自动剥离非 root/未知属主文件的 `setuid`/`setgid` 位与 `security.capability` 扩展属性；推送时在同仓库域优先执行跨仓库 Blob 挂载（cross-repo mount）并按 `64Mi` 并发断点续传。
 - **Rebase 与并发约束**：同一 DevBox 串行提交；Rebase 仅离线允许（在线提交若有 Pod 持有根盘以 `RebaseOnLiveCommit` 失败）；`consistency: Freeze` 遇到不在 `--freeze-csi-drivers` 的驱动以 `FreezeUnsupported` 失败；模型缓存 ≥ 5 GiB 发出 `LargeModelCache` Warning 事件；离线提交期间请勿开机，以免 RWO Multi-Attach 阻塞。
-- **推送凭证**：构建 Job、在线快照与克隆 PVC 均运行在 `DevBoxCommit` 所在的租户命名空间，直接挂载同命名空间下的 `--devbox-registry-secret`（须为 `kubernetes.io/dockerconfigjson` 类型）。
+- **推送凭证**：构建 Job、在线快照与克隆 PVC 均运行在 `DevBoxCommit` 所在的租户命名空间。默认 `namespace-secret` 模式直接挂载同命名空间下的 `--devbox-registry-secret`（`kubernetes.io/dockerconfigjson`）；推荐的 `token-exchange` 模式由控制器用 `devbox-system` 独立 System Robot 换取单仓库短效 Bearer JWT，写入绑定 `OwnerReference` 的临时 Secret `devbox-commit-<hash>-auth`（终态立即删除），并可配合 `--commit-pull-secret` 分离基础镜像只读拉取凭证。
 
 ---
 

@@ -408,6 +408,24 @@ func externalEgressRules(cfg Config) []networkingv1.NetworkPolicyEgressRule {
 			rules = append(rules, networkingv1.NetworkPolicyEgressRule{To: peers})
 		}
 	}
+	if len(cfg.TenantNetPolAllowedEgressNamespaces) > 0 {
+		namespaces := make([]string, 0, len(cfg.TenantNetPolAllowedEgressNamespaces))
+		for _, raw := range cfg.TenantNetPolAllowedEgressNamespaces {
+			namespaces = appendUniqueString(namespaces, strings.TrimSpace(raw))
+		}
+		slices.Sort(namespaces)
+		if len(namespaces) > 0 {
+			peers := make([]networkingv1.NetworkPolicyPeer, 0, len(namespaces))
+			for _, ns := range namespaces {
+				peers = append(peers, networkingv1.NetworkPolicyPeer{
+					NamespaceSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{namespaceMetadataNameLabel: ns},
+					},
+				})
+			}
+			rules = append(rules, networkingv1.NetworkPolicyEgressRule{To: peers})
+		}
+	}
 	return rules
 }
 
