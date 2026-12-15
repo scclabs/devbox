@@ -112,6 +112,12 @@ type DevBoxReconciler struct {
 	rvFenceOnce sync.Once
 	rvFence     *boundedLRU[types.NamespacedName, rvFenceEntry]
 
+	// preemptedPods records pods observed with DisruptionTarget/TerminationTarget
+	// or Evicted/Preempted status in the watch stream so fast Kueue/scheduler
+	// deletions cannot race ahead of Reconcile and trigger a pod recreation.
+	preemptedPodsOnce sync.Once
+	preemptedPods     *boundedLRU[types.NamespacedName, preemptedPodEntry]
+
 	// sshSecretHashes caches the verified authorized_keys digest and host public
 	// key per DevBox so steady-state Running reconciles perform zero uncached
 	// Secret GETs.
@@ -619,6 +625,7 @@ func (r *DevBoxReconciler) handlePreemption(ctx context.Context, box *devpilotv1
 	if err := r.setDesiredStateStopped(ctx, box); err != nil {
 		return true, err
 	}
+	r.clearRecordedPreemption(box)
 	podName := box.Status.PodName
 	if pod != nil {
 		podName = pod.Name
@@ -830,6 +837,7 @@ func (r *DevBoxReconciler) createPod(
 		return ctrl.Result{}, err
 	}
 	logf.FromContext(ctx).Info("Creating DevBox pod", "pod", desired.Name)
+	r.clearRecordedPreemption(box)
 	if err := r.Create(ctx, desired); err != nil {
 		if isAlreadyExists(err) {
 			// Re-read live via APIReader to distinguish a concurrent reconcile
@@ -1195,7 +1203,7 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&devpilotv1alpha1.DevBox{}, builder.WithPredicates(devBoxForPredicate())).
-		Owns(&corev1.Pod{}, builder.WithPredicates(devBoxPodPredicate())).
+		Owns(&corev1.Pod{}, builder.WithPredicates(r.devBoxPodWatchPredicate())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
 		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate())).
 		Watches(&devpilotv1alpha1.DevBoxTemplate{}, handler.EnqueueRequestsFromMapFunc(r.enqueueDevBoxesForTemplate))
@@ -1333,6 +1341,29 @@ func devBoxNetPolPredicate() predicate.Predicate {
 			return oldNP.DeletionTimestamp.IsZero() != newNP.DeletionTimestamp.IsZero() ||
 				oldNP.Generation != newNP.Generation ||
 				!equality.Semantic.DeepEqual(oldNP.Spec, newNP.Spec)
+		},
+	}
+}
+
+func (r *DevBoxReconciler) devBoxPodWatchPredicate() predicate.Predicate {
+	base := devBoxPodPredicate()
+	return predicate.Funcs{
+		CreateFunc: base.Create,
+		GenericFunc: func(e event.GenericEvent) bool {
+			return base.Generic(e)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if pod, ok := e.Object.(*corev1.Pod); ok && preempted(pod) {
+				r.recordPreemptedPod(pod)
+			}
+			return base.Delete(e)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if newPod, ok := e.ObjectNew.(*corev1.Pod); ok && preempted(newPod) {
+				r.recordPreemptedPod(newPod)
+				return true
+			}
+			return base.Update(e)
 		},
 	}
 }

@@ -547,6 +547,65 @@ var _ = Describe("DevBox metering ledger", func() {
 		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
 	})
 
+	It("stops any devbox when Kueue marks TerminationTarget=True (StoppedByKueue)", func() {
+		box := newTestDevBox("kueue-term-target", namespace)
+		key := runUntilRunning(box)
+
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey(box.Name), pod)).To(Succeed())
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+			Type:    conditionTypeTerminationTarget,
+			Status:  corev1.ConditionTrue,
+			Reason:  "StoppedByKueue",
+			Message: "Preempted to accommodate a workload due to reclamation within the cohort while borrowing",
+		})
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+		_, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
+		Expect(box.Status.StoppedAt).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
+	})
+
+	It("stops a devbox and closes activeSegment even when a Kueue-preempted pod disappears before reconcile", func() {
+		box := newTestDevBox("kueue-fast-delete", namespace)
+		key := runUntilRunning(box)
+
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey(box.Name), pod)).To(Succeed())
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+			Type:    conditionTypeTerminationTarget,
+			Status:  corev1.ConditionTrue,
+			Reason:  "StoppedByKueue",
+			Message: "Preempted to accommodate a workload",
+		})
+		// Simulate the watch predicate observing TerminationTarget right before fast pod deletion.
+		r.recordPreemptedPod(pod)
+		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{}))
+		}, "10s").Should(BeTrue())
+
+		_, err := reconcileOnce(r, key)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
+		Expect(box.Spec.DesiredState).To(Equal(devpilotv1alpha1.DesiredStateStopped))
+		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseStopped))
+		Expect(box.Status.StopReason).To(Equal(devpilotv1alpha1.StopReasonPreempted))
+		Expect(box.Status.StoppedAt).NotTo(BeNil())
+		Expect(box.Status.ActiveSegment).To(BeNil())
+		Expect(box.Status.LastSegmentID).To(Equal(int64(1)))
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, podKey(box.Name), &corev1.Pod{}))).To(BeTrue(),
+			"must not recreate pod after Kueue preemption")
+	})
+
 	It("delivers closed segments asynchronously to a webhook sink and clears status.pendingSegments", func() {
 		var mu sync.Mutex
 		var received []metering.Event
