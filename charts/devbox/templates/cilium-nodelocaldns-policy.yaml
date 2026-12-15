@@ -19,6 +19,13 @@ spec:
     matchExpressions:
       - key: devbox.scclabs.dev/devbox
         operator: Exists
+      {{- range $rawKey := ($tenant.skipNamespaceLabelKeys | default list) }}
+      {{- $k := trim (toString $rawKey) }}
+      {{- if $k }}
+      - key: {{ printf "k8s:io.cilium.k8s.namespace.labels.%s" $k | quote }}
+        operator: DoesNotExist
+      {{- end }}
+      {{- end }}
   egress:
     - toEntities:
         - host

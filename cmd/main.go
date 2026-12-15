@@ -122,6 +122,7 @@ type managerFlags struct {
 	tenantNetPolBlockedCIDRs            string
 	tenantNetPolAllowedInternal         string
 	tenantNetPolAllowedEgressNamespaces string
+	tenantNetPolSkipNamespaceLabelKeys  string
 	allowedPodLabels                    string
 	instanceTypeLabel                   string
 	gpuResources                        string
@@ -343,6 +344,10 @@ func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
 	fs.StringVar(&f.tenantNetPolAllowedEgressNamespaces, "tenant-netpol-allowed-egress-namespaces", "",
 		"Optional comma-separated cluster namespaces explicitly permitted in tenant NetworkPolicy egress "+
 			"(e.g. ingress-nginx,harbor).")
+	fs.StringVar(&f.tenantNetPolSkipNamespaceLabelKeys, "tenant-netpol-skip-namespace-label-keys", "",
+		"Optional comma-separated Namespace label keys indicating an external network policy controller "+
+			"manages tenant isolation; DevBox skips creating (and removes any owned) per-DevBox NetworkPolicy "+
+			"in namespaces carrying any listed key.")
 	fs.StringVar(&f.allowedPodLabels, "allowed-pod-labels", "",
 		"Optional comma-separated DevBox label keys permitted to propagate onto workload Pods "+
 			"(e.g. kueue.x-k8s.io/queue-name). Empty propagates only the instance-type label.")
@@ -478,6 +483,7 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		TenantNetPolBlockedCIDRs:            controller.ParseStringList(f.tenantNetPolBlockedCIDRs),
 		TenantNetPolAllowedInternalCIDRs:    controller.ParseStringList(f.tenantNetPolAllowedInternal),
 		TenantNetPolAllowedEgressNamespaces: controller.ParseStringList(f.tenantNetPolAllowedEgressNamespaces),
+		TenantNetPolSkipNamespaceLabelKeys:  controller.ParseStringList(f.tenantNetPolSkipNamespaceLabelKeys),
 		AllowedPodLabels:                    controller.ParseStringList(f.allowedPodLabels),
 		InstanceTypeLabel:                   f.instanceTypeLabel,
 		GPUResources:                        parsedGPUResources,

@@ -184,7 +184,8 @@ rules:
       - storageclasses
     verbs:
       - get
-  {{- $tenantNetPolEnabled := eq (toString (((.Values.networkPolicy | default dict).tenant | default dict).enabled)) "true" }}
+  {{- $tenantNetPol := ((.Values.networkPolicy | default dict).tenant | default dict) }}
+  {{- $tenantNetPolEnabled := eq (toString $tenantNetPol.enabled) "true" }}
   {{- if $tenantNetPolEnabled }}
   # Optional tenant isolation NetworkPolicy per DevBox workload Pod and isolated
   # commit build namespace. Note: when disabling networkPolicy.tenant.enabled on
@@ -202,6 +203,15 @@ rules:
       - patch
       - update
       - watch
+  {{- if include "devbox.csvList" $tenantNetPol.skipNamespaceLabelKeys }}
+  # Read-only Namespace lookup for networkPolicy.tenant.skipNamespaceLabelKeys.
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - get
+  {{- end }}
   {{- end }}
   {{- if include "devbox.httpGatewayRef" . }}
   # Northbound HTTP/gRPC access: the operator owns HTTPRoutes and GRPCRoutes

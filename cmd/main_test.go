@@ -82,6 +82,7 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 		"--tenant-netpol-blocked-cidrs=10.96.0.0/12",
 		"--tenant-netpol-allowed-internal-cidrs=10.243.147.247/32",
 		"--tenant-netpol-allowed-egress-namespaces=ingress-nginx,harbor",
+		"--tenant-netpol-skip-namespace-label-keys=platform.example.com/netpol-managed",
 		"--allowed-pod-labels=kueue.x-k8s.io/queue-name,team.example.com/tier",
 		"--instance-type-label=flavor.example.com/type",
 		"--rdma-allowed-networks=rdma-net,kube-system/roce-net",
@@ -107,6 +108,7 @@ func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 		!slices.Equal(cfg2.TenantNetPolBlockedCIDRs, []string{"10.96.0.0/12"}) ||
 		!slices.Equal(cfg2.TenantNetPolAllowedInternalCIDRs, []string{"10.243.147.247/32"}) ||
 		!slices.Equal(cfg2.TenantNetPolAllowedEgressNamespaces, []string{"ingress-nginx", "harbor"}) ||
+		!slices.Equal(cfg2.TenantNetPolSkipNamespaceLabelKeys, []string{"platform.example.com/netpol-managed"}) ||
 		!slices.Equal(cfg2.AllowedPodLabels, []string{"kueue.x-k8s.io/queue-name", "team.example.com/tier"}) ||
 		!slices.Equal(cfg2.RDMAAllowedNetworks, []string{"rdma-net", "kube-system/roce-net"}) {
 		t.Fatalf("unexpected custom config: %+v", cfg2)

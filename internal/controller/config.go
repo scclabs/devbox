@@ -201,6 +201,11 @@ type Config struct {
 	// ingress-nginx, harbor) so Cilium and other CNI plugins can reach in-cluster
 	// registries via namespaceSelector rather than Pod IP CIDRs.
 	TenantNetPolAllowedEgressNamespaces []string
+	// TenantNetPolSkipNamespaceLabelKeys lists optional Namespace label keys
+	// whose presence causes the operator to skip creating (and clean up any
+	// owned) per-DevBox tenant NetworkPolicy in that namespace, delegating
+	// tenant network isolation to an external namespace policy controller.
+	TenantNetPolSkipNamespaceLabelKeys []string
 
 	// AllowedPodLabels lists additional DevBox label keys permitted to propagate
 	// onto workload Pods (e.g. "kueue.x-k8s.io/queue-name"). Reserved operator
@@ -1085,6 +1090,15 @@ func (c Config) validateNetworkPolicyConfig() error {
 	for _, raw := range c.TenantNetPolAllowedInternalCIDRs {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
 			errs = append(errs, fmt.Errorf("invalid tenant network policy allowed internal CIDR %q: %w", raw, err))
+		}
+	}
+	for _, raw := range c.TenantNetPolSkipNamespaceLabelKeys {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		if msgs := validation.IsQualifiedName(key); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid tenant network policy skip namespace label key %q: %s", raw, strings.Join(msgs, "; ")))
 		}
 	}
 	return errors.Join(errs...)

@@ -212,6 +212,10 @@ spec:
             {{- if $netPolAllowedEgressNS }}
             - {{ printf "--tenant-netpol-allowed-egress-namespaces=%s" $netPolAllowedEgressNS | quote }}
             {{- end }}
+            {{- $netPolSkipNSLabels := include "devbox.csvList" $tenantNetPol.skipNamespaceLabelKeys }}
+            {{- if $netPolSkipNSLabels }}
+            - {{ printf "--tenant-netpol-skip-namespace-label-keys=%s" $netPolSkipNSLabels | quote }}
+            {{- end }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
             {{- with $httpGateway }}
             - --access-http-gateway={{ . }}
