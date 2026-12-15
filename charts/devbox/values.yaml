@@ -156,6 +156,13 @@ networkPolicy:
     # Cilium clusters where ipBlock rules do not match in-cluster Pod endpoints
     # such as ingress-nginx or harbor).
     allowedEgressNamespaces: []
+    # Optional list of Namespace label keys indicating that an external
+    # network-policy controller manages tenant isolation in that namespace.
+    # In namespaces carrying any listed label key, DevBox skips creating (and
+    # deletes any DevBox-owned) per-DevBox NetworkPolicy and excludes those
+    # namespaces from ciliumNodeLocalDNS. Keep empty (or set enabled: false
+    # when all DevBoxes run in externally isolated namespaces).
+    skipNamespaceLabelKeys: []
     # Optional CiliumClusterwideNetworkPolicy permitting DevBox workload and
     # commit-build Pods to reach host-networked NodeLocal DNSCache (e.g.
     # 169.254.25.10:53) on Cilium clusters, where standard Kubernetes

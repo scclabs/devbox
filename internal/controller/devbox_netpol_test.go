@@ -41,6 +41,9 @@ func newNetpolTestScheme(t *testing.T) *runtime.Scheme {
 	if err := devpilotv1alpha1.AddToScheme(s); err != nil {
 		t.Fatalf("add devbox scheme: %v", err)
 	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core scheme: %v", err)
+	}
 	if err := networkingv1.AddToScheme(s); err != nil {
 		t.Fatalf("add networking scheme: %v", err)
 	}
@@ -327,6 +330,89 @@ func TestEnsureTenantNetworkPolicyDisabledNoClientCallsAndForeignConflict(t *tes
 	r.Config.EnableTenantNetworkPolicy = true
 	if err := r.ensureTenantNetworkPolicy(t.Context(), box); !errors.Is(err, errResourceNotOwned) {
 		t.Fatalf("enabled reconcile with foreign NetworkPolicy = %v, want errResourceNotOwned", err)
+	}
+}
+
+func TestEnsureTenantNetworkPolicySkipNamespaceLabelKeys(t *testing.T) {
+	t.Parallel()
+
+	s := newNetpolTestScheme(t)
+	managedNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "ext-managed-ns",
+			Labels: map[string]string{"platform.example.com/netpol-managed": annotationValueTrue},
+		},
+	}
+	plainNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "plain-ns"},
+	}
+	boxManaged := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "box-skip",
+			Namespace: managedNS.Name,
+			UID:       types.UID("uid-netpol-skip"),
+		},
+	}
+	boxPlain := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "box-keep",
+			Namespace: plainNS.Name,
+			UID:       types.UID("uid-netpol-keep"),
+		},
+	}
+
+	// Pre-seed an owned NetworkPolicy in managedNS to verify opt-out removes stale owned policies.
+	staleOwned := tenantNetworkPolicy(boxManaged, Config{EnableTenantNetworkPolicy: true})
+	if err := ctrlSetOwner(staleOwned, boxManaged, s); err != nil {
+		t.Fatalf("set owner ref: %v", err)
+	}
+
+	fc := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(managedNS, plainNS, staleOwned).
+		Build()
+	r := &DevBoxReconciler{
+		Client: fc,
+		Scheme: s,
+		Config: Config{
+			EnableTenantNetworkPolicy:          true,
+			TenantNetPolSkipNamespaceLabelKeys: []string{"platform.example.com/netpol-managed"},
+		},
+	}
+
+	if err := r.ensureTenantNetworkPolicy(t.Context(), boxManaged); err != nil {
+		t.Fatalf("ensureTenantNetworkPolicy(managedNS) error = %v", err)
+	}
+	if err := fc.Get(t.Context(), client.ObjectKey{Namespace: managedNS.Name, Name: boxManaged.Name + NetworkPolicySuffix}, &networkingv1.NetworkPolicy{}); !isNotFound(err) {
+		t.Fatalf("expected stale owned NetworkPolicy deleted in opted-out namespace, got err = %v", err)
+	}
+
+	// Foreign policy in opted-out namespace must not be deleted.
+	foreign := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: boxManaged.Name + NetworkPolicySuffix, Namespace: managedNS.Name},
+	}
+	if err := fc.Create(t.Context(), foreign); err != nil {
+		t.Fatalf("create foreign netpol: %v", err)
+	}
+	if err := r.ensureTenantNetworkPolicy(t.Context(), boxManaged); err != nil {
+		t.Fatalf("ensureTenantNetworkPolicy(managedNS foreign) error = %v", err)
+	}
+	if err := fc.Get(t.Context(), client.ObjectKeyFromObject(foreign), &networkingv1.NetworkPolicy{}); err != nil {
+		t.Fatalf("expected foreign NetworkPolicy preserved in opted-out namespace, got err = %v", err)
+	}
+
+	// Plain namespace without skip label still receives managed tenant NetworkPolicy.
+	if err := r.ensureTenantNetworkPolicy(t.Context(), boxPlain); err != nil {
+		t.Fatalf("ensureTenantNetworkPolicy(plainNS) error = %v", err)
+	}
+	if err := fc.Get(t.Context(), client.ObjectKey{Namespace: plainNS.Name, Name: boxPlain.Name + NetworkPolicySuffix}, &networkingv1.NetworkPolicy{}); err != nil {
+		t.Fatalf("expected tenant NetworkPolicy created in plain namespace, got err = %v", err)
+	}
+
+	// Invalid skip label key fails config validation.
+	badCfg := Config{TenantNetPolSkipNamespaceLabelKeys: []string{"invalid label key"}}
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Config.Validate to reject invalid TenantNetPolSkipNamespaceLabelKeys")
 	}
 }
 

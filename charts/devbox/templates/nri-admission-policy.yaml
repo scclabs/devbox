@@ -24,14 +24,36 @@ spec:
       expression: >-
         !({{ $exempt | toJson }}.exists(u, request.userInfo.username == u) ||
         {{ $exemptGroups | toJson }}.exists(g, g in request.userInfo.groups))
+  variables:
+    - name: isCreate
+      expression: "request.operation == 'CREATE'"
   validations:
+    # On CREATE forbid any DevBox NRI annotation from non-exempt callers.
+    # On UPDATE allow legitimate controllers (e.g. Kueue unsuspending schedulingGates,
+    # VPA, Descheduler) when all NRI annotations remain identical to oldObject, while
+    # still blocking additions, modifications, or removals by non-exempt callers.
     - expression: >-
-        !has(object.metadata.annotations) ||
-        object.metadata.annotations.all(k,
-          !k.startsWith('overlay.nri.scclabs.dev/') &&
-          !k.startsWith('docker.nri.scclabs.dev/') &&
-          !k.startsWith('resview.nri.scclabs.dev/'))
-      message: "overlay.nri.scclabs.dev/*, docker.nri.scclabs.dev/*, and resview.nri.scclabs.dev/* Pod annotations may only be set by the DevBox controller"
+        variables.isCreate
+          ? (!has(object.metadata.annotations) ||
+             object.metadata.annotations.all(k,
+               !k.startsWith('overlay.nri.scclabs.dev/') &&
+               !k.startsWith('docker.nri.scclabs.dev/') &&
+               !k.startsWith('resview.nri.scclabs.dev/')))
+          : ((!has(object.metadata.annotations) ||
+              object.metadata.annotations.all(k,
+                (!k.startsWith('overlay.nri.scclabs.dev/') &&
+                 !k.startsWith('docker.nri.scclabs.dev/') &&
+                 !k.startsWith('resview.nri.scclabs.dev/')) ||
+                (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
+                 oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+             (!has(oldObject.metadata.annotations) ||
+              oldObject.metadata.annotations.all(k,
+                (!k.startsWith('overlay.nri.scclabs.dev/') &&
+                 !k.startsWith('docker.nri.scclabs.dev/') &&
+                 !k.startsWith('resview.nri.scclabs.dev/')) ||
+                (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
+                 object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
+      message: "overlay.nri.scclabs.dev/*, docker.nri.scclabs.dev/*, and resview.nri.scclabs.dev/* Pod annotations may only be added, modified, or removed by the DevBox controller"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

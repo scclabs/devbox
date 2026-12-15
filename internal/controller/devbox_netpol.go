@@ -81,6 +81,16 @@ func (r *DevBoxReconciler) ensureTenantNetworkPolicy(ctx context.Context, box *d
 	log := logf.FromContext(ctx)
 	key := client.ObjectKey{Namespace: box.Namespace, Name: box.Name + NetworkPolicySuffix}
 
+	if len(r.Config.TenantNetPolSkipNamespaceLabelKeys) > 0 {
+		skip, skipErr := r.namespaceSkipsTenantNetworkPolicy(ctx, box.Namespace)
+		if skipErr != nil {
+			return skipErr
+		}
+		if skip {
+			return r.deleteOwnedTenantNetworkPolicy(ctx, box, key)
+		}
+	}
+
 	wanted := tenantNetworkPolicy(box, r.Config)
 	existing := &networkingv1.NetworkPolicy{}
 	err := r.Get(ctx, key, existing)
@@ -124,6 +134,41 @@ func (r *DevBoxReconciler) ensureTenantNetworkPolicy(ctx context.Context, box *d
 		return fmt.Errorf("update networkpolicy %s: %w", wanted.Name, patchErr)
 	}
 	log.Info("Updated tenant NetworkPolicy", "networkPolicy", wanted.Name)
+	return nil
+}
+
+func (r *DevBoxReconciler) namespaceSkipsTenantNetworkPolicy(ctx context.Context, namespace string) (bool, error) {
+	ns := &corev1.Namespace{}
+	if err := r.reader().Get(ctx, client.ObjectKey{Name: namespace}, ns); err != nil {
+		return false, fmt.Errorf("get namespace %s for tenant network policy opt-out: %w", namespace, err)
+	}
+	for _, rawKey := range r.Config.TenantNetPolSkipNamespaceLabelKeys {
+		if k := strings.TrimSpace(rawKey); k != "" {
+			if _, ok := ns.Labels[k]; ok {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (r *DevBoxReconciler) deleteOwnedTenantNetworkPolicy(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, key client.ObjectKey,
+) error {
+	existing := &networkingv1.NetworkPolicy{}
+	if err := r.Get(ctx, key, existing); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get networkpolicy %s for opt-out cleanup: %w", key.Name, err)
+	}
+	if !isOwnedByDevBox(existing, box) {
+		return nil
+	}
+	if err := r.Delete(ctx, existing); err != nil && !isNotFound(err) {
+		return fmt.Errorf("delete networkpolicy %s for opt-out cleanup: %w", key.Name, err)
+	}
+	logf.FromContext(ctx).Info("Deleted tenant NetworkPolicy for externally isolated namespace", "networkPolicy", key.Name)
 	return nil
 }
 
