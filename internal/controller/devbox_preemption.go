@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -38,7 +39,77 @@ const (
 	// on a node before evicting everything from it, which is how a reclaim
 	// announces itself before the pods are actually deleted.
 	outOfServiceTaint = "node.kubernetes.io/out-of-service"
+
+	// conditionTypeTerminationTarget is the Pod condition stamped by Kueue's
+	// standalone Pod integration (pkg/controller/jobs/pod) before deleting a
+	// preempted or evicted Pod.
+	conditionTypeTerminationTarget = corev1.PodConditionType("TerminationTarget")
+
+	maxPreemptedPodEntries = 16_384
+	preemptedPodTTL        = 5 * time.Minute
 )
+
+type preemptedPodEntry struct {
+	podUID    types.UID
+	expiresAt time.Time
+}
+
+func (r *DevBoxReconciler) preemptedPodCache() *boundedLRU[types.NamespacedName, preemptedPodEntry] {
+	r.preemptedPodsOnce.Do(func() {
+		r.preemptedPods = newBoundedLRU[types.NamespacedName, preemptedPodEntry](maxPreemptedPodEntries)
+	})
+	return r.preemptedPods
+}
+
+func (r *DevBoxReconciler) recordPreemptedPod(pod *corev1.Pod) {
+	if r == nil || pod == nil || pod.Namespace == "" || pod.Name == "" {
+		return
+	}
+	r.preemptedPodCache().Set(
+		types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name},
+		preemptedPodEntry{
+			podUID:    pod.UID,
+			expiresAt: timeNow().Add(preemptedPodTTL),
+		},
+	)
+}
+
+func (r *DevBoxReconciler) hasRecordedPreemption(box *devpilotv1alpha1.DevBox, pod *corev1.Pod) bool {
+	if r == nil || box == nil {
+		return false
+	}
+	podName := box.Status.PodName
+	if podName == "" {
+		return false
+	}
+	key := types.NamespacedName{Namespace: box.Namespace, Name: podName}
+	cache := r.preemptedPodCache()
+	entry, ok := cache.Get(key)
+	if !ok {
+		return false
+	}
+	if timeNow().After(entry.expiresAt) {
+		cache.Delete(key)
+		return false
+	}
+	if pod != nil && entry.podUID != "" && pod.UID != entry.podUID {
+		return false
+	}
+	return true
+}
+
+func (r *DevBoxReconciler) clearRecordedPreemption(box *devpilotv1alpha1.DevBox) {
+	if r == nil || box == nil {
+		return
+	}
+	cache := r.preemptedPodCache()
+	if box.Status.PodName != "" {
+		cache.Delete(types.NamespacedName{Namespace: box.Namespace, Name: box.Status.PodName})
+	}
+	if defName := box.Name + PodSuffix; defName != "" && defName != box.Status.PodName {
+		cache.Delete(types.NamespacedName{Namespace: box.Namespace, Name: defName})
+	}
+}
 
 // eventf records an Event when the manager gave the reconciler a recorder. The
 // envtest suite builds reconcilers by hand, so the recorder can be nil.
@@ -71,7 +142,8 @@ func preempted(pod *corev1.Pod) bool {
 		return true
 	}
 	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.DisruptionTarget && cond.Status == corev1.ConditionTrue {
+		if (cond.Type == corev1.DisruptionTarget || cond.Type == conditionTypeTerminationTarget) &&
+			cond.Status == corev1.ConditionTrue {
 			return true
 		}
 	}
@@ -101,7 +173,7 @@ func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.De
 	default:
 		return "", false
 	}
-	if preempted(pod) {
+	if preempted(pod) || r.hasRecordedPreemption(box, pod) {
 		return "The devbox pod was preempted or evicted; the root disk is retained", true
 	}
 	// The pod can vanish before the controller sees why, so the node in status
