@@ -854,14 +854,15 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsServerOptions,
-		WebhookServer:          webhookServer,
-		HealthProbeBindAddress: flags.probeAddr,
-		LeaderElection:         flags.enableLeaderElection,
-		LeaderElectionID:       "devbox.scclabs.dev",
-		Cache:                  controller.ManagerCacheOptions(),
-		NewCache:               controller.NewManagerCache,
+		Scheme:                  scheme,
+		Metrics:                 metricsServerOptions,
+		WebhookServer:           webhookServer,
+		HealthProbeBindAddress:  flags.probeAddr,
+		LeaderElection:          flags.enableLeaderElection,
+		LeaderElectionID:        "devbox.scclabs.dev",
+		LeaderElectionNamespace: resolveLeaderElectionNamespace(),
+		Cache:                   controller.ManagerCacheOptions(),
+		NewCache:                controller.NewManagerCache,
 		Client: client.Options{
 			Cache: &client.CacheOptions{
 				DisableFor:   controller.ManagerCacheDisableObjects(),
@@ -917,4 +918,8 @@ func buildMeteringSink(cfg controller.Config, mgr ctrl.Manager) (metering.Sink, 
 	default:
 		return nil, fmt.Errorf("unsupported metering sink %q", cfg.MeteringSink)
 	}
+}
+
+func resolveLeaderElectionNamespace() string {
+	return strings.TrimSpace(os.Getenv("DEVBOX_NAMESPACE"))
 }
