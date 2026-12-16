@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -114,6 +115,127 @@ type RegistryResolver struct {
 	// CAFile optionally points to a PEM CA certificate bundle appended to the
 	// system root pool when verifying private registries and pull-through mirrors.
 	CAFile string
+	// EmptyBodyRetryDelays optionally overrides the backoff schedule used when a
+	// pull-through cache (e.g. Harbor Proxy Cache) returns a transient 0-byte
+	// HTTP 200 response on a cold manifest or config blob fetch.
+	EmptyBodyRetryDelays []time.Duration
+}
+
+const emptyOCISHA256Digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+var defaultEmptyBodyRetryDelays = []time.Duration{
+	300 * time.Millisecond,
+	700 * time.Millisecond,
+	1500 * time.Millisecond,
+}
+
+type ociPullEmptyRetryTransport struct {
+	base   http.RoundTripper
+	delays []time.Duration
+}
+
+func newOCIPullEmptyRetryTransport(base http.RoundTripper, delays []time.Duration) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if len(delays) == 0 {
+		delays = defaultEmptyBodyRetryDelays
+	}
+	return &ociPullEmptyRetryTransport{base: base, delays: delays}
+}
+
+func isNonEmptyOCIPullGet(req *http.Request) bool {
+	if req == nil || req.Method != http.MethodGet || req.URL == nil {
+		return false
+	}
+	if rng := strings.TrimSpace(req.Header.Get("Range")); rng != "" && !strings.HasPrefix(strings.ToLower(rng), "bytes=0-") {
+		return false
+	}
+	p := req.URL.Path
+	if !strings.HasPrefix(p, "/v2/") {
+		return false
+	}
+	if idx := strings.LastIndex(p, "/manifests/"); idx > len("/v2") {
+		ref := p[idx+len("/manifests/"):]
+		return ref != "" && !strings.Contains(ref, "/")
+	}
+	if idx := strings.LastIndex(p, "/blobs/"); idx > len("/v2") {
+		ref := p[idx+len("/blobs/"):]
+		return ref != "" && !strings.Contains(ref, "/") && !strings.EqualFold(ref, emptyOCISHA256Digest)
+	}
+	return false
+}
+
+type prependedReadCloser struct {
+	first   byte
+	hasByte bool
+	body    io.ReadCloser
+}
+
+func (p *prependedReadCloser) Read(buf []byte) (int, error) {
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	if p.hasByte {
+		buf[0] = p.first
+		p.hasByte = false
+		return 1, nil
+	}
+	return p.body.Read(buf)
+}
+
+func (p *prependedReadCloser) Close() error {
+	return p.body.Close()
+}
+
+func (t *ociPullEmptyRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !isNonEmptyOCIPullGet(req) {
+		return t.base.RoundTrip(req)
+	}
+	ctx := req.Context()
+	for attempt := 0; attempt <= len(t.delays); attempt++ {
+		attemptReq := req
+		if attempt > 0 {
+			attemptReq = req.Clone(ctx)
+		}
+		resp, err := t.base.RoundTrip(attemptReq)
+		if err != nil || resp == nil || resp.Body == nil || resp.StatusCode != http.StatusOK {
+			return resp, err
+		}
+		emptyBody := false
+		if resp.ContentLength == 0 || strings.TrimSpace(resp.Header.Get("Content-Length")) == "0" {
+			emptyBody = true
+		} else if resp.ContentLength < 0 {
+			var probe [1]byte
+			for {
+				n, rErr := resp.Body.Read(probe[:])
+				if n > 0 {
+					resp.Body = &prependedReadCloser{first: probe[0], hasByte: true, body: resp.Body}
+					return resp, nil
+				}
+				if rErr == io.EOF {
+					emptyBody = true
+					break
+				}
+				if rErr != nil {
+					_ = resp.Body.Close()
+					return nil, rErr
+				}
+			}
+		}
+		if !emptyBody || attempt == len(t.delays) {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+		timer := time.NewTimer(t.delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return t.base.RoundTrip(req)
 }
 
 // Resolve implements ImageResolver.
@@ -149,7 +271,10 @@ func (r RegistryResolver) Resolve(ctx context.Context, image string) (ImageInfo,
 		remote.WithContext(ctx),
 		remote.WithAuthFromKeychain(keychain),
 		remote.WithPlatform(platform),
-		remote.WithTransport(netutil.NewCappedTransport(tr, maxRegistryResponseBytes)),
+		remote.WithTransport(newOCIPullEmptyRetryTransport(
+			netutil.NewCappedTransport(tr, maxRegistryResponseBytes),
+			r.EmptyBodyRetryDelays,
+		)),
 	)
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("fetch image %q: %w", image, err)

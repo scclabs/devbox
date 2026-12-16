@@ -118,6 +118,26 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 		// Without skipNamespaceLabelKeys, devbox-manager ClusterRole must NOT request namespaces RBAC.
 		_, defaultRaw := renderDevBoxChartTemplates("--set", "networkPolicy.tenant.enabled=true")
 		Expect(defaultRaw).NotTo(ContainSubstring("- namespaces"))
+
+		// Chart models commit.registrySecret, wake.service.namespace, and explicit empty exemptGroups: [].
+		const customWakeNS = "custom-wake-ns"
+		wakeObjs, chartRaw := renderDevBoxChartTemplates(
+			"--set", "commit.registrySecret=team-push-secret",
+			"--set", "wake.enabled=true",
+			"--set", "wake.service.namespace="+customWakeNS,
+			"--set", "admissionPolicy.nri.enabled=true",
+			"--set-json", "admissionPolicy.nri.exemptGroups=[]",
+		)
+		Expect(chartRaw).To(ContainSubstring("--devbox-registry-secret=team-push-secret"))
+		Expect(chartRaw).To(ContainSubstring("--wake-service-namespace=" + customWakeNS))
+		Expect(chartRaw).NotTo(ContainSubstring("system:masters"))
+		var foundWakeRoleInCustomNS bool
+		for _, obj := range wakeObjs {
+			if obj.GetKind() == "Role" && obj.GetName() == "devbox-wake-referencegrant" && obj.GetNamespace() == customWakeNS {
+				foundWakeRoleInCustomNS = true
+			}
+		}
+		Expect(foundWakeRoleInCustomNS).To(BeTrue(), "expected wake-referencegrant Role in wake.service.namespace")
 	})
 
 	It("blocks forged NRI annotations on CREATE/UPDATE while allowing unchanged NRI annotations on UPDATE", func() {
@@ -146,12 +166,12 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ns)) })
 
-		// Grant Pod CRUD to test principals so RBAC passes and the VAP executes.
+		// Grant Pod CRUD (including pods/ephemeralcontainers) to test principals so RBAC passes and the VAP executes.
 		role := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{Name: "pod-rw", Namespace: ns.Name},
 			Rules: []rbacv1.PolicyRule{{
 				APIGroups: []string{""},
-				Resources: []string{"pods"},
+				Resources: []string{"pods", "pods/ephemeralcontainers"},
 				Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
 			}},
 		}
@@ -219,6 +239,9 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "devbox-kueue-pod",
 				Namespace: ns.Name,
+				Labels: map[string]string{
+					LabelManagedBy: ValueManagedBy,
+				},
 				Annotations: map[string]string{
 					"overlay.nri.scclabs.dev/mount.devbox": "/mnt/.devbox-rootdisk",
 					"docker.nri.scclabs.dev/enabled":       annotationValueTrue,
@@ -228,6 +251,10 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 			Spec: corev1.PodSpec{
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
 				Containers:      []corev1.Container{{Name: MainContainerName, Image: testDevBoxImage}},
+				Volumes: []corev1.Volume{{
+					Name:         RootDiskVolumeName,
+					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				}},
 			},
 		}
 		Expect(devboxCli.Create(ctx, devboxPod)).To(Succeed())
@@ -260,5 +287,28 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 		errDel := tenantCli.Update(ctx, tamperDel)
 		Expect(errDel).To(HaveOccurred())
 		Expect(errDel.Error()).To(ContainSubstring("devbox-nri-annotations"))
+
+		// 5. Ephemeral debug container mounting raw rootdisk volume on a DevBox Pod is DENIED,
+		// whereas a standard volumeMount-free debug container is ALLOWED.
+		ephemEscape := kueueUpdated.DeepCopy()
+		ephemEscape.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:         "raw-disk-escape",
+				Image:        testDevBoxImage,
+				VolumeMounts: []corev1.VolumeMount{{Name: RootDiskVolumeName, MountPath: "/raw"}},
+			},
+		}}
+		errEphem := tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephemEscape)
+		Expect(errEphem).To(HaveOccurred())
+		Expect(errEphem.Error()).To(ContainSubstring("devbox-nri-annotations"))
+
+		ephemSafe := kueueUpdated.DeepCopy()
+		ephemSafe.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:  "debugger",
+				Image: testDevBoxImage,
+			},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephemSafe)).To(Succeed())
 	})
 })

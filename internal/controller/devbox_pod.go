@@ -540,9 +540,16 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		} else {
 			annotations[devpilotv1alpha1.AnnotationDockerStorageLimit] = r.Config.EffectiveDockerStorageLimit()
 		}
+		if sec := box.Spec.Security; sec != nil && sec.RunAsUser != nil && *sec.RunAsUser > 0 {
+			annotations[devpilotv1alpha1.AnnotationDockerSocketUID] = strconv.FormatInt(*sec.RunAsUser, 10)
+			if sec.RunAsGroup != nil && *sec.RunAsGroup >= 0 {
+				annotations[devpilotv1alpha1.AnnotationDockerSocketGID] = strconv.FormatInt(*sec.RunAsGroup, 10)
+			}
+		}
 	}
 	if r.Config.EnableResourceView {
 		annotations[devpilotv1alpha1.AnnotationResViewEnable] = annotationValueTrue
+		annotations[devpilotv1alpha1.AnnotationResViewScope] = "pod"
 		annotations[devpilotv1alpha1.AnnotationResViewSingleProcessOOM] = annotationValueTrue
 	}
 

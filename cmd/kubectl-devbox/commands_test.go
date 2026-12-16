@@ -2355,3 +2355,24 @@ func TestCmdPortForwardAndLogs(t *testing.T) {
 		}
 	})
 }
+
+func TestCmdSSHAutoWakeStopped(t *testing.T) {
+	t.Parallel()
+	wakeBox := sampleRunningDevBox(testNS, "sleeping-wake")
+	wakeBox.Status.Phase = devpilotv1alpha1.PhaseStopped
+	wakeBox.Spec.Access.AutoWake = true
+	hWake := newTestHarness(t, wakeBox)
+	if code := hWake.app.run(context.Background(), []string{sshBin, "sleeping-wake"}); code != 0 {
+		t.Fatalf("expected ssh via gateway autoWake on Stopped DevBox to succeed, got code=%d stderr=%s",
+			code, hWake.stderr.String())
+	}
+	if len(hWake.runner.interactive) != 1 || hWake.runner.interactive[0].name != sshBin {
+		t.Fatalf("expected interactive ssh call, got %+v", hWake.runner.interactive)
+	}
+
+	// Stopped with --port-forward still fails fast because port-forward bypasses sshgw auto-wake.
+	hPF := newTestHarness(t, wakeBox.DeepCopy())
+	if code := hPF.app.run(context.Background(), []string{sshBin, "--port-forward", "sleeping-wake"}); code == 0 {
+		t.Fatal("expected ssh --port-forward on Stopped DevBox to fail")
+	}
+}

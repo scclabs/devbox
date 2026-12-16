@@ -47,6 +47,7 @@ import (
 
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=referencegrants,verbs=get;create;update;patch
 
 // The northbound side of a DevBox: the operator attaches the shared access
 // Service to the cluster's configured HTTP and SSH gateways. The DevBox spec

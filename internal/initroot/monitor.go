@@ -802,8 +802,22 @@ func readDockerActivity(path string) (dockerActivitySnapshot, bool) {
 	return snap, true
 }
 
+// dockerActivityMaxStaleness bounds how long an unrefreshed activity.json with
+// ActiveRequests > 0 is treated as live API activity (docker-nri refreshes
+// activity.json every maintenance tick, default 15s).
+const dockerActivityMaxStaleness = 2 * time.Minute
+
 func (m *Monitor) applyDockerActivityLocked(act dockerActivitySnapshot, now time.Time) {
-	if act.ActiveRequests > 0 {
+	sampleAt := now
+	hasFreshUpdate := false
+	if act.UpdatedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, act.UpdatedAt); err == nil {
+			sampleAt = parsed.UTC()
+			hasFreshUpdate = now.Sub(sampleAt) <= dockerActivityMaxStaleness
+		}
+	}
+
+	if act.ActiveRequests > 0 && (act.UpdatedAt == "" || hasFreshUpdate) {
 		m.state.LastActiveAt = now
 		m.state.LastActiveBy = activeReasonDockerAPI
 	} else if act.LastAPIAt != "" {
@@ -816,13 +830,6 @@ func (m *Monitor) applyDockerActivityLocked(act dockerActivitySnapshot, now time
 				m.state.LastActiveAt = t
 				m.state.LastActiveBy = activeReasonDockerAPI
 			}
-		}
-	}
-
-	sampleAt := now
-	if act.UpdatedAt != "" {
-		if parsed, err := time.Parse(time.RFC3339Nano, act.UpdatedAt); err == nil {
-			sampleAt = parsed.UTC()
 		}
 	}
 

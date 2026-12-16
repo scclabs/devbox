@@ -8,6 +8,7 @@ rules:
   - ""
   resources:
   - configmaps
+  - namespaces
   - persistentvolumes
   verbs:
   - get
@@ -149,6 +150,15 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - referencegrants
+  verbs:
+  - create
+  - get
+  - patch
+  - update
 - apiGroups:
   - networking.k8s.io
   resources:

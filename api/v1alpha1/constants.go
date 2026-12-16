@@ -126,11 +126,23 @@ const (
 	// block PVC mounted at this container path as dockerd's overlay2 data-root
 	// and strip the raw mount from the user container.
 	AnnotationDockerDataMount = "docker.nri.scclabs.dev/data-mount.devbox"
+	// AnnotationDockerSocketUID delegates ownership and SO_PEERCRED authorization
+	// of the injected docker.sock to the privilege-dropped workload UID when
+	// spec.security.runAsUser > 0 while PID 1 (devbox-init) runs as UID 0.
+	AnnotationDockerSocketUID = "docker.nri.scclabs.dev/socket-uid.devbox"
+	// AnnotationDockerSocketGID delegates group ownership of the injected
+	// docker.sock to spec.security.runAsGroup when configured alongside non-root
+	// spec.security.runAsUser.
+	AnnotationDockerSocketGID = "docker.nri.scclabs.dev/socket-gid.devbox"
 
 	// AnnotationResViewEnable opts the devbox container into the host-side
 	// resview-nri plugin for per-Pod /proc and /sys resource virtualization
 	// (free, lscpu, iostat, top, uptime).
 	AnnotationResViewEnable = "resview.nri.scclabs.dev/enable.devbox"
+	// AnnotationResViewScope selects Pod-wide resource view aggregation ("pod")
+	// so sibling docker-nri cgroups (<pod>/docker-daemon, <pod>/docker/*) and
+	// stripped persistent Docker volumes are included in /proc and /sys views.
+	AnnotationResViewScope = "resview.nri.scclabs.dev/scope.devbox"
 	// AnnotationResViewSingleProcessOOM asks resview-nri to set cgroup v2
 	// memory.oom.group=0 on the devbox container so an OOMing child process is
 	// killed individually without terminating PID 1, SSH, tmux, or Jupyter.

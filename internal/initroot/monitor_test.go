@@ -961,4 +961,12 @@ func TestMonitorDetectsDockerActivity(t *testing.T) {
 	if st := m.state; st.LastActiveBy != activeReasonDockerAPI || !st.LastActiveAt.Equal(now) {
 		t.Fatalf("expected docker-api at %v, got %q at %v", now, st.LastActiveBy, st.LastActiveAt)
 	}
+
+	// 7. Stale ActiveRequests > 0 left behind after dockerd idle-stop/crash (>2m old) must NOT keep refreshing LastActiveAt.
+	prevActiveAt = now
+	now = now.Add(5 * time.Minute)
+	m.SampleOnce()
+	if st := m.state; !st.LastActiveAt.Equal(prevActiveAt) {
+		t.Fatalf("stale ActiveRequests>0 should not advance LastActiveAt: got %v, want %v", st.LastActiveAt, prevActiveAt)
+	}
 }

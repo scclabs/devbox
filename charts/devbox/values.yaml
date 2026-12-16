@@ -32,6 +32,10 @@ commit:
   #   to an ephemeral Secret (devbox-commit-<hash>-auth) that is deleted once
   #   the Job reaches a terminal phase.
   pushAuthMode: namespace-secret
+  # Optional Secret name in tenant namespaces (type
+  # kubernetes.io/dockerconfigjson) mounted into DevBoxCommit build Jobs when
+  # commit.pushAuthMode is "namespace-secret" (--devbox-registry-secret).
+  registrySecret: ""
   # Optional Secret name in the controller namespace (type
   # kubernetes.io/dockerconfigjson) holding the System Robot credentials when
   # commit.pushAuthMode is "token-exchange". Mounted read-only at
@@ -179,6 +183,9 @@ wake:
   port: 8082
   service:
     port: 8082
+    # Optional namespace override for the Wake Service and ReferenceGrant Role
+    # (--wake-service-namespace). Empty defaults to the operator namespace.
+    namespace: ""
   # Optional Secret in the operator namespace containing the bearer token
   # required on POST /wake requests. Injected via DEVBOX_WAKE_AUTH_TOKEN
   # environment variable (never passed via CLI args).

@@ -1023,3 +1023,26 @@ func TestUploadDoesNotRetryNonRetryableOpenError(t *testing.T) {
 		t.Fatalf("opens = %d, want 1 (must not retry 401)", got)
 	}
 }
+
+func TestRegistryUploaderPropagatesAllowedInternalHosts(t *testing.T) {
+	repo, err := name.NewRepository("registry.example.com/team/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &RegistryUploader{
+		Transport:            http.DefaultTransport,
+		AllowedInternalHosts: []string{"10.243.10.20:9000", "registry.example.com"},
+	}
+	allowHTTP := nameOptionsAllowHTTP(u.NameOptions)
+	safeOpts := safeTransportOptionsForRepo(repo, allowHTTP, u.extraAllowedHosts...)
+	safeOpts.AllowedInternalHosts = append([]string(nil), u.AllowedInternalHosts...)
+
+	// Allowlisted internal object-store IP literal must pass upload Location validation.
+	if _, err := absoluteWithOpts(repo, safeOpts, "https://10.243.10.20:9000/bucket/upload-1"); err != nil {
+		t.Fatalf("expected allowlisted internal IP redirect to pass, got %v", err)
+	}
+	// Unlisted internal IP literal must still be blocked.
+	if _, err := absoluteWithOpts(repo, safeOpts, "https://10.243.99.99:9000/bucket/upload-1"); err == nil {
+		t.Fatal("expected unlisted internal IP redirect to be rejected")
+	}
+}
