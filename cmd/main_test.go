@@ -289,3 +289,15 @@ func TestManagerFlagsRegistryMirrors(t *testing.T) {
 		t.Fatal("expected buildOperatorConfig() to reject plain http:// registry mirror")
 	}
 }
+
+func TestResolveLeaderElectionNamespace(t *testing.T) {
+	t.Setenv("DEVBOX_NAMESPACE", "")
+	if got := resolveLeaderElectionNamespace(); got != "" {
+		t.Fatalf("resolveLeaderElectionNamespace() = %q, want empty", got)
+	}
+
+	t.Setenv("DEVBOX_NAMESPACE", "  devbox-system \n")
+	if got := resolveLeaderElectionNamespace(); got != "devbox-system" {
+		t.Fatalf("resolveLeaderElectionNamespace() = %q, want %q", got, "devbox-system")
+	}
+}
