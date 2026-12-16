@@ -83,6 +83,9 @@ spec:
             {{- fail (printf "commit.pushAuthMode must be 'namespace-secret' or 'token-exchange', got %q" $commitPushAuthMode) }}
             {{- end }}
             - --commit-push-auth-mode={{ $commitPushAuthMode }}
+            {{- with $commit.registrySecret }}
+            - --devbox-registry-secret={{ . }}
+            {{- end }}
             {{- if eq $commitPushAuthMode "token-exchange" }}
             {{- if not $commit.systemCredentialsSecret }}
             {{- fail "commit.systemCredentialsSecret is required when commit.pushAuthMode is 'token-exchange'" }}
@@ -265,6 +268,9 @@ spec:
             - --wake-bind-address=:{{ $wake.port | default 8082 }}
             - --wake-service-name={{ include "devbox.fullname" . }}-wake
             - --wake-service-port={{ $wakeSvc.port | default 8082 }}
+            {{- with $wakeSvc.namespace }}
+            - --wake-service-namespace={{ . }}
+            {{- end }}
             {{- end }}
             {{- if .Values.webhook.enabled }}
             - --webhook-port={{ .Values.webhook.port | default 9443 }}

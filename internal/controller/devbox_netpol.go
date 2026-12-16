@@ -37,6 +37,7 @@ import (
 )
 
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
 
 const (
 	// NetworkPolicySuffix is appended to the DevBox name for the optional

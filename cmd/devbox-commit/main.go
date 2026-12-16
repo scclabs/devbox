@@ -276,11 +276,12 @@ func run(args []string, stdout, stderr *os.File) int {
 	var uploader commit.BlobUploader
 	if opts.chunkSize > 0 {
 		uploader = &commit.RegistryUploader{
-			ChunkSize:   opts.chunkSize,
-			Auth:        regCfg.destAuth,
-			Transport:   regCfg.destTransport,
-			NameOptions: regCfg.destNameOptions,
-			Logf:        func(msg string, kv ...any) { logf(msg, kv...) },
+			ChunkSize:            opts.chunkSize,
+			Auth:                 regCfg.destAuth,
+			Transport:            regCfg.destTransport,
+			NameOptions:          regCfg.destNameOptions,
+			AllowedInternalHosts: splitList(opts.allowedInternalRegistries),
+			Logf:                 func(msg string, kv ...any) { logf(msg, kv...) },
 		}
 	}
 

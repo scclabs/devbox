@@ -88,7 +88,7 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 		return a.handleWriteSSHConfig(ns, box, gatewayURI, useGateway, localPort, sshUser, sshConfigPath)
 	}
 
-	if box.Status.Phase == devpilotv1alpha1.PhaseStopped {
+	if box.Status.Phase == devpilotv1alpha1.PhaseStopped && (!useGateway || !box.Spec.Access.AutoWake) {
 		return fmt.Errorf(
 			"devbox %s/%s is Stopped; run 'kubectl devbox start -n %s %s --wait' first",
 			ns, box.Name, ns, box.Name,

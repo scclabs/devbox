@@ -4,7 +4,10 @@
 {{- $sa := include "devbox.serviceAccountName" . }}
 {{- $controllerUser := printf "system:serviceaccount:%s:%s" $ns $sa }}
 {{- $exempt := append (default (list) .Values.admissionPolicy.nri.exemptUsers) $controllerUser }}
-{{- $exemptGroups := .Values.admissionPolicy.nri.exemptGroups | default (list "system:masters") }}
+{{- $exemptGroups := list "system:masters" }}
+{{- if and (hasKey .Values.admissionPolicy.nri "exemptGroups") (not (kindIs "invalid" .Values.admissionPolicy.nri.exemptGroups)) }}
+{{- $exemptGroups = .Values.admissionPolicy.nri.exemptGroups | default (list) }}
+{{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -18,7 +21,7 @@ spec:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["pods"]
+        resources: ["pods", "pods/ephemeralcontainers"]
   matchConditions:
     - name: skip-trusted-controllers
       expression: >-
@@ -27,6 +30,11 @@ spec:
   variables:
     - name: isCreate
       expression: "request.operation == 'CREATE'"
+    - name: isDevBoxManagedPod
+      expression: >-
+        has(object.metadata.labels) &&
+        ('app.kubernetes.io/managed-by' in object.metadata.labels) &&
+        object.metadata.labels['app.kubernetes.io/managed-by'] == 'devbox'
   validations:
     # On CREATE forbid any DevBox NRI annotation from non-exempt callers.
     # On UPDATE allow legitimate controllers (e.g. Kueue unsuspending schedulingGates,
@@ -54,6 +62,17 @@ spec:
                 (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
                  object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
       message: "overlay.nri.scclabs.dev/*, docker.nri.scclabs.dev/*, and resview.nri.scclabs.dev/* Pod annotations may only be added, modified, or removed by the DevBox controller"
+    # Prevent non-exempt ephemeral debug containers from mounting raw rootdisk,
+    # docker-data, or SSH secret volumes directly on DevBox-managed Pods.
+    - expression: >-
+        request.subResource != 'ephemeralcontainers' ||
+        !variables.isDevBoxManagedPod ||
+        !has(object.spec.ephemeralContainers) ||
+        object.spec.ephemeralContainers.all(c,
+          !has(c.volumeMounts) ||
+          c.volumeMounts.all(vm,
+            !(vm.name in ['rootdisk', 'docker-data', 'ssh-hostkey', 'ssh-authorized-keys', 'devbox-bin', 'devbox-state'])))
+      message: "ephemeralContainers on DevBox-managed Pods may not mount internal rootdisk, docker-data, or SSH secret volumes"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

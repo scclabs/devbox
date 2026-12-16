@@ -328,8 +328,14 @@ func buildBootOptions(
 
 	var dockerOptions *initroot.DockerOptions
 	if opts.docker {
+		var expectedUID *uint32
+		if opts.runAsUser.val != nil && *opts.runAsUser.val >= 0 {
+			u := uint32(*opts.runAsUser.val)
+			expectedUID = &u
+		}
 		dockerOptions = &initroot.DockerOptions{
-			MountDir: opts.dockerMount,
+			MountDir:          opts.dockerMount,
+			ExpectedSocketUID: expectedUID,
 		}
 	}
 

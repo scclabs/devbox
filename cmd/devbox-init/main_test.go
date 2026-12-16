@@ -290,6 +290,21 @@ func TestParseFlagsAndBuildBootOptions(t *testing.T) {
 	if zeroBoot.RunAsGroup != nil {
 		t.Fatalf("omitted RunAsGroup = %v, want nil", zeroBoot.RunAsGroup)
 	}
+
+	// --docker with --run-as-user=1000 must propagate ExpectedSocketUID=1000.
+	dockerOpts, dockerArgv, err := parseFlags([]string{"--docker", "--run-as-user=1000", "--", testTrueCmd}, errW)
+	if err != nil {
+		t.Fatalf("parseFlags(--docker --run-as-user=1000): %v", err)
+	}
+	dockerBoot, err := buildBootOptions(context.Background(), dockerOpts, dockerArgv, nil)
+	if err != nil {
+		t.Fatalf("buildBootOptions(--docker): %v", err)
+	}
+	if dockerBoot.Docker == nil ||
+		dockerBoot.Docker.ExpectedSocketUID == nil ||
+		*dockerBoot.Docker.ExpectedSocketUID != 1000 {
+		t.Fatalf("Docker.ExpectedSocketUID = %+v, want 1000", dockerBoot.Docker)
+	}
 }
 
 func TestRunRejectsInvalidV09Flags(t *testing.T) {

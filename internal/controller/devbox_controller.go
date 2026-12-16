@@ -898,7 +898,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		// in the same reconcile the pin does, so a recycled pod can never run
 		// --rebase twice for the same commit.
 		if box.Status.PendingRebaseImage != "" {
-			if err := r.consumeRebase(ctx, box, info); err != nil {
+			if err := r.consumeRebase(ctx, box, pod, info); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -1034,7 +1034,7 @@ func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *de
 		keychainFn,
 	)
 	if fallbackErr != nil {
-		return ImageInfo{}, fallbackErr
+		return ImageInfo{}, fmt.Errorf("mirror %q failed (%w); upstream fallback failed: %w", pullImage, err, fallbackErr)
 	}
 	info.ImageRef = image
 	info.PullImageRef = ""
@@ -1143,7 +1143,9 @@ func (r *DevBoxReconciler) resolvePinnedImage(ctx context.Context, box *devpilot
 // up. Clearing upper/ is destructive, so it happens exactly once: the pending
 // field and the spec image move together, and the status patch that follows
 // makes the two writes durable in one reconcile.
-func (r *DevBoxReconciler) consumeRebase(ctx context.Context, box *devpilotv1alpha1.DevBox, info ImageInfo) error {
+func (r *DevBoxReconciler) consumeRebase(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, info ImageInfo,
+) error {
 	pending := box.Status.PendingRebaseImage
 	// Re-read the live DevBox and merge-patch only spec.image so template-merged
 	// defaults on effective are never persisted back to spec in etcd, and
@@ -1156,6 +1158,22 @@ func (r *DevBoxReconciler) consumeRebase(ctx context.Context, box *devpilotv1alp
 	live.Spec.Image = pending
 	if err := r.Patch(ctx, live, client.MergeFrom(before)); err != nil {
 		return fmt.Errorf("adopt the rebased base image %s: %w", pending, err)
+	}
+	// Clear the one-shot overlay-nri reset annotation on the live running Pod so
+	// an in-place container restart (e.g. vertical resize or node runtime recovery)
+	// never wipes user changes written after rebase adoption.
+	if pod != nil && pod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] != "" {
+		livePod := &corev1.Pod{}
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(pod), livePod); err == nil &&
+			livePod.DeletionTimestamp.IsZero() &&
+			livePod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] != "" {
+			beforePod := livePod.DeepCopy()
+			delete(livePod.Annotations, devpilotv1alpha1.AnnotationOverlayReset)
+			if patchErr := r.Patch(ctx, livePod, client.MergeFrom(beforePod)); patchErr != nil && !isNotFound(patchErr) {
+				return fmt.Errorf("clear overlay reset annotation on pod %s after rebase: %w", livePod.Name, patchErr)
+			}
+			delete(pod.Annotations, devpilotv1alpha1.AnnotationOverlayReset)
+		}
 	}
 	box.Spec.Image = live.Spec.Image
 	box.Generation = live.Generation

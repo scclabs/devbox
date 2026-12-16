@@ -100,6 +100,9 @@ type RegistryUploader struct {
 	// reading a remote compressed layer stream fails transiently. Zero defaults
 	// to 1s; negative disables sleeping between retries (useful in tests).
 	ReadRetryBackoff time.Duration
+	// AllowedInternalHosts lists operator-configured internal registry and
+	// object-store hosts permitted as upload Location / 307 redirect targets.
+	AllowedInternalHosts []string
 	// extraAllowedHosts optionally allowlists additional exact host:port targets
 	// (used by unit tests that intentionally redirect between two loopback
 	// httptest servers without relaxing production AllowLoopback: false).
@@ -225,6 +228,9 @@ func (u *RegistryUploader) newSession(
 		auth = authn.Anonymous
 	}
 	safeOpts := safeTransportOptionsForRepo(repo, nameOptionsAllowHTTP(u.NameOptions), u.extraAllowedHosts...)
+	if len(u.AllowedInternalHosts) > 0 {
+		safeOpts.AllowedInternalHosts = append([]string(nil), u.AllowedInternalHosts...)
+	}
 	// transport.NewWithContext wraps whatever it is given; a nil inner
 	// transport panics on the first request instead of defaulting.
 	base := u.Transport

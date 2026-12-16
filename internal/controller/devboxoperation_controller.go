@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -283,19 +284,18 @@ func (r *DevBoxOperationReconciler) executeRestart(
 		return ctrl.Result{}, err
 	}
 
-	before := box.DeepCopy()
-	box.Status.PodName = ""
-	box.Status.NodeName = ""
-	box.Status.PrepulledNode = ""
-	box.Status.PrepullPodName = ""
-	box.Status.Phase = devpilotv1alpha1.PhasePending
-	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
-	box.Status.Message = "Restarting the devbox pod"
-	setDevBoxCondition(box, ConditionReady, metav1.ConditionFalse, "Restarting", box.Status.Message)
-	if err := r.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := r.patchDevBoxStatusWithRetry(ctx, box, func(target *devpilotv1alpha1.DevBox) {
+		target.Status.PodName = ""
+		target.Status.NodeName = ""
+		target.Status.PrepulledNode = ""
+		target.Status.PrepullPodName = ""
+		target.Status.Phase = devpilotv1alpha1.PhasePending
+		target.Status.StartingStep = devpilotv1alpha1.StartingStepNone
+		target.Status.Message = "Restarting the devbox pod"
+		setDevBoxCondition(target, ConditionReady, metav1.ConditionFalse, "Restarting", target.Status.Message)
+	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after restart: %w", box.Name, err)
 	}
-	r.notifyDevBoxPatched(box)
 
 	r.succeedOperation(op, fmt.Sprintf("Restarted pod of devbox %s", box.Name))
 	logf.FromContext(ctx).Info("Restarted DevBox pod", "operation", op.Name, "devbox", box.Name)
@@ -357,30 +357,29 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 		return ctrl.Result{}, fmt.Errorf("delete Docker disk %s: %w", dockerPVCName, err)
 	}
 
-	before := box.DeepCopy()
-	box.Status.ActiveImage = ""
-	box.Status.ActiveImageDigest = ""
-	box.Status.PendingRebaseImage = ""
-	box.Status.RootDiskPVC = ""
-	box.Status.RootDisk = nil
-	box.Status.DockerDiskPVC = ""
-	box.Status.DockerDisk = nil
-	box.Status.PodName = ""
-	box.Status.NodeName = ""
-	box.Status.LastNodeName = ""
-	box.Status.PrepulledNode = ""
-	box.Status.PrepullPodName = ""
-	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
-	box.Status.ImageSizeBytes = 0
-	box.Status.StopReason = devpilotv1alpha1.StopReasonNone
-	box.Status.Phase = devpilotv1alpha1.PhasePending
-	box.Status.Message = "Root disk deleted; a fresh one is provisioned from spec.image"
-	removeDevBoxCondition(box, ConditionPreempted)
-	removeDevBoxCondition(box, ConditionRootDiskReady)
-	if err := r.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := r.patchDevBoxStatusWithRetry(ctx, box, func(target *devpilotv1alpha1.DevBox) {
+		target.Status.ActiveImage = ""
+		target.Status.ActiveImageDigest = ""
+		target.Status.PendingRebaseImage = ""
+		target.Status.RootDiskPVC = ""
+		target.Status.RootDisk = nil
+		target.Status.DockerDiskPVC = ""
+		target.Status.DockerDisk = nil
+		target.Status.PodName = ""
+		target.Status.NodeName = ""
+		target.Status.LastNodeName = ""
+		target.Status.PrepulledNode = ""
+		target.Status.PrepullPodName = ""
+		target.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
+		target.Status.ImageSizeBytes = 0
+		target.Status.StopReason = devpilotv1alpha1.StopReasonNone
+		target.Status.Phase = devpilotv1alpha1.PhasePending
+		target.Status.Message = "Root disk deleted; a fresh one is provisioned from spec.image"
+		removeDevBoxCondition(target, ConditionPreempted)
+		removeDevBoxCondition(target, ConditionRootDiskReady)
+	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after root disk reset: %w", box.Name, err)
 	}
-	r.notifyDevBoxPatched(box)
 
 	r.succeedOperation(op, fmt.Sprintf("Deleted root disk %s of devbox %s", pvcName, box.Name))
 	logf.FromContext(ctx).Info("Reset DevBox root disk", "operation", op.Name, "devbox", box.Name, "pvc", pvcName)
@@ -418,15 +417,14 @@ func (r *DevBoxOperationReconciler) executeRebase(
 	// Persist PendingRebaseImage BEFORE deleting the running Pod so the
 	// Pod-delete watch event wakes DevBoxReconciler into the rebase path
 	// instead of racing to recreate a Pod on the old base image.
-	before := box.DeepCopy()
-	box.Status.PendingRebaseImage = targetImage
-	box.Status.PrepulledNode = ""
-	box.Status.PrepullPodName = ""
-	box.Status.Message = "Rebasing the root disk onto " + targetImage
-	if err := r.Status().Patch(ctx, box, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := r.patchDevBoxStatusWithRetry(ctx, box, func(target *devpilotv1alpha1.DevBox) {
+		target.Status.PendingRebaseImage = targetImage
+		target.Status.PrepulledNode = ""
+		target.Status.PrepullPodName = ""
+		target.Status.Message = "Rebasing the root disk onto " + targetImage
+	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status for rebase: %w", box.Name, err)
 	}
-	r.notifyDevBoxPatched(box)
 
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
@@ -543,33 +541,61 @@ func (r *DevBoxOperationReconciler) executeRestoreRootDisk(
 	return ctrl.Result{}, nil
 }
 
+func (r *DevBoxOperationReconciler) patchDevBoxStatusWithRetry(
+	ctx context.Context,
+	box *devpilotv1alpha1.DevBox,
+	mutate func(target *devpilotv1alpha1.DevBox),
+) error {
+	key := client.ObjectKeyFromObject(box)
+	current := box
+	first := true
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if !first {
+			fresh := &devpilotv1alpha1.DevBox{}
+			if getErr := r.reader().Get(ctx, key, fresh); getErr != nil {
+				return getErr
+			}
+			current = fresh
+		}
+		first = false
+		before := current.DeepCopy()
+		mutate(current)
+		return r.Status().Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	})
+	if err != nil {
+		return err
+	}
+	*box = *current
+	r.notifyDevBoxPatched(box)
+	return nil
+}
+
 func (r *DevBoxOperationReconciler) patchBoxStatusAfterRestore(
 	ctx context.Context,
 	box *devpilotv1alpha1.DevBox,
 	restored *corev1.PersistentVolumeClaim,
 	pvcName, snapName string,
 ) error {
-	before := box.DeepCopy()
-	box.Status.PendingRebaseImage = ""
-	box.Status.RootDiskPVC = pvcName
-	if restored != nil && restored.Spec.StorageClassName != nil && *restored.Spec.StorageClassName != "" {
-		box.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{
-			StorageClassName: *restored.Spec.StorageClassName,
+	if err := r.patchDevBoxStatusWithRetry(ctx, box, func(target *devpilotv1alpha1.DevBox) {
+		target.Status.PendingRebaseImage = ""
+		target.Status.RootDiskPVC = pvcName
+		if restored != nil && restored.Spec.StorageClassName != nil && *restored.Spec.StorageClassName != "" {
+			target.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{
+				StorageClassName: *restored.Spec.StorageClassName,
+			}
 		}
-	}
-	box.Status.PodName = ""
-	box.Status.NodeName = ""
-	box.Status.LastNodeName = ""
-	box.Status.PrepulledNode = ""
-	box.Status.PrepullPodName = ""
-	box.Status.Phase = devpilotv1alpha1.PhasePending
-	box.Status.Message = fmt.Sprintf("Restored root disk %s from snapshot %s", pvcName, snapName)
-	removeDevBoxCondition(box, ConditionPreempted)
-	removeDevBoxCondition(box, ConditionRootDiskReady)
-	if err := r.Status().Patch(ctx, box, client.MergeFrom(before)); err != nil {
+		target.Status.PodName = ""
+		target.Status.NodeName = ""
+		target.Status.LastNodeName = ""
+		target.Status.PrepulledNode = ""
+		target.Status.PrepullPodName = ""
+		target.Status.Phase = devpilotv1alpha1.PhasePending
+		target.Status.Message = fmt.Sprintf("Restored root disk %s from snapshot %s", pvcName, snapName)
+		removeDevBoxCondition(target, ConditionPreempted)
+		removeDevBoxCondition(target, ConditionRootDiskReady)
+	}); err != nil {
 		return fmt.Errorf("patch devbox %s status after restore: %w", box.Name, err)
 	}
-	r.notifyDevBoxPatched(box)
 	return nil
 }
 

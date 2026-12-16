@@ -1169,9 +1169,20 @@ func (r *DevBoxCommitReconciler) finishBuild(
 		reason, formatted := classifyCommitBuildError(commit.Spec.Destination.Repository, result.Error)
 		return r.failCommit(ctx, commit, reason, errors.New(formatted))
 	}
-	if result.ManifestDigest == "" || len(result.Images) == 0 {
+	if result.ManifestDigest == "" {
 		return r.failCommit(ctx, commit, "ResultIncomplete",
 			errors.New("the build Job result carries no manifest digest"))
+	}
+	if len(result.Images) == 0 {
+		result.Images = reconstructCompactedCommitImages(
+			commit.Spec.Destination.Repository,
+			commit.Spec.Destination.Tags,
+			result.ManifestDigest,
+		)
+	}
+	if len(result.Images) == 0 {
+		return r.failCommit(ctx, commit, "ResultIncomplete",
+			errors.New("the build Job result carries no pushed image references"))
 	}
 	if !commitImagesMatchDestination(result.Images, commit.Spec.Destination.Repository) {
 		return r.failCommit(ctx, commit, "ResultInvalid",
@@ -1593,6 +1604,41 @@ func boundedCommitLabelValue(commitName string) string {
 	maxPrefix := 63 - len(hashSuffix)
 	prefix := strings.TrimRight(commitName[:maxPrefix], "-.")
 	return prefix + hashSuffix
+}
+
+// reconstructCompactedCommitImages rebuilds repo:tag@digest references when
+// devbox-commit compacted the "images" array out of /dev/termination-log to
+// stay within kubelet's 4096-byte termination message cap.
+func reconstructCompactedCommitImages(repository string, rawTags []string, manifestDigest string) []string {
+	normDigest := policy.NormalizeDigest(manifestDigest)
+	if normDigest == "" {
+		return nil
+	}
+	destRepo, err := name.NewRepository(strings.TrimSpace(repository))
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawTags))
+	tags := make([]string, 0, max(1, len(rawTags)))
+	for _, t := range rawTags {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" || strings.ContainsAny(trimmed, "/:@") {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		tags = append(tags, trimmed)
+	}
+	if len(tags) == 0 {
+		tags = []string{"latest"}
+	}
+	images := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		images = append(images, destRepo.Tag(tag).Name()+"@"+normDigest)
+	}
+	return images
 }
 
 func commitImagesMatchDestination(images []string, repository string) bool {

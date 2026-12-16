@@ -93,6 +93,17 @@ type ImagePrewarmReconciler struct {
 	// ImagePrewarm has mirrored pull secrets in prewarmNS so steady-state
 	// reconciles avoid uncached Secret LIST calls.
 	syncedSecretGen sync.Map
+
+	// resolvedPullRefs records the effective pull repository selected when
+	// ensureResolvedDigest resolved the current generation/digest (preserving
+	// upstream fallback when a configured registry mirror failed).
+	resolvedPullRefs sync.Map
+}
+
+type prewarmPullRefState struct {
+	generation int64
+	digest     string
+	pullImage  string
 }
 
 func (r *ImagePrewarmReconciler) reader() client.Reader {
@@ -177,7 +188,7 @@ func (r *ImagePrewarmReconciler) reconcilePrewarm(
 		return ctrl.Result{}, false, err
 	}
 
-	pullImage, _ := r.mirrorImageForPrewarm(ctx, ipw, prewarmNS, ipw.Spec.Image)
+	pullImage := r.effectivePrewarmPullImage(ctx, ipw, prewarmNS, podsByNode)
 	targetImage := pinnedImageRef(pullImage, ipw.Status.ResolvedDigest)
 	counts, pendingNodes, err := r.evaluateNodes(ctx, ipw, eligible, cachedByNode, podsByNode, targetImage)
 	if err != nil {
@@ -332,7 +343,7 @@ func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *d
 	}
 	logf.FromContext(ctx).Info("Mirror prewarm image resolution failed, falling back to upstream",
 		"image", ipw.Spec.Image, "mirror", pullImage, "error", err.Error())
-	return resolveWithOptions(
+	fallbackInfo, fallbackErr := resolveWithOptions(
 		ctx,
 		r.imageResolver(),
 		ipw.Spec.Image,
@@ -341,6 +352,12 @@ func (r *ImagePrewarmReconciler) resolvePrewarmImage(ctx context.Context, ipw *d
 		r.Config.CommitRegistryCAFile,
 		keychainFn,
 	)
+	if fallbackErr != nil {
+		return ImageInfo{}, fmt.Errorf("mirror %q failed (%w); upstream fallback failed: %w", pullImage, err, fallbackErr)
+	}
+	fallbackInfo.ImageRef = ipw.Spec.Image
+	fallbackInfo.PullImageRef = ""
+	return fallbackInfo, nil
 }
 
 func (r *ImagePrewarmReconciler) ensureResolvedDigest(ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, prewarmNS string) error {
@@ -350,8 +367,43 @@ func (r *ImagePrewarmReconciler) ensureResolvedDigest(ctx context.Context, ipw *
 			return err
 		}
 		ipw.Status.ResolvedDigest = info.Digest
+		r.resolvedPullRefs.Store(ipw.Name, prewarmPullRefState{
+			generation: ipw.Generation,
+			digest:     info.Digest,
+			pullImage:  info.EffectivePullImageRef(),
+		})
 	}
 	return nil
+}
+
+func (r *ImagePrewarmReconciler) effectivePrewarmPullImage(
+	ctx context.Context,
+	ipw *devpilotv1alpha1.ImagePrewarm,
+	prewarmNS string,
+	podsByNode map[string]*corev1.Pod,
+) string {
+	if raw, ok := r.resolvedPullRefs.Load(ipw.Name); ok {
+		if st, ok := raw.(prewarmPullRefState); ok &&
+			st.generation == ipw.Generation &&
+			st.digest == ipw.Status.ResolvedDigest &&
+			st.pullImage != "" {
+			return st.pullImage
+		}
+	}
+	pullImage, mirrored := r.mirrorImageForPrewarm(ctx, ipw, prewarmNS, ipw.Spec.Image)
+	if !mirrored || pullImage == strings.TrimSpace(ipw.Spec.Image) || ipw.Status.ResolvedDigest == "" {
+		return pullImage
+	}
+	// Survive controller restarts mid-rollout: if active prewarm Pods were
+	// already launched against the upstream reference after a mirror fallback,
+	// keep using upstream rather than churning them onto the broken mirror.
+	upstreamPinned := pinnedImageRef(ipw.Spec.Image, ipw.Status.ResolvedDigest)
+	for _, pod := range podsByNode {
+		if pod != nil && len(pod.Spec.Containers) > 0 && pod.Spec.Containers[0].Image == upstreamPinned {
+			return strings.TrimSpace(ipw.Spec.Image)
+		}
+	}
+	return pullImage
 }
 
 // AnnotationCredentialSource records where a mirrored pull secret was copied from.
@@ -1082,6 +1134,7 @@ func (r *ImagePrewarmReconciler) finalize(ctx context.Context, ipw *devpilotv1al
 		}
 	}
 	r.syncedSecretGen.Delete(ipw.Name)
+	r.resolvedPullRefs.Delete(ipw.Name)
 	if err := r.patchFinalizer(ctx, ipw, false); err != nil && !isNotFound(err) {
 		return fmt.Errorf("remove imageprewarm finalizer: %w", err)
 	}
