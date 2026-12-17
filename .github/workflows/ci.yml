@@ -40,3 +40,6 @@ jobs:
 
       - name: Lint Helm chart
         run: make helm-lint
+
+      - name: Run govulncheck
+        run: make vulncheck

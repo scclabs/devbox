@@ -43,6 +43,9 @@ jobs:
           make lint
           make helm-lint
 
+      - name: Run govulncheck
+        run: make vulncheck
+
   images:
     needs: verify
     permissions:
