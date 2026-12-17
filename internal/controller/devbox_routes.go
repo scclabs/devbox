@@ -45,9 +45,19 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=tcproutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=referencegrants,verbs=get;create;update;patch
+// TCP routing is opt-in (--access-tcp-gateway): cluster-scoped write on
+// gateway.networking.k8s.io/tcproutes and read on gateways are therefore NOT
+// part of manager-role: they are granted by the opt-in kustomize component
+// config/rbac/optional/tcp-gateway, which mirrors the Helm gate
+// access.tcpGateway.
+//
+// The wake ReferenceGrant is different: ensureWakeReferenceGrant only ever
+// writes ReferenceGrants into Config.WakeServiceNamespace, so the grant is
+// namespace-scoped (a Role, not a ClusterRole) and matches the Helm chart's
+// charts/devbox/templates/wake-rbac.yaml. controller-gen needs the literal
+// namespace at generation time; config/default's namespace transformer rewrites
+// it to the install namespace.
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,namespace=system,roleName=manager-wake-referencegrant-role,resources=referencegrants,verbs=get;create;update;patch
 
 // The northbound side of a DevBox: the operator attaches the shared access
 // Service to the cluster's configured HTTP and SSH gateways. The DevBox spec

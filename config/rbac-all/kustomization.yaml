@@ -1,0 +1,30 @@
+# Transition-period rollback for the kustomize install path (issue #122).
+#
+# The default install (config/default) no longer grants cluster-scoped writes for
+# optional features; it now matches the Helm chart with every optional gate off.
+# Extracting those permissions changes the manifest set a deployer has already
+# applied: a manager started with --enable-tenant-network-policy,
+# --access-http-gateway, --access-tcp-gateway or --access-ssh-gateway will hit
+# Forbidden after upgrading unless the matching component is added.
+#
+# This overlay restores the pre-#122 permission set in one build:
+#
+#   kustomize build config/rbac-all | kubectl apply -f -
+#
+# Preferred long-term fix: add only the component you need to your own overlay
+# (config/rbac/optional/<feature>), so the namespace and namePrefix transformers
+# you already run also reach it.
+#
+# Components are transformed by *this* kustomization, not by config/default, so
+# they keep their plain names here: the optional ClusterRoles are named
+# manager-<feature>-role with no devbox- prefix, and RoleBinding subjects need the
+# namespace set explicitly below (kustomize does not rewrite a subject namespace
+# to match a namespace it never had). Both bindings reference their role by name,
+# so the granted permissions are identical to the prefixed install.
+namespace: devbox-system
+
+resources:
+- ../default
+
+components:
+- ../rbac/optional/all

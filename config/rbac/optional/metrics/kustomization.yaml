@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Opt-in: authn/authz for the /metrics endpoint (tokenreviews +
+# subjectaccessreviews).
+#
+# Mirrors the Helm gate metrics.enabled (charts/devbox, default true). It is the
+# one component config/default includes, because the kustomize install ships the
+# metrics Service and the chart does too: dropping the grant would leave the
+# secured endpoint unable to authorize a scraper.
+resources:
+- metrics_auth_role.yaml
+- metrics_auth_role_binding.yaml
