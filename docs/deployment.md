@@ -253,6 +253,18 @@ make helm-install HELM_EXTRA_ARGS='--set defaults.rootDiskStorageClass=standard-
 
 本地运行时 `make run` 使用当前 kubeconfig，需要已安装 CRD，并显式传入 `--devbox-init-image`、`--devbox-commit-image` 与 `--default-root-disk-storage-class`。
 
+- **Kustomize 路径的可选 RBAC 按需启用**：`config/default` 只授予 Manager 核心权限与 `metrics` 授权角色（对齐 Helm 默认 `metrics.enabled: true`），租户 NetworkPolicy、HTTP/gRPC、TCP、SSH 路由的集群级写权限改为按特性提供，需在自有 overlay 的 `components:` 中显式声明：
+
+  | 组件 | 对应 Manager 参数 / Helm 门控 |
+  | --- | --- |
+  | `config/rbac/optional/tenant-netpol` | `--enable-tenant-network-policy` / `networkPolicy.tenant.enabled` |
+  | `config/rbac/optional/http-gateway` | `--access-http-gateway` / `access.httpGateway` |
+  | `config/rbac/optional/tcp-gateway` | `--access-tcp-gateway` / `access.tcpGateway` |
+  | `config/rbac/optional/ssh-gateway` | `--access-ssh-gateway` / `access.sshGateway` |
+  | `config/rbac/optional/metrics` | `metrics.enabled`（`config/default` 已默认包含，`--metrics-secure=false` 时可移除） |
+
+  升级后若 Manager 以上述参数启动却未启用对应组件，相关调谐（NetworkPolicy / Route 创建）会因 `Forbidden` 失败并在事件中报错；过渡期可改用 `kustomize build config/rbac-all` 一次性取回升级前的完整权限集。`kustomize build config/default` 与 `helm template charts/devbox` 的集群级三元组现已逐条等价（各 92 条，双向差集为空）。
+
 ## 生产环境部署示例
 
 以下配置整理自开发集群全栈验证环境（已脱敏域名、IP 与私有镜像标签，并按生产基线调整副本数与告警策略），展示 `devbox` 与其宿主机 NRI 插件、存储后端、北向 SSH/HTTP 网关及可选回收器的完整协同部署方式。

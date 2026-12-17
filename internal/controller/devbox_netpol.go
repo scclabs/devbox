@@ -36,8 +36,11 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
+// Tenant isolation NetworkPolicy is opt-in (--enable-tenant-network-policy).
+// Cluster-scoped write on networking.k8s.io/networkpolicies and read on
+// namespaces are therefore NOT part of manager-role: they are granted by the
+// opt-in kustomize component config/rbac/optional/tenant-netpol, which mirrors
+// the Helm gate networkPolicy.tenant.enabled.
 
 const (
 	// NetworkPolicySuffix is appended to the DevBox name for the optional

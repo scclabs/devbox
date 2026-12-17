@@ -32,6 +32,19 @@ resources:
 # Allow webhook traffic from all sources.
 #- ../network-policy
 
+# [RBAC] Optional permissions live in components and are NOT enabled here, so the
+# default install keeps the same blast radius as the Helm chart with every
+# optional feature off (issue #122). Add the component that matches the manager
+# flags you pass, otherwise the matching reconcile fails with Forbidden:
+#   ../rbac/optional/tenant-netpol  --enable-tenant-network-policy
+#   ../rbac/optional/http-gateway   --access-http-gateway
+#   ../rbac/optional/tcp-gateway    --access-tcp-gateway
+#   ../rbac/optional/ssh-gateway    --access-ssh-gateway
+# ../rbac/optional/all enables all of them at once. The metrics component below
+# is on by default, matching the Helm default metrics.enabled: true.
+components:
+- ../rbac/optional/metrics
+
 # Uncomment the patches line if you enable Metrics
 patches:
 # [METRICS] The following patch will enable the metrics endpoint using HTTPS and the port :8443.

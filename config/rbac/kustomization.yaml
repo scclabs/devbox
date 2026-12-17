@@ -7,16 +7,17 @@ resources:
 - service_account.yaml
 - role.yaml
 - role_binding.yaml
+# The wake proxy writes ReferenceGrants only into the install namespace, so that
+# grant is a namespaced Role (generated into role.yaml by controller-gen from the
+# namespace-scoped marker in internal/controller/devbox_routes.go); bind it here.
+- wake_referencegrant_role_binding.yaml
 - leader_election_role.yaml
 - leader_election_role_binding.yaml
-# The following RBAC configurations are used to protect
-# the metrics endpoint with authn/authz. These configurations
-# ensure that only authorized users and service accounts
-# can access the metrics endpoint. Comment the following
-# permissions if you want to disable this protection.
-# More info: https://book.kubebuilder.io/reference/metrics.html
-- metrics_auth_role.yaml
-- metrics_auth_role_binding.yaml
+# [METRICS] The authn/authz role protecting the metrics endpoint used to be
+# listed here as metrics_auth_role.yaml / metrics_auth_role_binding.yaml. It now
+# lives in the opt-in component ../rbac/optional/metrics (included by
+# config/default, matching the Helm default metrics.enabled: true), so that a
+# deployer who serves metrics without auth can drop it.
 - metrics_reader_role.yaml
 # For each CRD, "Admin", "Editor" and "Viewer" roles are scaffolded by
 # default, aiding admins in cluster management. Those roles are

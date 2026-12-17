@@ -227,9 +227,12 @@ func (r *DevBoxReconciler) getDevBoxFresh(ctx context.Context, key types.Namespa
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes;grpcroutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get
+// Northbound HTTP/gRPC and SSH routing is opt-in (--access-http-gateway,
+// --access-ssh-gateway). Cluster-scoped write on gateway.networking.k8s.io
+// httproutes/grpcroutes and sshgw.scclabs.dev sshroutes/sshgateways is therefore
+// NOT part of manager-role: it is granted by the opt-in kustomize components
+// config/rbac/optional/http-gateway and config/rbac/optional/ssh-gateway, which
+// mirror the Helm gates access.httpGateway and access.sshGateway.
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
 
 // Reconcile drives one DevBox toward its desired state: spec.desiredState

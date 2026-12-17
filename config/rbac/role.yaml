@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - configmaps
-  - namespaces
   - persistentvolumes
   verbs:
   - get
@@ -131,47 +130,6 @@ rules:
   - update
   - watch
 - apiGroups:
-  - gateway.networking.k8s.io
-  resources:
-  - gateways
-  verbs:
-  - get
-- apiGroups:
-  - gateway.networking.k8s.io
-  resources:
-  - grpcroutes
-  - httproutes
-  - tcproutes
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - gateway.networking.k8s.io
-  resources:
-  - referencegrants
-  verbs:
-  - create
-  - get
-  - patch
-  - update
-- apiGroups:
-  - networking.k8s.io
-  resources:
-  - networkpolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - snapshot.storage.k8s.io
   resources:
   - volumesnapshots
@@ -188,26 +146,24 @@ rules:
   verbs:
   - get
 - apiGroups:
-  - sshgw.scclabs.dev
-  resources:
-  - sshgateways
-  verbs:
-  - get
-- apiGroups:
-  - sshgw.scclabs.dev
-  resources:
-  - sshroutes
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - storage.k8s.io
   resources:
   - storageclasses
   verbs:
   - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manager-wake-referencegrant-role
+  namespace: system
+rules:
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - referencegrants
+  verbs:
+  - create
+  - get
+  - patch
+  - update
