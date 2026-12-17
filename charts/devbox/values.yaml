@@ -206,6 +206,22 @@ wake:
   # rely on wake.networkPolicy for confinement if no gateway can inject it.
   authTokenSecretName: ""
   authTokenSecretKey: "token"
+  # Namespaces the legacy authTokenSecretName token may wake
+  # (--wake-auth-token-namespaces). Entries are namespaces; the single entry
+  # "*" restores the previous cluster-wide behaviour. Empty authorizes no
+  # namespace, so every wake request is rejected with 403 until either this list
+  # or scopedTokensSecretName is configured.
+  authTokenNamespaces: []
+  # Optional Secret whose keys are namespaces and whose values are the bearer
+  # tokens authorized to wake DevBoxes in that namespace
+  # (--wake-scoped-tokens-secret-name). Preferred over authTokenNamespaces for
+  # multi-tenant clusters: each tenant holds its own credential and can wake only
+  # its own namespace.
+  scopedTokensSecretName: ""
+  # Namespace of scopedTokensSecretName (--wake-scoped-tokens-secret-namespace).
+  # Empty defaults to the operator namespace; a Secret that cannot be located
+  # authorizes nothing.
+  scopedTokensSecretNamespace: ""
   # Optional NetworkPolicy selecting manager pods so TCP ingress on wake.port
   # is restricted exclusively to allowedNamespaces (fail-closed when empty).
   networkPolicy:

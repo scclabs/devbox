@@ -92,24 +92,27 @@ type managerFlags struct {
 	freezeCSIDrivers            string
 	targetArch                  string
 
-	accessDomain          string
-	accessScheme          string
-	accessPublicPort      int
-	accessSSHHost         string
-	accessHTTPGateway     string
-	accessHTTPSection     string
-	accessSSHGateway      string
-	accessSSHSection      string
-	sshGatewayTrustedKeys string
-	accessTCPGateway      string
-	accessTCPSection      string
-	accessTCPHost         string
-	accessTCPPublicPort   int
-	wakeBindAddress       string
-	wakeAuthToken         string
-	wakeServiceName       string
-	wakeServiceNamespace  string
-	wakeServicePort       int
+	accessDomain                    string
+	accessScheme                    string
+	accessPublicPort                int
+	accessSSHHost                   string
+	accessHTTPGateway               string
+	accessHTTPSection               string
+	accessSSHGateway                string
+	accessSSHSection                string
+	sshGatewayTrustedKeys           string
+	accessTCPGateway                string
+	accessTCPSection                string
+	accessTCPHost                   string
+	accessTCPPublicPort             int
+	wakeBindAddress                 string
+	wakeAuthToken                   string
+	wakeAuthTokenNamespaces         string
+	wakeScopedTokensSecretName      string
+	wakeScopedTokensSecretNamespace string
+	wakeServiceName                 string
+	wakeServiceNamespace            string
+	wakeServicePort                 int
 
 	defaultIdleShutdownMinutes          int
 	maxIdleShutdownMinutes              int
@@ -306,7 +309,17 @@ func (f *managerFlags) bindAccessFlags(fs *flag.FlagSet) {
 			"and host-matched published-hostname traffic (GET /healthz stays unauthenticated). "+
 			"Browsers never send Authorization on navigation, so with a token configured the "+
 			"fronting gateway must inject it. Falls back to DEVBOX_WAKE_AUTH_TOKEN "+
-			"(or WAKE_AUTH_TOKEN) when empty. Empty disables token authentication.")
+			"(or WAKE_AUTH_TOKEN) when empty. Empty disables token authentication. This token "+
+			"is authorized only for the namespaces in --wake-auth-token-namespaces.")
+	fs.StringVar(&f.wakeAuthTokenNamespaces, "wake-auth-token-namespaces", "",
+		"Optional comma-separated namespaces --wake-auth-token (or DEVBOX_WAKE_AUTH_TOKEN) may wake. "+
+			"The single entry \"*\" restores cluster-wide behaviour. Empty authorizes no namespace "+
+			"(fail-closed); configure --wake-scoped-tokens-secret-name for per-namespace credentials.")
+	fs.StringVar(&f.wakeScopedTokensSecretName, "wake-scoped-tokens-secret-name", "",
+		"Optional Secret name whose keys are namespaces and values are the bearer tokens allowed to wake "+
+			"DevBoxes in that namespace. Empty disables namespace-scoped wake credentials.")
+	fs.StringVar(&f.wakeScopedTokensSecretNamespace, "wake-scoped-tokens-secret-namespace", "",
+		"Namespace of --wake-scoped-tokens-secret-name. Defaults to DEVBOX_NAMESPACE when empty.")
 	fs.StringVar(&f.wakeServiceName, "wake-service-name", "",
 		"ClusterIP Service name fronting the auto-wake proxy for HTTPRoute auto-wake switching. "+
 			"Empty disables automatic HTTPRoute switching.")
@@ -472,6 +485,9 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		AccessTCPPublicPort:                 f.accessTCPPublicPort,
 		WakeBindAddress:                     f.wakeBindAddress,
 		WakeAuthToken:                       resolveWakeAuthToken(f.wakeAuthToken),
+		WakeAuthTokenNamespaces:             controller.ParseStringList(f.wakeAuthTokenNamespaces),
+		WakeScopedTokensSecretName:          strings.TrimSpace(f.wakeScopedTokensSecretName),
+		WakeScopedTokensSecretNamespace:     resolveWakeServiceNamespace(f.wakeScopedTokensSecretNamespace),
 		WakeServiceName:                     strings.TrimSpace(f.wakeServiceName),
 		WakeServiceNamespace:                resolveWakeServiceNamespace(f.wakeServiceNamespace),
 		WakeServicePort:                     int32(f.wakeServicePort),
@@ -589,6 +605,9 @@ func logOperatorConfig(cfg controller.Config) {
 		"sshGatewayTrustedKeysKind", cfg.SSHGatewayTrustedKeysKind,
 		"wakeBindAddress", cfg.WakeBindAddress,
 		"wakeAuthEnabled", cfg.WakeAuthToken != "",
+		"wakeAuthTokenNamespaces", cfg.WakeAuthTokenNamespaces,
+		"wakeScopedTokensSecretName", cfg.WakeScopedTokensSecretName,
+		"wakeScopedTokensSecretNamespace", cfg.WakeScopedTokensSecretNamespace,
 		"wakeRouteBackend", cfg.WakeRouteBackendEnabled(),
 		"defaultIdleShutdownMinutes", cfg.DefaultIdleShutdownMinutes,
 		"maxIdleShutdownMinutes", cfg.MaxIdleShutdownMinutes,
@@ -800,16 +819,39 @@ func registerControllers(
 		}
 	}
 	if cfg.WakeProxyEnabled() {
-		if cfg.WakeAuthToken == "" {
+		// Credential scoping (issue #121) is fail-closed: warn loudly whenever the
+		// configured credentials authorize nothing, so the migration is not silent.
+		switch {
+		case cfg.WakeAuthToken == "" && cfg.WakeScopedTokensSecretName == "":
 			setupLog.Info(
 				"WARNING: Wake proxy started without authentication; set DEVBOX_WAKE_AUTH_TOKEN or --wake-auth-token",
 				"wakeBindAddress", cfg.WakeBindAddress,
+			)
+		case cfg.WakeAuthToken != "" && len(cfg.WakeAuthTokenNamespaces) == 0:
+			setupLog.Info(
+				"WARNING: Wake proxy legacy token is authorized for no namespace and every wake request will be "+
+					"rejected with 403; set --wake-auth-token-namespaces to the namespaces it may wake "+
+					"(\"*\" restores the previous cluster-wide behaviour) or configure "+
+					"--wake-scoped-tokens-secret-name with per-namespace tokens",
+				"wakeBindAddress", cfg.WakeBindAddress,
+				"wakeAuthTokenConfigured", true,
+				"wakeAuthTokenNamespaces", cfg.WakeAuthTokenNamespaces,
+			)
+		case cfg.WakeScopedTokensSecretName != "" && cfg.WakeScopedTokensSecretNamespace == "":
+			setupLog.Info(
+				"WARNING: Wake proxy namespace-scoped token Secret has no namespace and cannot be read, "+
+					"so it authorizes nothing; set --wake-scoped-tokens-secret-namespace or DEVBOX_NAMESPACE",
+				"wakeBindAddress", cfg.WakeBindAddress,
+				"wakeScopedTokensSecretName", cfg.WakeScopedTokensSecretName,
 			)
 		}
 		wakeServer := controller.NewWakeServer(
 			mgr.GetClient(), mgr.GetAPIReader(), cfg.WakeBindAddress,
 		)
 		wakeServer.AuthToken = cfg.WakeAuthToken
+		wakeServer.AuthTokenNamespaces = cfg.WakeAuthTokenNamespaces
+		wakeServer.ScopedTokensSecretName = cfg.WakeScopedTokensSecretName
+		wakeServer.ScopedTokensSecretNamespace = cfg.WakeScopedTokensSecretNamespace
 		wakeServer.AccessDomain = cfg.AccessDomain
 		if err := wakeServer.AttachCache(ctx, mgr.GetCache()); err != nil {
 			return fmt.Errorf("attach wake server to cache: %w", err)

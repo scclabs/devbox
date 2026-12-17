@@ -32,8 +32,10 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -65,6 +67,17 @@ const (
 	wakeSourceAPI            = "wake-api"
 	wakeSourceHTTPBrowser    = "http-browser"
 	wakeSourceHTTPAPI        = "http-api"
+
+	// wakeAuthWildcardNamespace is the sole allowlist entry that restores the
+	// historical cluster-wide meaning of WakeServer.AuthToken.
+	wakeAuthWildcardNamespace = "*"
+	// defaultScopedTokensRefreshInterval bounds how long a namespace-scoped
+	// token Secret read is reused, so rotating the Secret takes effect without
+	// restarting the operator.
+	defaultScopedTokensRefreshInterval = 30 * time.Second
+	// wakeScopedTokensReadTimeout bounds a live namespace-scoped token Secret read.
+	wakeScopedTokensReadTimeout = 5 * time.Second
+	wakeForbiddenMsg            = "forbidden: wake credential is not authorized for this namespace"
 )
 
 // WakeResponse is the JSON payload returned by POST /wake/{namespace}/{name}.
@@ -80,10 +93,33 @@ type WakeResponse struct {
 // WakeServer serves the scale-to-zero auto-wake HTTP API (/healthz and
 // POST /wake/{namespace}/{name}) as a controller-runtime manager.Runnable.
 type WakeServer struct {
-	Client         client.Client
-	APIReader      client.Reader
-	Addr           string
-	AuthToken      string
+	Client client.Client
+	// APIReader reads live objects, bypassing any cache. Namespace-scoped wake
+	// credentials are read through it so a rotated Secret is picked up promptly.
+	APIReader client.Reader
+	Addr      string
+	// AuthToken is the legacy single wake credential. Since credential scoping
+	// landed it is accepted only for the namespaces listed in
+	// AuthTokenNamespaces, so a shared token can no longer wake every tenant.
+	AuthToken string
+	// AuthTokenNamespaces lists the namespaces AuthToken may wake. The single
+	// entry "*" restores the historical cluster-wide behaviour; an empty list
+	// denies every namespace (fail-closed).
+	AuthTokenNamespaces []string
+	// ScopedTokensSecretName names a Secret (in ScopedTokensSecretNamespace)
+	// whose keys are namespaces and whose values are the bearer tokens
+	// authorized to wake DevBoxes in that namespace. Empty disables
+	// namespace-scoped credentials.
+	ScopedTokensSecretName string
+	// ScopedTokensSecretNamespace is the namespace holding
+	// ScopedTokensSecretName. Empty fails closed: a configured Secret that
+	// cannot be located authorizes nothing.
+	ScopedTokensSecretNamespace string
+	// ScopedTokensRefreshInterval bounds how long a namespace-scoped token
+	// Secret read is reused (default: 30s; <0 reads it on every request, which
+	// makes rotations apply immediately).
+	ScopedTokensRefreshInterval time.Duration
+
 	PollInterval   time.Duration
 	MaxConcurrency int
 	// RateLimitPerSecond and RateLimitBurst configure per-IP and per-DevBox
@@ -106,6 +142,11 @@ type WakeServer struct {
 	ipLimit   *lruRateLimiter
 	boxLimit  *lruRateLimiter
 	wakeGroup inFlightGroup[wakeTriggerResult]
+
+	scopedMu     sync.Mutex
+	scopedTokens map[string]string
+	scopedLoaded bool
+	scopedReadAt time.Time
 
 	watchMu       sync.Mutex
 	watchAttached bool
@@ -474,7 +515,8 @@ func (s *WakeServer) Start(ctx context.Context) error {
 // Handler returns the HTTP handler serving /healthz, /wake/{namespace}/{name},
 // and host-matched HTTPRoute auto-wake traffic for non-ready DevBoxes. Every
 // route that can trigger a wake passes the guardRequester gate (per-caller-IP
-// rate limit, then the bearer token check); only /healthz is exempt.
+// rate limit, then authentication and namespace authorization); only /healthz
+// is exempt.
 func (s *WakeServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -482,10 +524,13 @@ func (s *WakeServer) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if target, ok := s.lookupHost(req.Host); ok {
 			// Host-matched traffic is forwarded here by the Gateway for published
-			// DevBox hostnames, so it must clear the same pre-auth gate as
-			// /wake; otherwise a configured AuthToken would be bypassed by any
-			// client able to resolve and reach the hostname.
-			if !s.guardRequester(w, req) {
+			// DevBox hostnames, so it must clear the same gate as /wake: a
+			// configured AuthToken would otherwise be bypassed by any client able
+			// to resolve and reach the hostname, and a credential scoped to one
+			// namespace would still wake any other (issue #121). The namespace
+			// authorized here is the one lookupHost resolved the host to, not
+			// anything taken from the request.
+			if !s.guardRequester(w, req, target.Namespace, target.Name) {
 				return
 			}
 			s.handleHTTPWake(w, req, target)
@@ -538,22 +583,182 @@ func (s *WakeServer) limiters() (*lruRateLimiter, *lruRateLimiter) {
 	return s.ipLimit, s.boxLimit
 }
 
-func (s *WakeServer) checkAuth(req *http.Request) bool {
-	// want == "" deliberately allows every caller: selecting a token is the
-	// only deployment-level switch, so a cluster that never configures one keeps
-	// the historical unauthenticated behaviour. TODO(#121): make this fail
-	// closed (refuse to serve wake routes at all) instead of failing open.
-	want := strings.TrimSpace(s.AuthToken)
-	if want == "" {
-		return true
-	}
-	authz := req.Header.Get("Authorization")
+// wakeAuthDecision is the outcome of checkAuthAndAuthorize.
+type wakeAuthDecision int
+
+const (
+	// wakeAuthAllowed means the request presented a credential authorized to
+	// wake DevBoxes in the target namespace.
+	wakeAuthAllowed wakeAuthDecision = iota
+	// wakeAuthUnauthenticated means no configured wake credential matched the
+	// presented one (HTTP 401).
+	wakeAuthUnauthenticated
+	// wakeAuthForbidden means the presented credential is valid for some
+	// namespace but not for the target one (HTTP 403).
+	wakeAuthForbidden
+)
+
+// wakeCredentialScope names the credential class that authorized (or failed to
+// authorize) a request, for structured logging only. It never carries a token.
+type wakeCredentialScope string
+
+const (
+	wakeCredentialScopeNone   wakeCredentialScope = "none"
+	wakeCredentialScopeScoped wakeCredentialScope = "namespace-scoped"
+	wakeCredentialScopeLegacy wakeCredentialScope = "legacy-global"
+)
+
+// bearerToken extracts the bearer credential from an Authorization header.
+// A missing header, a non-Bearer scheme, or an empty value reports ok=false.
+func bearerToken(req *http.Request) (token string, ok bool) {
 	const prefix = "Bearer "
+	authz := req.Header.Get("Authorization")
 	if len(authz) < len(prefix) || !strings.EqualFold(authz[:len(prefix)], prefix) {
-		return false
+		return "", false
 	}
-	got := strings.TrimSpace(authz[len(prefix):])
+	token = strings.TrimSpace(authz[len(prefix):])
+	return token, token != ""
+}
+
+func tokenEqual(got, want string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+// credentialsConfigured reports whether any wake credential is configured at
+// all: the legacy AuthToken or a namespace-scoped token Secret.
+func (s *WakeServer) credentialsConfigured() bool {
+	return strings.TrimSpace(s.AuthToken) != "" || strings.TrimSpace(s.ScopedTokensSecretName) != ""
+}
+
+// legacyTokenAllowsNamespace reports whether the legacy AuthToken is authorized
+// to wake namespace. An empty AuthTokenNamespaces list matches nothing
+// (fail-closed); the single entry "*" matches every namespace.
+func (s *WakeServer) legacyTokenAllowsNamespace(namespace string) bool {
+	for _, raw := range s.AuthTokenNamespaces {
+		entry := strings.TrimSpace(raw)
+		if entry == wakeAuthWildcardNamespace || entry == namespace {
+			return true
+		}
+	}
+	return false
+}
+
+// checkAuthAndAuthorize authenticates the request's bearer credential and then
+// authorizes that credential for the target namespace. Authentication and
+// authorization both complete before the caller performs any Kubernetes read or
+// write, so an unauthorized namespace is decided without touching (and without
+// revealing) the target DevBox.
+//
+// Failure semantics: no credential / unknown credential -> wakeAuthUnauthenticated;
+// credential valid elsewhere but not for the target namespace -> wakeAuthForbidden.
+//
+// Deliberately out of scope here (tracked separately, see issue #121's adjacent
+// fail-open variant): when no credential is configured at all the request is
+// allowed, preserving the historical behaviour. That branch must not be changed
+// as part of namespace scoping.
+func (s *WakeServer) checkAuthAndAuthorize(ctx context.Context, req *http.Request, namespace, name string) wakeAuthDecision {
+	if !s.credentialsConfigured() {
+		return wakeAuthAllowed
+	}
+	token, ok := bearerToken(req)
+	if !ok {
+		return wakeAuthUnauthenticated
+	}
+
+	scope := wakeCredentialScopeNone
+	authorized := false
+	for scopedNamespace, scopedToken := range s.scopedTokensFor(ctx) {
+		if !tokenEqual(token, scopedToken) {
+			continue
+		}
+		scope = wakeCredentialScopeScoped
+		if scopedNamespace == namespace {
+			authorized = true
+			break
+		}
+	}
+	if !authorized {
+		if legacy := strings.TrimSpace(s.AuthToken); legacy != "" && tokenEqual(token, legacy) {
+			scope = wakeCredentialScopeLegacy
+			authorized = s.legacyTokenAllowsNamespace(namespace)
+		}
+	}
+	if authorized {
+		return wakeAuthAllowed
+	}
+	if scope == wakeCredentialScopeNone {
+		return wakeAuthUnauthenticated
+	}
+	logf.Log.WithName("wake-server").Info(
+		"Denied auto-wake for DevBox: wake credential is not authorized for the target namespace",
+		"namespace", namespace, "devbox", name, "credentialScope", string(scope),
+	)
+	return wakeAuthForbidden
+}
+
+// scopedTokensFor returns the namespace -> token map read from the configured
+// scoped tokens Secret, reusing the last successful read for
+// ScopedTokensRefreshInterval (default 30s) so a Secret rotation applies without
+// restarting the operator. It returns nil when no Secret is configured or when
+// the read fails: an unreadable Secret authorizes nothing (fail-closed).
+func (s *WakeServer) scopedTokensFor(ctx context.Context) map[string]string {
+	if strings.TrimSpace(s.ScopedTokensSecretName) == "" {
+		return nil
+	}
+	s.scopedMu.Lock()
+	defer s.scopedMu.Unlock()
+
+	ttl := s.ScopedTokensRefreshInterval
+	if ttl == 0 {
+		ttl = defaultScopedTokensRefreshInterval
+	}
+	if s.scopedLoaded && ttl > 0 && time.Since(s.scopedReadAt) < ttl {
+		return s.scopedTokens
+	}
+
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wakeScopedTokensReadTimeout)
+	defer cancel()
+	tokens, err := s.readScopedTokens(readCtx)
+	if err != nil {
+		logf.Log.WithName("wake-server").Error(err, "Failed to read wake namespace-scoped token Secret",
+			"secret", strings.TrimSpace(s.ScopedTokensSecretName),
+			"secretNamespace", strings.TrimSpace(s.ScopedTokensSecretNamespace),
+		)
+		tokens = nil
+	}
+	s.scopedTokens = tokens
+	s.scopedLoaded = true
+	s.scopedReadAt = timeNow()
+	return tokens
+}
+
+// readScopedTokens reads the scoped tokens Secret, mapping each key (a
+// namespace name) to its token value. Empty keys and empty values are ignored
+// so a partially filled Secret can never authorize an empty credential.
+func (s *WakeServer) readScopedTokens(ctx context.Context) (map[string]string, error) {
+	reader := s.reader()
+	if reader == nil {
+		return nil, errors.New("wake server Kubernetes client is not configured")
+	}
+	name := strings.TrimSpace(s.ScopedTokensSecretName)
+	namespace := strings.TrimSpace(s.ScopedTokensSecretNamespace)
+	if namespace == "" {
+		return nil, fmt.Errorf("wake namespace-scoped token Secret %q has no namespace configured", name)
+	}
+	secret := &corev1.Secret{}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, secret); err != nil {
+		return nil, err
+	}
+	tokens := make(map[string]string, len(secret.Data))
+	for key, raw := range secret.Data {
+		scopedNamespace := strings.TrimSpace(key)
+		scopedToken := strings.TrimSpace(string(raw))
+		if scopedNamespace == "" || scopedToken == "" {
+			continue
+		}
+		tokens[scopedNamespace] = scopedToken
+	}
+	return tokens, nil
 }
 
 func callerIP(req *http.Request) string {
@@ -564,14 +769,27 @@ func callerIP(req *http.Request) string {
 	return strings.TrimSpace(req.RemoteAddr)
 }
 
-// guardRequester applies the pre-authentication gate shared by every
-// wake-triggering route (/wake/{namespace}/{name} and host-matched auto-wake
-// traffic). The per-caller-IP rate limit runs before the token check, as in
-// handleWake, so unauthenticated request floods or brute-force probes are
-// bounded before any credential comparison happens. It writes the denial
-// response itself and reports whether the request may proceed. Routes that must
-// stay reachable without credentials (e.g. /healthz) never call it.
-func (s *WakeServer) guardRequester(w http.ResponseWriter, req *http.Request) bool {
+// guardRequester applies the gate shared by every wake-triggering route
+// (/wake/{namespace}/{name} and host-matched auto-wake traffic). It runs in
+// this order:
+//
+//  1. the per-caller-IP rate limit, so unauthenticated request floods and
+//     brute-force probes are bounded before any credential comparison;
+//  2. authentication of the presented bearer credential (401 when nothing
+//     configured matches it);
+//  3. authorization of that credential for the *resolved* target namespace
+//     (403 when the credential is valid but not for that namespace).
+//
+// namespace and name describe where the request actually landed: for /wake
+// they come from the already validated URL path, for host-matched traffic from
+// lookupHost — never an unvalidated caller-supplied string. Both denials are
+// decided before any Kubernetes read or write, so refusing cannot reveal
+// whether the target DevBox exists.
+//
+// It writes the denial response itself and reports whether the request may
+// proceed. Routes that must stay reachable without credentials (e.g. /healthz)
+// never call it, and callers must not charge the per-caller-IP bucket again.
+func (s *WakeServer) guardRequester(w http.ResponseWriter, req *http.Request, namespace, name string) bool {
 	ipLim, _ := s.limiters()
 	if !ipLim.Allow(callerIP(req), timeNow()) {
 		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
@@ -579,12 +797,26 @@ func (s *WakeServer) guardRequester(w http.ResponseWriter, req *http.Request) bo
 		})
 		return false
 	}
-	if !s.checkAuth(req) {
+
+	switch s.checkAuthAndAuthorize(req.Context(), req, namespace, name) {
+	case wakeAuthUnauthenticated:
 		w.Header().Set("WWW-Authenticate", `Bearer realm="devbox-wake"`)
 		writeWakeJSON(w, http.StatusUnauthorized, WakeResponse{
 			Message: "unauthorized",
 		})
 		return false
+	case wakeAuthForbidden:
+		// No WWW-Authenticate here: the credential was accepted as a wake
+		// credential, it is simply not authorized for this namespace, so
+		// advertising the scheme would invite a pointless retry with the same
+		// (or another equally unauthorized) token.
+		writeWakeJSON(w, http.StatusForbidden, WakeResponse{
+			Namespace: namespace,
+			Name:      name,
+			Message:   wakeForbiddenMsg,
+		})
+		return false
+	case wakeAuthAllowed:
 	}
 	return true
 }
@@ -611,18 +843,21 @@ func (s *WakeServer) handleWake(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Rate-limit by caller IP before auth so unauthenticated request floods
-	// or brute-force probes are bounded.
-	if !s.guardRequester(w, req) {
-		return
-	}
-
+	// Validate the target coordinates first so a malformed path never reaches
+	// the credential or authorization decision (nor any Kubernetes read).
 	namespace := req.PathValue("namespace")
 	name := req.PathValue("name")
 	if len(validation.IsDNS1123Label(namespace)) > 0 || len(validation.IsDNS1123Subdomain(name)) > 0 {
 		writeWakeJSON(w, http.StatusBadRequest, WakeResponse{
 			Message: "invalid namespace or devbox name",
 		})
+		return
+	}
+
+	// Authenticate the credential *and* authorize it for the target namespace
+	// before any side effect; an unauthorized namespace must not touch the
+	// DevBox, so it cannot reveal whether that DevBox exists.
+	if !s.guardRequester(w, req, namespace, name) {
 		return
 	}
 

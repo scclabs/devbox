@@ -271,6 +271,15 @@ spec:
             {{- with $wakeSvc.namespace }}
             - --wake-service-namespace={{ . }}
             {{- end }}
+            {{- with $wake.authTokenNamespaces }}
+            - --wake-auth-token-namespaces={{ join "," . }}
+            {{- end }}
+            {{- with $wake.scopedTokensSecretName }}
+            - --wake-scoped-tokens-secret-name={{ . }}
+            {{- end }}
+            {{- with $wake.scopedTokensSecretNamespace }}
+            - --wake-scoped-tokens-secret-namespace={{ . }}
+            {{- end }}
             {{- end }}
             {{- if .Values.webhook.enabled }}
             - --webhook-port={{ .Values.webhook.port | default 9443 }}

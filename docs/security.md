@@ -27,8 +27,8 @@
 - **端口可见性与网关鉴权（`visibility` / `auth`）**：每个 HTTP/gRPC 端口支持通过 `access.ports[].auth.mode`（`Basic` 或 `Bearer`）按需启用网关私有鉴权（存在即启用），控制器自动下发 `auth.scclabs.dev/mode`、`auth.scclabs.dev/secret`、`auth.scclabs.dev/strip-authorization` 至对应 `HTTPRoute`/`GRPCRoute`（省略 `secretRef` 时自动生成每端口独立的受管随机凭据 Secret `<devbox>-port-<portName>-auth`），供外部网关 `ext_authz`（如 `scclabs/gateway-authz`）以跨网关一致的方式执行鉴权；同时继续透传 `devbox.scclabs.dev/visibility` 注解以兼容既有网关策略。
 - **Scale-to-Zero Auto-Wake**：当 `spec.access.autoWake: true`（或由 `DevBoxTemplate` 继承）时，控制器在共享 Service 及所有生成的 `HTTPRoute`/`GRPCRoute`/`TCPRoute`/`SSHRoute` 上写入 `devbox.scclabs.dev/auto-wake: "true"`。启用 `--wake-bind-address`（Helm `wake.enabled: true`）后，管理器对外暴露内部唤醒服务 `<fullname>-wake`：
   - `GET /healthz`：存活探针，是唤醒服务上**唯一免鉴权**的路由。
-  - **`POST /wake/{namespace}/{name}[?wait=true&timeout=120s]`**（严格仅接受 `POST`，`GET` 返回 `405 Method Not Allowed`；超时上限钳制至 `300s`，支持可选 Bearer Token 鉴权 `DEVBOX_WAKE_AUTH_TOKEN`、按 IP/实例令牌桶限流、并发去重 singleflight 与 Informer Watch 就绪唤醒）：对未开启 `autoWake` 的实例严格 fail-closed 返回 `403`；对已停机实例通过 SSA 置为 `Running` 并刷新 `devbox.scclabs.dev/last-active`，返回 `200`（Ready）/ `202`（Starting）/ `503`（Failed 或超时）JSON 响应。生产环境建议开启 `wake.authTokenSecretName` 与 `wake.networkPolicy.enabled=true` 将入站严格收敛至网关命名空间。
-  - **主机名路径（HTTPRoute Auto-Wake，浏览器/客户端直连）**：DevBox 非就绪或停机时，控制器把已发布主机名 `<port>-<devbox>-<namespace>-<hash>.<domain>` 的 `HTTPRoute`/`GRPCRoute` 后端切到 `<fullname>-wake`，因此直接访问主机名的流量同样落到唤醒服务并触发唤醒。该路径与 `/wake` **共用同一道前置门禁**：先按调用方 IP 令牌桶限流，再校验 `Authorization: Bearer <DEVBOX_WAKE_AUTH_TOKEN>`；凭据缺失或不符时返回 `401`（附 `WWW-Authenticate: Bearer realm="devbox-wake"`）**并且不触发任何唤醒**（`spec.desiredState` 保持不变，实例仍为 `Stopped`），既不返回唤醒页也不回显实例状态。`wake.enabled` 默认 `false`，未部署网关时该路径不存在。
+  - **`POST /wake/{namespace}/{name}[?wait=true&timeout=120s]`**（严格仅接受 `POST`，`GET` 返回 `405 Method Not Allowed`；超时上限钳制至 `300s`，支持可选 Bearer Token 鉴权（`DEVBOX_WAKE_AUTH_TOKEN` 或按命名空间 token）、按 IP/实例令牌桶限流、并发去重 singleflight 与 Informer Watch 就绪唤醒）：对未开启 `autoWake` 的实例严格 fail-closed 返回 `403`；对已停机实例通过 SSA 置为 `Running` 并刷新 `devbox.scclabs.dev/last-active`，返回 `200`（Ready）/ `202`（Starting）/ `503`（Failed 或超时）JSON 响应。生产环境建议开启唤醒凭证（`wake.authTokenSecretName` + `wake.authTokenNamespaces`，或 `wake.scopedTokensSecretName`）与 `wake.networkPolicy.enabled=true` 将入站严格收敛至网关命名空间；凭证授权范围见 [Auto-Wake 鉴权与授权作用域](#auto-wake-鉴权与授权作用域issue-121)。
+  - **主机名路径（HTTPRoute Auto-Wake，浏览器/客户端直连）**：DevBox 非就绪或停机时，控制器把已发布主机名 `<port>-<devbox>-<namespace>-<hash>.<domain>` 的 `HTTPRoute`/`GRPCRoute` 后端切到 `<fullname>-wake`，因此直接访问主机名的流量同样落到唤醒服务并触发唤醒。该路径与 `/wake` **共用同一道门禁**：先按调用方 IP 令牌桶限流，再认证 `Authorization: Bearer <token>`，最后**按域名解析出的目标命名空间**做授权（与 `/wake` 使用同一份凭证作用域配置）；凭据缺失或不符时返回 `401`（附 `WWW-Authenticate: Bearer realm="devbox-wake"`），凭据有效但无权唤醒该主机对应的命名空间时返回 `403`（不附 `WWW-Authenticate`），两种拒绝都**不触发任何唤醒**（`spec.desiredState` 保持不变，实例仍为 `Stopped`），既不返回唤醒页也不回显实例状态。`wake.enabled` 默认 `false`，未部署网关时该路径不存在。
   - **运维前提：浏览器不会携带 `Authorization` 头。** HTTP 导航、`fetch`/XHR 与 WebSocket 握手都不会自动附带凭据，因此同时启用 `wake.authTokenSecretName` 与 `spec.access.autoWake: true` 时，**前置网关必须负责在转发至 `<fullname>-wake` 的请求上注入 `Authorization: Bearer <token>`**（由网关注入而非用户浏览器提供，例如网关侧凭据注入/`ext_authz` 插件，与 `sshgw` 通过 `autoWake.authTokenSecretName` 注入头部的做法一致）。否则自动唤醒会按 fail-closed 退化为 `401`，用户看到的是未授权响应而非自动刷新唤醒页——即「配了 token 就没有浏览器自动唤醒」。若没有可注入凭据的网关，应二选一：不设置 `wake.authTokenSecretName`（依赖 `wake.networkPolicy.enabled=true` 把入站收敛到网关命名空间作为补偿控制），或接受唤醒仅能经网关/CLI 显式 `POST /wake/{namespace}/{name}` 触发。
 
 DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行启动的服务只要监听 `0.0.0.0` 并通过 `access.ports` 暴露即可访问。Token / 密码由用户进程自行管理。
@@ -48,7 +48,7 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `--access-ssh-section` | `access.sshSection` | SSH 绑定的 `SSHGateway` listener（`sectionName`）；空则绑定所有兼容监听器 |
 | `--access-ssh-host` | `access.sshHost` | 覆盖发布的 SSH 地址；空则优先取 `SSHRoute.status.parents[].endpoint`，再回退 `SSHGateway.status.addresses[0]` |
 | `--ssh-gateway-trusted-keys` | `access.sshTrustedKeys` | 网关身份公钥源（`secret/<ns>/<name>`、`configmap/<ns>/<name>` 或 `<ns>/<name>`）；留空时自动发现 `<ssh-gateway-ns>/sshgw-identity` Secret 并同步轮换 |
-| `--wake-bind-address=:8082` / `DEVBOX_WAKE_AUTH_TOKEN` | `wake.enabled` / `wake.port` / `wake.authTokenSecretName` / `wake.networkPolicy` | 启动 Auto-Wake 代理（`POST /wake/{namespace}/{name}` 与主机名路径，仅 `/healthz` 免鉴权）、Bearer Token 鉴权（由 Secret 环境变量注入，主机名路径同样校验）与可选 `<fullname>-wake` NetworkPolicy |
+| `--wake-bind-address=:8082` / `DEVBOX_WAKE_AUTH_TOKEN` | `wake.enabled` / `wake.port` / `wake.authTokenSecretName` / `wake.authTokenNamespaces` / `wake.scopedTokensSecretName` / `wake.networkPolicy` | 启动 Auto-Wake 代理（`POST /wake/{namespace}/{name}` 与主机名路径，仅 `/healthz` 免鉴权）、按命名空间授权的 Bearer Token 鉴权（由 Secret 环境变量注入，或按命名空间 token Secret；主机名路径同样认证并按解析出的目标命名空间授权）与可选 `<fullname>-wake` NetworkPolicy |
 
 - 路由以 SSA（`fieldManager: devbox`）写入，带指向 DevBox 的 controller OwnerReference 与 `devbox.scclabs.dev/devbox` 标签；删除端口或关闭 SSH 时只清理自有路由。
 - 配置了任一网关时，Operator 是 `status.endpoints` 的唯一写者，且每个地址都来自它实际 apply 成功的路由；未配置网关时完全不碰该字段。
@@ -72,6 +72,7 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `automountServiceAccountToken` | `false` | 容器内无 ServiceAccount Token |
 | 防误删双保险 | `spec.lifecycle.deletionProtection: true`（支持模板继承与显式 `false` 覆盖） | 模板感知 Webhook `ValidateDelete` 返回 `Forbidden` + 控制器 Finalizer `devbox.scclabs.dev/deletion-protection` 兜底，并自动豁免停机保留回收 |
 | 资源归属防混同代理人 | 控制器对 Pod / PVC 的接管、打标、扩容、`pods/exec`、回收与删除均强制校验 `OwnerReference` 与 `managed-by=devbox` 归属 | 防止受限项目成员驱使控制器越权操作同命名空间非受管 Pod / PVC |
+| Auto-Wake 凭证作用域 | `--wake-auth-token-namespaces`（Helm `wake.authTokenNamespaces`）与 `--wake-scoped-tokens-secret-name`（Helm `wake.scopedTokensSecretName`） | 唤醒凭证按命名空间授权：旧全局 token 仅对显式列出的命名空间生效（`"*"` 为显式集群级，空则 fail-closed），每命名空间 token 只能唤醒本命名空间的 DevBox；授权判定先于任何 Kubernetes 读写，拒绝（401 未认证 / 403 已认证但无权）不泄露目标 DevBox 是否存在。详见 [Auto-Wake 鉴权与授权作用域](#auto-wake-鉴权与授权作用域issue-121) |
 | 镜像解析与传输防护 | 控制器 `RegistryResolver` 与 `devbox-commit` 全链路使用 SSRF 加固 `netutil.SafeRoundTripper`（拦截回环、链路本地/IMDS、未白名单私网 IP 与集群内 `.svc`/`.cluster.local`，合法内部仓库经 `--allowed-internal-registries` 显式放行）；限制 Config Blob ≤ 4 MiB；URL/错误日志凭证脱敏；分片上传器跨域重定向自动剥离认证头；`devbox-commit` 默认禁止向非回环明文 HTTP 仓库发送凭证 | 阻断控制面与构建侧 SSRF、超大 Config Blob OOM DoS 与推送凭证外泄 |
 
 Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities.add: ["DAC_OVERRIDE"]`、`seccompProfile: RuntimeDefault`、只读挂载源卷，不接触 `containerd.sock`，也不执行 `pivot_root`，并施加默认 CPU / 内存 / `/scratch` `emptyDir.sizeLimit` 上限（可由 `commit.resources` / `commit.scratchSizeLimit` 调整）：
@@ -97,3 +98,31 @@ Commit Job 全程 `privileged: false`、`capabilities.drop: ALL`、`capabilities
   - 按功能门控的可选权限：`networking.k8s.io/networkpolicies`（仅 `networkPolicy.tenant.enabled: true`；若同时配置 `networkPolicy.tenant.skipNamespaceLabelKeys` 则追加只读 `namespaces: get`）、`gateway.networking.k8s.io/{httproutes,grpcroutes}`（仅启用 HTTP 网关）、`gateway.networking.k8s.io/{tcproutes,gateways(get)}`（仅配置 `access.tcpGateway`）、`sshgw.scclabs.dev/{sshroutes,sshgateways}`（仅配置 `access.sshGateway`）、`tokenreviews`/`subjectaccessreviews`（仅 `metrics.enabled: true`）。Leader Election Role 授予命名空间级 `coordination.k8s.io/leases`（含 `delete`）与 `events`（`create`/`patch`）。
   - **两条安装路径权限等价**：`kustomize build config/default` 与 `helm template charts/devbox`（默认 values）授予 Manager ServiceAccount 的集群级 `(group,resource,verb)` 三元组逐条一致（92 / 92，双向差集均为 0）；可选权限在两侧由同一组门控提供——Helm 侧为 `networkPolicy.tenant.enabled` / `access.{http,tcp,ssh}Gateway` / `metrics.enabled`，kustomize 侧为 `config/rbac/optional/<feature>` 组件（详见[部署与配置](./deployment.md)）。kustomize 部署者升级后需按 Manager 参数显式启用对应组件，否则相关调谐会因 `Forbidden` 失败。
   - **Wake `ReferenceGrant` 收紧为命名空间级**：`internal/controller/devbox_routes.go` 的 `ensureWakeReferenceGrant` 只会向 `Config.WakeServiceNamespace` 写入 `ReferenceGrant`，故该权限由集群级 ClusterRole 改为该命名空间内的 Role（与 Chart `templates/wake-rbac.yaml` 一致），不再随安装扩散至全集群。
+
+## Auto-Wake 鉴权与授权作用域（issue #121）
+
+自动唤醒代理的**全部唤醒入口**——`POST /wake/{namespace}/{name}` 与主机名路径（HTTPRoute Auto-Wake，经 `lookupHost` 解析出目标 DevBox）——都在**同一次判定**内完成鉴权与授权，授权通过前不发生任何 Kubernetes 读写：
+
+- **401 Unauthorized**：未提供凭证、凭证格式非法（如缺少 `Bearer` 前缀）或凭证未匹配任何已配置 token；响应同时返回 `WWW-Authenticate: Bearer`（两条路径一致）。
+- **403 Forbidden**：凭证有效（已认证），但**未授权**唤醒目标命名空间。响应体固定为 `forbidden: wake credential is not authorized for this namespace`，与目标 DevBox 是否存在、是否可唤醒无关；按 403 语义**不返回** `WWW-Authenticate`（凭据已被接受）。
+- **授权目标是解析后的命名空间**：`/wake` 用路径中已通过 DNS1123 校验的 namespace；主机名路径用 `lookupHost` 解析出的目标 namespace，从不采用请求中其他可伪造字段。
+- **存在性不泄露**：401 仅取决于客户端凭证与请求路径语法；403 在授权判定阶段直接返回，不读取 `DevBox` 对象。因此对已存在与不存在的目标，401 / 403 的状态码、响应体与耗时路径一致（「已授权但不存在的目标」才返回 404）。
+- **400 先于 401/403**：目标命名空间/名称不满足 DNS1123 时先返回 400，再进入凭证判定，因此参与授权比较与被记录的目标坐标始终是合法值。这是本次修复引入的**唯一 HTTP 契约变化**：此前这类请求在未携带凭证时返回 401。主机名路径无路径参数，不受该顺序影响。
+- **限流顺序不变**：按调用方 IP 令牌桶限流在鉴权之前执行且每次请求只计一次（主机名路径不在后续处理中重复计费）。
+
+凭证形态（可单独配置，也可并用；并用时先判定按命名空间 token，未命中再判定旧全局 token，任一形授权即放行）：
+
+| 形态 | 配置 | 语义 |
+| --- | --- | --- |
+| 每命名空间 token（多租户推荐） | `--wake-scoped-tokens-secret-name`（+ `--wake-scoped-tokens-secret-namespace`，默认 `DEVBOX_NAMESPACE`） | `Secret.Data` 的键为命名空间、值为该命名空间允许的 Bearer Token；token 只能唤醒**同名键命名空间**的 DevBox。可通过更新 Secret 轮换：代理对 Secret 做 30 秒 TTL 的进程内缓存，轮换最迟在 TTL 过期后的首个唤醒请求上生效（无后台轮询，Secret 不可读时按 fail-closed 处理）。Secret 缺失、不可读、未配置命名空间或键值为空 → 按没有可用 token fail-closed（401） |
+| 旧全局 token（兼容） | `--wake-auth-token` / `DEVBOX_WAKE_AUTH_TOKEN` + `--wake-auth-token-namespaces` | 仅对显式列出的命名空间生效；`"*"` 表示显式恢复集群级语义；**列表为空 = 不授权任何命名空间（fail-closed）** |
+
+启动期结构化告警（仅记录配置元数据，永不记录 token 值）：旧全局 token 未配置命名空间列表时输出 `WARNING`，并在其中给出 `--wake-auth-token-namespaces=*`（恢复原集群级行为）与 `--wake-scoped-tokens-secret-name`（迁移到按命名空间 token）两条路径；已配置 scoped Secret 名称但缺少命名空间时同样输出 `WARNING`，提示该 Secret 无法读取且不授权任何目标。
+
+**迁移路径（破坏性变更）**：升级到本版本后，仅配置了 `--wake-auth-token`（或经 Helm 注入 `DEVBOX_WAKE_AUTH_TOKEN`）而未配置 `--wake-auth-token-namespaces` 的部署，唤醒请求将全部返回 403。二选一恢复：
+
+- Helm：`wake.authTokenNamespaces: ["*"]`（或列出具体网关/租户命名空间）；
+- CLI：`--wake-auth-token-namespaces='*'`；
+- 或迁移到 `wake.scopedTokensSecretName` + 每命名空间 token 的 Secret（推荐，可轮换且无跨租户越权）。
+
+**未覆盖的相邻缺陷（另案）**：当**完全未配置任何唤醒凭证**（既无 `--wake-auth-token` 也无 scoped Secret）时，代理仍按原有 fail-open 行为放行请求并输出启动 `WARNING`。本版本只把 token 非空时的鉴权/授权语义做对，该分支属于 issue #121 记录的相邻缺陷，未在本次变更中调整。（主机名路径同样遵循：完全未配置凭证时按 #123 留下的 fail-open 行为放行。）

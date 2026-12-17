@@ -155,6 +155,63 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
+func TestConfigValidateWakeCredentialScope(t *testing.T) {
+	t.Parallel()
+
+	valid := Config{
+		InitImage:                       testInitImage,
+		WakeAuthToken:                   "legacy-token",
+		WakeAuthTokenNamespaces:         []string{"team-a", "team-b", "*"},
+		WakeScopedTokensSecretName:      "devbox-wake-scoped-tokens",
+		WakeScopedTokensSecretNamespace: DefaultPrewarmNamespace,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("Validate() rejected valid wake credential scope: %v", err)
+	}
+
+	for name, cfg := range map[string]Config{
+		"wildcard-only allowlist": {
+			InitImage: testInitImage, WakeAuthTokenNamespaces: []string{"*"},
+		},
+		// An empty allowlist is valid configuration: it is the fail-closed
+		// default, which the wake server honours by authorizing no namespace.
+		"fail-closed default with no allowlist": {
+			InitImage: testInitImage, WakeAuthToken: "legacy-token",
+		},
+	} {
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() rejected valid wake credential scope %s: %v", name, err)
+		}
+	}
+
+	for name, cfg := range map[string]Config{
+		"empty allowlist entry": {
+			InitImage:               testInitImage,
+			WakeAuthTokenNamespaces: []string{""},
+		},
+		"allowlist entry with a slash": {
+			InitImage:               testInitImage,
+			WakeAuthTokenNamespaces: []string{"team-a/team-b"},
+		},
+		"allowlist entry with uppercase": {
+			InitImage:               testInitImage,
+			WakeAuthTokenNamespaces: []string{"Team-A"},
+		},
+		"secret name is a path": {
+			InitImage:                  testInitImage,
+			WakeScopedTokensSecretName: "team-a/tokens",
+		},
+		"secret namespace with uppercase": {
+			InitImage:                       testInitImage,
+			WakeScopedTokensSecretNamespace: "Devbox-System",
+		},
+	} {
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate() accepted invalid wake credential scope: %s", name)
+		}
+	}
+}
+
 func TestConfigPrewarmNamespaceOrDefault(t *testing.T) {
 	t.Setenv("DEVBOX_NAMESPACE", "")
 	if got := (Config{}).PrewarmNamespaceOrDefault(); got != DefaultPrewarmNamespace {

@@ -144,8 +144,23 @@ type Config struct {
 	// "0" disables the wake proxy.
 	WakeBindAddress string
 	// WakeAuthToken optionally requires "Authorization: Bearer <token>" on
-	// POST /wake/{namespace}/{name} requests. Empty disables token auth.
+	// POST /wake/{namespace}/{name} requests. Empty disables token auth. Since
+	// namespace scoping landed (issue #121) this legacy token is accepted only
+	// for the namespaces listed in WakeAuthTokenNamespaces.
 	WakeAuthToken string
+	// WakeAuthTokenNamespaces lists the namespaces WakeAuthToken may wake. The
+	// single entry "*" restores cluster-wide behaviour; an empty list means the
+	// legacy token authorizes no namespace (fail-closed). Entries must be "*" or
+	// DNS1123 labels.
+	WakeAuthTokenNamespaces []string
+	// WakeScopedTokensSecretName names a Secret whose keys are namespaces and
+	// whose values are the bearer tokens authorized to wake DevBoxes in that
+	// namespace. Empty disables namespace-scoped credentials.
+	WakeScopedTokensSecretName string
+	// WakeScopedTokensSecretNamespace is the namespace holding
+	// WakeScopedTokensSecretName. Empty makes a configured Secret unreadable,
+	// which authorizes nothing (fail-closed).
+	WakeScopedTokensSecretNamespace string
 	// WakeServiceName, WakeServiceNamespace, and WakeServicePort identify the
 	// ClusterIP Service fronting WakeServer. When set alongside WakeBindAddress,
 	// HTTPRoutes of non-ready autoWake DevBoxes are routed here so incoming HTTP
@@ -1156,6 +1171,29 @@ func (c Config) validateV090Config() error {
 	}
 	if strings.TrimSpace(c.WakeServiceName) != "" && (c.WakeServicePort < 1 || c.WakeServicePort > 65535) {
 		errs = append(errs, fmt.Errorf("invalid wake service port %d: must be between 1 and 65535", c.WakeServicePort))
+	}
+	for i, raw := range c.WakeAuthTokenNamespaces {
+		entry := strings.TrimSpace(raw)
+		if entry == "*" {
+			continue
+		}
+		if entry == "" {
+			errs = append(errs, fmt.Errorf("invalid wake auth token namespace at index %d: entry must not be empty", i))
+			continue
+		}
+		if len(validation.IsDNS1123Label(entry)) > 0 {
+			errs = append(errs, fmt.Errorf("invalid wake auth token namespace %q: must be \"*\" or a DNS1123 label", entry))
+		}
+	}
+	if name := strings.TrimSpace(c.WakeScopedTokensSecretName); name != "" {
+		if nsErrs := validation.IsDNS1123Subdomain(name); len(nsErrs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid wake scoped tokens secret name %q: must be a DNS1123 subdomain", name))
+		}
+	}
+	if ns := strings.TrimSpace(c.WakeScopedTokensSecretNamespace); ns != "" {
+		if nsErrs := validation.IsDNS1123Label(ns); len(nsErrs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid wake scoped tokens secret namespace %q: must be a DNS1123 label", ns))
+		}
 	}
 	for resName, runtimeClass := range c.GPUResources {
 		rName := string(resName)

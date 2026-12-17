@@ -590,6 +590,11 @@ func (h *processHarness) startManager(extraArgs ...string) *managedProcess {
 		"--commit-token-exchange-public-prefixes=public/",
 		"--wake-bind-address=" + wakeAddr,
 		"--wake-auth-token=" + wakeToken,
+		// This suite creates throwaway namespaces with random suffixes after the
+		// manager has started, so it exercises the explicit cluster-wide scope
+		// ("*") that restores the pre-scoping meaning of the legacy token. Scoped
+		// and fail-closed credential behaviour is covered by unit tests.
+		"--wake-auth-token-namespaces=*",
 		"--metering-sink=webhook",
 		"--metering-cluster=e2e-process",
 		"--metering-webhook-url=" + h.meteringServer.server.URL,
