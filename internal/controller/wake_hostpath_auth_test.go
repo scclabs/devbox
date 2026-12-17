@@ -30,12 +30,21 @@ import (
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
 
-// Regression coverage for GitHub issue #120: the host-matched auto-wake path
-// (Gateway-forwarded published DevBox hostnames) used to dispatch straight to
-// handleHTTPWake without ever calling checkAuth, so a client with no
-// Authorization header could wake an autoWake DevBox even when an AuthToken was
-// configured. Every case below drives WakeServer.Handler() directly through
-// httptest with a controller-runtime fake client (no envtest/kind needed).
+// Regression coverage for GitHub issues #120 and #121 on the host-matched
+// auto-wake path (Gateway-forwarded published DevBox hostnames).
+//
+// #120: the host path used to dispatch straight to handleHTTPWake without ever
+// checking the credential, so a client with no Authorization header could wake
+// an autoWake DevBox even when an AuthToken was configured.
+//
+// #121: authenticating alone is not enough — the host path must also consume
+// the namespace-scoped authorization, and it must authorize against the
+// namespace lookupHost resolved the host to (never anything caller-supplied).
+// Otherwise a credential scoped to one namespace could still wake any other
+// tenant's published hostname.
+//
+// Every case below drives WakeServer.Handler() directly through httptest with a
+// controller-runtime fake client (no envtest/kind needed).
 
 const wakeHostAuthToken = "super-secret-token"
 
@@ -65,6 +74,31 @@ func newWakeHostAuthServer(t *testing.T, authToken string) (*WakeServer, client.
 
 	srv := NewWakeServer(fc, fc, testWakeAddr)
 	srv.AuthToken = authToken
+	srv.AccessDomain = testAccessDomain
+	srv.SyncDevBoxHostIndex(box)
+
+	return srv, fc, box, publishedHost(box, testWakePortName, testAccessDomain)
+}
+
+// newWakeHostScopedServer builds a WakeServer whose host index contains a single
+// stopped autoWake DevBox in wakeScopeNSTenantB, together with the
+// namespace-scoped token Secret (keys are namespaces, values are tokens). It
+// exercises the host path under a per-namespace credential rather than the
+// legacy global one.
+func newWakeHostScopedServer(t *testing.T, scoped map[string]string) (*WakeServer, client.Client, *devpilotv1alpha1.DevBox, string) {
+	t.Helper()
+
+	box := wakeScopeStoppedAutoWakeBox("scoped-box", wakeScopeNSTenantB)
+	fc := fake.NewClientBuilder().
+		WithScheme(newOverhaulScheme(t)).
+		WithStatusSubresource(box).
+		WithObjects(box, wakeScopeScopedSecret(scoped)).
+		Build()
+
+	srv := NewWakeServer(fc, fc, testWakeAddr)
+	srv.ScopedTokensSecretName = wakeScopeScopedSecretName
+	srv.ScopedTokensSecretNamespace = wakeScopeOperatorNS
+	srv.ScopedTokensRefreshInterval = -1
 	srv.AccessDomain = testAccessDomain
 	srv.SyncDevBoxHostIndex(box)
 
@@ -144,10 +178,16 @@ func TestWakeHostPathRejectsUnauthenticatedRequests(t *testing.T) {
 // TestWakeHostPathAllowsAuthenticatedWake proves the gate is not a blanket
 // denial: a host-matched browser request carrying the configured bearer token
 // still auto-wakes the stopped DevBox.
+//
+// Since #121 the legacy token is only authorized for the namespaces named in
+// AuthTokenNamespaces, so the happy path must allowlist the namespace the host
+// resolves to (or "*"). Without that allowlist the same request is 403 — see
+// TestWakeHostPathRequiresNamespaceAuthorization.
 func TestWakeHostPathAllowsAuthenticatedWake(t *testing.T) {
 	t.Parallel()
 
 	srv, fc, box, host := newWakeHostAuthServer(t, wakeHostAuthToken)
+	srv.AuthTokenNamespaces = []string{testWakeNS}
 	req := newHostBrowserRequest(host)
 	req.Header.Set("Authorization", "Bearer "+wakeHostAuthToken)
 	rec := httptest.NewRecorder()
@@ -162,6 +202,122 @@ func TestWakeHostPathAllowsAuthenticatedWake(t *testing.T) {
 	}
 	if state := desiredStateOf(t, fc, box); state != devpilotv1alpha1.DesiredStateRunning {
 		t.Fatalf("authenticated host-path wake left DesiredState = %q, want Running", state)
+	}
+}
+
+// TestWakeHostPathRequiresNamespaceAuthorization covers the #121 case on the
+// host path: the credential authenticates but no namespace is authorized for
+// it, so the request is refused with 403 and wakes nothing. The response must
+// not advertise the bearer scheme (403 is not a "retry with a credential"
+// signal) and must not start a wake.
+func TestWakeHostPathRequiresNamespaceAuthorization(t *testing.T) {
+	t.Parallel()
+
+	srv, fc, box, host := newWakeHostAuthServer(t, wakeHostAuthToken)
+	req := newHostBrowserRequest(host)
+	req.Header.Set("Authorization", "Bearer "+wakeHostAuthToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("authenticated host-path wake without an authorized namespace = %d (body %q), want 403",
+			rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+		t.Fatalf("403 WWW-Authenticate = %q, want none (the credential was already accepted)", got)
+	}
+	if !strings.Contains(rec.Body.String(), wakeForbiddenMsg) {
+		t.Fatalf("403 body = %q, want %q", rec.Body.String(), wakeForbiddenMsg)
+	}
+	if strings.Contains(rec.Body.String(), "Waking up DevBox instance") {
+		t.Fatalf("403 body leaked the wake page: %q", rec.Body.String())
+	}
+	assertWakeHostNoSideEffect(t, fc, box)
+}
+
+// TestWakeHostPathScopedTokenCannotWakeAnotherNamespace is the #121
+// cross-namespace case on the host path. The caller holds a syntactically and
+// cryptographically valid scoped token, but it is authorized only for tenant A
+// while the requested Host resolves to a DevBox in tenant B. The request must
+// be refused with 403 (the same status a nonexistent target gets, so the answer
+// does not reveal which namespaces hold DevBoxes), with no side effect on the
+// target. The tenant-B control case at the end proves the refusal comes from
+// the authorization decision, not from the host path being broken.
+func TestWakeHostPathScopedTokenCannotWakeAnotherNamespace(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{name: "token scoped to another namespace", token: wakeScopeTokenA, want: http.StatusForbidden},
+		{name: "unknown token", token: wakeScopeUnknownToken, want: http.StatusUnauthorized},
+		{name: "token scoped to the target namespace", token: wakeScopeTokenB, want: http.StatusServiceUnavailable},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv, fc, box, host := newWakeHostScopedServer(t, map[string]string{
+				wakeScopeNSTenantA: wakeScopeTokenA,
+				wakeScopeNSTenantB: wakeScopeTokenB,
+			})
+			req := newHostBrowserRequest(host)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			if rec.Code != tc.want {
+				t.Fatalf("host-path wake with %s = %d (body %q), want %d",
+					tc.name, rec.Code, rec.Body.String(), tc.want)
+			}
+
+			switch tc.want {
+			case http.StatusForbidden:
+				if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+					t.Fatalf("403 WWW-Authenticate = %q, want none", got)
+				}
+				if !strings.Contains(rec.Body.String(), wakeForbiddenMsg) {
+					t.Fatalf("403 body = %q, want %q", rec.Body.String(), wakeForbiddenMsg)
+				}
+				if strings.Contains(rec.Body.String(), "Waking up DevBox instance") {
+					t.Fatalf("403 body leaked the wake page: %q", rec.Body.String())
+				}
+				assertWakeHostNoSideEffect(t, fc, box)
+			case http.StatusUnauthorized:
+				if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="devbox-wake"` {
+					t.Fatalf("401 WWW-Authenticate = %q, want %q", got, `Bearer realm="devbox-wake"`)
+				}
+				assertWakeHostNoSideEffect(t, fc, box)
+			default:
+				if state := desiredStateOf(t, fc, box); state != devpilotv1alpha1.DesiredStateRunning {
+					t.Fatalf("authorized host-path wake left DesiredState = %q, want Running", state)
+				}
+			}
+		})
+	}
+}
+
+// assertWakeHostNoSideEffect pins that a refused host-path request never
+// reached the wake path: the target is still Stopped and carries no
+// last-active annotation, i.e. the denial was decided without any Kubernetes
+// write (and, being decided before the target is read, without revealing
+// whether it exists).
+func assertWakeHostNoSideEffect(t *testing.T, fc client.Client, box *devpilotv1alpha1.DevBox) {
+	t.Helper()
+
+	if state := desiredStateOf(t, fc, box); state != devpilotv1alpha1.DesiredStateStopped {
+		t.Fatalf("refused host-path request changed DesiredState to %q, want Stopped", state)
+	}
+	got := &devpilotv1alpha1.DevBox{}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(box), got); err != nil {
+		t.Fatalf("get devbox: %v", err)
+	}
+	if _, ok := got.Annotations[devpilotv1alpha1.AnnotationLastActive]; ok {
+		t.Fatalf("refused host-path request gained %s annotation, want no side effect",
+			devpilotv1alpha1.AnnotationLastActive)
 	}
 }
 

@@ -1345,6 +1345,9 @@ func TestWakeServerAuthCoalescingWatchAndDebounce(t *testing.T) {
 
 	srv := NewWakeServer(fc, fc, ":0")
 	srv.AuthToken = "super-secret-token"
+	// The legacy token is authoritative only for the namespaces it is scoped to
+	// (issue #121); without an allowlist entry it authorizes nothing.
+	srv.AuthTokenNamespaces = []string{overhaulNS}
 	h := srv.Handler()
 	path := fmt.Sprintf("/wake/%s/%s", overhaulNS, overhaulBoxName)
 

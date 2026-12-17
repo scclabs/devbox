@@ -68,6 +68,16 @@ spec:
           - --devbox-init-image=devbox-init:latest
           # Optional; set to enable DevBoxCommit build Jobs.
           # - --devbox-commit-image=devbox-commit:latest
+          # Optional; set to enable the auto-wake proxy. The wake credential is
+          # namespace-scoped (issue #121): a legacy --wake-auth-token authorizes
+          # only the namespaces listed in --wake-auth-token-namespaces ("*"
+          # restores cluster-wide behaviour, empty denies every namespace), and
+          # --wake-scoped-tokens-secret-name names a Secret whose keys are
+          # namespaces with their own bearer tokens as values.
+          # - --wake-bind-address=:8082
+          # - --wake-auth-token-namespaces=team-a,team-b
+          # - --wake-scoped-tokens-secret-name=devbox-wake-scoped-tokens
+          # - --wake-scoped-tokens-secret-namespace=devbox-system
         image: controller:latest
         name: manager
         env:

@@ -35,6 +35,7 @@ const (
 func TestManagerFlagsDefaultsAndNewHardeningFlags(t *testing.T) {
 	t.Setenv("DEVBOX_WAKE_AUTH_TOKEN", "")
 	t.Setenv("WAKE_AUTH_TOKEN", "")
+	t.Setenv("DEVBOX_NAMESPACE", "")
 
 	fs := flag.NewFlagSet("manager", flag.ContinueOnError)
 	var flags managerFlags
@@ -127,6 +128,92 @@ func TestResolveWakeAuthTokenPrecedence(t *testing.T) {
 	t.Setenv("DEVBOX_WAKE_AUTH_TOKEN", "")
 	if got := resolveWakeAuthToken(""); got != "legacy-env" {
 		t.Fatalf("WAKE_AUTH_TOKEN fallback = %q, want legacy-env", got)
+	}
+}
+
+func TestManagerFlagsWakeCredentialScope(t *testing.T) {
+	t.Setenv("DEVBOX_NAMESPACE", "")
+
+	// Defaults: no legacy allowlist (fail-closed) and no scoped token Secret.
+	fs := flag.NewFlagSet("manager-wake-defaults", flag.ContinueOnError)
+	var defaults managerFlags
+	defaults.bind(fs)
+	if err := fs.Parse([]string{testInitImageArg}); err != nil {
+		t.Fatalf("Parse(wake defaults) error = %v", err)
+	}
+	cfg, err := defaults.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig(wake defaults) error = %v", err)
+	}
+	if len(cfg.WakeAuthTokenNamespaces) != 0 {
+		t.Fatalf("default WakeAuthTokenNamespaces = %v, want empty (fail-closed)", cfg.WakeAuthTokenNamespaces)
+	}
+	if cfg.WakeScopedTokensSecretName != "" || cfg.WakeScopedTokensSecretNamespace != "" {
+		t.Fatalf("default scoped token Secret = (%q, %q), want empty",
+			cfg.WakeScopedTokensSecretName, cfg.WakeScopedTokensSecretNamespace)
+	}
+
+	// Explicit flags: the allowlist is trimmed and de-duplicated, and the
+	// scoped token Secret keeps its explicit namespace.
+	fs2 := flag.NewFlagSet("manager-wake-scope", flag.ContinueOnError)
+	var scoped managerFlags
+	scoped.bind(fs2)
+	if err := fs2.Parse([]string{
+		testInitImageArg,
+		"--wake-auth-token-namespaces=team-a,team-b, team-a",
+		"--wake-scoped-tokens-secret-name=devbox-wake-scoped-tokens",
+		"--wake-scoped-tokens-secret-namespace=devbox-system",
+	}); err != nil {
+		t.Fatalf("Parse(wake scope) error = %v", err)
+	}
+	cfg2, err := scoped.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig(wake scope) error = %v", err)
+	}
+	if !slices.Equal(cfg2.WakeAuthTokenNamespaces, []string{"team-a", "team-b"}) {
+		t.Fatalf("WakeAuthTokenNamespaces = %v, want [team-a team-b]", cfg2.WakeAuthTokenNamespaces)
+	}
+	if cfg2.WakeScopedTokensSecretName != "devbox-wake-scoped-tokens" ||
+		cfg2.WakeScopedTokensSecretNamespace != "devbox-system" {
+		t.Fatalf("scoped token Secret = (%q, %q), want (devbox-wake-scoped-tokens, devbox-system)",
+			cfg2.WakeScopedTokensSecretName, cfg2.WakeScopedTokensSecretNamespace)
+	}
+}
+
+func TestWakeScopedTokensSecretNamespaceFollowsOperatorNamespace(t *testing.T) {
+	t.Setenv("DEVBOX_NAMESPACE", "operator-ns")
+
+	fs := flag.NewFlagSet("manager", flag.ContinueOnError)
+	var flags managerFlags
+	flags.bind(fs)
+	if err := fs.Parse([]string{testInitImageArg, "--wake-scoped-tokens-secret-name=wake-scoped-tokens"}); err != nil {
+		t.Fatalf("Parse(scoped tokens) error = %v", err)
+	}
+	cfg, err := flags.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig(scoped tokens) error = %v", err)
+	}
+	if cfg.WakeScopedTokensSecretNamespace != "operator-ns" {
+		t.Fatalf("WakeScopedTokensSecretNamespace = %q, want DEVBOX_NAMESPACE fallback %q",
+			cfg.WakeScopedTokensSecretNamespace, "operator-ns")
+	}
+
+	fs2 := flag.NewFlagSet("manager-explicit", flag.ContinueOnError)
+	var explicit managerFlags
+	explicit.bind(fs2)
+	if err := fs2.Parse([]string{
+		testInitImageArg,
+		"--wake-scoped-tokens-secret-name=wake-scoped-tokens",
+		"--wake-scoped-tokens-secret-namespace=platform-system",
+	}); err != nil {
+		t.Fatalf("Parse(explicit scoped tokens namespace) error = %v", err)
+	}
+	cfg2, err := explicit.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig(explicit scoped tokens namespace) error = %v", err)
+	}
+	if cfg2.WakeScopedTokensSecretNamespace != "platform-system" {
+		t.Fatalf("WakeScopedTokensSecretNamespace = %q, want explicit flag value", cfg2.WakeScopedTokensSecretNamespace)
 	}
 }
 
