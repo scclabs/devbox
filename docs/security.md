@@ -26,8 +26,10 @@
 - **TCP 端口**：配置 `--access-tcp-gateway`（可选 `--access-tcp-section`）后，Operator 为 `protocol: TCP` 端口创建 Gateway API `v1alpha2` `TCPRoute`，并通过 `--access-tcp-host` / `--access-tcp-public-port`（留空时自动读取对应 `Gateway` 对象的 `status.addresses[0]` 与匹配监听器端口，仍为空时按需回退至 `access.domain` 派生主机名）在 `status.endpoints.ports` 发布 `tcp://<host>[:<port>]`。
 - **端口可见性与网关鉴权（`visibility` / `auth`）**：每个 HTTP/gRPC 端口支持通过 `access.ports[].auth.mode`（`Basic` 或 `Bearer`）按需启用网关私有鉴权（存在即启用），控制器自动下发 `auth.scclabs.dev/mode`、`auth.scclabs.dev/secret`、`auth.scclabs.dev/strip-authorization` 至对应 `HTTPRoute`/`GRPCRoute`（省略 `secretRef` 时自动生成每端口独立的受管随机凭据 Secret `<devbox>-port-<portName>-auth`），供外部网关 `ext_authz`（如 `scclabs/gateway-authz`）以跨网关一致的方式执行鉴权；同时继续透传 `devbox.scclabs.dev/visibility` 注解以兼容既有网关策略。
 - **Scale-to-Zero Auto-Wake**：当 `spec.access.autoWake: true`（或由 `DevBoxTemplate` 继承）时，控制器在共享 Service 及所有生成的 `HTTPRoute`/`GRPCRoute`/`TCPRoute`/`SSHRoute` 上写入 `devbox.scclabs.dev/auto-wake: "true"`。启用 `--wake-bind-address`（Helm `wake.enabled: true`）后，管理器对外暴露内部唤醒服务 `<fullname>-wake`：
-  - `GET /healthz`：存活探针。
+  - `GET /healthz`：存活探针，是唤醒服务上**唯一免鉴权**的路由。
   - **`POST /wake/{namespace}/{name}[?wait=true&timeout=120s]`**（严格仅接受 `POST`，`GET` 返回 `405 Method Not Allowed`；超时上限钳制至 `300s`，支持可选 Bearer Token 鉴权 `DEVBOX_WAKE_AUTH_TOKEN`、按 IP/实例令牌桶限流、并发去重 singleflight 与 Informer Watch 就绪唤醒）：对未开启 `autoWake` 的实例严格 fail-closed 返回 `403`；对已停机实例通过 SSA 置为 `Running` 并刷新 `devbox.scclabs.dev/last-active`，返回 `200`（Ready）/ `202`（Starting）/ `503`（Failed 或超时）JSON 响应。生产环境建议开启 `wake.authTokenSecretName` 与 `wake.networkPolicy.enabled=true` 将入站严格收敛至网关命名空间。
+  - **主机名路径（HTTPRoute Auto-Wake，浏览器/客户端直连）**：DevBox 非就绪或停机时，控制器把已发布主机名 `<port>-<devbox>-<namespace>-<hash>.<domain>` 的 `HTTPRoute`/`GRPCRoute` 后端切到 `<fullname>-wake`，因此直接访问主机名的流量同样落到唤醒服务并触发唤醒。该路径与 `/wake` **共用同一道前置门禁**：先按调用方 IP 令牌桶限流，再校验 `Authorization: Bearer <DEVBOX_WAKE_AUTH_TOKEN>`；凭据缺失或不符时返回 `401`（附 `WWW-Authenticate: Bearer realm="devbox-wake"`）**并且不触发任何唤醒**（`spec.desiredState` 保持不变，实例仍为 `Stopped`），既不返回唤醒页也不回显实例状态。`wake.enabled` 默认 `false`，未部署网关时该路径不存在。
+  - **运维前提：浏览器不会携带 `Authorization` 头。** HTTP 导航、`fetch`/XHR 与 WebSocket 握手都不会自动附带凭据，因此同时启用 `wake.authTokenSecretName` 与 `spec.access.autoWake: true` 时，**前置网关必须负责在转发至 `<fullname>-wake` 的请求上注入 `Authorization: Bearer <token>`**（由网关注入而非用户浏览器提供，例如网关侧凭据注入/`ext_authz` 插件，与 `sshgw` 通过 `autoWake.authTokenSecretName` 注入头部的做法一致）。否则自动唤醒会按 fail-closed 退化为 `401`，用户看到的是未授权响应而非自动刷新唤醒页——即「配了 token 就没有浏览器自动唤醒」。若没有可注入凭据的网关，应二选一：不设置 `wake.authTokenSecretName`（依赖 `wake.networkPolicy.enabled=true` 把入站收敛到网关命名空间作为补偿控制），或接受唤醒仅能经网关/CLI 显式 `POST /wake/{namespace}/{name}` 触发。
 
 DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行启动的服务只要监听 `0.0.0.0` 并通过 `access.ports` 暴露即可访问。Token / 密码由用户进程自行管理。
 
@@ -46,7 +48,7 @@ DevBox 不内置 JupyterLab 或任何 Web 服务；镜像或启动命令自行�
 | `--access-ssh-section` | `access.sshSection` | SSH 绑定的 `SSHGateway` listener（`sectionName`）；空则绑定所有兼容监听器 |
 | `--access-ssh-host` | `access.sshHost` | 覆盖发布的 SSH 地址；空则优先取 `SSHRoute.status.parents[].endpoint`，再回退 `SSHGateway.status.addresses[0]` |
 | `--ssh-gateway-trusted-keys` | `access.sshTrustedKeys` | 网关身份公钥源（`secret/<ns>/<name>`、`configmap/<ns>/<name>` 或 `<ns>/<name>`）；留空时自动发现 `<ssh-gateway-ns>/sshgw-identity` Secret 并同步轮换 |
-| `--wake-bind-address=:8082` / `DEVBOX_WAKE_AUTH_TOKEN` | `wake.enabled` / `wake.port` / `wake.authTokenSecretName` / `wake.networkPolicy` | 启动 `POST`-only Auto-Wake 代理、Bearer Token 鉴权（由 Secret 环境变量注入）与可选 `<fullname>-wake` NetworkPolicy |
+| `--wake-bind-address=:8082` / `DEVBOX_WAKE_AUTH_TOKEN` | `wake.enabled` / `wake.port` / `wake.authTokenSecretName` / `wake.networkPolicy` | 启动 Auto-Wake 代理（`POST /wake/{namespace}/{name}` 与主机名路径，仅 `/healthz` 免鉴权）、Bearer Token 鉴权（由 Secret 环境变量注入，主机名路径同样校验）与可选 `<fullname>-wake` NetworkPolicy |
 
 - 路由以 SSA（`fieldManager: devbox`）写入，带指向 DevBox 的 controller OwnerReference 与 `devbox.scclabs.dev/devbox` 标签；删除端口或关闭 SSH 时只清理自有路由。
 - 配置了任一网关时，Operator 是 `status.endpoints` 的唯一写者，且每个地址都来自它实际 apply 成功的路由；未配置网关时完全不碰该字段。

@@ -65,7 +65,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `networkPolicy.tenant.gatewayNamespaces` / `gatewayPodSelector` / `blockedCIDRs` / `allowedInternalCIDRs` / `allowedEgressNamespaces` / `skipNamespaceLabelKeys` | `[]` / `{}` / `[]` / `[]` / `[]` / `[]` | `--tenant-netpol-gateway-namespaces` / `--tenant-netpol-gateway-pod-selector` / `--tenant-netpol-blocked-cidrs` / `--tenant-netpol-allowed-internal-cidrs` / `--tenant-netpol-allowed-egress-namespaces` / `--tenant-netpol-skip-namespace-label-keys`（混合集群中可通过 `skipNamespaceLabelKeys` 指定已由外部网络策略接管的命名空间标签键，控制器将跳过并清理该命名空间下的受管 `<name>-netpol`，同时在 `ciliumNodeLocalDNS` 中排除这些命名空间） |
 | `networkPolicy.tenant.ciliumNodeLocalDNS.enabled` | `false` | 仅在 `networkPolicy.tenant.enabled: true` 且集群具备 `cilium.io/v2` `CiliumClusterwideNetworkPolicy` CRD 时生效；渲染仅放行带 `app.kubernetes.io/managed-by=devbox` 与 `devbox.scclabs.dev/devbox` 标签 Pod 访问本机 `host` 实体 UDP/TCP `53` 端口的策略，以兼容 Cilium + NodeLocal DNSCache（如 `169.254.25.10:53`） |
 | `wake.enabled` / `wake.port` / `wake.service.port` | `false` / `8082` / `8082` | 启用 Scale-to-Zero 自动唤醒代理（`--wake-bind-address=:8082`，仅接受 `POST /wake/{namespace}/{name}`）并创建 ClusterIP Service `<fullname>-wake` |
-| `wake.authTokenSecretName` / `wake.authTokenSecretKey` | `""` / `"token"` | 从操作命名空间 Secret 注入 `DEVBOX_WAKE_AUTH_TOKEN` 环境变量（不经 CLI 参数暴露）开启 Bearer Token 鉴权 |
+| `wake.authTokenSecretName` / `wake.authTokenSecretKey` | `""` / `"token"` | 从操作命名空间 Secret 注入 `DEVBOX_WAKE_AUTH_TOKEN` 环境变量（不经 CLI 参数暴露）开启 Bearer Token 鉴权；`POST /wake/{namespace}/{name}` 与主机名自动唤醒路径均需该 token（浏览器不携带 `Authorization`，须由前置网关注入，否则自动唤醒 fail-closed 返回 `401`） |
 | `wake.networkPolicy.enabled` / `allowedNamespaces` | `false` / `[]` | 渲染 `<fullname>-wake` `NetworkPolicy`，仅允许 `allowedNamespaces` 命名空间访问 `wake.port`（空列表时对 `wake.port` fail-closed） |
 | `admissionPolicy.nri.enabled` / `exemptUsers` | `false` / `[]` | K8s ≥ 1.30 `ValidatingAdmissionPolicy`，禁止非控制器主体在 Pod `CREATE`/`UPDATE` 中新增、篡改或移除 `overlay/docker/resview.nri.scclabs.dev/*` 注解；`UPDATE` 时若既有 NRI 注解保持不变则自动放行（兼容 Kueue 解除 `schedulingGates`、VPA 等系统控制器，无需额外配置 `exemptUsers`） |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |
@@ -159,7 +159,7 @@ extraArgs:
 | `--enable-rdma` / `--rdma-resources` / `--rdma-allowed-networks` | `false` / `rdma/hca` / 空 | 开启 RDMA 支持、RDMA 扩展资源名列表及允许透传的 Multus NAD 白名单 |
 | `--diagnostics-interval` | `0` | 周期性容器内诊断采样间隔（如 `5m`），`0` 关闭 |
 | `--wake-bind-address` | 空 | Auto-Wake HTTP 代理监听地址（如 `:8082`），空或 `0` 关闭 |
-| `--wake-auth-token` | 空 | 可选 `POST /wake` Bearer Token；为空时回退环境变量 `DEVBOX_WAKE_AUTH_TOKEN`（或 `WAKE_AUTH_TOKEN`）。Helm 通过 `Secret` 环境变量注入，切勿在参数中明文传递 |
+| `--wake-auth-token` | 空 | 可选 Bearer Token，作用于所有可触发唤醒的路由（`POST /wake` 与命中已发布主机名的自动唤醒路径；`GET /healthz` 除外）；浏览器导航不携带 `Authorization`，配置后须由前置网关注入。为空时回退环境变量 `DEVBOX_WAKE_AUTH_TOKEN`（或 `WAKE_AUTH_TOKEN`）。Helm 通过 `Secret` 环境变量注入，切勿在参数中明文传递 |
 | `--prewarm-namespace` | 空 | 回退 `DEVBOX_NAMESPACE`，再回退 `devbox-system` |
 | `--prepull-threshold` | `20Gi` | `0` 关闭自动预拉取 |
 | `--freeze-csi-drivers` | `loop.csi.scclabs.dev` | 支持 `consistency: Freeze` 宿主机冻结的 CSI 驱动（已移除旧默认 `loop.devbox.scclabs.dev`） |
@@ -241,6 +241,7 @@ extraArgs:
   - **自定义 CA**：保持 `webhook.certManager.enabled=false`，预先创建包含 `tls.crt`/`tls.key` 的 Secret（`webhook.secretName`），并通过 `webhook.caBundle` 传入 base64 编码的 PEM CA。
 - **内置 Prometheus `ServiceMonitor`**：开启 `metrics.enabled=true` 与 `metrics.serviceMonitor.enabled=true` 即可渲染 `monitoring.coreos.com/v1` `ServiceMonitor`，可通过 `metrics.serviceMonitor.labels` 匹配 Prometheus 实例的 `serviceMonitorSelector`。`insecureSkipVerify` 默认为 `null`：当 `tlsConfig` 提供 `ca` 或 `caFile` 时自动切换为 `false`，否则回退 `true`；生产环境携带 `bearerTokenFile` 时强烈建议配置 CA 证书并校验证书链，避免将 Bearer Token 发送给未经校验的服务端。
 - **内置 Scale-to-Zero Auto-Wake**：开启 `wake.enabled=true` 后，控制器在 `wake.port`（默认 `8082`）启动唤醒代理，Chart 同步创建 ClusterIP Service `<fullname>-wake`（端口 `wake.service.port`，默认 `8082`），供内部网关/入口调用 `POST /wake/{namespace}/{name}` 与 `GET /healthz`。生产环境建议同时配置 `wake.authTokenSecretName`（经 `DEVBOX_WAKE_AUTH_TOKEN` 环境变量注入）与 `wake.networkPolicy.enabled=true`（将 `wake.networkPolicy.allowedNamespaces` 限定为网关命名空间）。
+- **Auto-Wake 主机名的浏览器自动唤醒需要网关注入凭据**：DevBox 非就绪时网关会把已发布主机名的路由后端切到 `<fullname>-wake`，该路径与 `POST /wake` 共用同一道门禁（先按 IP 限流、再校验 `Authorization: Bearer`），凭据不符即 `401` 且不唤醒实例。浏览器导航、`fetch`/XHR 与 WebSocket 握手都不会自动携带 `Authorization`，因此同时开启 `wake.authTokenSecretName` 与 `spec.access.autoWake` 时，**必须由前置网关在转发至唤醒服务的请求上注入 `Authorization: Bearer <token>`**（网关注入/`ext_authz`，做法与 `sshgw.autoWake.authTokenSecretName` 相同）；否则浏览器自动唤醒会 fail-closed 退化为 `401`，此时应改为不配置 token（用 `wake.networkPolicy` 收敛入站作为补偿控制），或仅经网关/CLI 显式 `POST /wake/{namespace}/{name}` 触发唤醒。`GET /healthz` 不受影响，始终免鉴权。
 - **CRD 升级**：Chart 把 CRD 放在 `crds/`：Helm 只在首次安装时创建，**升级不会更新，卸载也不会删除**。升级包含 CRD 变更的版本时，须先执行 `kubectl apply -f config/crd/bases/`（或 `kubectl apply --server-side -f charts/devbox/crds/`）。
 - **本地部署**：
 

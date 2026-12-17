@@ -472,13 +472,22 @@ func (s *WakeServer) Start(ctx context.Context) error {
 }
 
 // Handler returns the HTTP handler serving /healthz, /wake/{namespace}/{name},
-// and host-matched HTTPRoute auto-wake traffic for non-ready DevBoxes.
+// and host-matched HTTPRoute auto-wake traffic for non-ready DevBoxes. Every
+// route that can trigger a wake passes the guardRequester gate (per-caller-IP
+// rate limit, then the bearer token check); only /healthz is exempt.
 func (s *WakeServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/wake/{namespace}/{name}", s.handleWake)
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if target, ok := s.lookupHost(req.Host); ok {
+			// Host-matched traffic is forwarded here by the Gateway for published
+			// DevBox hostnames, so it must clear the same pre-auth gate as
+			// /wake; otherwise a configured AuthToken would be bypassed by any
+			// client able to resolve and reach the hostname.
+			if !s.guardRequester(w, req) {
+				return
+			}
 			s.handleHTTPWake(w, req, target)
 			return
 		}
@@ -530,6 +539,10 @@ func (s *WakeServer) limiters() (*lruRateLimiter, *lruRateLimiter) {
 }
 
 func (s *WakeServer) checkAuth(req *http.Request) bool {
+	// want == "" deliberately allows every caller: selecting a token is the
+	// only deployment-level switch, so a cluster that never configures one keeps
+	// the historical unauthenticated behaviour. TODO(#121): make this fail
+	// closed (refuse to serve wake routes at all) instead of failing open.
 	want := strings.TrimSpace(s.AuthToken)
 	if want == "" {
 		return true
@@ -549,6 +562,31 @@ func callerIP(req *http.Request) string {
 		return host
 	}
 	return strings.TrimSpace(req.RemoteAddr)
+}
+
+// guardRequester applies the pre-authentication gate shared by every
+// wake-triggering route (/wake/{namespace}/{name} and host-matched auto-wake
+// traffic). The per-caller-IP rate limit runs before the token check, as in
+// handleWake, so unauthenticated request floods or brute-force probes are
+// bounded before any credential comparison happens. It writes the denial
+// response itself and reports whether the request may proceed. Routes that must
+// stay reachable without credentials (e.g. /healthz) never call it.
+func (s *WakeServer) guardRequester(w http.ResponseWriter, req *http.Request) bool {
+	ipLim, _ := s.limiters()
+	if !ipLim.Allow(callerIP(req), timeNow()) {
+		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
+			Message: wakeRateLimitMsg,
+		})
+		return false
+	}
+	if !s.checkAuth(req) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="devbox-wake"`)
+		writeWakeJSON(w, http.StatusUnauthorized, WakeResponse{
+			Message: "unauthorized",
+		})
+		return false
+	}
+	return true
 }
 
 func (s *WakeServer) handleHealthz(w http.ResponseWriter, req *http.Request) {
@@ -575,20 +613,7 @@ func (s *WakeServer) handleWake(w http.ResponseWriter, req *http.Request) {
 
 	// Rate-limit by caller IP before auth so unauthenticated request floods
 	// or brute-force probes are bounded.
-	ipLim, boxLim := s.limiters()
-	now := timeNow()
-	if !ipLim.Allow(callerIP(req), now) {
-		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
-			Message: wakeRateLimitMsg,
-		})
-		return
-	}
-
-	if !s.checkAuth(req) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="devbox-wake"`)
-		writeWakeJSON(w, http.StatusUnauthorized, WakeResponse{
-			Message: "unauthorized",
-		})
+	if !s.guardRequester(w, req) {
 		return
 	}
 
@@ -611,6 +636,9 @@ func (s *WakeServer) handleWake(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Per-DevBox bucket, applied after the caller IP bucket in guardRequester.
+	_, boxLim := s.limiters()
+	now := timeNow()
 	if !boxLim.Allow(namespace+"/"+name, now) {
 		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
 			Namespace: namespace,
@@ -947,9 +975,12 @@ func (s *WakeServer) handleHTTPWake(w http.ResponseWriter, req *http.Request, ta
 		return
 	}
 
-	ipLim, boxLim := s.limiters()
+	// The per-caller-IP bucket already ran in guardRequester (before auth);
+	// only the per-DevBox bucket is charged here so host-matched traffic is not
+	// rate-limited twice for a single request.
+	_, boxLim := s.limiters()
 	now := timeNow()
-	if !ipLim.Allow(callerIP(req), now) || !boxLim.Allow(target.Namespace+"/"+target.Name, now) {
+	if !boxLim.Allow(target.Namespace+"/"+target.Name, now) {
 		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
 			Namespace: target.Namespace,
 			Name:      target.Name,
