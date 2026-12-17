@@ -302,7 +302,10 @@ func (f *managerFlags) bindAccessFlags(fs *flag.FlagSet) {
 		"HTTP listen address for the DevBox auto-wake proxy (e.g. :8082). "+
 			"Empty or 0 disables the wake proxy.")
 	fs.StringVar(&f.wakeAuthToken, "wake-auth-token", "",
-		"Optional bearer token required on POST /wake requests. Falls back to DEVBOX_WAKE_AUTH_TOKEN "+
+		"Optional bearer token required on every wake-triggering route: POST /wake requests "+
+			"and host-matched published-hostname traffic (GET /healthz stays unauthenticated). "+
+			"Browsers never send Authorization on navigation, so with a token configured the "+
+			"fronting gateway must inject it. Falls back to DEVBOX_WAKE_AUTH_TOKEN "+
 			"(or WAKE_AUTH_TOKEN) when empty. Empty disables token authentication.")
 	fs.StringVar(&f.wakeServiceName, "wake-service-name", "",
 		"ClusterIP Service name fronting the auto-wake proxy for HTTPRoute auto-wake switching. "+

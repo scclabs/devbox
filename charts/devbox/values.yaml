@@ -177,7 +177,11 @@ networkPolicy:
       enabled: false
 
 # Scale-to-Zero auto-wake HTTP proxy for DevBoxes with spec.access.autoWake=true.
-# Serves GET /healthz and POST /wake/{namespace}/{name} when enabled.
+# Serves GET /healthz (the only unauthenticated route) and POST
+# /wake/{namespace}/{name} when enabled, and also handles host-matched
+# auto-wake traffic: while a DevBox is not ready the Gateway switches the
+# backend of its published hostname route to this service, so requests that
+# reach a published hostname wake the instance through the same gate.
 wake:
   enabled: false
   port: 8082
@@ -189,6 +193,17 @@ wake:
   # Optional Secret in the operator namespace containing the bearer token
   # required on POST /wake requests. Injected via DEVBOX_WAKE_AUTH_TOKEN
   # environment variable (never passed via CLI args).
+  #
+  # The token guards the host-matched auto-wake path too: a request whose Host
+  # matches a published DevBox hostname is rejected with 401 and does NOT wake
+  # the instance unless it carries this token. Browsers never attach an
+  # Authorization header to navigations, fetch/XHR or WebSocket handshakes, so
+  # when this is set together with spec.access.autoWake=true the fronting
+  # Gateway MUST inject "Authorization: Bearer <token>" on requests it forwards
+  # to the wake Service (gateway-side credential injection, as sshgw does via
+  # its autoWake.authTokenSecretName). Otherwise auto-wake fails closed: users
+  # get a 401 instead of the auto-refresh waking page. Leave this empty and
+  # rely on wake.networkPolicy for confinement if no gateway can inject it.
   authTokenSecretName: ""
   authTokenSecretKey: "token"
   # Optional NetworkPolicy selecting manager pods so TCP ingress on wake.port

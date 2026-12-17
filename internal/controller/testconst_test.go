@@ -47,4 +47,5 @@ const (
 	testScratchVolName        = "scratch"
 	testCommitSystemCredsFile = "/etc/devbox/commit-push/.dockerconfigjson"
 	testAllowedNSRepoPattern  = "cr.example.com/{namespace}/"
+	testWakeHealthzBody       = "ok\n"
 )

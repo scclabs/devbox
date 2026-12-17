@@ -30,7 +30,7 @@ DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1al
 | `DevBoxCommitReconciler` | VolumeSnapshot、只读克隆 PVC、隔离构建 Job、可选 Rebase、凭证隔离 |
 | `DevBoxOperationReconciler` | 一次性运维操作（`Restart` / `ResetRootDisk` / `Rebase` / `RestoreRootDisk` / `Snapshot`） |
 | `ImagePrewarmReconciler` | 集群级 0-GPU 分批镜像预热与哨兵 Pod |
-| `WakeServer`（可选） | `--wake-bind-address` 启用的 Scale-to-Zero HTTP 唤醒代理（`GET /healthz`、`POST /wake/{namespace}/{name}`，支持 Bearer Token 鉴权、限流与 Watch 唤醒） |
+| `WakeServer`（可选） | `--wake-bind-address` 启用的 Scale-to-Zero HTTP 唤醒代理（`GET /healthz` 与 `POST /wake/{namespace}/{name}`，以及网关切后端后命中已发布主机名的自动唤醒路径；支持 Bearer Token 鉴权、限流与 Watch 唤醒） |
 | `DevBoxStateCollector` + Metrics | 基于 Informer 增量事件维护的 O(1) Prometheus Collector（抓取零 `List()` / `DeepCopy()`），暴露实例、资源分配（含模板默认值）、预热、启动耗时、生命周期与 Commit 业务指标 |
 
 **选择 OverlayFS + 块存储的原因**：容器初始 `/` 本身已是一层内核 overlay（`s_stack_depth=1`），把容器初始 `/` 作为只读 `lowerdir`、PVC 上的 `upper/` 作为可写层再叠一层，`s_stack_depth=2` 恰好等于 Linux 的 `FILESYSTEM_MAX_STACK_DEPTH`，因此获得内核原生读写与 page cache 性能，无 FUSE 开销、无守护进程单点故障。共享文件系统（NFS / CephFS / VAST NFS）不支持 `trusted.overlay.*` xattr 与 `RENAME_WHITEOUT`，不能作为原生 overlay 的 `upperdir`；只有共享存储的集群可外挂 [loop-csi](#共享存储根盘)。

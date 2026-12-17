@@ -102,7 +102,7 @@ func TestWakeServerHealthzValidationAndConcurrency(t *testing.T) {
 	// Healthz GET, HEAD, and disallowed POST.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, testWakeHealthzPath, nil))
-	if rec.Code != http.StatusOK || rec.Body.String() != "ok\n" {
+	if rec.Code != http.StatusOK || rec.Body.String() != testWakeHealthzBody {
 		t.Fatalf("GET /healthz = (%d, %q), want (200, ok\\n)", rec.Code, rec.Body.String())
 	}
 
@@ -569,7 +569,7 @@ func TestWakeServerHTTPAutoWakeAndProxy(t *testing.T) {
 	ctrlReq := httptest.NewRequest(http.MethodGet, testWakeHealthzPath, nil)
 	ctrlRec := httptest.NewRecorder()
 	h.ServeHTTP(ctrlRec, ctrlReq)
-	if ctrlRec.Code != http.StatusOK || ctrlRec.Body.String() != "ok\n" {
+	if ctrlRec.Code != http.StatusOK || ctrlRec.Body.String() != testWakeHealthzBody {
 		t.Fatalf("control-plane /healthz = (%d, %q), want (200, ok\\n)", ctrlRec.Code, ctrlRec.Body.String())
 	}
 }
