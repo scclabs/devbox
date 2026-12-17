@@ -1,6 +1,8 @@
 # Build the devbox-commit streaming image builder
-# Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.26
-ARG BASE_IMAGE=golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
+# Override BASE_IMAGE to build from another registry, e.g. docker.io/library/golang:1.26.12
+# The tag must stay on the patch line that fixes the Go standard library
+# advisories govulncheck gates on; go.mod's `go` directive pins the same one.
+ARG BASE_IMAGE=golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
