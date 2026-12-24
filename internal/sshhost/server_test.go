@@ -1901,10 +1901,14 @@ func (w *slowChunkWriter) Write(p []byte) (int, error) {
 func TestRunPipedCommandDrainsCompletelyUnderSlowConsumer(t *testing.T) {
 	const testPOSIXShell = "/bin/sh"
 	// Produce >100 KiB (multiple 32 KiB chunks) and exit immediately while the
-	// writer sleeps 75ms per chunk (> old 50ms fixed drain cutoff).
+	// writer sleeps 75ms per chunk (> old 50ms fixed drain cutoff). Read from a
+	// temp file rather than env to stay well below Linux MAX_ARG_STRLEN (128 KiB).
 	payload := strings.Repeat("0123456789abcdef", 8192) // 128 KiB
-	cmd := exec.Command(testPOSIXShell, "-c", "printf '%s' \"$PAYLOAD\"")
-	cmd.Env = append(os.Environ(), "PAYLOAD="+payload)
+	payloadPath := filepath.Join(t.TempDir(), "payload.txt")
+	if err := os.WriteFile(payloadPath, []byte(payload), 0o600); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	cmd := exec.Command(testPOSIXShell, "-c", `cat "$1"`, "_", payloadPath)
 	slowOut := &slowChunkWriter{delay: 75 * time.Millisecond}
 	var errBuf bytes.Buffer
 	if err := runPipedCommand(context.Background(), cmd, Config{}, bytes.NewReader(nil), slowOut, &errBuf, nil); err != nil {
