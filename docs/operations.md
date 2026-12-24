@@ -30,7 +30,8 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 | `kubectl devbox restore <name> --snapshot <snap> [--wait]` | 从快照回滚已停机/失败 DevBox 的根盘 |
 | `kubectl devbox clone <src> <dst> --snapshot <snap> [--image <img>] [--stopped] [--wait]` | 基于源实例与快照 CoW 克隆新 DevBox，自动锁定 `source.status.activeImageDigest` |
 | `kubectl devbox commit <name> --repo <reg/proj/repo> --tag <tag> [--consistency ...] [--rebase] [--wait]` | 发起镜像固化并打印推送摘要与完整镜像地址 |
-| `kubectl devbox ssh <name> [--port-forward] [--write-ssh-config] [-- <ssh-args>]` | 通过网关或自动 `port-forward` 登录；`--write-ssh-config` 幂等写入 `~/.ssh/config`（`Host devbox.<namespace>.<name>`）供 VS Code / Cursor / JetBrains Remote-SSH 直连 |
+| `kubectl devbox ssh <name> [--port-forward] [--write-ssh-config] [-- <ssh-args>]` | 通过网关或自动 `port-forward` 登录；`--write-ssh-config` 幂等写入 `~/.ssh/config`（`Host devbox.<namespace>.<name>`）供 VS Code / Cursor / JetBrains Remote-SSH 直连（`--port-forward` 未指定 `--local-port` 时自动写入 `ProxyCommand kubectl devbox ssh-proxy` 免手动起隧道） |
+| `kubectl devbox ssh-proxy <name> [--auto-start] [--wait-timeout 2m]` | OpenSSH `ProxyCommand` 隧道助手：按需自动开机后通过临时端口 `port-forward` 将 stdio 桥接至 DevBox SSH 端口 |
 | `kubectl devbox port-forward <name> [ports...] [--pod]` | 转发 SSH 与 `access.ports`（别名 `pf`） |
 | `kubectl devbox logs <name> [-f] [--tail N] [--since 10m] [-p]` | 查看 DevBox Pod 日志 |
 

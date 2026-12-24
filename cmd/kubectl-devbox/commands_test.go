@@ -82,6 +82,7 @@ const (
 	testFlagRepo            = "--repo"
 	testFlagTag             = "--tag"
 	testFlagChunkSize       = "--chunk-size"
+	testFlagWriteSSHConfig  = "--write-ssh-config"
 	testConsistencyFreeze   = "Freeze"
 	testConsistencySync     = "Sync"
 	testSnap1               = "snap-1"
@@ -2088,7 +2089,7 @@ func TestCmdSSH(t *testing.T) {
 		cfgPath := filepath.Join(t.TempDir(), "ssh_config")
 
 		code := h.app.run(context.Background(), []string{
-			sshBin, testBoxName, "--write-ssh-config", "--ssh-config-path", cfgPath,
+			sshBin, testBoxName, testFlagWriteSSHConfig, "--ssh-config-path", cfgPath,
 		})
 		if code != 0 {
 			t.Fatalf("ssh --write-ssh-config exit=%d stderr=%s", code, h.stderr.String())
@@ -2108,17 +2109,18 @@ func TestCmdSSH(t *testing.T) {
 			t.Errorf("expected namespace-scoped Host in stdout, got: %s", h.stdout.String())
 		}
 
-		// Port-forward mode hint must also reference the namespace-scoped Host alias.
+		// Port-forward mode without explicit --local-port writes ProxyCommand (no manual tunnel hint).
 		boxPF := sampleRunningDevBox(testNS, testBoxName)
 		boxPF.Status.Endpoints = nil
 		hPF := newTestHarness(t, boxPF)
 		if code := hPF.app.run(context.Background(), []string{
-			sshBin, testBoxName, "--write-ssh-config", "--ssh-config-path", cfgPath,
+			sshBin, testBoxName, testFlagWriteSSHConfig, "--ssh-config-path", cfgPath,
 		}); code != 0 {
-			t.Fatalf("ssh --write-ssh-config (pf) exit=%d stderr=%s", code, hPF.stderr.String())
+			t.Fatalf("ssh --write-ssh-config (pf proxy) exit=%d stderr=%s", code, hPF.stderr.String())
 		}
-		if !strings.Contains(hPF.stderr.String(), "before connecting to "+testHostAlias) {
-			t.Errorf("expected namespace-scoped hint in stderr, got: %s", hPF.stderr.String())
+		if rawPF, err := os.ReadFile(cfgPath); err != nil ||
+			!strings.Contains(string(rawPF), "ProxyCommand kubectl devbox ssh-proxy -n "+testNS+" -- "+testBoxName) {
+			t.Errorf("expected ProxyCommand in pf ssh config, err=%v content:\n%s", err, string(rawPF))
 		}
 	})
 }

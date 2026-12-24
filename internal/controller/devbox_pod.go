@@ -1318,6 +1318,9 @@ func devBoxCommand(box *devpilotv1alpha1.DevBox, info ImageInfo) []string {
 		if sh := strings.TrimSpace(box.Spec.Access.SSH.Shell); sh != "" {
 			argv = append(argv, "--ssh-shell="+sh)
 		}
+		if !box.Spec.Access.SSH.LocalPortForwardingEnabled() {
+			argv = append(argv, "--ssh-allow-local-port-forwarding=false")
+		}
 		if box.Spec.Access.SSH.AllowAgentForwarding {
 			argv = append(argv, "--ssh-allow-agent-forwarding")
 		}

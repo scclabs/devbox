@@ -272,6 +272,10 @@ type Config struct {
 	// Banner, when set, returns an optional warning banner printed to
 	// interactive PTY login shells (never to exec or SFTP channels).
 	Banner func() string
+	// DisableLocalPortForwarding disables loopback-only direct-tcpip (-L) local
+	// port forwarding on the built-in SSH server when true. Local loopback port
+	// forwarding is enabled by default (false).
+	DisableLocalPortForwarding bool
 	// AllowAgentForwarding enables OpenSSH auth-agent-req@openssh.com agent
 	// forwarding on session channels. Defaults to false.
 	AllowAgentForwarding bool
@@ -670,6 +674,10 @@ func handle(
 				session(connCtx, sshConn, channel, requests, cfg, limits)
 			})
 		case "direct-tcpip":
+			if cfg.DisableLocalPortForwarding {
+				_ = newChannel.Reject(ssh.Prohibited, "local port forwarding is disabled")
+				continue
+			}
 			if !tryAcquireBoth(limits.global.channels, limits.channels) {
 				_ = newChannel.Reject(ssh.ResourceShortage, "SSH channel limit reached")
 				continue

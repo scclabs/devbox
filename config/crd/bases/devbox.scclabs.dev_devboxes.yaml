@@ -202,6 +202,14 @@ spec:
                           allowAgentForwarding permits SSH agent forwarding (auth-agent-req@openssh.com)
                           on the built-in SSH server. Disabled by default.
                         type: boolean
+                      allowLocalPortForwarding:
+                        description: |-
+                          allowLocalPortForwarding permits loopback-only SSH local port forwarding
+                          (-L / direct-tcpip) on the built-in SSH server and propagates LoopbackOnly
+                          local forwarding onto the managed SSHRoute. Defaults to true when omitted
+                          so IDE Remote-SSH and localhost tunnels work out of the box; set explicitly
+                          to false to disable local port forwarding.
+                        type: boolean
                       allowReversePortForwarding:
                         description: |-
                           allowReversePortForwarding permits SSH reverse port forwarding (-R, bound

@@ -37,9 +37,10 @@ const (
 )
 
 type sshTarget struct {
-	User string
-	Host string
-	Port string
+	User         string
+	Host         string
+	Port         string
+	ProxyCommand string
 }
 
 // parseSSHEndpoint parses status.endpoints.ssh (for example
@@ -176,6 +177,71 @@ func sshConfigMarkers(namespace, name string) (string, string) {
 	return "# BEGIN DEVBOX " + id, "# END DEVBOX " + id
 }
 
+func validateProxyCommand(cmd string) error {
+	for i := range len(cmd) {
+		c := cmd[i]
+		if c < 0x20 || c == 0x7f {
+			return errors.New("SSH ProxyCommand contains control characters")
+		}
+	}
+	return nil
+}
+
+func isSafeBareShellChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '='
+}
+
+func shellQuoteArg(arg string) (string, error) {
+	if err := validateProxyCommand(arg); err != nil {
+		return "", err
+	}
+	if arg == "" {
+		return "''", nil
+	}
+	bare := true
+	for i := range len(arg) {
+		if !isSafeBareShellChar(arg[i]) {
+			bare = false
+			break
+		}
+	}
+	if bare {
+		return arg, nil
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'", nil
+}
+
+func buildSSHProxyCommand(opts globalOptions, namespace, name string, autoStart bool) (string, error) {
+	if err := validateDNS1123Label(flagNamespace, namespace); err != nil {
+		return "", err
+	}
+	if err := validateDNS1123Subdomain(sshFieldDevBoxName, name); err != nil {
+		return "", err
+	}
+	parts := []string{kubectlBin, "devbox", subcmdSSHProxy}
+	if opts.kubeconfig != "" {
+		q, err := shellQuoteArg(opts.kubeconfig)
+		if err != nil {
+			return "", fmt.Errorf("invalid --kubeconfig for ProxyCommand: %w", err)
+		}
+		parts = append(parts, "--kubeconfig", q)
+	}
+	if opts.context != "" {
+		q, err := shellQuoteArg(opts.context)
+		if err != nil {
+			return "", fmt.Errorf("invalid --context for ProxyCommand: %w", err)
+		}
+		parts = append(parts, "--context", q)
+	}
+	parts = append(parts, "-n", namespace)
+	if autoStart {
+		parts = append(parts, "--auto-start")
+	}
+	parts = append(parts, "--", name)
+	return strings.Join(parts, " "), nil
+}
+
 func renderSSHConfigBlock(namespace, name string, target sshTarget) (string, error) {
 	if err := validateSSHToken(flagNamespace, namespace); err != nil {
 		return "", err
@@ -192,6 +258,11 @@ func renderSSHConfigBlock(namespace, name string, target sshTarget) (string, err
 	if err := validatePortString(target.Port); err != nil {
 		return "", err
 	}
+	if target.ProxyCommand != "" {
+		if err := validateProxyCommand(target.ProxyCommand); err != nil {
+			return "", err
+		}
+	}
 
 	alias := sshHostAlias(namespace, name)
 	begin, end := sshConfigMarkers(namespace, name)
@@ -202,10 +273,15 @@ func renderSSHConfigBlock(namespace, name string, target sshTarget) (string, err
 		"  Port " + target.Port,
 		"  User " + target.User,
 		"  HostKeyAlias " + alias,
+	}
+	if target.ProxyCommand != "" {
+		lines = append(lines, "  ProxyCommand "+target.ProxyCommand)
+	}
+	lines = append(lines,
 		"  ServerAliveInterval 30",
 		"  ServerAliveCountMax 3",
 		end,
-	}
+	)
 	return strings.Join(lines, "\n"), nil
 }
 

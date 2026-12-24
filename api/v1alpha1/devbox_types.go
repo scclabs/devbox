@@ -437,6 +437,14 @@ type SSHAccess struct {
 	// +kubebuilder:validation:XValidation:rule="size(self) == 0 || (self.startsWith('/') && self != '/' && !self.endsWith('/') && !self.contains('//') && !self.split('/').exists(seg, seg == '.' || seg == '..'))",message="ssh.shell must be a clean non-root absolute path"
 	Shell string `json:"shell,omitempty"`
 
+	// allowLocalPortForwarding permits loopback-only SSH local port forwarding
+	// (-L / direct-tcpip) on the built-in SSH server and propagates LoopbackOnly
+	// local forwarding onto the managed SSHRoute. Defaults to true when omitted
+	// so IDE Remote-SSH and localhost tunnels work out of the box; set explicitly
+	// to false to disable local port forwarding.
+	// +optional
+	AllowLocalPortForwarding *bool `json:"allowLocalPortForwarding,omitempty"`
+
 	// allowAgentForwarding permits SSH agent forwarding (auth-agent-req@openssh.com)
 	// on the built-in SSH server. Disabled by default.
 	// +optional
@@ -446,6 +454,13 @@ type SSHAccess struct {
 	// to loopback) on the built-in SSH server. Disabled by default.
 	// +optional
 	AllowReversePortForwarding bool `json:"allowReversePortForwarding,omitempty"`
+}
+
+// LocalPortForwardingEnabled reports whether loopback-only SSH local port
+// forwarding (-L / direct-tcpip) is enabled for this SSHAccess configuration.
+// It defaults to true when AllowLocalPortForwarding is nil.
+func (s *SSHAccess) LocalPortForwardingEnabled() bool {
+	return s != nil && (s.AllowLocalPortForwarding == nil || *s.AllowLocalPortForwarding)
 }
 
 // DevBoxPortAuth configures optional gateway-level authentication for an

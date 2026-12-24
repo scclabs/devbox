@@ -72,6 +72,7 @@ type cliOptions struct {
 	sshHostKey             string
 	sshAuthKeys            string
 	sshShell               string
+	sshAllowLocalForward   bool
 	sshAllowAgentForward   bool
 	sshAllowReverseForward bool
 	workDir                string
@@ -146,6 +147,8 @@ func parseFlags(args []string, stderr *os.File) (cliOptions, []string, error) {
 		"Path to the authorized_keys file; defaults to <ssh-dir>/authorized_keys.")
 	fs.StringVar(&opts.sshShell, "ssh-shell", "",
 		"Login shell for SSH sessions; empty means /bin/bash.")
+	fs.BoolVar(&opts.sshAllowLocalForward, "ssh-allow-local-port-forwarding", true,
+		"Enable loopback-only SSH local port forwarding (direct-tcpip) on the built-in SSH server.")
 	fs.BoolVar(&opts.sshAllowAgentForward, "ssh-allow-agent-forwarding", false,
 		"Enable SSH agent forwarding (auth-agent-req@openssh.com) on the built-in SSH server.")
 	fs.BoolVar(&opts.sshAllowReverseForward, "ssh-allow-reverse-port-forwarding", false,
@@ -318,6 +321,7 @@ func buildBootOptions(
 			AuthorizedKeysPath:         opts.sshAuthKeys,
 			Shell:                      opts.sshShell,
 			WorkDir:                    opts.workDir,
+			DisableLocalPortForwarding: !opts.sshAllowLocalForward,
 			AllowAgentForwarding:       opts.sshAllowAgentForward,
 			AllowReversePortForwarding: opts.sshAllowReverseForward,
 			RunAsUser:                  opts.runAsUser.val,

@@ -46,6 +46,8 @@ type SSHOptions struct {
 	Shell string
 	// WorkDir is the preferred starting directory for SSH and SFTP sessions.
 	WorkDir string
+	// DisableLocalPortForwarding disables loopback-only direct-tcpip local forwarding.
+	DisableLocalPortForwarding bool
 	// AllowAgentForwarding enables auth-agent-req@openssh.com agent forwarding.
 	AllowAgentForwarding bool
 	// AllowReversePortForwarding enables loopback-only tcpip-forward reverse forwarding.
@@ -109,6 +111,7 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 		Addr:                       o.Listen,
 		Shell:                      o.Shell,
 		WorkDir:                    o.WorkDir,
+		DisableLocalPortForwarding: o.DisableLocalPortForwarding,
 		AllowAgentForwarding:       o.AllowAgentForwarding,
 		AllowReversePortForwarding: o.AllowReversePortForwarding,
 		RunAsUser:                  o.RunAsUser,

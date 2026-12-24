@@ -294,6 +294,9 @@ func mergeTemplateAccess(dst, tpl *devpilotv1alpha1.DevBoxAccess) {
 			if strings.TrimSpace(dst.SSH.Shell) == "" && strings.TrimSpace(tpl.SSH.Shell) != "" {
 				dst.SSH.Shell = tpl.SSH.Shell
 			}
+			if dst.SSH.AllowLocalPortForwarding == nil && tpl.SSH.AllowLocalPortForwarding != nil {
+				dst.SSH.AllowLocalPortForwarding = new(*tpl.SSH.AllowLocalPortForwarding)
+			}
 			if !dst.SSH.AllowAgentForwarding && tpl.SSH.AllowAgentForwarding {
 				dst.SSH.AllowAgentForwarding = true
 			}

@@ -109,6 +109,12 @@ const (
 	// gatewayMetadataNegativeCacheTTL bounds short-TTL negative caching for
 	// NotFound ConfigMaps and unprogrammed Gateways to prevent thundering herds.
 	gatewayMetadataNegativeCacheTTL = 5 * time.Second
+	// sshRouteForwardingFallbackTTL caches older sshgw CRDs that do not yet
+	// declare spec.rules[].forwarding so reconciles avoid repeating rejected SSA calls.
+	sshRouteForwardingFallbackTTL = 60 * time.Second
+
+	sshForwardingModeDisabled     = "Disabled"
+	sshForwardingModeLoopbackOnly = "LoopbackOnly"
 
 	// field* are recurring keys in unstructured route objects.
 	fieldName        = "name"
@@ -148,23 +154,37 @@ type tcpGatewayInfo struct {
 }
 
 type routeMetadataCache struct {
-	mu         sync.RWMutex
-	keysRef    types.NamespacedName
-	keysKind   string
-	keysAuto   bool
-	keysVal    gatewayKeysSnapshot
-	keysErr    error
-	keysExp    time.Time
-	keysFlight inFlightGroup[gatewayKeysSnapshot]
-	sshGWRef   types.NamespacedName
-	sshAddrVal string
-	sshAddrExp time.Time
-	sshFlight  inFlightGroup[string]
-	tcpGWRef   types.NamespacedName
-	tcpSection string
-	tcpInfoVal tcpGatewayInfo
-	tcpInfoExp time.Time
-	tcpFlight  inFlightGroup[tcpGatewayInfo]
+	mu                        sync.RWMutex
+	keysRef                   types.NamespacedName
+	keysKind                  string
+	keysAuto                  bool
+	keysVal                   gatewayKeysSnapshot
+	keysErr                   error
+	keysExp                   time.Time
+	keysFlight                inFlightGroup[gatewayKeysSnapshot]
+	sshGWRef                  types.NamespacedName
+	sshAddrVal                string
+	sshAddrExp                time.Time
+	sshFlight                 inFlightGroup[string]
+	tcpGWRef                  types.NamespacedName
+	tcpSection                string
+	tcpInfoVal                tcpGatewayInfo
+	tcpInfoExp                time.Time
+	tcpFlight                 inFlightGroup[tcpGatewayInfo]
+	sshRouteFwdUnsupportedExp time.Time
+}
+
+func (c *routeMetadataCache) sshRouteForwardingUnsupported() bool {
+	c.mu.RLock()
+	exp := c.sshRouteFwdUnsupportedExp
+	c.mu.RUnlock()
+	return !exp.IsZero() && timeNow().Before(exp)
+}
+
+func (c *routeMetadataCache) markSSHRouteForwardingUnsupported() {
+	c.mu.Lock()
+	c.sshRouteFwdUnsupportedExp = timeNow().Add(sshRouteForwardingFallbackTTL)
+	c.mu.Unlock()
 }
 
 func (r *DevBoxReconciler) metadataCache() *routeMetadataCache {
@@ -455,8 +475,17 @@ func (r *DevBoxReconciler) reconcileSSHRoute(ctx context.Context, box *devpilotv
 			message: "spec.access.ssh.authorizedKeys contains no user keys, so the SSH gateway has nobody to admit"}, nil
 	}
 
-	route := r.desiredSSHRoute(box, userKeys, hostPublicKey)
+	mc := r.metadataCache()
+	includeForwarding := !mc.sshRouteForwardingUnsupported()
+	route := r.desiredSSHRoute(box, userKeys, hostPublicKey, includeForwarding)
 	out, err := r.applyRoute(ctx, box, route, r.Config.AccessSSHGateway, r.Config.AccessSSHSection)
+	if err != nil && includeForwarding && isSSHRouteForwardingUnsupportedError(err) {
+		mc.markSSHRouteForwardingUnsupported()
+		logf.FromContext(ctx).Info("Retried SSHRoute without forwarding because installed SSHRoute CRD does not declare forwarding",
+			"sshroute", box.Name, "namespace", box.Namespace)
+		route = r.desiredSSHRoute(box, userKeys, hostPublicKey, false)
+		out, err = r.applyRoute(ctx, box, route, r.Config.AccessSSHGateway, r.Config.AccessSSHSection)
+	}
 	if err != nil {
 		return "", &out, err
 	}
@@ -731,8 +760,15 @@ func (r *DevBoxReconciler) desiredTCPRoute(box *devpilotv1alpha1.DevBox, name st
 
 // desiredSSHRoute renders the DevBox's SSHRoute: the gateway admits the user's
 // keys under <devbox>-<namespace>-<hash> and logs in to the access Service as
-// root, pinning the DevBox's public host key inline when available.
-func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKeys []string, hostPublicKey string) *unstructured.Unstructured {
+// root, pinning the DevBox's public host key inline when available. When
+// includeForwarding is true, spec.rules[0].forwarding mirrors the DevBox's
+// SSH forwarding settings (bounded by the parent SSHGateway forwarding ceiling).
+func (r *DevBoxReconciler) desiredSSHRoute(
+	box *devpilotv1alpha1.DevBox,
+	userKeys []string,
+	hostPublicKey string,
+	includeForwarding bool,
+) *unstructured.Unstructured {
 	obj := routeObject(box, sshRouteGVK, box.Name, "")
 	keys := make([]any, 0, len(userKeys))
 	for _, key := range userKeys {
@@ -753,15 +789,64 @@ func (r *DevBoxReconciler) desiredSSHRoute(box *devpilotv1alpha1.DevBox, userKey
 	if hk := strings.TrimSpace(hostPublicKey); hk != "" {
 		backend["hostKey"] = hk
 	}
+	rule := map[string]any{
+		"matches":        []any{map[string]any{"username": publishedSSHUsername(box)}},
+		"authorizedKeys": keys,
+		fieldBackendRefs: []any{backend},
+	}
+	if includeForwarding {
+		if fwd := desiredSSHForwardingSpec(box); fwd != nil {
+			rule["forwarding"] = fwd
+		}
+	}
 	obj.Object[fieldSpec] = map[string]any{
 		fieldParentRefs: []any{parent},
-		fieldRules: []any{map[string]any{
-			"matches":        []any{map[string]any{"username": publishedSSHUsername(box)}},
-			"authorizedKeys": keys,
-			fieldBackendRefs: []any{backend},
-		}},
+		fieldRules:      []any{rule},
 	}
 	return obj
+}
+
+func desiredSSHForwardingSpec(box *devpilotv1alpha1.DevBox) map[string]any {
+	if box == nil || box.Spec.Access.SSH == nil {
+		return nil
+	}
+	sshSpec := box.Spec.Access.SSH
+	localOn := sshSpec.LocalPortForwardingEnabled()
+	remoteOn := sshSpec.AllowReversePortForwarding
+	agentOn := sshSpec.AllowAgentForwarding
+	if !localOn && !remoteOn && !agentOn {
+		return nil
+	}
+	localMode := sshForwardingModeDisabled
+	if localOn {
+		localMode = sshForwardingModeLoopbackOnly
+	}
+	remoteMode := sshForwardingModeDisabled
+	if remoteOn {
+		remoteMode = sshForwardingModeLoopbackOnly
+	}
+	fwd := map[string]any{
+		"local":  localMode,
+		"remote": remoteMode,
+	}
+	if agentOn {
+		fwd["agent"] = true
+	}
+	return fwd
+}
+
+func isSSHRouteForwardingUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if !apierrors.IsBadRequest(err) && !apierrors.IsInvalid(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "forwarding") &&
+		(strings.Contains(msg, "field not declared in schema") ||
+			strings.Contains(msg, "strict decoding error") ||
+			strings.Contains(msg, "unknown field"))
 }
 
 // applyRoute verifies ownership, skips Server-Side Apply when the cached route
