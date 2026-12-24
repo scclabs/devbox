@@ -2603,6 +2603,10 @@ spec:
                     maximum: 100
                     minimum: 0
                     type: integer
+                  rootDiskReadOnly:
+                    description: rootDiskReadOnly reports whether the persistent root
+                      disk is currently read-only.
+                    type: boolean
                   rootDiskTotalBytes:
                     description: rootDiskTotalBytes is the total capacity of the persistent
                       root disk in bytes.

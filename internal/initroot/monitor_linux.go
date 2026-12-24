@@ -44,6 +44,16 @@ func readDiskUsage(path string) (used, total uint64, percent int) {
 	return computeDiskUsage(st.Blocks, st.Bavail, uint64(st.Bsize))
 }
 
+func checkDiskReadOnly(rootPath, probePath string) bool {
+	if rootPath != "" {
+		var st unix.Statfs_t
+		if err := unix.Statfs(rootPath, &st); err == nil && st.Flags&unix.ST_RDONLY != 0 {
+			return true
+		}
+	}
+	return probePathReadOnly(resolveRootProbePath(rootPath, probePath))
+}
+
 func computeDiskUsage(blocks, bavail, bsize uint64) (used, total uint64, percent int) {
 	if blocks == 0 || bsize == 0 {
 		return 0, 0, 0

@@ -49,6 +49,11 @@ const (
 	// Docker API activity counters.
 	DefaultDockerActivityFile = "activity.json"
 
+	// DefaultRootProbePath is the zero-byte sentinel file inside the operator-owned
+	// /var/lib/devbox directory on the persistent OverlayFS upperdir used to detect
+	// read-only root disks even when statfs("/") still reports rw.
+	DefaultRootProbePath = "/var/lib/devbox/.rw-probe"
+
 	defaultCgroupDir        = "/sys/fs/cgroup"
 	defaultDevDir           = "/dev"
 	defaultPTSDir           = "/dev/pts"
@@ -118,16 +123,18 @@ type RuntimeState struct {
 	RootDiskPercent  int       `json:"rootDiskPercent"`
 	RootDiskUsed     uint64    `json:"rootDiskUsedBytes,omitempty"`
 	RootDiskTotal    uint64    `json:"rootDiskTotalBytes,omitempty"`
+	RootDiskReadOnly bool      `json:"rootDiskReadOnly,omitempty"`
 }
 
 // IdleCheckResult is the JSON payload emitted by `devbox-init --check-idle`.
 type IdleCheckResult struct {
-	Active          bool      `json:"active"`
-	Reason          string    `json:"reason,omitempty"`
-	LastActiveAt    time.Time `json:"lastActiveAt"`
-	GPUActive       bool      `json:"gpuActive"`
-	OOMKills        int64     `json:"oomKills"`
-	RootDiskPercent int       `json:"rootDiskPercent"`
+	Active           bool      `json:"active"`
+	Reason           string    `json:"reason,omitempty"`
+	LastActiveAt     time.Time `json:"lastActiveAt"`
+	GPUActive        bool      `json:"gpuActive"`
+	OOMKills         int64     `json:"oomKills"`
+	RootDiskPercent  int       `json:"rootDiskPercent"`
+	RootDiskReadOnly bool      `json:"rootDiskReadOnly,omitempty"`
 }
 
 // ApplyCPUThreadEnvDefaults appends default thread-count limits derived from
@@ -230,6 +237,8 @@ type Monitor struct {
 	PTSDir             string
 	DockerActivityPath string
 	RootPath           string
+	RootProbePath      string
+	CheckReadOnly      func(rootPath, probePath string) bool
 	Interval           time.Duration
 	SSHFlushThrottle   time.Duration
 	Now                func() time.Time
@@ -429,6 +438,7 @@ func (m *Monitor) SampleOnce() {
 		dockerAct, hasDockerAct = readDockerActivity(m.DockerActivityPath)
 	}
 	diskUsed, diskTotal, diskPct := readDiskUsage(m.RootPath)
+	diskReadOnly := m.checkRootDiskReadOnly()
 
 	m.mu.Lock()
 	sshUpdated := false
@@ -498,6 +508,7 @@ func (m *Monitor) SampleOnce() {
 	m.state.RootDiskUsed = diskUsed
 	m.state.RootDiskTotal = diskTotal
 	m.state.RootDiskPercent = diskPct
+	m.state.RootDiskReadOnly = diskReadOnly
 	snap := m.state
 	m.mu.Unlock()
 
@@ -519,7 +530,8 @@ func runtimeStateChanged(prev, cur RuntimeState) bool {
 		prev.MemoryLimitBytes != cur.MemoryLimitBytes ||
 		!prev.LastOOMAt.Equal(cur.LastOOMAt) ||
 		prev.RootDiskPercent != cur.RootDiskPercent ||
-		prev.RootDiskTotal != cur.RootDiskTotal {
+		prev.RootDiskTotal != cur.RootDiskTotal ||
+		prev.RootDiskReadOnly != cur.RootDiskReadOnly {
 		return true
 	}
 	var usedDiff uint64
@@ -564,6 +576,9 @@ func FormatDiagnosticBanner(st RuntimeState) string {
 		lines = append(lines, fmt.Sprintf("[devbox] Warning: Root disk is %d%% full (%s / %s); free space or grow spec.rootDisk.size.",
 			st.RootDiskPercent, formatBytesIEC(int64(st.RootDiskUsed)), formatBytesIEC(int64(st.RootDiskTotal))))
 	}
+	if st.RootDiskReadOnly {
+		lines = append(lines, "[devbox] Warning: Persistent root disk is mounted read-only; writes will fail until the DevBox is restarted.")
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -598,10 +613,11 @@ func checkIdleWithDev(statePath, procDir, devDir string, window time.Duration, n
 		liveGPU = hasActiveGPUProcess(procDir)
 	}
 	res := IdleCheckResult{
-		LastActiveAt:    st.LastActiveAt,
-		GPUActive:       liveGPU || st.GPUActive,
-		OOMKills:        st.OOMKills,
-		RootDiskPercent: st.RootDiskPercent,
+		LastActiveAt:     st.LastActiveAt,
+		GPUActive:        liveGPU || st.GPUActive,
+		OOMKills:         st.OOMKills,
+		RootDiskPercent:  st.RootDiskPercent,
+		RootDiskReadOnly: st.RootDiskReadOnly,
 	}
 	if liveGPU {
 		res.Active = true
@@ -655,6 +671,13 @@ func readDiagnosticsWithDev(statePath, procDir, devDir string, now time.Time) Ru
 		}
 	}
 	return st
+}
+
+func (m *Monitor) checkRootDiskReadOnly() bool {
+	if m.CheckReadOnly != nil {
+		return m.CheckReadOnly(m.RootPath, m.RootProbePath)
+	}
+	return checkDiskReadOnly(m.RootPath, m.RootProbePath)
 }
 
 func (m *Monitor) now() time.Time {

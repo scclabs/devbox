@@ -28,6 +28,10 @@ func readDiskUsage(string) (used, total uint64, percent int) {
 	return 0, 0, 0
 }
 
+func checkDiskReadOnly(string, string) bool {
+	return false
+}
+
 func statPTSEntry(path string) (ino uint64, atime time.Time, ok bool) {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {

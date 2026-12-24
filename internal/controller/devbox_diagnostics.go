@@ -42,6 +42,10 @@ const (
 	// ConditionDiskPressure indicates the persistent root disk utilization has
 	// crossed the high-watermark warning threshold.
 	ConditionDiskPressure = devpilotv1alpha1.ConditionDiskPressure
+	// ConditionRootDiskReadOnly indicates the persistent root disk became
+	// read-only (for example after underlying storage I/O errors or CSI
+	// self-fencing).
+	ConditionRootDiskReadOnly = devpilotv1alpha1.ConditionRootDiskReadOnly
 	// ConditionOOMKilled indicates the kernel OOM killer terminated one or more
 	// processes inside the DevBox container.
 	ConditionOOMKilled = devpilotv1alpha1.ConditionOOMKilled
@@ -53,6 +57,7 @@ const (
 	minDiagnosticsBytesDelta         int64 = 64 << 20
 	diskPressureThresholdPercent     int32 = 90
 	reasonDiskPressure                     = "RootDiskHighUsage"
+	reasonRootDiskReadOnly                 = "RootDiskReadOnly"
 	reasonOOMKilled                        = "OOMKilled"
 )
 
@@ -314,6 +319,9 @@ func diagnosticsMateriallyChanged(prev *devpilotv1alpha1.DevBoxDiagnostics, st i
 	if st.GPUActive != prev.GPUActive {
 		return true
 	}
+	if st.RootDiskReadOnly != prev.RootDiskReadOnly {
+		return true
+	}
 	newTotal := clampUint64ToInt64(st.RootDiskTotal)
 	if newTotal != prev.RootDiskTotalBytes {
 		return true
@@ -332,32 +340,33 @@ func diagnosticsMateriallyChanged(prev *devpilotv1alpha1.DevBoxDiagnostics, st i
 
 // ApplyIdleCheckDiagnostics projects runtime diagnostics returned by
 // `devbox-init --check-idle` onto box.Status.Diagnostics and updates
-// DiskPressure/OOMKilled conditions and transition Warning Events.
+// DiskPressure/RootDiskReadOnly/OOMKilled conditions and transition Warning Events.
 func (r *DevBoxReconciler) ApplyIdleCheckDiagnostics(box *devpilotv1alpha1.DevBox, res initroot.IdleCheckResult, now time.Time) {
 	if r == nil || box == nil {
 		return
 	}
-	prevDiskPressure, prevOOMCond, prevOOMKills, prevDiag := snapshotPreviousDiagnostics(box)
+	prev := snapshotPreviousDiagnostics(box)
 	oomKills := max(res.OOMKills, 0)
 
 	diag := &devpilotv1alpha1.DevBoxDiagnostics{
-		RootDiskPercent: clampDiskPercent(res.RootDiskPercent),
-		OOMKills:        oomKills,
-		GPUActive:       res.GPUActive,
-		SampledAt:       new(metav1.NewTime(now.UTC())),
+		RootDiskPercent:  clampDiskPercent(res.RootDiskPercent),
+		RootDiskReadOnly: res.RootDiskReadOnly,
+		OOMKills:         oomKills,
+		GPUActive:        res.GPUActive,
+		SampledAt:        new(metav1.NewTime(now.UTC())),
 	}
-	if prevDiag != nil {
-		diag.RootDiskUsedBytes = prevDiag.RootDiskUsedBytes
-		diag.RootDiskTotalBytes = prevDiag.RootDiskTotalBytes
-		if oomKills > 0 && prevDiag.LastOOMAt != nil {
-			diag.LastOOMAt = prevDiag.LastOOMAt.DeepCopy()
+	if prev.diag != nil {
+		diag.RootDiskUsedBytes = prev.diag.RootDiskUsedBytes
+		diag.RootDiskTotalBytes = prev.diag.RootDiskTotalBytes
+		if oomKills > 0 && prev.diag.LastOOMAt != nil {
+			diag.LastOOMAt = prev.diag.LastOOMAt.DeepCopy()
 		}
 	}
-	if oomKills > prevOOMKills {
+	if oomKills > prev.oomKills {
 		diag.LastOOMAt = new(metav1.NewTime(now.UTC()))
 	}
 	box.Status.Diagnostics = diag
-	r.syncDiagnosticConditionsAndEvents(box, prevDiskPressure, prevOOMCond, prevOOMKills)
+	r.syncDiagnosticConditionsAndEvents(box, prev)
 }
 
 // ReconcileDiagnostics periodically samples in-container runtime diagnostics
@@ -403,43 +412,42 @@ func (r *DevBoxReconciler) applyRuntimeDiagnostics(box *devpilotv1alpha1.DevBox,
 func applyRuntimeDiagnosticsWithRecorder(
 	box *devpilotv1alpha1.DevBox, st initroot.RuntimeState, now time.Time, rec events.EventRecorder,
 ) {
-	prevDiskPressure, prevOOMCond, prevOOMKills, prevDiag := snapshotPreviousDiagnostics(box)
+	prev := snapshotPreviousDiagnostics(box)
 	oomKills := max(st.OOMKills, 0)
 
 	var lastOOMAt *metav1.Time
 	switch {
 	case !st.LastOOMAt.IsZero():
 		lastOOMAt = new(metav1.NewTime(st.LastOOMAt.UTC()))
-	case oomKills > prevOOMKills:
+	case oomKills > prev.oomKills:
 		lastOOMAt = new(metav1.NewTime(now.UTC()))
-	case oomKills > 0 && prevDiag != nil && prevDiag.LastOOMAt != nil:
-		lastOOMAt = prevDiag.LastOOMAt.DeepCopy()
+	case oomKills > 0 && prev.diag != nil && prev.diag.LastOOMAt != nil:
+		lastOOMAt = prev.diag.LastOOMAt.DeepCopy()
 	}
 
 	box.Status.Diagnostics = &devpilotv1alpha1.DevBoxDiagnostics{
 		RootDiskPercent:    clampDiskPercent(st.RootDiskPercent),
 		RootDiskUsedBytes:  clampUint64ToInt64(st.RootDiskUsed),
 		RootDiskTotalBytes: clampUint64ToInt64(st.RootDiskTotal),
+		RootDiskReadOnly:   st.RootDiskReadOnly,
 		OOMKills:           oomKills,
 		LastOOMAt:          lastOOMAt,
 		GPUActive:          st.GPUActive,
 		SampledAt:          new(metav1.NewTime(now.UTC())),
 	}
-	syncDiagnosticConditionsWithRecorder(box, prevDiskPressure, prevOOMCond, prevOOMKills, rec)
+	syncDiagnosticConditionsWithRecorder(box, prev, rec)
 }
 
 func (r *DevBoxReconciler) syncDiagnosticConditionsAndEvents(
 	box *devpilotv1alpha1.DevBox,
-	prevDiskPressure, prevOOMCond bool,
-	prevOOMKills int64,
+	prev previousDiagnosticsSnapshot,
 ) {
-	syncDiagnosticConditionsWithRecorder(box, prevDiskPressure, prevOOMCond, prevOOMKills, r.Recorder)
+	syncDiagnosticConditionsWithRecorder(box, prev, r.Recorder)
 }
 
 func syncDiagnosticConditionsWithRecorder(
 	box *devpilotv1alpha1.DevBox,
-	prevDiskPressure, prevOOMCond bool,
-	prevOOMKills int64,
+	prev previousDiagnosticsSnapshot,
 	rec events.EventRecorder,
 ) {
 	diag := box.Status.Diagnostics
@@ -462,18 +470,28 @@ func syncDiagnosticConditionsWithRecorder(
 				diag.RootDiskPercent)
 		}
 		upsertCondition(&box.Status.Conditions, ConditionDiskPressure, metav1ConditionTrue, reasonDiskPressure, message, box.Generation)
-		if !prevDiskPressure {
+		if !prev.diskPressure {
 			emitWarning("DiskPressure", message)
 		}
 	} else {
 		removeCondition(&box.Status.Conditions, ConditionDiskPressure)
 	}
 
+	if diag.RootDiskReadOnly {
+		message := "Persistent root disk is mounted read-only; writes will fail until the DevBox is restarted or underlying storage recovers"
+		upsertCondition(&box.Status.Conditions, ConditionRootDiskReadOnly, metav1ConditionTrue, reasonRootDiskReadOnly, message, box.Generation)
+		if !prev.rootDiskReadOnly {
+			emitWarning(reasonRootDiskReadOnly, message)
+		}
+	} else {
+		removeCondition(&box.Status.Conditions, ConditionRootDiskReadOnly)
+	}
+
 	if diag.OOMKills > 0 {
 		message := fmt.Sprintf("Kernel OOM killer terminated %d process(es) inside the DevBox container; increase spec.resources memory limit",
 			diag.OOMKills)
 		upsertCondition(&box.Status.Conditions, ConditionOOMKilled, metav1ConditionTrue, reasonOOMKilled, message, box.Generation)
-		if diag.OOMKills > prevOOMKills || !prevOOMCond {
+		if diag.OOMKills > prev.oomKills || !prev.oomCond {
 			emitWarning(reasonOOMKilled, message)
 		}
 	} else {
@@ -481,18 +499,30 @@ func syncDiagnosticConditionsWithRecorder(
 	}
 }
 
-func snapshotPreviousDiagnostics(box *devpilotv1alpha1.DevBox) (prevDiskPressure, prevOOMCond bool, prevOOMKills int64, prevDiag *devpilotv1alpha1.DevBoxDiagnostics) {
+type previousDiagnosticsSnapshot struct {
+	diskPressure     bool
+	rootDiskReadOnly bool
+	oomCond          bool
+	oomKills         int64
+	diag             *devpilotv1alpha1.DevBoxDiagnostics
+}
+
+func snapshotPreviousDiagnostics(box *devpilotv1alpha1.DevBox) previousDiagnosticsSnapshot {
+	var snap previousDiagnosticsSnapshot
 	if cond := conditionOf(box, ConditionDiskPressure); cond != nil && cond.Status == metav1.ConditionTrue {
-		prevDiskPressure = true
+		snap.diskPressure = true
+	}
+	if cond := conditionOf(box, ConditionRootDiskReadOnly); cond != nil && cond.Status == metav1.ConditionTrue {
+		snap.rootDiskReadOnly = true
 	}
 	if cond := conditionOf(box, ConditionOOMKilled); cond != nil && cond.Status == metav1.ConditionTrue {
-		prevOOMCond = true
+		snap.oomCond = true
 	}
 	if box.Status.Diagnostics != nil {
-		prevDiag = box.Status.Diagnostics
-		prevOOMKills = prevDiag.OOMKills
+		snap.diag = box.Status.Diagnostics
+		snap.oomKills = snap.diag.OOMKills
 	}
-	return prevDiskPressure, prevOOMCond, prevOOMKills, prevDiag
+	return snap
 }
 
 func clampDiskPercent(pct int) int32 {

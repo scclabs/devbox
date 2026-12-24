@@ -970,3 +970,61 @@ func TestMonitorDetectsDockerActivity(t *testing.T) {
 		t.Fatalf("stale ActiveRequests>0 should not advance LastActiveAt: got %v, want %v", st.LastActiveAt, prevActiveAt)
 	}
 }
+
+func TestMonitorRootDiskReadOnlyDiagnosticsAndBanner(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	proc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(proc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 24, 12, 18, 0, 0, time.UTC)
+	readOnly := false
+	m := NewMonitor(statePath)
+	m.CgroupDir = filepath.Join(dir, "cgroup")
+	m.ProcDir = proc
+	m.DevDir = filepath.Join(dir, "dev")
+	m.PTSDir = filepath.Join(dir, "pts")
+	m.Now = func() time.Time { return now }
+	m.CheckReadOnly = func(_, _ string) bool { return readOnly }
+
+	m.SampleOnce()
+	diag := readDiagnosticsWith(statePath, proc, now)
+	if diag.RootDiskReadOnly {
+		t.Fatalf("expected RootDiskReadOnly=false initially, got %+v", diag)
+	}
+	if banner := m.Banner(); strings.Contains(banner, "read-only") {
+		t.Fatalf("unexpected read-only banner when writable: %q", banner)
+	}
+
+	// Simulate underlying root disk remounting read-only while state.json remains writable.
+	readOnly = true
+	now = now.Add(15 * time.Second)
+	m.SampleOnce()
+
+	diag = readDiagnosticsWith(statePath, proc, now)
+	if !diag.RootDiskReadOnly {
+		t.Fatalf("expected RootDiskReadOnly=true after transition, got %+v", diag)
+	}
+	idleRes := checkIdleWith(statePath, proc, 5*time.Minute, now.Add(time.Minute))
+	if !idleRes.RootDiskReadOnly {
+		t.Fatalf("expected CheckIdle to propagate RootDiskReadOnly=true, got %+v", idleRes)
+	}
+	if banner := m.Banner(); !strings.Contains(banner, "Persistent root disk is mounted read-only") {
+		t.Fatalf("expected read-only warning banner, got %q", banner)
+	}
+
+	// Transition back to writable must persist and clear banner.
+	readOnly = false
+	now = now.Add(15 * time.Second)
+	m.SampleOnce()
+
+	diag = readDiagnosticsWith(statePath, proc, now)
+	if diag.RootDiskReadOnly {
+		t.Fatalf("expected RootDiskReadOnly=false after recovery, got %+v", diag)
+	}
+	if banner := m.Banner(); strings.Contains(banner, "read-only") {
+		t.Fatalf("expected read-only banner cleared after recovery, got %q", banner)
+	}
+}

@@ -81,8 +81,8 @@
 | `endpoints.ssh` / `endpoints.ports` | 北向访问地址（含 `tcp://`）；仅在 Operator 配置了网关时由它单写 |
 | `stoppedAt` / `nonRunningSince` / `scheduledReleaseTime` | 停机时间、连续非运行起点、预计回收时间 |
 | `activeSegment` / `lastSegmentID` / `pendingSegments[]` / `totalUsageSeconds` | 计量状态：`activeSegment` 记录当前运行段，`lastSegmentID` 单调递增，`totalUsageSeconds` 累计已闭合时长；启用外部 Sink（`--metering-sink=webhook\|event`）时，未确认的闭合段暂存 `pendingSegments[]`（有界 Outbox，投递确认后立即清空）。历史字段 `segments[]` 与 `archivedUsageSeconds` 已废弃（仅在 `--metering-legacy-segments-max > 0` 迁移过渡期写入） |
-| `diagnostics` | 周期性运行时诊断快照：`rootDiskPercent`、`rootDiskUsedBytes`、`rootDiskTotalBytes`、`oomKills`、`lastOOMAt`、`gpuActive`、`sampledAt` |
-| `conditions[]` | `Ready`、`RootDiskReady`、`AccessReady`（仅配置网关时）、`Preempted`、`RetentionExpiring`、`DiskPressure`（根盘 ≥ 90%）、`OOMKilled`（检测到子进程 OOM） |
+| `diagnostics` | 周期性运行时诊断快照：`rootDiskPercent`、`rootDiskUsedBytes`、`rootDiskTotalBytes`、`rootDiskReadOnly`、`oomKills`、`lastOOMAt`、`gpuActive`、`sampledAt` |
+| `conditions[]` | `Ready`、`RootDiskReady`、`AccessReady`（仅配置网关时）、`Preempted`、`RetentionExpiring`、`DiskPressure`（根盘 ≥ 90%）、`RootDiskReadOnly`（根盘变为只读）、`OOMKilled`（检测到子进程 OOM） |
 
 `kubectl get devbox` 默认输出 `Phase`、`Ready`、`SSH`；`-o wide` 另显示 `State`、`StopReason`、`Node`、`Image`、`Ports`。
 
