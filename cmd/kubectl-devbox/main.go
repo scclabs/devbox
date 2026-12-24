@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -53,6 +54,7 @@ const (
 	subcmdRestore     = "restore"
 	subcmdCommit      = "commit"
 	subcmdPortForward = "port-forward"
+	subcmdSSHProxy    = "ssh-proxy"
 	subcmdLogs        = "logs"
 
 	defaultNamespace      = "default"
@@ -97,6 +99,7 @@ type app struct {
 	clientFactory  func(opts globalOptions) (ctrlclient.Client, string, error)
 	execRunner     commandRunner
 	waitTCP        func(ctx context.Context, addr string, exited <-chan struct{}, getErr func() error) error
+	dialTCP        func(ctx context.Context, addr string) (net.Conn, error)
 	userHomeDir    func() (string, error)
 	now            func() time.Time
 	pollInterval   time.Duration
@@ -105,12 +108,16 @@ type app struct {
 
 func newDefaultApp() *app {
 	return &app{
-		stdin:          os.Stdin,
-		stdout:         os.Stdout,
-		stderr:         os.Stderr,
-		clientFactory:  loadKubeClient,
-		execRunner:     osCommandRunner{},
-		waitTCP:        waitForTCPReady,
+		stdin:         os.Stdin,
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
+		clientFactory: loadKubeClient,
+		execRunner:    osCommandRunner{},
+		waitTCP:       waitForTCPReady,
+		dialTCP: func(ctx context.Context, addr string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 10 * time.Second}
+			return d.DialContext(ctx, "tcp", addr)
+		},
 		userHomeDir:    os.UserHomeDir,
 		now:            time.Now,
 		pollInterval:   defaultPoll,
@@ -205,6 +212,8 @@ func (a *app) dispatch(ctx context.Context, subcmd string, opts globalOptions, s
 		return a.cmdCommit(ctx, opts, subArgs)
 	case sshBin:
 		return a.cmdSSH(ctx, opts, subArgs)
+	case subcmdSSHProxy:
+		return a.cmdSSHProxy(ctx, opts, subArgs)
 	case subcmdPortForward, "pf":
 		return a.cmdPortForward(ctx, opts, subArgs)
 	case subcmdLogs:
@@ -233,6 +242,7 @@ Commands:
   clone             Create a new DevBox cloned from a source DevBox snapshot
   commit            Create a DevBoxCommit to push root disk changes as an image
   ssh               Connect to a DevBox via SSH or manage ~/.ssh/config
+  ssh-proxy         Stdio SSH ProxyCommand tunnel via ephemeral port-forward
   port-forward, pf  Forward local ports to a DevBox Service or Pod
   logs              Stream logs from a DevBox Pod
   version           Print CLI version

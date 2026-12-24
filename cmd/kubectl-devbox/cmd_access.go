@@ -85,7 +85,7 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 	useGateway := !portForward && gatewayURI != ""
 
 	if writeSSHConfig {
-		return a.handleWriteSSHConfig(ns, box, gatewayURI, useGateway, localPort, sshUser, sshConfigPath)
+		return a.handleWriteSSHConfig(opts, ns, box, gatewayURI, useGateway, localPort, sshUser, sshConfigPath)
 	}
 
 	if box.Status.Phase == devpilotv1alpha1.PhaseStopped && (!useGateway || !box.Spec.Access.AutoWake) {
@@ -102,6 +102,7 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 }
 
 func (a *app) handleWriteSSHConfig(
+	opts globalOptions,
 	ns string,
 	box *devpilotv1alpha1.DevBox,
 	gatewayURI string,
@@ -117,15 +118,22 @@ func (a *app) handleWriteSSHConfig(
 		if err != nil {
 			return err
 		}
-	} else {
-		p := localPort
-		if p == 0 {
-			p = defaultLocalSSHPort
-		}
+	} else if localPort > 0 {
 		target = sshTarget{
 			User: defaultSSHUser,
 			Host: loopbackAddr,
-			Port: strconv.Itoa(p),
+			Port: strconv.Itoa(localPort),
+		}
+	} else {
+		proxyCmd, proxyErr := buildSSHProxyCommand(opts, ns, box.Name, box.Spec.Access.AutoWake)
+		if proxyErr != nil {
+			return proxyErr
+		}
+		target = sshTarget{
+			User:         defaultSSHUser,
+			Host:         loopbackAddr,
+			Port:         "22",
+			ProxyCommand: proxyCmd,
 		}
 	}
 	if userOverride != "" {
@@ -144,17 +152,170 @@ func (a *app) handleWriteSSHConfig(
 	}
 
 	alias := sshHostAlias(ns, box.Name)
-	_, _ = fmt.Fprintf(
-		a.stdout,
-		"Updated %s with Host %s (%s@%s:%s)\n",
-		resolvedPath, alias, target.User, target.Host, target.Port,
-	)
-	if !useGateway {
+	if target.ProxyCommand != "" {
+		_, _ = fmt.Fprintf(
+			a.stdout,
+			"Updated %s with Host %s (ProxyCommand: %s)\n",
+			resolvedPath, alias, target.ProxyCommand,
+		)
+	} else {
+		_, _ = fmt.Fprintf(
+			a.stdout,
+			"Updated %s with Host %s (%s@%s:%s)\n",
+			resolvedPath, alias, target.User, target.Host, target.Port,
+		)
+	}
+	if !useGateway && target.ProxyCommand == "" {
 		_, _ = fmt.Fprintf(
 			a.stderr,
 			"Hint: run 'kubectl devbox port-forward -n %s %s %s:22' before connecting to %s\n",
 			ns, box.Name, target.Port, alias,
 		)
+	}
+	return nil
+}
+
+func (a *app) cmdSSHProxy(ctx context.Context, opts globalOptions, args []string) error {
+	fs := a.newFlagSet(
+		subcmdSSHProxy,
+		"ssh-proxy <name> [--auto-start] [--wait-timeout 2m]",
+		&opts,
+	)
+	var (
+		autoStart   bool
+		waitTimeout time.Duration
+	)
+	fs.BoolVar(&autoStart, "auto-start", false,
+		"Automatically start a Stopped DevBox and wait for Running before connecting")
+	fs.DurationVar(&waitTimeout, "wait-timeout", 2*time.Minute,
+		"Maximum time to wait for a Stopped DevBox to reach Running when --auto-start is set")
+
+	posArgs, dashArgs, err := parseSubcommandFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	posArgs = append(posArgs, dashArgs...)
+	if len(posArgs) != 1 {
+		return errUsage("ssh-proxy requires exactly one DevBox name")
+	}
+	if waitTimeout <= 0 {
+		return errUsage("--wait-timeout must be positive")
+	}
+
+	cl, ns, err := a.clientFactory(opts)
+	if err != nil {
+		return err
+	}
+	if err := validateDNS1123Label(flagNamespace, ns); err != nil {
+		return err
+	}
+	box, err := getDevBox(ctx, cl, ns, posArgs[0])
+	if err != nil {
+		return err
+	}
+	if err := validateDNS1123Subdomain(sshFieldDevBoxName, box.Name); err != nil {
+		return err
+	}
+
+	if box.Status.Phase == devpilotv1alpha1.PhaseStopped || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		if !autoStart {
+			return fmt.Errorf(
+				"devbox %s/%s is Stopped; run 'kubectl devbox start -n %s %s --wait' or pass --auto-start",
+				ns, box.Name, ns, box.Name,
+			)
+		}
+		_, _ = fmt.Fprintf(a.stderr, "DevBox %s/%s is Stopped; starting...\n", ns, box.Name)
+		patchBytes := fmt.Appendf(nil, `{"spec":{"desiredState":%q}}`, devpilotv1alpha1.DesiredStateRunning)
+		if err := cl.Patch(ctx, box, ctrlclient.RawPatch(types.MergePatchType, patchBytes)); err != nil {
+			return fmt.Errorf("start devbox %s/%s: %w", ns, box.Name, err)
+		}
+		key := types.NamespacedName{Namespace: ns, Name: box.Name}
+		box, err = a.waitForDevBoxPhase(ctx, cl, key, devpilotv1alpha1.PhaseRunning, box.Generation, waitTimeout)
+		if err != nil {
+			return err
+		}
+	}
+
+	svcName := box.Status.ServiceName
+	if svcName == "" {
+		svcName = box.Name
+	}
+	if err := validateDNS1123Subdomain("service name", svcName); err != nil {
+		return err
+	}
+
+	portWatcher := newPortForwardPortWatcher()
+	pfArgs := buildKubectlBaseArgs(opts, ns)
+	pfArgs = append(pfArgs, subcmdPortForward, "--address="+loopbackAddr, "--", "svc/"+svcName, ":22")
+	var pfStderr lockedBuffer
+	bg, err := a.execRunner.StartBackground(ctx, kubectlBin, pfArgs, portWatcher, &pfStderr)
+	if err != nil {
+		return fmt.Errorf("start kubectl port-forward for %s/%s: %w", ns, box.Name, err)
+	}
+
+	var (
+		bgMu     sync.Mutex
+		bgErr    error
+		bgExited = make(chan struct{})
+	)
+	go func() {
+		waitErr := bg.Wait()
+		bgMu.Lock()
+		bgErr = waitErr
+		bgMu.Unlock()
+		close(bgExited)
+	}()
+	defer func() {
+		_ = bg.Stop()
+		<-bgExited
+	}()
+
+	getBGErr := func() error {
+		bgMu.Lock()
+		defer bgMu.Unlock()
+		return bgErr
+	}
+
+	lp, err := waitForPortForwardPort(ctx, a.getPFReadyTimeout(), portWatcher.readyCh, bgExited, getBGErr)
+	if err != nil {
+		if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+			return fmt.Errorf("%w: %s", err, detail)
+		}
+		return err
+	}
+
+	dial := a.dialTCP
+	if dial == nil {
+		dial = func(dctx context.Context, addr string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 10 * time.Second}
+			return d.DialContext(dctx, "tcp", addr)
+		}
+	}
+	addr := net.JoinHostPort(loopbackAddr, strconv.Itoa(lp))
+	conn, err := dial(ctx, addr)
+	if err != nil {
+		return fmt.Errorf("connect to forwarded SSH port %s: %w", addr, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopClose()
+
+	go func() {
+		_, _ = io.Copy(conn, a.stdin)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+
+	_, copyErr := io.Copy(a.stdout, conn)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if copyErr != nil && !errors.Is(copyErr, net.ErrClosed) {
+		return copyErr
 	}
 	return nil
 }

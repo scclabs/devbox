@@ -659,61 +659,63 @@ func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string
 		// SSH only records whether the server runs, never the keys themselves:
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
-		SSH                  bool
-		Docker               bool                             `json:",omitempty"`
-		DockerPVC            string                           `json:",omitempty"`
-		DockerStorageLimit   string                           `json:",omitempty"`
-		AccessPorts          []containerPortHash              `json:",omitempty"`
-		WorkingDir           string                           `json:",omitempty"`
-		EnvFrom              []corev1.EnvFromSource           `json:",omitempty"`
-		ReadinessProbe       *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
-		StartupProbe         *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
-		Security             *devpilotv1alpha1.DevBoxSecurity `json:",omitempty"`
-		PostCreateCommand    []string                         `json:",omitempty"`
-		PostStartCommand     []string                         `json:",omitempty"`
-		SSHShell             string                           `json:",omitempty"`
-		SSHAgentForwarding   bool                             `json:",omitempty"`
-		SSHReverseForwarding bool                             `json:",omitempty"`
-		EnableRDMA           bool                             `json:",omitempty"`
-		MultusNetworks       string                           `json:",omitempty"`
+		SSH                        bool
+		Docker                     bool                             `json:",omitempty"`
+		DockerPVC                  string                           `json:",omitempty"`
+		DockerStorageLimit         string                           `json:",omitempty"`
+		AccessPorts                []containerPortHash              `json:",omitempty"`
+		WorkingDir                 string                           `json:",omitempty"`
+		EnvFrom                    []corev1.EnvFromSource           `json:",omitempty"`
+		ReadinessProbe             *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
+		StartupProbe               *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
+		Security                   *devpilotv1alpha1.DevBoxSecurity `json:",omitempty"`
+		PostCreateCommand          []string                         `json:",omitempty"`
+		PostStartCommand           []string                         `json:",omitempty"`
+		SSHShell                   string                           `json:",omitempty"`
+		SSHLocalForwardingDisabled bool                             `json:",omitempty"`
+		SSHAgentForwarding         bool                             `json:",omitempty"`
+		SSHReverseForwarding       bool                             `json:",omitempty"`
+		EnableRDMA                 bool                             `json:",omitempty"`
+		MultusNetworks             string                           `json:",omitempty"`
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
-		Image:                info.ImageRef,
-		Digest:               info.Digest,
-		Entrypoint:           info.Entrypoint,
-		Cmd:                  info.Cmd,
-		Command:              box.Spec.Command,
-		Args:                 box.Spec.Args,
-		Env:                  box.Spec.Env,
-		PullSecrets:          box.Spec.ImagePullSecrets,
-		Resources:            box.Spec.Resources,
-		ShmSizePercent:       box.Spec.ShmSizePercent,
-		InstanceType:         instanceTypeHintWithConfig(cfg, box),
-		Volumes:              box.Spec.Volumes,
-		NodeSelect:           box.Spec.NodeSelector,
-		Zone:                 box.Spec.Zone,
-		Tolerations:          box.Spec.Tolerations,
-		Affinity:             box.Spec.Scheduling.Affinity,
-		InitImage:            "",
-		PVC:                  pvcName,
-		SSH:                  sshOn,
-		Docker:               dockerEnabled(box),
-		DockerPVC:            specHashDockerPVC(box),
-		DockerStorageLimit:   specHashDockerStorageLimit(cfg, box),
-		AccessPorts:          specHashAccessPorts(box),
-		WorkingDir:           strings.TrimSpace(box.Spec.WorkingDir),
-		EnvFrom:              box.Spec.EnvFrom,
-		ReadinessProbe:       box.Spec.ReadinessProbe,
-		StartupProbe:         box.Spec.StartupProbe,
-		Security:             box.Spec.Security,
-		PostCreateCommand:    box.Spec.Lifecycle.PostCreateCommand,
-		PostStartCommand:     box.Spec.Lifecycle.PostStartCommand,
-		SSHShell:             specHashSSHShell(box, sshOn),
-		SSHAgentForwarding:   sshOn && box.Spec.Access.SSH.AllowAgentForwarding,
-		SSHReverseForwarding: sshOn && box.Spec.Access.SSH.AllowReversePortForwarding,
-		EnableRDMA:           rdmaOn,
-		MultusNetworks:       specHashMultusNetworks(rdmaOn, box),
+		Image:                      info.ImageRef,
+		Digest:                     info.Digest,
+		Entrypoint:                 info.Entrypoint,
+		Cmd:                        info.Cmd,
+		Command:                    box.Spec.Command,
+		Args:                       box.Spec.Args,
+		Env:                        box.Spec.Env,
+		PullSecrets:                box.Spec.ImagePullSecrets,
+		Resources:                  box.Spec.Resources,
+		ShmSizePercent:             box.Spec.ShmSizePercent,
+		InstanceType:               instanceTypeHintWithConfig(cfg, box),
+		Volumes:                    box.Spec.Volumes,
+		NodeSelect:                 box.Spec.NodeSelector,
+		Zone:                       box.Spec.Zone,
+		Tolerations:                box.Spec.Tolerations,
+		Affinity:                   box.Spec.Scheduling.Affinity,
+		InitImage:                  "",
+		PVC:                        pvcName,
+		SSH:                        sshOn,
+		Docker:                     dockerEnabled(box),
+		DockerPVC:                  specHashDockerPVC(box),
+		DockerStorageLimit:         specHashDockerStorageLimit(cfg, box),
+		AccessPorts:                specHashAccessPorts(box),
+		WorkingDir:                 strings.TrimSpace(box.Spec.WorkingDir),
+		EnvFrom:                    box.Spec.EnvFrom,
+		ReadinessProbe:             box.Spec.ReadinessProbe,
+		StartupProbe:               box.Spec.StartupProbe,
+		Security:                   box.Spec.Security,
+		PostCreateCommand:          box.Spec.Lifecycle.PostCreateCommand,
+		PostStartCommand:           box.Spec.Lifecycle.PostStartCommand,
+		SSHShell:                   specHashSSHShell(box, sshOn),
+		SSHLocalForwardingDisabled: sshOn && !box.Spec.Access.SSH.LocalPortForwardingEnabled(),
+		SSHAgentForwarding:         sshOn && box.Spec.Access.SSH.AllowAgentForwarding,
+		SSHReverseForwarding:       sshOn && box.Spec.Access.SSH.AllowReversePortForwarding,
+		EnableRDMA:                 rdmaOn,
+		MultusNetworks:             specHashMultusNetworks(rdmaOn, box),
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

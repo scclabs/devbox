@@ -8,11 +8,11 @@
 - 配置 `sshgw` 网关时：
   - Operator 自动在 `SSHRoute` 上内联 `spec.rules[0].backendRefs[0].hostKey`（取自 `<name>-hostkey` 的公钥），无需 `sshgw` 读取 DevBox 命名空间的私钥 Secret。
   - 网关后端身份公钥默认自动发现 `<ssh-gateway-namespace>/sshgw-identity` Secret（优先读取 `authorized-publickeys` 以无缝同步三阶段无损轮换 `prepare` → `promote` → `finalize`，回退 `ssh-publickey`），也可通过 `--ssh-gateway-trusted-keys` 显式指定 `secret/<ns>/<name>`、`configmap/<ns>/<name>` 或 `<ns>/<name>`。Operator 只把网关公钥渲染进 Pod 挂载的 Secret `authorized_keys`，从不写入用户的 `spec`；后台轮询检测到身份密钥轮换后会自动热更新现有 DevBox 的 `authorized_keys` Secret，全程无需重建 Pod。
-  - 经 `sshgw` 接入时数据面强制 `session`-only 通道白名单（支持交互式 Shell、`exec` 与内置 SFTP/SCP）并与目标命名空间的 `SSHAccessPolicy` 协同执行来源 CIDR 访问控制；需要 `-L` / `-R` / `-A` 转发时可直连 Pod Service 或使用 `kubectl devbox ssh --port-forward`。
+  - 经 `sshgw` 接入时，控制器自动将 `spec.access.ssh` 的转发策略（`allowLocalPortForwarding` 默认 `true`、`allowReversePortForwarding`、`allowAgentForwarding`）同步到 `SSHRoute.spec.rules[0].forwarding`（旧版 `sshgw` CRD 不支持该字段时自动回退无转发写入）；实际放行策略由父 `SSHGateway.spec.forwarding` 上限与路由策略取交集决定，网关层默认 fail-closed 且严格限制 loopback-only（杜绝非回环 SSRF 与 X11 转发）。无需经过网关或网关禁用转发时，也可通过 `kubectl devbox ssh --port-forward --write-ssh-config`（基于 `ProxyCommand kubectl devbox ssh-proxy`）直连 Pod Service。
 - **内置功能与安全约束**：
   - 交互式 Shell、`exec` 与内置纯 Go **SFTP 子系统**（开箱兼容现代 OpenSSH `scp` / `sftp` 与 VS Code / Cursor / JetBrains Remote-SSH 文件传输；`devbox-init` 二进制位于只读内存卷 `/run/devbox`，运行时状态与会话套接字位于独立可写内存卷 `/run/devbox-state`，根盘 100% 写满时仍可登录删文件自救）。
   - **非 root 降权与 `NO_NEW_PRIVS`**：配置 `spec.security.runAsUser` / `runAsGroup` / `supplementalGroups` 时，容器内 `devbox-init` 仅以 UID 0 监听 22 端口与读取 `0600` HostKey，对所有受管进程、生命周期钩子、SSH Shell/Exec 及独立子进程 `--sftp-server` 降权运行（SFTP 永不以 root 进程内执行），并施加 `PR_SET_NO_NEW_PRIVS` 防止子进程通过 setuid-root 二进制或文件能力提权回 UID 0。
-  - **本地端口转发（`ssh -L`）**：默认支持 `direct-tcpip`，转发目标仅限回环地址（`localhost` / `127.0.0.0/8` / `::1`）。
+  - **本地端口转发（`ssh -L`）**：默认开启（`spec.access.ssh.allowLocalPortForwarding` 省略时为 `true`，可显式设为 `false` 关闭），处理 `direct-tcpip` 且转发目标严格仅限回环地址（`localhost` / `127.0.0.0/8` / `::1`）。
   - **SSH Agent 转发（可选）**：默认关闭；设置 `spec.access.ssh.allowAgentForwarding: true` 后处理 `auth-agent-req@openssh.com`，为每会话在 `/run/devbox-state/agent-<rand>/agent.sock` 创建 `0700`/`0600`（按需 chown 至 `runAsUser`）Unix Socket 并注入 `SSH_AUTH_SOCK`，会话退出前彻底删除；不实现 X11 转发。
   - **SSH 反向端口转发（可选）**：默认关闭；设置 `spec.access.ssh.allowReversePortForwarding: true` 后处理 `tcpip-forward` / `cancel-tcpip-forward`，强制仅允许回环绑定（`""`/`localhost` 归一化为 `127.0.0.1` 或 `::1`，拒绝 `0.0.0.0`/`::`/非回环地址），单连接上限 16 条，断连或取消时自动关闭监听。
   - 交互式登录首屏自动提示近期子进程 Cgroup OOM 与根盘高水位诊断告警（不污染 `exec` / SFTP 流）。

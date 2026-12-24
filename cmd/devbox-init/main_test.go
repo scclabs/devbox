@@ -269,7 +269,7 @@ func TestParseFlagsAndBuildBootOptions(t *testing.T) {
 	if bootOpts.PostCreateMarker != "/tmp/marker" || bootOpts.HookTimeout != 45*time.Second {
 		t.Errorf("marker=%q timeout=%s", bootOpts.PostCreateMarker, bootOpts.HookTimeout)
 	}
-	if bootOpts.SSH == nil || !bootOpts.SSH.AllowAgentForwarding ||
+	if bootOpts.SSH == nil || bootOpts.SSH.DisableLocalPortForwarding || !bootOpts.SSH.AllowAgentForwarding ||
 		!bootOpts.SSH.AllowReversePortForwarding || bootOpts.SSH.Shell != "/bin/zsh" ||
 		bootOpts.SSH.WorkDir != "/workspace" {
 		t.Fatalf("SSH options mismatch: %+v", bootOpts.SSH)
@@ -409,5 +409,34 @@ func TestSyncFlagHelpAndDevboxStateDirDefault(t *testing.T) {
 	}
 	if idle.Active || idle.Reason != "idle" || idle.OOMKills != 2 {
 		t.Fatalf("check-idle with DEVBOX_STATE_DIR = %+v, want idle with OOMKills=2", idle)
+	}
+}
+
+func TestParseFlagsLocalPortForwardingDisabled(t *testing.T) {
+	t.Parallel()
+
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = errR.Close()
+		_ = errW.Close()
+	}()
+
+	opts, argv, err := parseFlags([]string{
+		"--ssh-listen=:2222",
+		"--ssh-allow-local-port-forwarding=false",
+		"--", testTrueCmd,
+	}, errW)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	bootOpts, err := buildBootOptions(context.Background(), opts, argv, nil)
+	if err != nil {
+		t.Fatalf("buildBootOptions: %v", err)
+	}
+	if bootOpts.SSH == nil || !bootOpts.SSH.DisableLocalPortForwarding {
+		t.Fatalf("expected DisableLocalPortForwarding=true, got %+v", bootOpts.SSH)
 	}
 }

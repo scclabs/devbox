@@ -960,3 +960,18 @@ func TestServeAgentForwardingEnforcesBridgeConcurrencyLimit(t *testing.T) {
 	_ = stdin.Close()
 	_ = sess.Wait()
 }
+
+func TestServeRejectsLocalPortForwardingWhenDisabled(t *testing.T) {
+	ln, err := net.Listen("tcp", testLoopbackListen)
+	if err != nil {
+		t.Fatalf("listen target: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	conn := dialWithConfig(t, Config{DisableLocalPortForwarding: true})
+	_, err = conn.Dial("tcp", ln.Addr().String())
+	var openErr *ssh.OpenChannelError
+	if !errors.As(err, &openErr) || openErr.Reason != ssh.Prohibited {
+		t.Fatalf("Dial with DisableLocalPortForwarding=true err = %v, want ssh.Prohibited", err)
+	}
+}

@@ -37,8 +37,9 @@
 | `docker.dataDisk.storageClassName` | string | 继承根盘 StorageClass | 必须为 RWO 块存储；`<name>-docker` PVC 存在期间不可变（需 Webhook） |
 | `access.ssh.authorizedKeys` | []string，≤64 | — | 非空即启用内置 SSH（22 端口）；留空关闭。Webhook 校验合法 OpenSSH 公钥语法并拒绝 `command=`、`restrict` 等前缀选项 |
 | `access.ssh.shell` | string，≤256 | `/bin/bash` | 覆盖内置 SSH 登录 shell（如 `/bin/zsh`），须为规范化非根绝对路径 |
-| `access.ssh.allowAgentForwarding` | bool | `false` | 按需启用 SSH Agent 转发（`auth-agent-req@openssh.com`），每会话在 `/run/devbox-state` 下独占 `0600` Unix Socket 并在退出时自动清理 |
-| `access.ssh.allowReversePortForwarding` | bool | `false` | 按需启用 SSH 反向端口转发（`ssh -R`），强制仅允许回环绑定（`127.0.0.1` / `::1`）且单连接限流 16 条 |
+| `access.ssh.allowLocalPortForwarding` | *bool | `true`（省略时） | 启用回环本地端口转发（`ssh -L` / `direct-tcpip`）并将 `forwarding.local: LoopbackOnly` 下发至托管 `SSHRoute`（受父 `SSHGateway.spec.forwarding` 上限约束）；显式设为 `false` 可关闭 |
+| `access.ssh.allowAgentForwarding` | bool | `false` | 按需启用 SSH Agent 转发（`auth-agent-req@openssh.com`）并同步下发至托管 `SSHRoute`，每会话在 `/run/devbox-state` 下独占 `0600` Unix Socket 并在退出时自动清理 |
+| `access.ssh.allowReversePortForwarding` | bool | `false` | 按需启用 SSH 反向端口转发（`ssh -R`）并同步下发至托管 `SSHRoute`，强制仅允许回环绑定（`127.0.0.1` / `::1`）且单连接限流 16 条 |
 | `access.ports` | []DevBoxPort，≤16 | — | 额外暴露端口：`name` ≤15 字符且不得为 `ssh`，端口号唯一；`protocol` 为 `HTTP`（默认）、`GRPC` 或 `TCP`；`visibility` 为 `Private`（默认）或 `Public`；可选 `auth`（仅 HTTP/gRPC）：设置 `auth.mode`（`Basic` 或 `Bearer`）即启用网关私有鉴权，通过 `auth.scclabs.dev/mode`、`auth.scclabs.dev/secret`、`auth.scclabs.dev/strip-authorization` 下发至路由；省略 `auth.secretRef` 时控制器自动生成同命名空间随机凭据 Secret（`<devbox>-port-<portName>-auth`） |
 | `access.autoWake` | bool | `false` | 允许自动唤醒代理（`--wake-bind-address`）在收到流量时将 `Stopped` DevBox 唤醒为 `Running`，并在 Service 与路由上标注 `devbox.scclabs.dev/auto-wake: "true"` |
 | `security.runAsUser` / `runAsGroup` | *int64，0–2147483647 | —（容器内 root） | 可选非 root UID/GID；`devbox-init` 仍在容器 UID 0 监听 22 端口并读取 `0600` HostKey，对用户主进程、生命周期钩子、SSH 会话及独立 `--sftp-server` 子进程自动降权并施加 `PR_SET_NO_NEW_PRIVS` |
@@ -91,7 +92,7 @@
 | --- | --- | --- |
 | `resources` / `shmSizePercent` / `env` / `envFrom` / `command` / `args` / `workingDir` | 可改 | 重建 Pod 生效，根盘保留 |
 | `volumes` / `docker` / `security` / `readinessProbe` / `startupProbe` / `lifecycle.post*Command` / `nodeSelector` / `tolerations` / `scheduling` / `zone` | 可改 | 重建 Pod 生效 |
-| `access.ssh.authorizedKeys` | 可改 | 热更新 Secret；从空到非空（或反向）或修改 `shell`/`allowAgentForwarding`/`allowReversePortForwarding` 会重建 Pod |
+| `access.ssh.authorizedKeys` | 可改 | 热更新 Secret；从空到非空（或反向）或修改 `shell`/`allowLocalPortForwarding`/`allowAgentForwarding`/`allowReversePortForwarding` 会重建 Pod |
 | `access.ports` / `access.autoWake` | 可改 | `access.ports` 会同步更新 Service、路由与 Pod 容器端口（端口变更以及集群 `--docker-storage-limit` 变更均触发 Pod 重建）；`access.autoWake` 在线更新注解 |
 | `lifecycle.idleShutdownMinutes` / `maxRunDurationMinutes` / `autoStopAt` / `schedule` / `retentionExempt` / `deletionProtection` | 可改 | 控制器在线生效，不重建 Pod |
 | `rootDisk.size` / `docker.dataDisk.size` | 仅扩容 | CEL 拒绝缩容；需 StorageClass `allowVolumeExpansion` |
