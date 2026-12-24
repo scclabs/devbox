@@ -413,10 +413,16 @@ func renderDiagnosticsSection(writeKV func(k, v string), box *devpilotv1alpha1.D
 			formatBytes(d.RootDiskTotalBytes),
 		)
 	}
-	parts := make([]string, 0, 5)
+	parts := make([]string, 0, 6)
 	parts = append(
 		parts,
 		diskPart,
+	)
+	if d.RootDiskReadOnly {
+		parts = append(parts, "rootDiskReadOnly=true")
+	}
+	parts = append(
+		parts,
 		fmt.Sprintf("oomKills=%d", d.OOMKills),
 		fmt.Sprintf("gpuActive=%t", d.GPUActive),
 	)

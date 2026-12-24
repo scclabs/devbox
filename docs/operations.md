@@ -12,9 +12,9 @@ kubectl describe devbox <name>            # 事件、Conditions、stopReason、d
 kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 ```
 
-关键可观测字段：`status.phase` / `startingStep`（启动卡在哪个阶段）、`status.stopReason`、`status.message`、`status.imageCacheState`、`status.diagnostics`（根盘占比、OOM 次数、GPU 活跃态）、`AccessReady`、`Preempted`、`RetentionExpiring`、`DiskPressure`、`OOMKilled`、`DevBoxCommit.status.message`、`DevBoxOperation.status.snapshotName`、`ImagePrewarm.status.{desired,warmed,inProgress,failed}Nodes`。
+关键可观测字段：`status.phase` / `startingStep`（启动卡在哪个阶段）、`status.stopReason`、`status.message`、`status.imageCacheState`、`status.diagnostics`（根盘占比、根盘只读状态、OOM 次数、GPU 活跃态）、`AccessReady`、`Preempted`、`RetentionExpiring`、`DiskPressure`、`RootDiskReadOnly`、`OOMKilled`、`DevBoxCommit.status.message`、`DevBoxOperation.status.snapshotName`、`ImagePrewarm.status.{desired,warmed,inProgress,failed}Nodes`。
 
-常见 Event：`Preempted`、`IdleShutdown`、`MaxRunDurationShutdown`、`ScheduledShutdown`、`ScheduledStart`、`ShutdownRetentionExpiring`、`Released`、`LargeModelCache`、`ImageResolutionFailed`、`DiskPressure`、`OOMKilled`。
+常见 Event：`Preempted`、`IdleShutdown`、`MaxRunDurationShutdown`、`ScheduledShutdown`、`ScheduledStart`、`ShutdownRetentionExpiring`、`Released`、`LargeModelCache`、`ImageResolutionFailed`、`DiskPressure`、`RootDiskReadOnly`、`OOMKilled`。
 
 ## `kubectl-devbox` CLI 常用命令
 
@@ -51,8 +51,8 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 
 **运行时诊断（`--diagnostics-interval` / Helm `diagnostics.interval`）**：
 
-- 开启周期采样（如 `5m`）或在闲置检查触发时，控制器调用 `devbox-init --diagnostics` 采集根盘使用率、已用/总字节数、Cgroup v2 OOM 击杀计数与多厂商 GPU 活跃状态，写入 `status.diagnostics`。
-- 根盘使用率 ≥ 90% 时置 `DiskPressure=True` Condition 并发出 Warning 事件；检测到新子进程 OOM 时置 `OOMKilled=True` 并更新 `lastOOMAt`。
+- 开启周期采样（如 `5m`）或在闲置检查触发时，控制器调用 `devbox-init --diagnostics` 采集根盘使用率、已用/总字节数、根盘只读状态（含 OverlayFS 底层 `upperdir` 只读检测）、Cgroup v2 OOM 击杀计数与多厂商 GPU 活跃状态，写入 `status.diagnostics`。
+- 根盘使用率 ≥ 90% 时置 `DiskPressure=True` Condition 并发出 Warning 事件；根盘变为只读时置 `RootDiskReadOnly=True` 并发出 Warning 事件；检测到新子进程 OOM 时置 `OOMKilled=True` 并更新 `lastOOMAt`。
 
 ## 容量、存储与安全
 

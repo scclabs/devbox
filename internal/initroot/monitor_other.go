@@ -24,6 +24,10 @@ func readDiskUsage(string) (used, total uint64, percent int) {
 	return 0, 0, 0
 }
 
+func checkDiskReadOnly(string, string) bool {
+	return false
+}
+
 func statPTSEntry(string) (ino uint64, atime time.Time, ok bool) {
 	return 0, time.Time{}, false
 }

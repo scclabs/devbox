@@ -920,6 +920,10 @@ type DevBoxDiagnostics struct {
 	// +kubebuilder:validation:Minimum=0
 	RootDiskTotalBytes int64 `json:"rootDiskTotalBytes,omitempty"`
 
+	// rootDiskReadOnly reports whether the persistent root disk is currently read-only.
+	// +optional
+	RootDiskReadOnly bool `json:"rootDiskReadOnly,omitempty"`
+
 	// oomKills is the cumulative cgroup v2 oom_kill count observed for the container.
 	// +optional
 	// +kubebuilder:validation:Minimum=0

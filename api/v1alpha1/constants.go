@@ -161,6 +161,9 @@ const (
 	ConditionAccessReady = "AccessReady"
 	// ConditionDiskPressure indicates the persistent root disk is approaching full capacity.
 	ConditionDiskPressure = "DiskPressure"
+	// ConditionRootDiskReadOnly indicates the persistent root disk became read-only
+	// (for example after underlying storage I/O errors or CSI self-fencing).
+	ConditionRootDiskReadOnly = "RootDiskReadOnly"
 	// ConditionOOMKilled indicates a process inside the DevBox container was killed by the OOM killer.
 	ConditionOOMKilled = "OOMKilled"
 

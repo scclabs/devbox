@@ -735,6 +735,7 @@ func TestCmdStatusTemplateAndDiagnostics(t *testing.T) {
 					RootDiskPercent:    64,
 					RootDiskUsedBytes:  3 * 1024 * 1024 * 1024,
 					RootDiskTotalBytes: 5 * 1024 * 1024 * 1024,
+					RootDiskReadOnly:   true,
 					OOMKills:           2,
 					LastOOMAt:          new(metav1.NewTime(lastOOM)),
 					GPUActive:          true,
@@ -777,7 +778,7 @@ func TestCmdStatusTemplateAndDiagnostics(t *testing.T) {
 			"Template:", "gpu-small",
 			testLabelRootDisk, "pvc=tpl-box-rootdisk", "size=5Gi", "storageClass=block-nvme",
 			testLabelDockerDisk, "pvc=tpl-box-docker", "size=10Gi",
-			"Diagnostics:", "disk=64% (3.00GiB/5.00GiB)", "oomKills=2", "gpuActive=true",
+			"Diagnostics:", "disk=64% (3.00GiB/5.00GiB)", "rootDiskReadOnly=true", "oomKills=2", "gpuActive=true",
 			"lastOOM=2026-12-07T11:50:00Z", "sampledAt=2026-12-07T11:59:00Z",
 		} {
 			if !strings.Contains(out, want) {

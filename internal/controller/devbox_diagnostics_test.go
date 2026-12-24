@@ -312,3 +312,73 @@ func assertFirstDiagnosticsSample(t *testing.T, d *devpilotv1alpha1.DevBoxDiagno
 		t.Fatalf("unexpected sampled timestamps: %+v", d)
 	}
 }
+
+func TestDiagnosticsRootDiskReadOnlyTransitions(t *testing.T) {
+	t.Parallel()
+
+	rec := events.NewFakeRecorder(16)
+	r := &DevBoxReconciler{Recorder: rec}
+	now := time.Date(2026, 12, 24, 12, 18, 0, 0, time.UTC)
+
+	box := &devpilotv1alpha1.DevBox{
+		ObjectMeta: metav1.ObjectMeta{Name: "ro-box", Namespace: "ns-ro"},
+		Status: devpilotv1alpha1.DevBoxStatus{
+			Phase: devpilotv1alpha1.PhaseRunning,
+			Diagnostics: &devpilotv1alpha1.DevBoxDiagnostics{
+				RootDiskPercent:    12,
+				RootDiskUsedBytes:  3 << 30,
+				RootDiskTotalBytes: 100 << 30,
+			},
+		},
+	}
+
+	// Flipping RootDiskReadOnly from false to true must count as a material change.
+	roState := initroot.RuntimeState{
+		RootDiskPercent:  12,
+		RootDiskUsed:     3 << 30,
+		RootDiskTotal:    100 << 30,
+		RootDiskReadOnly: true,
+	}
+	if !diagnosticsMateriallyChanged(box.Status.Diagnostics, roState) {
+		t.Fatal("expected diagnosticsMateriallyChanged=true when RootDiskReadOnly flips to true")
+	}
+
+	// Applying read-only state sets ConditionRootDiskReadOnly and emits one Warning event.
+	r.applyRuntimeDiagnostics(box, roState, now)
+	if !box.Status.Diagnostics.RootDiskReadOnly {
+		t.Fatalf("expected status.diagnostics.rootDiskReadOnly=true, got %+v", box.Status.Diagnostics)
+	}
+	if cond := conditionOf(box, ConditionRootDiskReadOnly); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != reasonRootDiskReadOnly {
+		t.Fatalf("RootDiskReadOnly condition = %+v, want True/%s", cond, reasonRootDiskReadOnly)
+	}
+	evs := drainEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], reasonRootDiskReadOnly) {
+		t.Fatalf("expected 1 RootDiskReadOnly event, got %v", evs)
+	}
+
+	// Repeated read-only sample emits no duplicate event and is not a material change.
+	if diagnosticsMateriallyChanged(box.Status.Diagnostics, roState) {
+		t.Fatal("expected diagnosticsMateriallyChanged=false when RootDiskReadOnly stays true")
+	}
+	r.ApplyIdleCheckDiagnostics(box, initroot.IdleCheckResult{
+		RootDiskPercent:  12,
+		RootDiskReadOnly: true,
+	}, now.Add(time.Minute))
+	if evs = drainEvents(rec); len(evs) != 0 {
+		t.Fatalf("expected 0 duplicate events while RootDiskReadOnly remains true, got %v", evs)
+	}
+
+	// Recovery clears the condition and counts as a material change.
+	rwState := roState
+	rwState.RootDiskReadOnly = false
+	if !diagnosticsMateriallyChanged(box.Status.Diagnostics, rwState) {
+		t.Fatal("expected diagnosticsMateriallyChanged=true when RootDiskReadOnly clears")
+	}
+	r.applyRuntimeDiagnostics(box, rwState, now.Add(2*time.Minute))
+	if box.Status.Diagnostics.RootDiskReadOnly {
+		t.Fatalf("expected status.diagnostics.rootDiskReadOnly=false after recovery, got %+v", box.Status.Diagnostics)
+	}
+	if cond := conditionOf(box, ConditionRootDiskReadOnly); cond != nil {
+		t.Fatalf("RootDiskReadOnly condition should clear on recovery, got %+v", cond)
+	}
+}
