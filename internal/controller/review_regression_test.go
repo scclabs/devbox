@@ -901,6 +901,7 @@ func TestCommitNamespaceSecretModePropagatesCustomCAAndEffectiveInternalRegistri
 }
 
 func TestImagePrewarmBoundedLabelAndContainerFailureDetection(t *testing.T) {
+	const prewarmContainer = "prewarm"
 	longName := strings.Repeat("p", 100)
 	if v := boundedPrewarmLabelValue(longName); len(v) > 63 {
 		t.Fatalf("boundedPrewarmLabelValue len=%d (>63): %q", len(v), v)
@@ -910,7 +911,7 @@ func TestImagePrewarmBoundedLabelAndContainerFailureDetection(t *testing.T) {
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "prewarm",
+				Name:  prewarmContainer,
 				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reasonImagePullBackOff}},
 			}},
 		},
@@ -926,7 +927,7 @@ func TestImagePrewarmBoundedLabelAndContainerFailureDetection(t *testing.T) {
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
 			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "prewarm",
+				Name:  prewarmContainer,
 				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reasonCrashLoopBackOff}},
 			}},
 		},
@@ -935,6 +936,28 @@ func TestImagePrewarmBoundedLabelAndContainerFailureDetection(t *testing.T) {
 	evaluatePinnedNode("n2", crashPod, &counts, &pending)
 	if counts.failed != 1 || counts.warmed != 0 {
 		t.Fatalf("CrashLoopBackOff pinned pod counts=%+v, want failed=1 warmed=0", counts)
+	}
+
+	// A running pinImage sentinel Pod passed through TransformPod (production
+	// informer cache transform) must still be recognized as warmed.
+	runningPod := &corev1.Pod{
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  prewarmContainer,
+				Ready: true,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
+			}},
+		},
+	}
+	transformedObj, err := TransformPod(runningPod)
+	if err != nil {
+		t.Fatalf("TransformPod: %v", err)
+	}
+	counts = prewarmCounts{}
+	evaluatePinnedNode("n3", transformedObj.(*corev1.Pod), &counts, &pending)
+	if counts.warmed != 1 || counts.inProgress != 0 || counts.failed != 0 {
+		t.Fatalf("TransformPod + evaluatePinnedNode counts=%+v, want warmed=1", counts)
 	}
 }
 

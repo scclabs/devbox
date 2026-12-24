@@ -229,6 +229,11 @@ func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus
 			Name:  s.Name,
 			Ready: s.Ready,
 		}
+		if s.State.Running != nil {
+			out[i].State.Running = &corev1.ContainerStateRunning{
+				StartedAt: s.State.Running.StartedAt,
+			}
+		}
 		if s.State.Waiting != nil {
 			out[i].State.Waiting = &corev1.ContainerStateWaiting{
 				Reason:  s.State.Waiting.Reason,
