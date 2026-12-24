@@ -786,7 +786,7 @@ func prewarmSentinelRunning(pod *corev1.Pod) bool {
 	for i := range pod.Status.ContainerStatuses {
 		cs := &pod.Status.ContainerStatuses[i]
 		if cs.Name == "prewarm" {
-			return cs.State.Running != nil
+			return cs.State.Running != nil || (cs.Ready && cs.State.Waiting == nil && cs.State.Terminated == nil)
 		}
 	}
 	return false

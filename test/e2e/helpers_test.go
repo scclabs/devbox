@@ -549,9 +549,16 @@ func (e *e2eEnv) forceDeleteDevBox(ns, name string) {
 	}, defaultTimeout, pollInterval).Should(BeTrue(), "DevBox %s/%s should be deleted", ns, name)
 }
 
-// pruneWakeReferenceGrant removes e.testNS from devbox-system/devbox-wake-routes
-// so repeated E2E runs leave zero residual entries in the shared ReferenceGrant.
+// pruneWakeReferenceGrant removes the per-namespace ReferenceGrant created for
+// e.testNS (devbox-wake-routes-<ns>) and any legacy entry from the shared
+// devbox-wake-routes ReferenceGrant so repeated E2E runs leave zero residuals.
 func (e *e2eEnv) pruneWakeReferenceGrant() {
+	perNS := &unstructured.Unstructured{}
+	perNS.SetGroupVersionKind(referenceGrantGVK)
+	perNS.SetNamespace(e.managerNS)
+	perNS.SetName("devbox-wake-routes-" + e.testNS)
+	_ = client.IgnoreNotFound(e.k8sClient.Delete(e.ctx, perNS))
+
 	key := types.NamespacedName{Namespace: e.managerNS, Name: "devbox-wake-routes"}
 	for range 3 {
 		grant := &unstructured.Unstructured{}
