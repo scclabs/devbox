@@ -12,3 +12,4 @@ components:
 - ../http-gateway
 - ../tcp-gateway
 - ../ssh-gateway
+- ../kubernetes-access

@@ -143,6 +143,10 @@ type DevBoxTemplateDefaults struct {
 	// +optional
 	Security *DevBoxSecurity `json:"security,omitempty"`
 
+	// kubernetesAccess configures default opt-in in-cluster Kubernetes API access.
+	// +optional
+	KubernetesAccess *DevBoxKubernetesAccess `json:"kubernetesAccess,omitempty"`
+
 	// readinessProbe configures the default readiness probe for the main container.
 	// +optional
 	ReadinessProbe *DevBoxProbe `json:"readinessProbe,omitempty"`

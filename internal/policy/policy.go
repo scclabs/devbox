@@ -76,6 +76,7 @@ var (
 		"docker-data",
 		"shm",
 		"ssh-hostkey",
+		"kube-api-access",
 	}
 
 	operatorOwnedMountPaths = []string{
@@ -88,6 +89,7 @@ var (
 		"/dev/shm",
 		"/var/lib/devbox",
 		"/etc/profile.d",
+		"/var/run/secrets/kubernetes.io",
 	}
 
 	kernelPseudoMountPaths = []string{
@@ -324,6 +326,41 @@ func ForbiddenVolumeMountTarget(p string) string {
 func ValidateProbeHost(host string) error {
 	if host != "" {
 		return fmt.Errorf("probe host %q must be empty; non-empty host is rejected to prevent kubelet host-loopback SSRF", host)
+	}
+	return nil
+}
+
+// ValidateKubernetesAccess validates spec.kubernetesAccess fields against
+// operator policy (feature toggle, forbidden "default" SA, allowlist, token TTL,
+// and audience hygiene).
+func ValidateKubernetesAccess(
+	saName string,
+	expirationSeconds *int64,
+	audience string,
+	enabled bool,
+	allowedSAs []string,
+) error {
+	if !enabled {
+		return errors.New("spec.kubernetesAccess is disabled on this operator (--enable-kubernetes-access)")
+	}
+	sa := strings.TrimSpace(saName)
+	if sa == "" {
+		return errors.New("spec.kubernetesAccess.serviceAccountName is required")
+	}
+	if sa == "default" {
+		return errors.New("spec.kubernetesAccess.serviceAccountName must not be 'default'")
+	}
+	if HasWhitespaceOrControl(sa) {
+		return fmt.Errorf("spec.kubernetesAccess.serviceAccountName %q contains invalid characters", saName)
+	}
+	if len(allowedSAs) > 0 && !slices.Contains(allowedSAs, sa) {
+		return fmt.Errorf("spec.kubernetesAccess.serviceAccountName %q is not in --allowed-kubernetes-service-accounts", sa)
+	}
+	if expirationSeconds != nil && (*expirationSeconds < 600 || *expirationSeconds > 3600) {
+		return fmt.Errorf("spec.kubernetesAccess.expirationSeconds %d must be between 600 and 3600", *expirationSeconds)
+	}
+	if audience != "" && HasWhitespaceOrControl(audience) {
+		return errors.New("spec.kubernetesAccess.audience must not contain whitespace or control characters")
 	}
 	return nil
 }

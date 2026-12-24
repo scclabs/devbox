@@ -49,6 +49,8 @@ const (
 
 	dnsServicePort             int32 = 53
 	coreDNSServicePort         int32 = 5353
+	kubeAPIHTTPSPort           int32 = 443
+	kubeAPISecurePort          int32 = 6443
 	namespaceMetadataNameLabel       = "kubernetes.io/metadata.name"
 	kubeSystemNamespace              = "kube-system"
 
@@ -212,6 +214,11 @@ func tenantNetworkPolicy(box *devpilotv1alpha1.DevBox, cfg Config) *networkingv1
 		},
 	)
 	egress = append(egress, external...)
+	if box.Spec.KubernetesAccess != nil {
+		if apiRule, ok := kubernetesAPIEgressRule(cfg.KubernetesAccessAPIServerCIDRs); ok {
+			egress = append(egress, apiRule)
+		}
+	}
 
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -483,6 +490,35 @@ func appendUniqueString(dst []string, v string) []string {
 		return dst
 	}
 	return append(dst, v)
+}
+
+func kubernetesAPIEgressRule(rawCIDRs []string) (networkingv1.NetworkPolicyEgressRule, bool) {
+	if len(rawCIDRs) == 0 {
+		return networkingv1.NetworkPolicyEgressRule{}, false
+	}
+	var cidrs []string
+	for _, raw := range rawCIDRs {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			cidrs = appendUniqueString(cidrs, pfx.Masked().String())
+		}
+	}
+	if len(cidrs) == 0 {
+		return networkingv1.NetworkPolicyEgressRule{}, false
+	}
+	slices.Sort(cidrs)
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		peers = append(peers, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+		})
+	}
+	return networkingv1.NetworkPolicyEgressRule{
+		To: peers,
+		Ports: []networkingv1.NetworkPolicyPort{
+			{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(kubeAPIHTTPSPort))},
+			{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(kubeAPISecurePort))},
+		},
+	}, true
 }
 
 func tenantNetworkPolicyIngressPorts(box *devpilotv1alpha1.DevBox) []networkingv1.NetworkPolicyPort {

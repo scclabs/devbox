@@ -123,6 +123,7 @@ func ManagerCacheDisableObjects() []client.Object {
 	return []client.Object{
 		&corev1.Secret{},
 		&corev1.ConfigMap{},
+		&corev1.ServiceAccount{},
 		&corev1.Event{},
 		&eventsv1.Event{},
 		&corev1.PersistentVolume{},

@@ -101,6 +101,9 @@ func applyDevBoxTemplateDefaults(box *devpilotv1alpha1.DevBox, d *devpilotv1alph
 	out.Spec.Tolerations = mergeTemplateTolerations(out.Spec.Tolerations, d.Tolerations)
 	mergeTemplateScheduling(&out.Spec.Scheduling, d.Scheduling)
 	mergeTemplateSecurity(&out.Spec.Security, d.Security)
+	if out.Spec.KubernetesAccess == nil && d.KubernetesAccess != nil {
+		out.Spec.KubernetesAccess = d.KubernetesAccess.DeepCopy()
+	}
 
 	if out.Spec.ReadinessProbe == nil && d.ReadinessProbe != nil {
 		out.Spec.ReadinessProbe = d.ReadinessProbe.DeepCopy()

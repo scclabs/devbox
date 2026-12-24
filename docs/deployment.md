@@ -59,6 +59,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `docker.storageLimit` | `50Gi` | `--docker-storage-limit`（无状态模式单 Pod 默认内置 Docker 存储配额） |
 | `docker.nodeSelector` | `""` | `--docker-node-selector`（`"k=v,..."`；仅对 `spec.docker.enabled: true` 的 Pod 追加节点选择器） |
 | `resourceView.enabled` | `false` | `--enable-resource-view`（需集群已部署 `scclabs/resview-nri`） |
+| `kubernetesAccess.enabled` / `allowedServiceAccounts` / `saRequiredLabel` / `apiServerCIDRs` | `false` / `[]` / `""` / `[]` | `--enable-kubernetes-access` / `--allowed-kubernetes-service-accounts` / `--kubernetes-sa-required-label` / `--kubernetes-access-apiserver-cidrs`（默认关闭 fail-closed；启用后按白名单与 SA 标签放行 `spec.kubernetesAccess`，在独立 `networkPolicy.tenant.enabled` 模式下可选通过 `apiServerCIDRs` 放行 API Server 443/6443） |
 | `rdma.enabled` / `rdma.resources` / `rdma.allowedNetworks` | `false` / `"rdma/hca"` / `[]` | `--enable-rdma` / `--rdma-resources` / `--rdma-allowed-networks`（启用后严格仅对申请对应资源的 DevBox 授予 `IPC_LOCK` 并按白名单透传 `k8s.v1.cni.cncf.io/networks`） |
 | `diagnostics.interval` | `""` | `--diagnostics-interval`（周期采样根盘水位、OOM 与 GPU 活跃状态，如 `"5m"`；空或 `"0"` 关闭） |
 | `networkPolicy.tenant.enabled` | `false` | `--enable-tenant-network-policy`（为 DevBox Pod 托管 `<name>-netpol`：默认阻断 IMDS、回环、RFC 1918/CGNAT/ULA/NAT64/`0.0.0.0/8` 私网段及 K8s API Server IP，限制 DNS 仅访问 `kube-system` CoreDNS/kube-dns，Ingress 严格限定同命名空间与网关命名空间；访问内网仓库/服务需配置 `allowedInternalCIDRs`。若租户命名空间已由外部网络隔离控制器统一管控，建议保持 `false` 避免叠加策略旁路外部白名单） |
@@ -174,6 +175,7 @@ extraArgs:
 | `--docker-storage-limit` | `50Gi` | 无状态模式单 Pod 默认内置 Docker 存储配额 |
 | `--docker-node-selector` | 空 | `key=value,...`，仅对启用内置 Docker 的 DevBox Pod 注入 |
 | `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"` 与 `single-process-oom.devbox: "true"` |
+| `--enable-kubernetes-access` / `--allowed-kubernetes-service-accounts` / `--kubernetes-sa-required-label` / `--kubernetes-access-apiserver-cidrs` | `false` / 空 / 空 / 空 | 按需启用 `spec.kubernetesAccess`（短效 Projected SA Token + 只读 `/run/devbox-state/kubeconfig`），限定允许的 SA 名称白名单、必需 `key=value` 标签及可选独立 tenant NetworkPolicy 的 API Server CIDR |
 | `--kube-api-qps` / `--kube-api-burst` | `50` / `100` | Kubernetes API 客户端 QPS 与 Burst 上限 |
 | `--max-concurrent-reconciles` | `10` | 每个控制器的最大并发调谐 worker 数 |
 | `--access-http-gateway` / `--access-http-section` / `--access-domain` | 空 | HTTP / gRPC 路由 |

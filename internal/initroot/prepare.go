@@ -156,6 +156,7 @@ func Boot(opts BootOptions) (int, error) {
 		return 1, err
 	}
 	hardenRuntimeDir(opts.logf)
+	opts.Command.Env = SetupInClusterKubeconfig(opts.Command.Env, opts.StatePath, opts.logf)
 	if err := ensureNonRootWorkDir(opts.WorkDir, opts.RunAsUser, opts.RunAsGroup); err != nil {
 		opts.logf("Could not prepare non-root working directory", "path", opts.WorkDir, "err", err.Error())
 	}

@@ -801,6 +801,13 @@ func (r *DevBoxReconciler) checkRunningPreconditions(ctx context.Context, box *d
 		r.setFailed(ctx, box, "DockerDisabled", errDockerDisabled)
 		return true, nil
 	}
+	if box.Spec.KubernetesAccess != nil && !r.Config.EnableKubernetesAccess {
+		if err := r.deletePrepullPod(ctx, box); err != nil {
+			return true, err
+		}
+		r.setFailed(ctx, box, "KubernetesAccessDisabled", errKubernetesAccessDisabled)
+		return true, nil
+	}
 	candidateImage := box.Status.PendingRebaseImage
 	if candidateImage == "" {
 		candidateImage = box.Spec.Image

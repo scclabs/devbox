@@ -45,9 +45,11 @@ var devBoxTemplateGroupKind = schema.GroupKind{
 func SetupDevBoxTemplateWebhookWithManager(mgr ctrl.Manager, opts WebhookOptions) error {
 	return ctrl.NewWebhookManagedBy(mgr, &devpilotv1alpha1.DevBoxTemplate{}).
 		WithValidator(&DevBoxTemplateCustomValidator{
-			AllowedImageRegistries: opts.AllowedImageRegistries,
-			MaxIdleShutdownMinutes: opts.MaxIdleShutdownMinutes,
-			RegistrySecret:         opts.RegistrySecret,
+			AllowedImageRegistries:           opts.AllowedImageRegistries,
+			MaxIdleShutdownMinutes:           opts.MaxIdleShutdownMinutes,
+			RegistrySecret:                   opts.RegistrySecret,
+			EnableKubernetesAccess:           opts.EnableKubernetesAccess,
+			AllowedKubernetesServiceAccounts: opts.AllowedKubernetesServiceAccounts,
 		}).
 		Complete()
 }
@@ -70,6 +72,11 @@ type DevBoxTemplateCustomValidator struct {
 	// RegistrySecret is the configured operator registry Secret name blocked
 	// from template secret references.
 	RegistrySecret string
+	// EnableKubernetesAccess permits spec.defaults.kubernetesAccess when true.
+	EnableKubernetesAccess bool
+	// AllowedKubernetesServiceAccounts restricts spec.defaults.kubernetesAccess.serviceAccountName
+	// when non-empty.
+	AllowedKubernetesServiceAccounts []string
 }
 
 var _ admission.Validator[*devpilotv1alpha1.DevBoxTemplate] = &DevBoxTemplateCustomValidator{}
@@ -138,5 +145,6 @@ func (v *DevBoxTemplateCustomValidator) validateDefaults(d *devpilotv1alpha1.Dev
 	errs = append(errs, validateSecurity(d.Security, base.Child("security"))...)
 	errs = append(errs, validateProbe(d.ReadinessProbe, base.Child("readinessProbe"), false)...)
 	errs = append(errs, validateProbe(d.StartupProbe, base.Child("startupProbe"), true)...)
+	errs = append(errs, validateKubernetesAccessSpec(d.KubernetesAccess, v.EnableKubernetesAccess, v.AllowedKubernetesServiceAccounts, base.Child("kubernetesAccess"))...)
 	return errs
 }
