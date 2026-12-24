@@ -128,10 +128,13 @@ jobs:
             --destination dist
 
       - name: Log in to the chart registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | \
+          printf '%s' "$GITHUB_TOKEN" | \
             helm registry login "${{ env.REGISTRY }}" \
-              --username "${{ github.actor }}" --password-stdin
+              --username "$GITHUB_ACTOR" --password-stdin
 
       - name: Push the chart
         run: helm push "dist/devbox-${GITHUB_REF_NAME#v}.tgz" "${CHART_REPOSITORY}"

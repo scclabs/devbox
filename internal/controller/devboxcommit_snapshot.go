@@ -272,6 +272,12 @@ func (r *DevBoxCommitReconciler) ensureSourceSnapshot(
 				return false, errCommitTerminal
 			}
 		}
+		if pod != nil && pod.Status.Phase == corev1.PodPending {
+			commit.Status.Mode = mode
+			commit.Status.Phase = devpilotv1alpha1.CommitPhaseSnapshotting
+			commit.Status.Message = fmt.Sprintf("Waiting for devbox %s pod to start before flushing root disk", box.Name)
+			return true, nil
+		}
 		if err := r.flushRootDisk(ctx, pod); err != nil {
 			_ = r.failCommit(ctx, commit, "FlushFailed",
 				fmt.Errorf("flush the root disk of %s before snapshotting: %w", box.Name, err))
@@ -367,6 +373,12 @@ func (r *DevBoxCommitReconciler) flushRootDisk(ctx context.Context, pod *corev1.
 		// disk: nothing flushed is lost because nothing is writing.
 		return nil
 	}
+	// Completed pods (Failed/Succeeded) are no longer writing to the disk and
+	// cannot be exec'd into; skip flushing rather than permanently failing the
+	// commit.
+	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		return nil
+	}
 	return r.Flusher.Flush(ctx, pod)
 }
 
@@ -412,7 +424,7 @@ func (r *DevBoxCommitReconciler) createSnapshot(
 			Labels: map[string]string{
 				LabelManagedBy:  ValueManagedBy,
 				LabelDevBoxName: commit.Spec.DevBoxName,
-				CommitJobLabel:  commit.Name,
+				CommitJobLabel:  boundedCommitLabelValue(commit.Name),
 			},
 		},
 		Spec: snapshotv1.VolumeSnapshotSpec{
@@ -536,7 +548,7 @@ func (r *DevBoxCommitReconciler) clonePVC(
 	labels := map[string]string{
 		LabelManagedBy:  ValueManagedBy,
 		LabelDevBoxName: commit.Spec.DevBoxName,
-		CommitJobLabel:  commit.Name,
+		CommitJobLabel:  boundedCommitLabelValue(commit.Name),
 	}
 	clone := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{

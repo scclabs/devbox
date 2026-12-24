@@ -23,10 +23,13 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -173,7 +176,7 @@ func Boot(opts BootOptions) (int, error) {
 	if bootCtx == nil {
 		bootCtx = context.Background()
 	}
-	if err := runLifecycleHooks(bootCtx, opts); err != nil {
+	if err := runBootLifecycleHooks(bootCtx, opts); err != nil {
 		return 1, err
 	}
 	if err := bootCtx.Err(); err != nil {
@@ -183,6 +186,7 @@ func Boot(opts BootOptions) (int, error) {
 	accessCtx, stopAccess := context.WithCancel(bootCtx)
 	defer stopAccess()
 
+	var accessWG sync.WaitGroup
 	monitor := NewMonitor(opts.StatePath)
 	if opts.Docker != nil {
 		mountDir := opts.Docker.MountDir
@@ -191,10 +195,10 @@ func Boot(opts BootOptions) (int, error) {
 		}
 		monitor.DockerActivityPath = filepath.Join(mountDir, DefaultDockerActivityFile)
 	}
-	monitor.Start(accessCtx)
+	monitor.startTracked(accessCtx, &accessWG)
 
 	if opts.SSH != nil {
-		startSSH(accessCtx, buildBootSSHOptions(opts, monitor), opts.logf)
+		startSSH(accessCtx, buildBootSSHOptions(opts, monitor), opts.logf, &accessWG)
 	}
 
 	if err := bootCtx.Err(); err != nil {
@@ -204,13 +208,59 @@ func Boot(opts BootOptions) (int, error) {
 	return RunContext(bootCtx, opts.Command, opts.Starter, ShutdownConfig{
 		GracePeriod: opts.GracePeriod,
 		EarlySync: func() error {
-			// Stop accepting new SSH connections as soon as shutdown starts.
+			// Stop accepting new SSH connections and begin draining active
+			// sessions as soon as shutdown starts.
 			stopAccess()
 			return opts.SyncFn()
 		},
-		Flush: opts.SyncFn,
-		Logf:  opts.Logf,
+		Flush: func() error {
+			// Wait for sshhost.Serve (and all active SSH/SFTP sessions) plus
+			// the monitor goroutine to finish before issuing the final syncfs,
+			// so writes in flight during SIGTERM or managed-command exit are
+			// flushed to the persistent root disk.
+			quiesceBootAccess(stopAccess, &accessWG, opts.GracePeriod, opts.logf)
+			return opts.SyncFn()
+		},
+		Logf: opts.Logf,
 	})
+}
+
+func runBootLifecycleHooks(bootCtx context.Context, opts BootOptions) error {
+	// Install a scoped signal context for lifecycle hooks because PID 1 in a
+	// Linux PID namespace ignores SIGTERM/SIGINT/SIGQUIT until RunContext
+	// registers its signal channel. Stopping stopHookSig immediately after
+	// hooks return prevents any overlap with supervisor.RunContext.
+	hookCtx, stopHookSig := signal.NotifyContext(bootCtx, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
+	hookErr := runLifecycleHooks(hookCtx, opts)
+	hookSignaled := hookCtx.Err() != nil && bootCtx.Err() == nil
+	stopHookSig()
+	if hookErr != nil && hookSignaled {
+		if syncErr := opts.SyncFn(); syncErr != nil {
+			opts.logf("Could not flush the root filesystem after hook signal", "err", syncErr.Error())
+		}
+	}
+	return hookErr
+}
+
+func quiesceBootAccess(stopAccess context.CancelFunc, accessWG *sync.WaitGroup, grace time.Duration, logf LogFunc) {
+	stopAccess()
+	done := make(chan struct{})
+	go func() {
+		accessWG.Wait()
+		close(done)
+	}()
+	quiesceTimeout := grace / 2
+	if quiesceTimeout <= 0 || quiesceTimeout > 5*time.Second {
+		quiesceTimeout = 5 * time.Second
+	}
+	timer := time.NewTimer(quiesceTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logf("Timed out waiting for SSH/monitor shutdown before final sync", "timeout", quiesceTimeout.String())
+	}
+	drainReaper()
 }
 
 func buildBootSSHOptions(opts BootOptions, monitor *Monitor) SSHOptions {

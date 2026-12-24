@@ -496,8 +496,6 @@ func NewSafeTransport(opts SafeTransportOptions) *http.Transport {
 	base.TLSHandshakeTimeout = tlsTimeout
 	if opts.ResponseHeaderTimeout > 0 {
 		base.ResponseHeaderTimeout = opts.ResponseHeaderTimeout
-	} else {
-		base.ResponseHeaderTimeout = 30 * time.Second
 	}
 	if opts.TLSClientConfig != nil {
 		base.TLSClientConfig = opts.TLSClientConfig.Clone()

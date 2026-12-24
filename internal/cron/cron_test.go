@@ -309,6 +309,26 @@ func TestMidnightDSTSpringForwardNoInfiniteLoop(t *testing.T) {
 	}
 }
 
+func TestSubHourDSTSpringForwardPrevBetween(t *testing.T) {
+	t.Parallel()
+
+	loc, err := LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Skipf("Australia/Lord_Howe tzdata unavailable: %v", err)
+	}
+	// On 2026-10-04 Australia/Lord_Howe springs forward 30m: 01:59 +10:30 -> 02:30 +11:00.
+	sched, err := Parse("55 1 * * *")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, 10, 4, 1, 55, 0, 0, loc) // 15:25 UTC
+	now := want.Add(10 * time.Minute)                // 15:35 UTC = 02:35 +11:00
+	got, ok := sched.Prev(now)
+	if !ok || !got.Equal(want) {
+		t.Fatalf("Prev(%v) = (%v, %v), want %v", now, got, ok, want)
+	}
+}
+
 func TestBoundedCacheEvictionAndConcurrency(t *testing.T) {
 	t.Parallel()
 

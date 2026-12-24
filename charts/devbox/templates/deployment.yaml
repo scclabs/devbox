@@ -54,6 +54,9 @@ spec:
             - --health-probe-bind-address=:8081
             {{- if .Values.metrics.enabled }}
             - --metrics-bind-address=:8443
+            {{- if (.Values.metrics.tls).secretName }}
+            - --metrics-cert-path=/tmp/k8s-metrics-server/serving-certs
+            {{- end }}
             {{- else }}
             - --metrics-bind-address=0
             {{- end }}
@@ -279,7 +282,7 @@ spec:
             {{- $wakeSvc := $wake.service | default dict }}
             {{- if eq (toString $wake.enabled) "true" }}
             - --wake-bind-address=:{{ $wake.port | default 8082 }}
-            - --wake-service-name={{ include "devbox.fullname" . }}-wake
+            - --wake-service-name={{ $wakeSvc.name | default (printf "%s-wake" (include "devbox.fullname" .)) }}
             - --wake-service-port={{ $wakeSvc.port | default 8082 }}
             {{- with $wakeSvc.namespace }}
             - --wake-service-namespace={{ . }}
@@ -407,6 +410,11 @@ spec:
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
             {{- end }}
+            {{- if and .Values.metrics.enabled (.Values.metrics.tls).secretName }}
+            - name: metrics-certs
+              mountPath: /tmp/k8s-metrics-server/serving-certs
+              readOnly: true
+            {{- end }}
             {{- if and (eq $commitPushAuthMode "token-exchange") $commit.systemCredentialsSecret }}
             - name: commit-push-credentials
               mountPath: /etc/devbox/commit-push
@@ -425,6 +433,11 @@ spec:
         - name: webhook-certs
           secret:
             secretName: {{ .Values.webhook.secretName }}
+        {{- end }}
+        {{- if and .Values.metrics.enabled (.Values.metrics.tls).secretName }}
+        - name: metrics-certs
+          secret:
+            secretName: {{ .Values.metrics.tls.secretName }}
         {{- end }}
         {{- if and (eq $commitPushAuthMode "token-exchange") $commit.systemCredentialsSecret }}
         - name: commit-push-credentials

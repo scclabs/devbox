@@ -2406,10 +2406,18 @@ spec:
                       is forbidden)
                     rule: '!has(self.emptyDir) || !has(self.emptyDir.medium) || size(self.emptyDir.medium)
                       == 0 || self.emptyDir.medium == ''Memory'''
-                  - message: volumes[].emptyDir.sizeLimit is required when medium
+                  - message: volumes[].emptyDir.sizeLimit must be positive when medium
                       is Memory
                     rule: '!has(self.emptyDir) || !has(self.emptyDir.medium) || self.emptyDir.medium
-                      != ''Memory'' || has(self.emptyDir.sizeLimit)'
+                      != ''Memory'' || (has(self.emptyDir.sizeLimit) && (type(self.emptyDir.sizeLimit)
+                      == int ? self.emptyDir.sizeLimit > 0 : (!self.emptyDir.sizeLimit.startsWith(''-'')
+                      && ![''0'', ''+0'', ''0B'', ''0k'', ''0M'', ''0G'', ''0T'',
+                      ''0P'', ''0E'', ''0Ki'', ''0Mi'', ''0Gi'', ''0Ti'', ''0Pi'',
+                      ''0Ei'', ''0m''].exists(z, self.emptyDir.sizeLimit == z))))'
+                  - message: volumes[].emptyDir.sizeLimit must be non-negative
+                    rule: '!has(self.emptyDir) || !has(self.emptyDir.sizeLimit) ||
+                      (type(self.emptyDir.sizeLimit) == int ? self.emptyDir.sizeLimit
+                      >= 0 : !self.emptyDir.sizeLimit.startsWith(''-''))'
                   - message: volumes[].subPath must be a clean relative path without
                       leading/trailing '/', '//', '.' or '..'
                     rule: '!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith(''/'')

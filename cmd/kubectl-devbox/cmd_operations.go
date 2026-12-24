@@ -21,6 +21,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -46,8 +47,8 @@ func bindOpCommonFlags(fs *flag.FlagSet, f *opCommonFlags, defaultTimeout time.D
 }
 
 func (f *opCommonFlags) ttlPtr() (*int32, error) {
-	if f.ttl < -1 {
-		return nil, errUsage("--ttl must be >= 0 (or -1 to omit)")
+	if f.ttl < -1 || f.ttl > math.MaxInt32 {
+		return nil, errUsage("--ttl must be between 0 and %d (or -1 to omit)", math.MaxInt32)
 	}
 	if f.ttl < 0 {
 		return nil, nil

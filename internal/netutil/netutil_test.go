@@ -635,3 +635,14 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	}
 	return u
 }
+
+func TestNewSafeTransportZeroResponseHeaderTimeoutUnset(t *testing.T) {
+	tr := NewSafeTransport(SafeTransportOptions{})
+	if tr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 0 when unset", tr.ResponseHeaderTimeout)
+	}
+	tr2 := NewSafeTransport(SafeTransportOptions{ResponseHeaderTimeout: 15 * time.Second})
+	if tr2.ResponseHeaderTimeout != 15*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 15s", tr2.ResponseHeaderTimeout)
+	}
+}

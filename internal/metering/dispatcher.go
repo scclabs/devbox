@@ -213,41 +213,48 @@ func (d *Dispatcher) ackPendingSegments(
 	key types.NamespacedName,
 	maxAckedID int64,
 ) error {
-	var latest devpilotv1alpha1.DevBox
-	if err := d.reader().Get(ctx, key, &latest); err != nil {
-		if apierrors.IsNotFound(err) {
+	for attempt := range 3 {
+		var latest devpilotv1alpha1.DevBox
+		if err := d.reader().Get(ctx, key, &latest); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("get latest DevBox %s before metering ack: %w", key, err)
+		}
+		if len(latest.Status.PendingSegments) == 0 {
 			return nil
 		}
-		return fmt.Errorf("get latest DevBox %s before metering ack: %w", key, err)
-	}
-	if len(latest.Status.PendingSegments) == 0 {
-		return nil
-	}
 
-	original := latest.DeepCopy()
-	var remaining []devpilotv1alpha1.UsageSegment
-	for _, seg := range latest.Status.PendingSegments {
-		if seg.ID > maxAckedID {
-			remaining = append(remaining, seg)
+		original := latest.DeepCopy()
+		var remaining []devpilotv1alpha1.UsageSegment
+		for _, seg := range latest.Status.PendingSegments {
+			if seg.ID > maxAckedID {
+				remaining = append(remaining, seg)
+			}
 		}
-	}
-	if len(remaining) == len(latest.Status.PendingSegments) {
-		return nil
-	}
-	latest.Status.PendingSegments = remaining
-
-	if err := d.Client.Status().Patch(ctx, &latest, client.MergeFrom(original)); err != nil {
-		if apierrors.IsNotFound(err) {
+		if len(remaining) == len(latest.Status.PendingSegments) {
 			return nil
 		}
-		return fmt.Errorf("patch DevBox %s pendingSegments: %w", key, err)
+		latest.Status.PendingSegments = remaining
+
+		if err := d.Client.Status().Patch(ctx, &latest,
+			client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			if apierrors.IsConflict(err) && attempt < 2 {
+				continue
+			}
+			return fmt.Errorf("patch DevBox %s pendingSegments: %w", key, err)
+		}
+		if d.OnStatusPatched != nil {
+			d.OnStatusPatched(&latest)
+		}
+		logf.FromContext(ctx).V(1).Info("Acknowledged DevBox metering segments",
+			"namespace", key.Namespace, "devbox", key.Name, "maxSegmentID", maxAckedID, "remaining", len(remaining))
+		return nil
 	}
-	if d.OnStatusPatched != nil {
-		d.OnStatusPatched(&latest)
-	}
-	logf.FromContext(ctx).V(1).Info("Acknowledged DevBox metering segments",
-		"namespace", key.Namespace, "devbox", key.Name, "maxSegmentID", maxAckedID, "remaining", len(remaining))
-	return nil
+	return fmt.Errorf("patch DevBox %s pendingSegments: exceeded optimistic lock retries", key)
 }
 
 func (d *Dispatcher) recordDelivery(err error) {

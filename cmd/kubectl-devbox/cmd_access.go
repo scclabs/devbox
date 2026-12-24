@@ -83,12 +83,13 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 
 	gatewayURI := strings.TrimSpace(sshEndpointOf(box))
 	useGateway := !portForward && gatewayURI != ""
+	autoWake := effectiveAutoWake(ctx, cl, box)
 
 	if writeSSHConfig {
-		return a.handleWriteSSHConfig(opts, ns, box, gatewayURI, useGateway, localPort, sshUser, sshConfigPath)
+		return a.handleWriteSSHConfig(opts, ns, box, gatewayURI, useGateway, autoWake, localPort, sshUser, sshConfigPath)
 	}
 
-	if box.Status.Phase == devpilotv1alpha1.PhaseStopped && (!useGateway || !box.Spec.Access.AutoWake) {
+	if box.Status.Phase == devpilotv1alpha1.PhaseStopped && (!useGateway || !autoWake) {
 		return fmt.Errorf(
 			"devbox %s/%s is Stopped; run 'kubectl devbox start -n %s %s --wait' first",
 			ns, box.Name, ns, box.Name,
@@ -101,12 +102,34 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 	return a.connectSSHPortForward(ctx, opts, ns, box, localPort, sshUser, extraSSHArgs)
 }
 
+func effectiveAutoWake(ctx context.Context, cl ctrlclient.Client, box *devpilotv1alpha1.DevBox) bool {
+	if box == nil {
+		return false
+	}
+	if box.Spec.Access.AutoWake {
+		return true
+	}
+	if !hasTemplateRef(box) || cl == nil {
+		return false
+	}
+	tplName := strings.TrimSpace(box.Spec.TemplateRef.Name)
+	if tplName == "" {
+		return false
+	}
+	tpl := &devpilotv1alpha1.DevBoxTemplate{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: tplName}, tpl); err != nil {
+		return false
+	}
+	return tpl.Spec.Defaults.Access != nil && tpl.Spec.Defaults.Access.AutoWake
+}
+
 func (a *app) handleWriteSSHConfig(
 	opts globalOptions,
 	ns string,
 	box *devpilotv1alpha1.DevBox,
 	gatewayURI string,
 	useGateway bool,
+	autoWake bool,
 	localPort int,
 	userOverride string,
 	cfgPath string,
@@ -125,7 +148,7 @@ func (a *app) handleWriteSSHConfig(
 			Port: strconv.Itoa(localPort),
 		}
 	} else {
-		proxyCmd, proxyErr := buildSSHProxyCommand(opts, ns, box.Name, box.Spec.Access.AutoWake)
+		proxyCmd, proxyErr := buildSSHProxyCommand(opts, ns, box.Name, autoWake)
 		if proxyErr != nil {
 			return proxyErr
 		}
@@ -400,15 +423,15 @@ func (a *app) connectSSHPortForward(
 	}
 
 	portSpec := ":22"
-	var pfStdout io.Writer
-	var portWatcher *portForwardPortWatcher
 	if localPort > 0 {
 		portSpec = fmt.Sprintf("%d:22", localPort)
-		pfStdout = io.Discard
-	} else {
-		portWatcher = newPortForwardPortWatcher()
-		pfStdout = portWatcher
 	}
+	// Always watch kubectl port-forward's stdout bind confirmation for both
+	// ephemeral (:22) and explicit (--local-port N) binds so EADDRINUSE against
+	// an existing unrelated listener on 127.0.0.1:N fails instead of silently
+	// connecting SSH to the wrong local endpoint.
+	portWatcher := newPortForwardPortWatcher()
+	pfStdout := io.Writer(portWatcher)
 
 	pfArgs := buildKubectlBaseArgs(opts, ns)
 	pfArgs = append(
@@ -455,15 +478,17 @@ func (a *app) connectSSHPortForward(
 		return bgErr
 	}
 
-	lp := localPort
-	if localPort == 0 {
-		lp, err = waitForPortForwardPort(ctx, a.getPFReadyTimeout(), portWatcher.readyCh, bgExited, getBGErr)
-		if err != nil {
-			if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
-				return fmt.Errorf("%w: %s", err, detail)
-			}
-			return err
+	lp, err := waitForPortForwardPort(ctx, a.getPFReadyTimeout(), portWatcher.readyCh, bgExited, getBGErr)
+	if err != nil {
+		if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+			return fmt.Errorf("%w: %s", err, detail)
 		}
+		return err
+	}
+	if localPort > 0 && lp != localPort {
+		return fmt.Errorf("kubectl port-forward bound local port %d, expected requested --local-port %d", lp, localPort)
+	}
+	if localPort == 0 {
 		_, _ = fmt.Fprintf(
 			a.stderr,
 			"Forwarding %s:%d -> svc/%s:22 in namespace %s...\n",

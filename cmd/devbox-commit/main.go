@@ -459,11 +459,16 @@ func configureRegistryClientsWithOptions(opts registryClientOptions) (*registryC
 				baseHost, basePlainHTTP, opts.allowedInternal, tlsCfg, opts.allowLoopback,
 			)
 		}
-		effectiveBaseKC := destKeychain
-		if baseFileKeychain != nil && opts.username == "" && opts.password == "" {
-			effectiveBaseKC = authn.NewMultiKeychain(baseFileKeychain, destKeychain)
+		if baseFileKeychain != nil {
+			// Honor --base-docker-config ahead of destination credentials (even
+			// when push --username/--password are passed) to keep pull and push
+			// credentials isolated, falling back to destKeychain on the same
+			// registry only when --base-docker-config has no matching entry.
+			effectiveBaseKC := authn.NewMultiKeychain(baseFileKeychain, destKeychain)
+			baseOpts, err = registryOptionsWithKeychain("", "", nil, effectiveBaseKC)
+		} else {
+			baseOpts, err = registryOptionsWithKeychain(opts.username, opts.password, nil, destKeychain)
 		}
-		baseOpts, err = registryOptionsWithKeychain(opts.username, opts.password, nil, effectiveBaseKC)
 		if err != nil {
 			return nil, err
 		}
@@ -475,7 +480,9 @@ func configureRegistryClientsWithOptions(opts registryClientOptions) (*registryC
 		baseTransport = safeRegistryTransportWithTLS(baseHost, false, opts.allowedInternal, tlsCfg, opts.allowLoopback)
 		effectiveBaseKC := destKeychain
 		if baseFileKeychain != nil {
-			effectiveBaseKC = authn.NewMultiKeychain(baseFileKeychain, destKeychain)
+			// When --base-docker-config is explicitly supplied for a different
+			// base registry, never fall back to destination push credentials.
+			effectiveBaseKC = baseFileKeychain
 		}
 		if _, err := effectiveBaseKC.Resolve(baseRef.Context()); err != nil {
 			return nil, fmt.Errorf("resolve base registry credentials for %q: %w", baseHost, err)

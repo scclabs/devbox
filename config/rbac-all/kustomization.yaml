@@ -4,8 +4,9 @@
 # optional features; it now matches the Helm chart with every optional gate off.
 # Extracting those permissions changes the manifest set a deployer has already
 # applied: a manager started with --enable-tenant-network-policy,
-# --access-http-gateway, --access-tcp-gateway or --access-ssh-gateway will hit
-# Forbidden after upgrading unless the matching component is added.
+# --enable-kubernetes-access, --access-http-gateway, --access-tcp-gateway or
+# --access-ssh-gateway will hit Forbidden after upgrading unless the matching
+# component is added.
 #
 # This overlay restores the pre-#122 permission set in one build:
 #

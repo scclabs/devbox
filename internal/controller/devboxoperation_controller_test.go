@@ -127,6 +127,17 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		}
 		Expect(k8sClient.Create(ctx, op)).To(Succeed())
 		got := reconcileOp(client.ObjectKeyFromObject(op))
+		// In envtest there is no kube-controller-manager to clear
+		// kubernetes.io/pvc-protection; verify ResetRootDisk waits until the
+		// old PVC disappears, then completes cleanly once it is gone.
+		terminating := &corev1.PersistentVolumeClaim{}
+		if getErr := k8sClient.Get(ctx, pvcKey, terminating); getErr == nil {
+			Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseRunning))
+			Expect(terminating.DeletionTimestamp.IsZero()).To(BeFalse())
+			terminating.Finalizers = nil
+			Expect(k8sClient.Update(ctx, terminating)).To(Succeed())
+			got = reconcileOp(client.ObjectKeyFromObject(op))
+		}
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseSucceeded))
 		Expect(got.Status.CompletionTime).NotTo(BeNil())
 

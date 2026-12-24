@@ -134,12 +134,23 @@ func lastEnvValue(env []string, key string) string {
 // WorkDir when it exists as a directory, then the last HOME entry in env when
 // it exists, and "" otherwise so the inherited directory stands.
 func resolveWorkDir(preferred string, env []string) string {
-	if isAccessibleDir(preferred) {
-		return preferred
+	return resolveWorkDirForConfig(Config{WorkDir: preferred}, env)
+}
+
+// resolveWorkDirForConfig resolves the starting directory verified against the
+// session's target credential (RunAsUser/RunAsGroup/SupplementalGroups) so a
+// root PID 1 with CAP_DAC_OVERRIDE never sets cmd.Dir to a directory that the
+// dropped non-root child cannot chdir into.
+func resolveWorkDirForConfig(cfg Config, env []string) string {
+	if isAccessibleDirForConfig(cfg.WorkDir, cfg) {
+		return cfg.WorkDir
 	}
 	home := lastEnvValue(env, "HOME")
-	if isAccessibleDir(home) {
+	if isAccessibleDirForConfig(home, cfg) {
 		return home
+	}
+	if cfg.RunAsUser != nil && *cfg.RunAsUser > 0 && isAccessibleDirForConfig(fallbackTmpHome, cfg) {
+		return fallbackTmpHome
 	}
 	return ""
 }
@@ -148,11 +159,14 @@ func isAccessibleDir(dir string) bool {
 	if dir == "" {
 		return false
 	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
 	f, err := os.Open(dir)
 	if err != nil {
 		return false
 	}
-	info, statErr := f.Stat()
 	_ = f.Close()
-	return statErr == nil && info.IsDir()
+	return true
 }

@@ -85,7 +85,7 @@
 | `diagnostics` | 周期性运行时诊断快照：`rootDiskPercent`、`rootDiskUsedBytes`、`rootDiskTotalBytes`、`rootDiskReadOnly`、`oomKills`、`lastOOMAt`、`gpuActive`、`sampledAt` |
 | `conditions[]` | `Ready`、`RootDiskReady`、`AccessReady`（仅配置网关时）、`Preempted`、`RetentionExpiring`、`DiskPressure`（根盘 ≥ 90%）、`RootDiskReadOnly`（根盘变为只读）、`OOMKilled`（检测到子进程 OOM） |
 
-`kubectl get devbox` 默认输出 `Phase`、`Ready`、`SSH`；`-o wide` 另显示 `State`、`StopReason`、`Node`、`Image`、`Ports`。
+`kubectl get devbox` 默认输出 `Phase`、`Ready`、`Reason`、`SSH`；`-o wide` 另显示 `State`、`StopReason`、`Node`、`Image`、`Ports`。
 
 ### 创建后可变性
 
@@ -112,7 +112,7 @@
 | --- | --- | --- |
 | `spec.displayName` | string，≤128 | 模板展示名称 |
 | `spec.description` | string，≤1024 | 模板用途与工具链说明 |
-| `spec.defaults` | `DevBoxTemplateDefaults` | 可选默认项：`image`、`imagePullSecrets`、`command`、`args`、`workingDir`、`env`、`envFrom`、`resources`、`shmSizePercent`、`rootDisk`、`volumes`、`access`、`docker`、`lifecycle`、`nodeSelector`、`tolerations`、`scheduling`、`security`、`readinessProbe`、`startupProbe` |
+| `spec.defaults` | `DevBoxTemplateDefaults` | 可选默认项：`image`、`imagePullSecrets`、`command`、`args`、`workingDir`、`env`、`envFrom`、`resources`、`shmSizePercent`、`rootDisk`、`volumes`、`access`、`docker`、`lifecycle`、`nodeSelector`、`tolerations`、`scheduling`、`security`、`kubernetesAccess`、`readinessProbe`、`startupProbe` |
 
 **合并规则**：控制器在调谐 `DevBox` 时于内存中解析 `spec.templateRef.name`（不回写用户 `DevBox.spec`），DevBox 显式设置的字段始终覆盖模板默认值；`nodeSelector` 按 key 合并，`env` / `envFrom` / `volumes` / `ports` / `imagePullSecrets` / `tolerations` 按键或名称合并且 DevBox 条目优先。`DevBoxTemplate` 本身亦由准入 Webhook `vdevboxtemplate-v1alpha1.kb.io` 在创建/更新时校验默认字段合法性。
 
@@ -153,7 +153,7 @@
 | 硬链接 | 相同 `(dev, ino)` 且 `nlink > 1` | 首个路径写文件，其余写硬链接条目 |
 
 - **默认排除**：
-  - 运行时与平台注入：`tmp/**`、`var/tmp/**`、`run/**`、`var/run/**`、`proc/**`、`sys/**`、`dev/**`、`.old_root/**`、`etc/hosts`、`etc/hostname`、`etc/resolv.conf`、`etc/profile.d/zz-devbox-docker.sh`、`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`、`var/lib/devbox/**`。
+  - 运行时与平台注入：`tmp/**`、`var/tmp/**`、`run/**`、`var/run/**`、`proc/**`、`sys/**`、`dev/**`、`etc/hosts`、`etc/hostname`、`etc/resolv.conf`、`etc/profile.d/zz-devbox-docker.sh`、`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`、`var/lib/devbox/**`。
   - 用户凭证（同时覆盖 `/root` 与 `/home/*`）：`~/.ssh/{id_*,*.pem,*.key,authorized_keys}`、`~/.kube/**`、`~/.docker/config.json`、`~/.netrc`、`~/.npmrc`、`~/.pypirc`、`~/.pgpass`、`~/.git-credentials`、`~/.aws/{credentials,sso/cache/**}`、`~/.config/gh/hosts.yml`、`~/.config/gcloud/**`、`~/.azure/**`、`~/.vault-token`、`~/.cache/huggingface/{token,stored_tokens}`。
   - 包管理缓存（`cleanPackageCache: true` 时）：`var/cache/apt/archives/**`、`{root,home/*}/.cache/pip/**`、`{root,home/*}/.cache/uv/**`、`{root,home/*}/.npm/_cacache/**`。
   - 扫描器保留文件真实数字 UID/GID 属主，自动剥离非 root/未知属主文件的 `setuid`/`setgid` 位与 `security.capability` 扩展属性；推送时在同仓库域优先执行跨仓库 Blob 挂载（cross-repo mount）并按 `64Mi` 并发断点续传。
@@ -218,19 +218,19 @@ CEL 规则（始终生效）：
 
 1. `spec.image` 与 `spec.templateRef.name` 至少设置其一。
 2. `rootDisk.size`、`docker.dataDisk.size`：引用 `templateRef` 时子结构允许 `>= 0`（以便继承模板默认大小），否则须 `> 0`；更新时单调不减。
-3. `spec.env` 禁止覆盖 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH`；`spec.envFrom` 禁止引用 `*-hostkey`/`*-registry` Secret 及 `DEVBOX_`/`NVIDIA_`/`LD_` 前缀。
+3. `spec.env` 禁止覆盖 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH`、`LD_ORIGIN_PATH`、`LD_DEBUG_OUTPUT`、`LD_PROFILE`、`LD_PROFILE_OUTPUT`、`GLIBC_TUNABLES`、`GCONV_PATH`、`HOSTALIASES`、`NLSPATH`；`spec.envFrom` 禁止引用 `*-hostkey`/`*-registry`/`*-auth`/`devbox-commit-*` Secret 及 `DEVBOX_`/`NVIDIA_`/`LD_` 前缀。
 4. `tolerations` 禁止空 key `Exists` 及 `control-plane`/`master` 污点容忍。
-5. `volumes[]` 保留名（含 `devbox-state`）、`mountPath` 规范化与唯一性、不得遮蔽 Operator 与系统路径（含 `/run/devbox-state`、`/var/lib/devbox`、`/etc/profile.d`）；`persistentVolumeClaim`/`secret`/`configMap`/`emptyDir` 四选一，`subPath` 须为规范化相对路径，并禁止引用受管 PVC 与受管 Secret。
+5. `volumes[]` 保留名（含 `devbox-state`、`kube-api-access`）、`mountPath` 规范化与唯一性、不得遮蔽 Operator 与系统路径（含 `/run/devbox-state`、`/var/lib/devbox`、`/etc/profile.d`、`/var/run/secrets/kubernetes.io`）；`persistentVolumeClaim`/`secret`/`configMap`/`emptyDir` 四选一（`emptyDir.medium: Memory` 须指定正数 `sizeLimit`），`subPath` 须为规范化相对路径，并禁止引用受管 PVC 与受管 Secret。
 6. `workingDir` 与 `access.ssh.shell` 须为规范化绝对路径；`access.ports[]` 名称不为 `ssh`、端口唯一、配置 `authorizedKeys` 时不得占用 22、`protocol` 为 `HTTP`/`GRPC`/`TCP`、`visibility` 为 `Private`/`Public`。
-7. `readinessProbe` / `startupProbe` 须在 `httpGet` 与 `tcpSocket` 二选一且 **`host` 必须为空**，`startupProbe.successThreshold` 须为 1；`security.*` ID 须在 `0–2147483647` 范围内；`imagePullSecrets` 禁止空名与受管 `*-hostkey`/`*-registry` Secret；`lifecycle.schedule` 至少填一个 Cron；`shmSizePercent` 取值 1–100。
+7. `readinessProbe` / `startupProbe` 须在 `httpGet` 与 `tcpSocket` 二选一且 **`host` 必须为空**，`startupProbe.successThreshold` 须为 1；`security.*` ID 须在 `0–2147483647` 范围内；`kubernetesAccess.serviceAccountName` 不得为 `default`；`imagePullSecrets` 禁止空名与受管 `*-hostkey`/`*-registry`/`*-auth`/`devbox-commit-*` Secret；`lifecycle.schedule` 至少填一个 Cron；`shmSizePercent` 取值 1–100。
 8. `DevBoxCommit.spec`、`DevBoxOperation.spec` 不可变；`rebaseDevBox` 不能与 `Freeze` 组合；`targetImage` 仅限 `Rebase`；`snapshotName` 在 `RestoreRootDisk` 必填、`Snapshot` 可选、其余禁止；`consistency` 仅限 `Snapshot`。
 
 Admission Webhook 额外执行（由 Helm Chart `webhook.enabled: true` 一键部署，同时注册 `DevBox` 与 `DevBoxTemplate` 准入配置）：
 
 1. **DevBox Mutating（Defaulter）**：补齐默认 `desiredState`、`prepull`、`rootDisk.size`、`docker.dataDisk.size`（引用 `templateRef` 时保留零值以便继承模板）、端口默认 `protocol: HTTP` / `visibility: Private`，并在未引用 `templateRef` 且省略 `idleShutdownMinutes` 时填充 `--default-idle-shutdown-minutes`。
-2. **DevBox Validating（Create / Update）**：校验 `--allowed-image-registries`、`idleShutdownMinutes <= --max-idle-shutdown-minutes`、OpenSSH 公钥语法（拒绝 `command=`、`restrict` 等 key options）、探针空 `host`、5 段 Cron 表达式与 IANA `timeZone`、`rootDisk.storageClassName` / `docker.dataDisk` 存在期间不可变、已绑定 `status.activeImageDigest` 时锁定 `spec.image`（及无显式 `image` 时的 `templateRef`）。
+2. **DevBox Validating（Create / Update）**：校验 `--allowed-image-registries`、`idleShutdownMinutes <= --max-idle-shutdown-minutes`、OpenSSH 公钥语法（拒绝 `command=`、`restrict` 等 key options）、探针空 `host`、5 段 Cron 表达式与 IANA `timeZone`、`kubernetesAccess` 特性开关与 SA 白名单/标签校验、`rootDisk.storageClassName` / `docker.dataDisk` 存在期间不可变、已绑定 `status.activeImageDigest` 时锁定 `spec.image`（及无显式 `image` 时的 `templateRef`）。
 3. **DevBox Validating（Delete）**：模板感知 `ValidateDelete`——当实例自身或其引用的 `DevBoxTemplate` 开启 `deletionProtection: true`（且实例未显式设为 `deletionProtection: false`）时返回 `Forbidden` 阻断删除。
-4. **DevBoxTemplate Validating（Create / Update，`vdevboxtemplate-v1alpha1.kb.io`）**：校验模板 `spec.defaults` 中的镜像仓库白名单、最大闲置时间、工作目录、挂载路径、探针空 `host`、OpenSSH 公钥与 Cron/时区合法性。
+4. **DevBoxTemplate Validating（Create / Update，`vdevboxtemplate-v1alpha1.kb.io`）**：校验模板 `spec.defaults` 中的镜像仓库白名单、最大闲置时间、工作目录、挂载路径、`kubernetesAccess` 策略校验、探针空 `host`、OpenSSH 公钥与 Cron/时区合法性。
 
 ---
 

@@ -27,6 +27,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	corev1 "k8s.io/api/core/v1"
@@ -45,6 +46,7 @@ const (
 	portAuthModeBasicLower  = "basic"
 	portAuthModeBearerLower = "bearer"
 	maxPortAuthCacheEntries = 16_384
+	portAuthCacheTTL        = 5 * time.Minute
 
 	portAuthKeyUsername = "username"
 	portAuthKeyPassword = "password"
@@ -56,6 +58,8 @@ const (
 type portAuthCacheEntry struct {
 	managedSecrets map[string]string // secretName -> auth mode
 	prunedEmpty    bool
+	prunedVerified bool
+	cachedAt       time.Time
 }
 
 func (r *DevBoxReconciler) portAuthSecretCache() *boundedLRU[types.UID, portAuthCacheEntry] {
@@ -65,13 +69,24 @@ func (r *DevBoxReconciler) portAuthSecretCache() *boundedLRU[types.UID, portAuth
 	return r.portAuthCache
 }
 
+func (r *DevBoxReconciler) clearPortAuthSecretCache(box *devpilotv1alpha1.DevBox) {
+	if r == nil || box == nil || box.UID == "" {
+		return
+	}
+	r.portAuthSecretCache().Delete(box.UID)
+}
+
 // portAuthSecretName returns the deterministic Secret name for an operator-managed
-// per-port gateway authentication Secret. When portName contains "-port-" or the
-// plain form exceeds Kubernetes' 253-character DNS subdomain limit, a 6-hex
-// disambiguating hash is appended before "-auth" to prevent hyphen collisions.
+// per-port gateway authentication Secret. When portName contains "-port-", starts
+// with "port-", boxName ends with "-port", or the plain form exceeds Kubernetes'
+// 253-character DNS subdomain limit, a 6-hex disambiguating hash is appended
+// before "-auth" to prevent hyphen collisions.
 func portAuthSecretName(boxName, portName string) string {
 	candidate := fmt.Sprintf("%s-port-%s-auth", boxName, portName)
-	if len(candidate) <= 253 && !strings.Contains(portName, "-port-") {
+	if len(candidate) <= 253 &&
+		!strings.Contains(portName, "-port-") &&
+		!strings.HasPrefix(portName, "port-") &&
+		!strings.HasSuffix(boxName, "-port") {
 		return candidate
 	}
 	sum := sha256.Sum256([]byte(boxName + "\x00" + portName))
@@ -194,9 +209,10 @@ func (r *DevBoxReconciler) ensurePortAuthSecret(
 	}
 
 	name := portAuthSecretName(box.Name, port.Name)
-	if box.UID != "" {
+	if box.UID != "" && box.Status.ObservedGeneration == box.Generation {
 		if cached, ok := r.portAuthSecretCache().Get(box.UID); ok {
-			if cached.managedSecrets[name] == port.Auth.Mode {
+			if !cached.cachedAt.IsZero() && time.Since(cached.cachedAt) < portAuthCacheTTL &&
+				cached.managedSecrets[name] == port.Auth.Mode {
 				return name, true, nil
 			}
 		}
@@ -275,6 +291,8 @@ func (r *DevBoxReconciler) recordPortAuthSecretCache(uid types.UID, secretName, 
 	next := portAuthCacheEntry{
 		managedSecrets: make(map[string]string, len(entry.managedSecrets)+1),
 		prunedEmpty:    false,
+		prunedVerified: entry.prunedVerified,
+		cachedAt:       time.Now(),
 	}
 	maps.Copy(next.managedSecrets, entry.managedSecrets)
 	next.managedSecrets[secretName] = mode
@@ -284,14 +302,14 @@ func (r *DevBoxReconciler) recordPortAuthSecretCache(uid types.UID, secretName, 
 // prunePortAuthSecrets deletes operator-managed port auth Secrets owned by box
 // that are no longer referenced by any port. When the DevBox has already been
 // verified to own zero managed port-auth Secrets (or its active set matches the
-// cached set), the uncached SecretList API call is skipped.
+// previously verified cached set), the uncached SecretList API call is skipped.
 func (r *DevBoxReconciler) prunePortAuthSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox, keep []string) error {
 	if box.UID != "" {
 		if cached, ok := r.portAuthSecretCache().Get(box.UID); ok {
 			if len(keep) == 0 && cached.prunedEmpty {
 				return nil
 			}
-			if len(keep) > 0 && len(keep) == len(cached.managedSecrets) {
+			if len(keep) > 0 && cached.prunedVerified && len(keep) == len(cached.managedSecrets) {
 				allMatch := true
 				for _, name := range keep {
 					if _, exists := cached.managedSecrets[name]; !exists {
@@ -334,6 +352,8 @@ func (r *DevBoxReconciler) prunePortAuthSecrets(ctx context.Context, box *devpil
 		next := portAuthCacheEntry{
 			managedSecrets: make(map[string]string, len(keep)),
 			prunedEmpty:    len(keep) == 0,
+			prunedVerified: true,
+			cachedAt:       entry.cachedAt,
 		}
 		for _, name := range keep {
 			if mode, ok := entry.managedSecrets[name]; ok {

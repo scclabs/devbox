@@ -7,7 +7,7 @@
 3. 如需在线提交或 `DevBoxOperation` `type: Snapshot` 快照克隆，配置 StorageClass 对应的 `VolumeSnapshotClass`（并在 `defaults.snapshotClassByStorageClass` 中建立映射）。
 4. 如需为开发机提供内置 Docker（`spec.docker.enabled: true`），在节点部署 [`scclabs/docker-nri`](https://github.com/scclabs/docker-nri) DaemonSet 并在 Operator 开启 `docker.enabled: true`（`--enable-docker`）。
 5. 如需让开发机及内置 Docker 容器（`docker run` / `compose` / `buildx`）内 `free` / `lscpu` / `iostat` / `top` / `uptime` 仅展示本 Pod（或内层 `-m` / `--cpus` 子配额）Cgroup v2 规格与归属块盘，在节点部署 [`scclabs/resview-nri`](https://github.com/scclabs/resview-nri) DaemonSet 并在 Operator 开启 `resourceView.enabled: true`（`--enable-resource-view`）。
-6. 如需通过北向 SSH 网关对外暴露开发机 SSH 接入，在集群部署 [`scclabs/sshgw`](https://github.com/scclabs/sshgw)（含 `SSHGateway` / `SSHRoute` CRD 与网关实例），并在 Operator 配置 `access.sshGateway`（`--access-ssh-gateway=<ns>/<name>`；默认自动发现 `<ssh-gateway-ns>/sshgw-identity` 身份公钥 Secret，也可通过 `access.sshTrustedKeys` 显式指定）。
+6. 如需通过北向 SSH 网关对外暴露开发机 SSH 接入，在集群部署 [`scclabs/sshgw`](https://github.com/scclabs/sshgw)（含 `SSHGateway` / `SSHRoute` CRD 与网关实例），并在 Operator 配置 `access.sshGateway`（`--access-ssh-gateway=<ns>/<name>`；默认优先自动发现 `<ssh-gateway-ns>/sshgw-trusted-keys` 公钥 ConfigMap 并回退 `<ssh-gateway-ns>/sshgw-identity` Secret，也可通过 `access.sshTrustedKeys` 显式指定）。
 7. 如使用 `ImagePrewarm` 或私有镜像，准备 Registry 拉取 Secret；如使用 `DevBoxCommit` 推送，准备 docker config 推送 Secret。
 
 ## Helm 安装
@@ -29,6 +29,7 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `init.image.repository` / `init.image.tag` | `ghcr.io/scclabs/devbox-init` / Chart `appVersion` | 注入镜像 |
 | `commit.image.repository` / `commit.image.tag` | `ghcr.io/scclabs/devbox-commit` / Chart `appVersion` | 构建镜像（`repository` 置空时省略 `--devbox-commit-image` 并禁用提交） |
 | `commit.pushAuthMode` | `namespace-secret` | `--commit-push-auth-mode`（`namespace-secret` 挂载租户静态 Secret；`token-exchange` 启用控制器独立 System Robot + OCI Distribution v2 Bearer Token Exchange，签发单仓库短效 Token，Job 结束即删） |
+| `commit.registrySecret` | `""` | `--devbox-registry-secret`（可选：`namespace-secret` 模式下租户命名空间中的 `kubernetes.io/dockerconfigjson` 推送凭证 Secret 名） |
 | `commit.systemCredentialsSecret` | `""` | `token-exchange` 模式必填：控制器命名空间（`devbox-system`）内 `kubernetes.io/dockerconfigjson` Secret 名，只读挂载至 `/etc/devbox/commit-push/.dockerconfigjson`，密码永不离开系统命名空间 |
 | `commit.registryCAConfigMap` / `registryCAConfigMapKey` | `""` / `"ca.crt"` | 可选：控制器命名空间内私有仓库 PEM CA ConfigMap 名及键名，通过 `--commit-registry-ca-file` 同时用于控制面镜像解析（含 `defaults.registryMirrors` 私有 CA 代理）、Token Exchange 与 `devbox-commit` TLS 校验 |
 | `commit.pullSecret` | `""` | `--commit-pull-secret`（可选：租户命名空间中用于拉取私有基础镜像的只读 pull Secret 名，如 `imgbuild-registry-pull`，与推送凭证隔离挂载） |
@@ -65,15 +66,15 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `networkPolicy.tenant.enabled` | `false` | `--enable-tenant-network-policy`（为 DevBox Pod 托管 `<name>-netpol`：默认阻断 IMDS、回环、RFC 1918/CGNAT/ULA/NAT64/`0.0.0.0/8` 私网段及 K8s API Server IP，限制 DNS 仅访问 `kube-system` CoreDNS/kube-dns，Ingress 严格限定同命名空间与网关命名空间；访问内网仓库/服务需配置 `allowedInternalCIDRs`。若租户命名空间已由外部网络隔离控制器统一管控，建议保持 `false` 避免叠加策略旁路外部白名单） |
 | `networkPolicy.tenant.gatewayNamespaces` / `gatewayPodSelector` / `blockedCIDRs` / `allowedInternalCIDRs` / `allowedEgressNamespaces` / `skipNamespaceLabelKeys` | `[]` / `{}` / `[]` / `[]` / `[]` / `[]` | `--tenant-netpol-gateway-namespaces` / `--tenant-netpol-gateway-pod-selector` / `--tenant-netpol-blocked-cidrs` / `--tenant-netpol-allowed-internal-cidrs` / `--tenant-netpol-allowed-egress-namespaces` / `--tenant-netpol-skip-namespace-label-keys`（混合集群中可通过 `skipNamespaceLabelKeys` 指定已由外部网络策略接管的命名空间标签键，控制器将跳过并清理该命名空间下的受管 `<name>-netpol`，同时在 `ciliumNodeLocalDNS` 中排除这些命名空间） |
 | `networkPolicy.tenant.ciliumNodeLocalDNS.enabled` | `false` | 仅在 `networkPolicy.tenant.enabled: true` 且集群具备 `cilium.io/v2` `CiliumClusterwideNetworkPolicy` CRD 时生效；渲染仅放行带 `app.kubernetes.io/managed-by=devbox` 与 `devbox.scclabs.dev/devbox` 标签 Pod 访问本机 `host` 实体 UDP/TCP `53` 端口的策略，以兼容 Cilium + NodeLocal DNSCache（如 `169.254.25.10:53`） |
-| `wake.enabled` / `wake.port` / `wake.service.port` | `false` / `8082` / `8082` | 启用 Scale-to-Zero 自动唤醒代理（`--wake-bind-address=:8082`，仅接受 `POST /wake/{namespace}/{name}`）并创建 ClusterIP Service `<fullname>-wake` |
+| `wake.enabled` / `wake.port` / `wake.service.{create,name,port,namespace}` | `false` / `8082` / `true` / `""` / `8082` / `""` | 启用 Scale-to-Zero 自动唤醒代理（`--wake-bind-address=:8082`，`--wake-service-name` / `--wake-service-port` / `--wake-service-namespace`）并在同命名空间创建 ClusterIP Service `<fullname>-wake`（当 `service.create: false` 或 `service.namespace` 指向其他命名空间时跳过渲染本地 Service） |
 | `wake.authTokenSecretName` / `wake.authTokenSecretKey` | `""` / `"token"` | 从操作命名空间 Secret 注入 `DEVBOX_WAKE_AUTH_TOKEN` 环境变量（不经 CLI 参数暴露）开启 Bearer Token 鉴权；`POST /wake/{namespace}/{name}` 与主机名自动唤醒路径均需该 token（浏览器不携带 `Authorization`，须由前置网关注入，否则自动唤醒 fail-closed 返回 `401`），且该 token 仅对 `wake.authTokenNamespaces` 列出的命名空间生效 |
 | `wake.authTokenNamespaces` | `[]` | `--wake-auth-token-namespaces`：旧全局 token 被授权唤醒的命名空间列表。`["*"]` 为显式集群级；**空列表 fail-closed**（升级前仅配置 `authTokenSecretName` 的部署须显式设为 `["*"]` 或改用 scoped Secret 才继续可用） |
 | `wake.scopedTokensSecretName` / `wake.scopedTokensSecretNamespace` | `""` / `""` | `--wake-scoped-tokens-secret-name` / `--wake-scoped-tokens-secret-namespace`（命名空间默认 `DEVBOX_NAMESPACE`）：按命名空间 token 的 Secret（键=命名空间，值=token），多租户推荐。与 `authTokenNamespaces` 并用时先判定按命名空间 token，未命中再判定旧全局 token，任一形式授权即放行 |
-| `wake.networkPolicy.enabled` / `allowedNamespaces` | `false` / `[]` | 渲染 `<fullname>-wake` `NetworkPolicy`，仅允许 `allowedNamespaces` 命名空间访问 `wake.port`（空列表时对 `wake.port` fail-closed） |
-| `admissionPolicy.nri.enabled` / `exemptUsers` | `false` / `[]` | K8s ≥ 1.30 `ValidatingAdmissionPolicy`，禁止非控制器主体在 Pod `CREATE`/`UPDATE` 中新增、篡改或移除 `overlay/docker/resview.nri.scclabs.dev/*` 注解；`UPDATE` 时若既有 NRI 注解保持不变则自动放行（兼容 Kueue 解除 `schedulingGates`、VPA 等系统控制器，无需额外配置 `exemptUsers`） |
+| `wake.networkPolicy.enabled` / `allowedNamespaces` / `metricsAllowedNamespaces` | `false` / `[]` / `[]` | 渲染 `<fullname>-wake` `NetworkPolicy`，仅允许 `allowedNamespaces` 命名空间访问 `wake.port`（空列表时对 `wake.port` fail-closed）；可选通过 `metricsAllowedNamespaces` 将 `:8443` 指标入站收敛至指定监控命名空间 |
+| `admissionPolicy.nri.enabled` / `exemptUsers` / `exemptGroups` | `false` / `[]` / `["system:masters"]` | K8s ≥ 1.30 `ValidatingAdmissionPolicy`，禁止非豁免主体在 Pod `CREATE`/`UPDATE` 中新增、篡改或移除 `overlay/docker/resview.nri.scclabs.dev/*` 注解、篡改 `app.kubernetes.io/managed-by=devbox` 标签或在 `ephemeralContainers` 中挂载内部敏感卷（`rootdisk`/`docker-data`/`ssh-hostkey`/`devbox-init`/`devbox-state`/`kube-api-access`/`registry`/`pull-registry`/`registry-ca`）；`UPDATE` 时若既有 NRI 注解与受管标签保持不变则自动放行 |
 | `access.httpGateway` / `httpSection` | `""` / `""` | `--access-http-gateway` / `--access-http-section` |
 | `access.tcpGateway` / `tcpSection` / `tcpHost` / `tcpPublicPort` | `""` / `""` / `""` / `0` | `--access-tcp-gateway` / `--access-tcp-section` / `--access-tcp-host` / `--access-tcp-public-port`（`tcpHost`/`tcpPublicPort` 留空时自动读取 Gateway 地址与监听器端口） |
-| `access.sshGateway` / `sshSection` / `sshTrustedKeys` | `""` / `""` / `""` | `--access-ssh-gateway` / `--access-ssh-section` / `--ssh-gateway-trusted-keys`（支持 `secret/`/`configmap/` 前缀；留空自动发现 `<ssh-gateway-ns>/sshgw-identity` Secret） |
+| `access.sshGateway` / `sshSection` / `sshTrustedKeys` | `""` / `""` / `""` | `--access-ssh-gateway` / `--access-ssh-section` / `--ssh-gateway-trusted-keys`（支持 `secret/`/`configmap/` 前缀；留空优先自动发现 `<ssh-gateway-ns>/sshgw-trusted-keys` ConfigMap，回退 `<ssh-gateway-ns>/sshgw-identity` Secret） |
 | `access.domain` / `scheme` / `publicPort` / `sshHost` | `""` / `""` / `0` / `""` | `--access-domain`（主机名 `<port>-<devbox>-<namespace>-<hash>.<domain>`）/ `--access-scheme` / `--access-public-port` / `--access-ssh-host`（空则优先取 `SSHRoute` 端点，再回退 `SSHGateway` 地址） |
 | `access.gateway.create` | `false` | 由 Chart 创建 Gateway（同时门控 `access.gateway.tls.certManager` 证书渲染） |
 | `access.gateway.name` / `gatewayClassName` / `port` | `devbox` / `""` / `2233` | Chart 创建的 Gateway；`create: true` 时**必须显式指定 `gatewayClassName`**（否则 Helm 渲染报错） |
@@ -81,8 +82,9 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `access.gateway.tls.certManager.enabled` / `issuerRef.{kind,name,group}` / `dnsNames` | `false` / `ClusterIssuer` + 空名 + 空组 / 由 hostname 推导 | cert-manager 证书（仅在 `access.gateway.create: true` 时渲染） |
 | `webhook.enabled` / `port` / `secretName` / `failurePolicy` | `false` / `9443` / `webhook-server-cert` / `Fail` | 内置渲染 Webhook Service、`MutatingWebhookConfiguration`（`DevBox`）与 `ValidatingWebhookConfiguration`（`DevBox` + `DevBoxTemplate`） |
 | `webhook.certManager.enabled` / `certificateName` / `issuerRef.{kind,name,group}` / `webhook.caBundle` | `false` / `<fullname>-serving-cert` / `Issuer` + 空名 + 空组 / `""` | cert-manager 自动注入 CA（填 `issuerRef.name` 时同时创建 `Certificate`）或手工传入 base64 `caBundle` |
-| `metrics.enabled` / `metrics.service.port` | `true` / `8443` | metrics HTTPS Service |
+| `metrics.enabled` / `metrics.service.port` / `metrics.tls.secretName` | `true` / `8443` / `""` | metrics HTTPS Service；配置 `metrics.tls.secretName` 时挂载证书并传入 `--metrics-cert-path` 替换临时自签证书 |
 | `metrics.serviceMonitor.*` | `enabled: false`、`interval: 30s`、`insecureSkipVerify: null`、`labels: {}` | 内置渲染 Prometheus Operator `ServiceMonitor`；`insecureSkipVerify` 为 `null` 时，若 `tlsConfig` 提供 `ca`/`caFile` 则自动设为 `false`，否则默认 `true`（生产环境配置 `bearerTokenFile` 时强烈建议提供 CA 并校验服务端证书） |
+| `metering.sink` / `cluster` / `webhook.{url,timeout,secretName}` / `workers` / `pendingMax` / `legacySegmentsMax` | `none` / `""` / `""` / `5s` / `""` / `4` / `8` / `0` | `--metering-sink`（`none` / `webhook` / `event`）、`--metering-cluster`、`--metering-webhook-url` / `timeout`（`secretName` 注入 `DEVBOX_METERING_WEBHOOK_TOKEN` / `HMAC_SECRET`）、`--metering-workers`、`--metering-pending-max`、`--metering-legacy-segments-max` |
 | `rbac.create` / `rbac.memberRoles` / `memberRolesNamePrefix` / `memberRoleLabels` | `true` / `false` / `""`（`<fullname>`）/ `{edit:{},view:{}}` | 控制器最小权限 ClusterRole（`networkpolicies`/HTTP/TCP/SSH 路由权限按功能按需启用）与可选用户聚合角色（默认关闭，无硬编码外部聚合标签） |
 | `leaderElection.enabled` | `true` | `--leader-elect` |
 | `controller.kubeAPIQPS` / `kubeAPIBurst` / `maxConcurrentReconciles` / `goMemLimit` | `50` / `100` / `10` / `""`（自动 80% 内存上限） | API 限流、单控制器并发与 Go `GOMEMLIMIT`（空值按 `resources.limits.memory` 的 80% 推导为 `MiB`/`MB`，`"off"` 关闭）；大规模集群参考 `values.yaml` 中的 1k / 10k / 100k 档位 |
@@ -108,11 +110,12 @@ commit:
     - cr.example.com/public/
 ```
 
-2. **独立静态 Secret 模式（`namespace-secret`，默认）**：通过 `extraArgs` 指定业务命名空间内的推送 Secret（类型 `kubernetes.io/dockerconfigjson`）：
+2. **独立静态 Secret 模式（`namespace-secret`，默认）**：通过 `commit.registrySecret` 指定业务命名空间内的推送 Secret（类型 `kubernetes.io/dockerconfigjson`）：
 
 ```yaml
-extraArgs:
-  - --devbox-registry-secret=devbox-push
+commit:
+  pushAuthMode: namespace-secret
+  registrySecret: devbox-push
 ```
 
 ## Manager 参数
@@ -152,20 +155,25 @@ extraArgs:
 | `--registry-mirrors` | 空 | 逗号分隔的 `<upstreamHost>=<mirrorPrefix>` 映射（如 `docker.io=cr.example.com/proxy/docker.io,nvcr.io=cr.example.com/proxy/nvcr.io`）；透明作用于镜像解析、Pod/Prewarm 拉取与 `devbox commit` 基础层，带上游私有凭据时自动跳过 |
 | `--allowed-pod-labels` | 空 | 逗号分隔的允许透传至工作负载 Pod 的额外 DevBox 标签键（空则仅透传 `--instance-type-label`） |
 | `--instance-type-label` | `workspace.scclabs.dev/instance-type` | 透传至工作负载 Pod 供外部 flavor-injection Webhook 使用的标签/注解键 |
-| `--enable-tenant-network-policy` | `false` | 为 DevBox Pod 与隔离 Commit 构建命名空间托管租户隔离 `NetworkPolicy` |
+| `--enable-tenant-network-policy` | `false` | 为 DevBox Pod 与同命名空间 Commit 构建 Job 托管租户隔离 `NetworkPolicy` |
 | `--tenant-netpol-gateway-namespaces` | 空 | 租户 `NetworkPolicy` 允许访问接入端口的网关命名空间列表；空则从已配置网关自动推导 |
 | `--tenant-netpol-gateway-pod-selector` | 空 | 网关 Ingress 对端 Pod 标签选择器（`k=v[,k=v...]`） |
-| `--tenant-netpol-blocked-cidrs` | 空 | 租户与构建命名空间 `NetworkPolicy` 额外屏蔽的 IPv4/IPv6 CIDR 列表 |
-| `--tenant-netpol-allowed-internal-cidrs` | 空 | 租户与构建命名空间 `NetworkPolicy` 显式放行的内部 IPv4/IPv6 CIDR 列表（启用租户 NetworkPolicy 时访问集群内镜像仓库、内网 Docker 镜像代理或私网服务必填） |
-| `--tenant-netpol-allowed-egress-namespaces` | 空 | 租户与构建命名空间 `NetworkPolicy` 通过 `namespaceSelector` 显式放行的集群命名空间列表（如 `harbor,ingress-nginx`，Cilium 集群上访问集群内 Harbor Proxy Cache 必填） |
+| `--tenant-netpol-blocked-cidrs` | 空 | 租户 `NetworkPolicy` 额外屏蔽的 IPv4/IPv6 CIDR 列表 |
+| `--tenant-netpol-allowed-internal-cidrs` | 空 | 租户 `NetworkPolicy` 显式放行的内部 IPv4/IPv6 CIDR 列表（启用租户 NetworkPolicy 时访问集群内镜像仓库、内网 Docker 镜像代理或私网服务必填） |
+| `--tenant-netpol-allowed-egress-namespaces` | 空 | 租户 `NetworkPolicy` 通过 `namespaceSelector` 显式放行的集群命名空间列表（如 `harbor,ingress-nginx`，Cilium 集群上访问集群内 Harbor Proxy Cache 必填） |
+| `--tenant-netpol-skip-namespace-label-keys` | 空 | 逗号分隔的命名空间标签键列表；命中的命名空间跳过并清理受管 `<name>-netpol`（适配外部统一网络策略控制器） |
 | `--gpu-resources` | `nvidia.com/gpu=nvidia` | 逗号分隔的 `resourceName[=runtimeClass]` 加速器映射 |
 | `--enable-rdma` / `--rdma-resources` / `--rdma-allowed-networks` | `false` / `rdma/hca` / 空 | 开启 RDMA 支持、RDMA 扩展资源名列表及允许透传的 Multus NAD 白名单 |
 | `--diagnostics-interval` | `0` | 周期性容器内诊断采样间隔（如 `5m`），`0` 关闭 |
 | `--wake-bind-address` | 空 | Auto-Wake HTTP 代理监听地址（如 `:8082`），空或 `0` 关闭 |
+| `--wake-service-name` / `--wake-service-namespace` / `--wake-service-port` | 空 / `DEVBOX_NAMESPACE` / `8082` | Auto-Wake `HTTPRoute` 后端切换指向的 Wake Service 名称、命名空间与端口 |
 | `--wake-auth-token` | 空 | 可选 Bearer Token，作用于所有可触发唤醒的路由（`POST /wake` 与命中已发布主机名的自动唤醒路径；`GET /healthz` 除外）；浏览器导航不携带 `Authorization`，配置后须由前置网关注入。为空时回退环境变量 `DEVBOX_WAKE_AUTH_TOKEN`（或 `WAKE_AUTH_TOKEN`）。Helm 通过 `Secret` 环境变量注入，切勿在参数中明文传递。**该 token 仅对 `--wake-auth-token-namespaces` 列出的命名空间生效** |
 | `--wake-auth-token-namespaces` | 空 | 逗号分隔的命名空间列表，限定 `--wake-auth-token` 的授权范围；`*` 为显式集群级（恢复旧行为）；空列表 fail-closed，不授权任何命名空间（唤醒请求一律 403）。主机名路径按 `lookupHost` 解析出的目标命名空间授权 |
 | `--wake-scoped-tokens-secret-name` | 空 | 按命名空间 token 的 Secret 名称（`Secret.Data` 键=命名空间，值=Bearer Token）；token 只能唤醒同名键命名空间。多租户推荐，更新 Secret 后最迟 30 秒生效 |
-| `--wake-scoped-tokens-secret-namespace` | 空（回退 `DEVBOX_NAMESPACE` → `devbox-system`） | 承载上述 Secret 的命名空间；为空且无法推导时该 Secret 不可读，按 fail-closed 处理 |
+| `--wake-scoped-tokens-secret-namespace` | 空（回退 `DEVBOX_NAMESPACE`） | 承载上述 Secret 的命名空间；为空且 `DEVBOX_NAMESPACE` 未设置时按 fail-closed 处理（不会回退 `devbox-system`） |
+| `--metering-sink` / `--metering-cluster` | `none` / 空 | 计量片段外发模式（`none` / `webhook` / `event`）与外发事件携带的集群标识 |
+| `--metering-webhook-url` / `--metering-webhook-timeout` / `--metering-webhook-token` / `--metering-webhook-token-file` / `--metering-webhook-hmac-secret` | 空 / `5s` / 空 / 空 / 空 | Webhook 计量接收地址、请求超时、Bearer Token（支持环境变量 `DEVBOX_METERING_WEBHOOK_TOKEN`）及 HMAC-SHA256 签名密钥（支持 `DEVBOX_METERING_WEBHOOK_HMAC_SECRET`） |
+| `--metering-workers` / `--metering-pending-max` / `--metering-legacy-segments-max` | `4` / `8` / `0` | 计量异步投递并发 worker 数、`status.pendingSegments` 有界 Outbox 上限（最大 16）与迁移期废弃 `status.segments` 镜像上限 |
 | `--prewarm-namespace` | 空 | 回退 `DEVBOX_NAMESPACE`，再回退 `devbox-system` |
 | `--prepull-threshold` | `20Gi` | `0` 关闭自动预拉取 |
 | `--freeze-csi-drivers` | `loop.csi.scclabs.dev` | 支持 `consistency: Freeze` 宿主机冻结的 CSI 驱动（已移除旧默认 `loop.devbox.scclabs.dev`） |
@@ -182,7 +190,7 @@ extraArgs:
 | `--access-tcp-gateway` / `--access-tcp-section` | 空 | TCP 端口 `TCPRoute` 绑定网关与监听器 |
 | `--access-tcp-host` / `--access-tcp-public-port` | 空 / `0` | 覆盖 `protocol: TCP` 发布的公网地址/端口；为空时自动从 TCP Gateway 状态与监听器发现 |
 | `--access-scheme` / `--access-public-port` / `--access-ssh-host` | `https` / `0` / 空 | 发布地址（SSH 空时优先读取 `SSHRoute.status.parents[].endpoint`，再回退 `SSHGateway.status.addresses[0]`） |
-| `--access-ssh-gateway` / `--access-ssh-section` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由、监听器 `sectionName` 与网关身份公钥源（支持 `secret/<ns>/<name>`、`configmap/<ns>/<name>`、`ns/name`；留空自动发现 `<ssh-gateway-ns>/sshgw-identity`） |
+| `--access-ssh-gateway` / `--access-ssh-section` / `--ssh-gateway-trusted-keys` | 空 | SSH 路由、监听器 `sectionName` 与网关身份公钥源（支持 `secret/<ns>/<name>`、`configmap/<ns>/<name>`、`ns/name`；留空优先自动发现 `<ssh-gateway-ns>/sshgw-trusted-keys` ConfigMap，回退 `<ssh-gateway-ns>/sshgw-identity` Secret） |
 
 另支持 controller-runtime 的 zap 参数（`--zap-log-level`、`--zap-devel` 等）。已移除废弃参数 `--commit-freeze-timeout`（在线冻结超时由底层 CSI 驱动控制）。
 
@@ -203,6 +211,7 @@ extraArgs:
 | `--sftp-server` | `false` | 内部 stdio SFTP 子进程模式（用于非 root UID 降权执行 SFTP） |
 | `--ssh-listen` | 空 | 内置 SSH 监听地址，如 `:22` |
 | `--ssh-host-key` / `--ssh-authorized-keys` / `--ssh-shell` | `<ssh-dir>/…` / `<ssh-dir>/authorized_keys` / `/bin/bash` | SSH 密钥与登录 shell 配置 |
+| `--ssh-allow-local-port-forwarding` | `true` | 允许回环 SSH 本地端口转发（`direct-tcpip`，`ssh -L`） |
 | `--ssh-allow-agent-forwarding` | `false` | 允许 SSH Agent 转发（`auth-agent-req@openssh.com`） |
 | `--ssh-allow-reverse-port-forwarding` | `false` | 允许回环 SSH 反向端口转发（`tcpip-forward`） |
 | `--workdir` | 空 | 生命周期钩子、主进程与 SSH/SFTP 会话的首选工作目录 |
@@ -222,7 +231,7 @@ extraArgs:
 | --- | --- | --- |
 | `--rootdisk` | `/mnt/.devbox-rootdisk` | 根盘挂载点（读取 `upper/` 与 `.meta/`，或 `disk.img`） |
 | `--upper` | 空 | 指定扫描目录（快照克隆） |
-| `--base-image` / `--base-digest` | 空 | 覆盖 `.meta/base-image.json` |
+| `--base-image` / `--base-digest` / `--require-explicit-base` | 空 / 空 / `false` | 覆盖 `.meta/base-image.json`；启用 `--require-explicit-base` 时禁止回退盘内元数据文件 |
 | `--repository` / `--tags` | 必填 | 目标仓库（不含 tag）与逗号分隔标签 |
 | `--arch` | `runtime.GOARCH` | 解析多架构基础镜像 Manifest 的目标 CPU 架构（由控制器按 `--target-arch` 透传） |
 | `--compression` | `auto` | `auto` / `zstd` / `zstd:chunked` / `gzip`（`auto` 遇 Docker Schema 2 基础镜像自动选 `gzip`，OCI 基础镜像选 `zstd`） |
@@ -232,6 +241,7 @@ extraArgs:
 | `--username` / `--password` / `--password-file` | 环境变量 / 空 / 空 | 仓库凭证，优先文件 |
 | `--base-docker-config` | 空 | 可选：专用于拉取基础镜像的只读 `config.json` 路径，将拉取凭证与推送凭证隔离 |
 | `--registry-ca-file` | 空 | 可选：追加至系统信任根的私有仓库 PEM CA 证书路径 |
+| `--allowed-internal-registries` | 空 | 逗号分隔的允许访问的内部/私网镜像仓库主机模式（SSRF 白名单） |
 | `--plain-http` | `false` | 本地测试仓库 |
 | `--allow-insecure-credentials` | `false` | 允许向非回环明文 HTTP 仓库发送凭证（默认 `false` fail-closed） |
 | `--author` / `--comment` | 空 | OCI config 元数据 |
@@ -265,6 +275,7 @@ make helm-install HELM_EXTRA_ARGS='--set defaults.rootDiskStorageClass=standard-
   | 组件 | 对应 Manager 参数 / Helm 门控 |
   | --- | --- |
   | `config/rbac/optional/tenant-netpol` | `--enable-tenant-network-policy` / `networkPolicy.tenant.enabled` |
+  | `config/rbac/optional/kubernetes-access` | `--enable-kubernetes-access` / `kubernetesAccess.enabled` |
   | `config/rbac/optional/http-gateway` | `--access-http-gateway` / `access.httpGateway` |
   | `config/rbac/optional/tcp-gateway` | `--access-tcp-gateway` / `access.tcpGateway` |
   | `config/rbac/optional/ssh-gateway` | `--access-ssh-gateway` / `access.sshGateway` |
@@ -794,11 +805,12 @@ networkPolicy:
 wake:
   enabled: true
   authTokenSecretName: devbox-wake-token
-  # 旧全局 token 的授权范围（issue #121）：升级时必须显式声明，
-  # 空列表 fail-closed 会让所有唤醒请求返回 403。列出租户命名空间，或用 ["*"] 显式恢复集群级行为。
+  # 旧全局 token 的授权范围（issue #121）：列出允许该 token 唤醒的租户 DevBox 命名空间
+  # （而非网关命名空间），空列表 fail-closed 会让所有唤醒请求返回 403；
+  # 若需共享网关 token 唤醒全部租户命名空间，请显式设为 ["*"]。
   authTokenNamespaces:
-    - gateway-system
-    - sshgw-system
+    - team-a
+    - team-b
   # 多租户推荐：改用按命名空间 token 的 Secret（键=命名空间，值=token），并移除上面的全局 token。
   # scopedTokensSecretName: devbox-wake-scoped-tokens
   # scopedTokensSecretNamespace: devbox-system
@@ -821,9 +833,10 @@ metrics:
   serviceMonitor:
     enabled: true
 
-extraArgs:
-  # 使用 DevBoxCommit 推送镜像时指定项目命名空间中的 dockerconfigjson Secret 名称
-  - --devbox-registry-secret=devbox-registry-push
+# 若改用 namespace-secret 模式推送镜像，可配置 commit.registrySecret 指定项目命名空间中的 dockerconfigjson Secret 名称：
+# commit:
+#   pushAuthMode: namespace-secret
+#   registrySecret: devbox-registry-push
 ```
 
 ```bash

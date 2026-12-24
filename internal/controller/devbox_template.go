@@ -69,7 +69,8 @@ func applyDevBoxTemplateDefaults(box *devpilotv1alpha1.DevBox, d *devpilotv1alph
 		return out
 	}
 
-	if strings.TrimSpace(out.Spec.Image) == "" && strings.TrimSpace(d.Image) != "" {
+	if strings.TrimSpace(out.Spec.Image) == "" && strings.TrimSpace(d.Image) != "" &&
+		strings.TrimSpace(out.Status.ActiveImageDigest) == "" {
 		out.Spec.Image = d.Image
 	}
 	out.Spec.ImagePullSecrets = mergeTemplatePullSecrets(out.Spec.ImagePullSecrets, d.ImagePullSecrets)
@@ -92,10 +93,13 @@ func applyDevBoxTemplateDefaults(box *devpilotv1alpha1.DevBox, d *devpilotv1alph
 	if out.Spec.ShmSizePercent == nil && d.ShmSizePercent != nil {
 		out.Spec.ShmSizePercent = new(*d.ShmSizePercent)
 	}
-	mergeTemplateRootDisk(&out.Spec.RootDisk, d.RootDisk)
+	rootDiskBound := strings.TrimSpace(out.Status.RootDiskPVC) != "" ||
+		(out.Status.RootDisk != nil && strings.TrimSpace(out.Status.RootDisk.StorageClassName) != "")
+	mergeTemplateRootDisk(&out.Spec.RootDisk, d.RootDisk, rootDiskBound)
 	out.Spec.Volumes = mergeTemplateVolumes(out.Spec.Volumes, d.Volumes)
 	mergeTemplateAccess(&out.Spec.Access, d.Access)
-	mergeTemplateDocker(&out.Spec.Docker, d.Docker)
+	dockerDiskBound := strings.TrimSpace(out.Status.DockerDiskPVC) != ""
+	mergeTemplateDocker(&out.Spec.Docker, d.Docker, dockerDiskBound)
 	mergeTemplateLifecycle(&out.Spec.Lifecycle, d.Lifecycle)
 	out.Spec.NodeSelector = mergeTemplateNodeSelector(out.Spec.NodeSelector, d.NodeSelector)
 	out.Spec.Tolerations = mergeTemplateTolerations(out.Spec.Tolerations, d.Tolerations)
@@ -248,10 +252,30 @@ func mergeTemplateResources(dst, tpl *corev1.ResourceRequirements) {
 		for k, v := range tpl.Requests {
 			if _, exists := dst.Requests[k]; !exists {
 				val := v.DeepCopy()
-				if lim, hasLim := origLimits[k]; hasLim && val.Cmp(lim) > 0 {
-					val = lim.DeepCopy()
+				if lim, hasLim := origLimits[k]; hasLim {
+					// Mirror explicit box limits when:
+					// - limits < template requests (must never produce request > limit),
+					// - k is an extended resource (GPU/RDMA) where K8s requires request == limit, or
+					// - the template itself was Guaranteed for k (tpl.Limits[k] == tpl.Requests[k]).
+					tplLim, hasTplLim := tpl.Limits[k]
+					if val.Cmp(lim) > 0 || !isNativeComputeResource(k) || (hasTplLim && tplLim.Cmp(v) == 0) {
+						val = lim.DeepCopy()
+					}
 				}
 				dst.Requests[k] = val
+			}
+		}
+	}
+	// If dst.Requests is populated (e.g. from the template) and the DevBox added
+	// an explicit limit for an extended resource (such as nvidia.com/gpu) without
+	// specifying a matching request, mirror the limit to keep request == limit.
+	if len(dst.Requests) > 0 && len(origLimits) > 0 {
+		for k, lim := range origLimits {
+			if isNativeComputeResource(k) {
+				continue
+			}
+			if _, exists := dst.Requests[k]; !exists {
+				dst.Requests[k] = lim.DeepCopy()
 			}
 		}
 	}
@@ -260,14 +284,23 @@ func mergeTemplateResources(dst, tpl *corev1.ResourceRequirements) {
 	}
 }
 
-func mergeTemplateRootDisk(dst, tpl *devpilotv1alpha1.RootDiskSpec) {
+func isNativeComputeResource(name corev1.ResourceName) bool {
+	switch name {
+	case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage, corev1.ResourceStorage:
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeTemplateRootDisk(dst, tpl *devpilotv1alpha1.RootDiskSpec, bound bool) {
 	if tpl == nil {
 		return
 	}
 	if dst.Size.IsZero() && !tpl.Size.IsZero() {
 		dst.Size = tpl.Size.DeepCopy()
 	}
-	if strings.TrimSpace(dst.StorageClassName) == "" && strings.TrimSpace(tpl.StorageClassName) != "" {
+	if !bound && strings.TrimSpace(dst.StorageClassName) == "" && strings.TrimSpace(tpl.StorageClassName) != "" {
 		dst.StorageClassName = tpl.StorageClassName
 	}
 	if strings.TrimSpace(dst.FromSnapshot) == "" && strings.TrimSpace(tpl.FromSnapshot) != "" {
@@ -318,16 +351,19 @@ func mergeTemplatePorts(boxPorts, tplPorts []devpilotv1alpha1.DevBoxPort) []devp
 	return mergeByDualKey(boxPorts, tplPorts,
 		func(p devpilotv1alpha1.DevBoxPort) string { return p.Name },
 		func(p devpilotv1alpha1.DevBoxPort) int32 { return p.Port },
-		func(p devpilotv1alpha1.DevBoxPort) devpilotv1alpha1.DevBoxPort { return p },
+		func(p devpilotv1alpha1.DevBoxPort) devpilotv1alpha1.DevBoxPort { return *p.DeepCopy() },
 	)
 }
 
-func mergeTemplateDocker(dst **devpilotv1alpha1.DockerSpec, tpl *devpilotv1alpha1.DockerSpec) {
+func mergeTemplateDocker(dst **devpilotv1alpha1.DockerSpec, tpl *devpilotv1alpha1.DockerSpec, bound bool) {
 	if tpl == nil {
 		return
 	}
 	if *dst == nil {
 		*dst = tpl.DeepCopy()
+		if bound && (*dst).DataDisk != nil {
+			(*dst).DataDisk.StorageClassName = ""
+		}
 		return
 	}
 	if !(*dst).Enabled || tpl.DataDisk == nil {
@@ -335,12 +371,15 @@ func mergeTemplateDocker(dst **devpilotv1alpha1.DockerSpec, tpl *devpilotv1alpha
 	}
 	if (*dst).DataDisk == nil {
 		(*dst).DataDisk = tpl.DataDisk.DeepCopy()
+		if bound {
+			(*dst).DataDisk.StorageClassName = ""
+		}
 		return
 	}
 	if (*dst).DataDisk.Size.IsZero() && !tpl.DataDisk.Size.IsZero() {
 		(*dst).DataDisk.Size = tpl.DataDisk.Size.DeepCopy()
 	}
-	if strings.TrimSpace((*dst).DataDisk.StorageClassName) == "" && strings.TrimSpace(tpl.DataDisk.StorageClassName) != "" {
+	if !bound && strings.TrimSpace((*dst).DataDisk.StorageClassName) == "" && strings.TrimSpace(tpl.DataDisk.StorageClassName) != "" {
 		(*dst).DataDisk.StorageClassName = tpl.DataDisk.StorageClassName
 	}
 }

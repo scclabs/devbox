@@ -495,6 +495,7 @@ func (r *DevBoxCommitReconciler) commitTargetArch(ctx context.Context, box *devp
 
 type commitCredentials struct {
 	PushSecret  string
+	CASecret    string
 	HasCustomCA bool
 	PullSecret  string
 }
@@ -521,6 +522,14 @@ func (r *DevBoxCommitReconciler) resolveCommitCredentials(
 		if cred.PullSecret == cred.PushSecret {
 			cred.PullSecret = ""
 		}
+		if strings.TrimSpace(r.Config.CommitRegistryCAFile) != "" {
+			caSecret, err := r.ensureNamespaceCommitCASecret(ctx, commit)
+			if err != nil {
+				return commitCredentials{}, err
+			}
+			cred.CASecret = caSecret
+			cred.HasCustomCA = true
+		}
 		return cred, nil
 	case CommitPushAuthModeTokenExchange:
 		pushSecret, hasCA, err := r.ensureTokenExchangeAuthSecret(ctx, commit, box)
@@ -534,6 +543,73 @@ func (r *DevBoxCommitReconciler) resolveCommitCredentials(
 		return commitCredentials{}, fmt.Errorf("%w: unsupported commit push auth mode %q",
 			errRegistryCredentialPermanent, r.Config.CommitPushAuthMode)
 	}
+}
+
+// ensureNamespaceCommitCASecret creates an immutable, commit-owned ephemeral
+// Secret holding the operator's --commit-registry-ca-file PEM bundle so
+// devbox-commit Jobs in namespace-secret mode verify private registry CAs too.
+func (r *DevBoxCommitReconciler) ensureNamespaceCommitCASecret(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
+) (string, error) {
+	caFile := strings.TrimSpace(r.Config.CommitRegistryCAFile)
+	if caFile == "" {
+		return "", nil
+	}
+	secretName := commitAuthSecretName(commit)
+	key := types.NamespacedName{Namespace: commit.Namespace, Name: secretName}
+	existing := &corev1.Secret{}
+	if getErr := r.reader().Get(ctx, key, existing); getErr == nil {
+		if err := validateCommitAuthSecret(existing, commit); err != nil {
+			return "", fmt.Errorf("%w: commit CA secret %s/%s: %v",
+				errResourceNotOwned, existing.Namespace, existing.Name, err)
+		}
+		if len(existing.Data[commitRegistryCAKey]) > 0 {
+			return existing.Name, nil
+		}
+		return "", fmt.Errorf("%w: existing commit CA secret %s/%s is missing %s",
+			errRegistryCredentialPermanent, existing.Namespace, existing.Name, commitRegistryCAKey)
+	} else if !isNotFound(getErr) {
+		return "", fmt.Errorf("read ephemeral commit CA secret %s/%s: %w", commit.Namespace, secretName, getErr)
+	}
+
+	caPEM, caErr := commitauth.LoadCAPEM(caFile)
+	if caErr != nil {
+		return "", fmt.Errorf("%w: load commit registry CA file: %v", errRegistryCredentialPermanent, caErr)
+	}
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      secretName,
+			Namespace: commit.Namespace,
+			Labels: map[string]string{
+				LabelManagedBy:  ValueManagedBy,
+				LabelDevBoxName: commit.Spec.DevBoxName,
+				CommitJobLabel:  boundedCommitLabelValue(commit.Name),
+				CommitAuthLabel: annotationValueTrue,
+			},
+		},
+		Type:      corev1.SecretTypeOpaque,
+		Immutable: new(true),
+		Data: map[string][]byte{
+			commitRegistryCAKey: caPEM,
+		},
+	}
+	if err := controllerutil.SetControllerReference(commit, sec, r.Scheme); err != nil {
+		return "", fmt.Errorf("set owner reference on commit CA secret: %w", err)
+	}
+	if err := r.createGuardedCommitAuthSecret(ctx, commit, sec); err != nil {
+		if isAlreadyExists(err) {
+			if getErr := r.reader().Get(ctx, key, existing); getErr != nil {
+				return "", fmt.Errorf("read existing commit CA secret %s/%s: %w", commit.Namespace, secretName, getErr)
+			}
+			if guardErr := validateCommitAuthSecret(existing, commit); guardErr != nil {
+				return "", fmt.Errorf("%w: commit CA secret %s/%s: %v",
+					errResourceNotOwned, existing.Namespace, existing.Name, guardErr)
+			}
+			return existing.Name, nil
+		}
+		return "", fmt.Errorf("create ephemeral commit CA secret %s/%s: %w", commit.Namespace, secretName, err)
+	}
+	return sec.Name, nil
 }
 
 func (r *DevBoxCommitReconciler) resolveOptionalPullSecret(
@@ -674,7 +750,7 @@ func (r *DevBoxCommitReconciler) ensureTokenExchangeAuthSecret(
 				LabelManagedBy:  ValueManagedBy,
 				LabelDevBoxName: commit.Spec.DevBoxName,
 				CommitJobLabel:  boundedCommitLabelValue(commit.Name),
-				CommitAuthLabel: "true",
+				CommitAuthLabel: annotationValueTrue,
 			},
 		},
 		Type:      corev1.SecretTypeDockerConfigJson,
@@ -965,7 +1041,7 @@ func (r *DevBoxCommitReconciler) commitVolumesWithCredentials(pvcName string, cr
 		items := []corev1.KeyToPath{
 			{Key: corev1.DockerConfigJsonKey, Path: "config.json"},
 		}
-		if cred.HasCustomCA {
+		if cred.HasCustomCA && cred.CASecret == "" {
 			items = append(items, corev1.KeyToPath{
 				Key: commitRegistryCAKey, Path: commitRegistryCAKey,
 			})
@@ -976,6 +1052,19 @@ func (r *DevBoxCommitReconciler) commitVolumesWithCredentials(pvcName string, cr
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: cred.PushSecret,
 					Items:      items,
+				},
+			},
+		})
+	}
+	if cred.CASecret != "" {
+		vols = append(vols, corev1.Volume{
+			Name: "registry-ca",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: cred.CASecret,
+					Items: []corev1.KeyToPath{
+						{Key: commitRegistryCAKey, Path: commitRegistryCAKey},
+					},
 				},
 			},
 		})
@@ -1022,8 +1111,8 @@ func (r *DevBoxCommitReconciler) commitContainerWithCredentials(
 		"--result-file=" + CommitResultPath,
 		"--arch=" + arch,
 	}
-	if len(r.Config.AllowedInternalRegistries) > 0 {
-		args = append(args, "--allowed-internal-registries="+strings.Join(r.Config.AllowedInternalRegistries, ","))
+	if allowedInternal := r.Config.EffectiveAllowedInternalRegistries(); len(allowedInternal) > 0 {
+		args = append(args, "--allowed-internal-registries="+strings.Join(allowedInternal, ","))
 	}
 	// Pass the operator-tracked base image and digest explicitly so devbox-commit
 	// does not trust a user-tamperable .meta/base-image.json on the root disk.
@@ -1088,9 +1177,15 @@ func (r *DevBoxCommitReconciler) commitContainerWithCredentials(
 		mounts = append(mounts, corev1.VolumeMount{
 			Name: "registry", MountPath: CommitRegistryMount, ReadOnly: true,
 		})
-		if cred.HasCustomCA {
+		if cred.HasCustomCA && cred.CASecret == "" {
 			args = append(args, "--registry-ca-file="+CommitRegistryMount+"/"+commitRegistryCAKey)
 		}
+	}
+	if cred.CASecret != "" {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name: "registry-ca", MountPath: "/registry-ca", ReadOnly: true,
+		})
+		args = append(args, "--registry-ca-file=/registry-ca/"+commitRegistryCAKey)
 	}
 	if cred.PullSecret != "" {
 		mounts = append(mounts, corev1.VolumeMount{
@@ -1136,8 +1231,12 @@ func (r *DevBoxCommitReconciler) observeBuildJob(
 	case job.Status.Succeeded > 0:
 		return ctrl.Result{}, r.finishBuild(ctx, commit, job)
 	case job.Status.Failed > 0:
+		detail, err := r.terminationMessage(ctx, job)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		message := "the build Job failed"
-		if detail := r.terminationMessage(ctx, job); detail != "" {
+		if detail != "" {
 			message = detail
 		}
 		reason, formatted := classifyCommitBuildError(commit.Spec.Destination.Repository, message)
@@ -1155,7 +1254,10 @@ func (r *DevBoxCommitReconciler) observeBuildJob(
 func (r *DevBoxCommitReconciler) finishBuild(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit, job *batchv1.Job,
 ) error {
-	raw := r.terminationMessage(ctx, job)
+	raw, err := r.terminationMessage(ctx, job)
+	if err != nil {
+		return err
+	}
 	if raw == "" {
 		return r.failCommit(ctx, commit, "ResultMissing",
 			errors.New("the build Job reported no termination message"))
@@ -1260,7 +1362,7 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 			Labels: map[string]string{
 				LabelManagedBy:  ValueManagedBy,
 				LabelDevBoxName: box.Name,
-				CommitJobLabel:  commit.Name,
+				CommitJobLabel:  boundedCommitLabelValue(commit.Name),
 			},
 		},
 		Spec: devpilotv1alpha1.ImagePrewarmSpec{
@@ -1362,14 +1464,15 @@ func (r *DevBoxCommitReconciler) scheduleRebase(
 	return "; could not schedule the rebase on " + commit.Spec.DevBoxName
 }
 
-// terminationMessage returns the message the commit binary wrote. The kubelet
-// copies the file into the container state, so no second log stream is needed.
-func (r *DevBoxCommitReconciler) terminationMessage(ctx context.Context, job *batchv1.Job) string {
+// terminationMessage returns the message the commit binary wrote. It reads
+// directly via r.reader() (APIReader when available) so a Job-completion watch
+// event that arrives before the Pod informer catches up never mistakes a
+// succeeded build for ResultMissing.
+func (r *DevBoxCommitReconciler) terminationMessage(ctx context.Context, job *batchv1.Job) (string, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(job.Namespace),
+	if err := r.reader().List(ctx, pods, client.InNamespace(job.Namespace),
 		client.MatchingLabels{batchv1.JobNameLabel: job.Name}); err != nil {
-		logf.FromContext(ctx).Error(err, "Could not list the build Job pods", "job", job.Name)
-		return ""
+		return "", fmt.Errorf("list build Job %s pods: %w", job.Name, err)
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -1381,18 +1484,19 @@ func (r *DevBoxCommitReconciler) terminationMessage(ctx context.Context, job *ba
 				continue
 			}
 			if state := status.State.Terminated; state != nil && state.Message != "" {
-				return state.Message
+				return state.Message, nil
 			}
 			if state := status.LastTerminationState.Terminated; state != nil && state.Message != "" {
-				return state.Message
+				return state.Message, nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
-// commitInProgress reports whether an earlier commit of the same DevBox still
-// holds the lock. Two builds reading one root disk would race on the same PVC.
+// commitInProgress reports whether another commit of the same DevBox holds the
+// per-DevBox serialization lock. Two builds reading one root disk would race on
+// the same PVC.
 func (r *DevBoxCommitReconciler) commitInProgress(ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit) (bool, error) {
 	commits := &devpilotv1alpha1.DevBoxCommitList{}
 	opts := []client.ListOption{client.InNamespace(commit.Namespace)}
@@ -1404,10 +1508,23 @@ func (r *DevBoxCommitReconciler) commitInProgress(ctx context.Context, commit *d
 	}
 	for i := range commits.Items {
 		other := &commits.Items[i]
-		if other.Name == commit.Name || other.Spec.DevBoxName != commit.Spec.DevBoxName || !other.Active() {
+		if other.Name == commit.Name || other.Spec.DevBoxName != commit.Spec.DevBoxName ||
+			isTerminalCommitPhase(other.Status.Phase) {
 			continue
 		}
-		// The oldest active commit wins; the rest wait their turn.
+		// Any commit that has not yet entered Snapshotting/Building must
+		// unconditionally yield to an already-active commit regardless of
+		// creation timestamp.
+		if !commit.Active() && other.Active() {
+			return true, nil
+		}
+		// If commit is already active and other is still waiting, commit keeps
+		// the lock.
+		if commit.Active() && !other.Active() {
+			continue
+		}
+		// Between two commits in the same state (both waiting or both active),
+		// the oldest wins and the rest wait their turn.
 		if other.CreationTimestamp.Before(&commit.CreationTimestamp) ||
 			(other.CreationTimestamp.Equal(&commit.CreationTimestamp) && other.Name < commit.Name) {
 			return true, nil

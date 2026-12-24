@@ -81,6 +81,10 @@ spec:
         image: controller:latest
         name: manager
         env:
+        - name: DEVBOX_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         - name: GOMEMLIMIT
           value: "204MiB"
         ports:

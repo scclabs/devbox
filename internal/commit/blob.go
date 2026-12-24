@@ -466,12 +466,13 @@ func (u *RegistryUploader) readChunkWithRetry(
 ) (int, io.ReadCloser, io.ReadSeeker, error) {
 	for attempt := range maxLayerReadRetries {
 		n, readErr := io.ReadFull(file, buf)
-		if readErr == nil || readErr == io.EOF || (readErr == io.ErrUnexpectedEOF && n == len(buf)) {
+		if readErr == nil || (readErr == io.ErrUnexpectedEOF && n == len(buf)) {
 			return n, file, seeker, nil
 		}
-		if readErr == io.ErrUnexpectedEOF && n > 0 && !isRetryableLayerReadError(readErr) {
-			return n, file, seeker, nil
-		}
+		// Callers always clamp len(buf) = min(chunkSize, size-offset) > 0, so
+		// both io.EOF (0 bytes at a chunk boundary) and io.ErrUnexpectedEOF
+		// indicate a premature upstream close and are retried up to
+		// maxLayerReadRetries before reporting a short read.
 		if !isRetryableLayerReadError(readErr) || attempt+1 >= maxLayerReadRetries {
 			return n, file, seeker, readErr
 		}
@@ -493,6 +494,10 @@ func (u *RegistryUploader) readChunkWithRetry(
 			reopened, reopenErr := u.reopenCompressedAtOffset(ctx, sess, blob, digest, offset)
 			if reopenErr != nil {
 				return n, nil, nil, reopenErr
+			}
+			if ctx.Err() != nil {
+				_ = reopened.Close()
+				return n, nil, nil, ctx.Err()
 			}
 			file = reopened
 			seeker, _ = file.(io.ReadSeeker)
@@ -537,7 +542,10 @@ func (u *RegistryUploader) streamLayerChunks(
 		var n int
 		var readErr error
 		n, file, seeker, readErr = u.readChunkWithRetry(ctx, sess, blob, digest, file, seeker, sent, buf[:want])
-		if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return "", file, fmt.Errorf("short read on layer: read %d of %d bytes", sent+int64(n), size)
+			}
 			return "", file, fmt.Errorf("read the staged layer at %d: %w", sent, sanitizeHTTPError(readErr))
 		}
 		if n == 0 {
@@ -575,7 +583,19 @@ func (u *RegistryUploader) streamNonSeekablePipelined(
 	freeBufs <- make([]byte, chunkSize)
 	ready := make(chan prefetchedChunk, 1)
 
+	var fileMu sync.Mutex
 	readerFile := file
+	setReaderFile := func(f io.ReadCloser) {
+		fileMu.Lock()
+		readerFile = f
+		fileMu.Unlock()
+	}
+	getReaderFile := func() io.ReadCloser {
+		fileMu.Lock()
+		defer fileMu.Unlock()
+		return readerFile
+	}
+
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -589,13 +609,20 @@ func (u *RegistryUploader) streamNonSeekablePipelined(
 			case buf = <-freeBufs:
 			}
 			want := min(chunkSize, size-readOffset)
+			cur := getReaderFile()
 			n, nextFile, _, readErr := u.readChunkWithRetry(
-				readCtx, sess, blob, digest, readerFile, nil, readOffset, buf[:want],
+				readCtx, sess, blob, digest, cur, nil, readOffset, buf[:want],
 			)
-			readerFile = nextFile
-			if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+			setReaderFile(nextFile)
+			if readErr != nil {
+				var wrapped error
+				if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+					wrapped = fmt.Errorf("short read on layer: read %d of %d bytes", readOffset+int64(n), size)
+				} else {
+					wrapped = fmt.Errorf("read the staged layer at %d: %w", readOffset, sanitizeHTTPError(readErr))
+				}
 				select {
-				case ready <- prefetchedChunk{buf: buf, n: n, err: fmt.Errorf("read the staged layer at %d: %w", readOffset, sanitizeHTTPError(readErr))}:
+				case ready <- prefetchedChunk{buf: buf, n: n, err: wrapped}:
 				case <-readCtx.Done():
 				}
 				return
@@ -612,16 +639,23 @@ func (u *RegistryUploader) streamNonSeekablePipelined(
 		}
 	}()
 
-	finishReader := func() io.ReadCloser {
+	finishReader := func(abort bool) io.ReadCloser {
 		cancelRead()
+		if abort {
+			// Close the active non-seekable reader so any blocked io.ReadFull
+			// on a stalled upstream HTTP body unblocks immediately.
+			if cur := getReaderFile(); cur != nil {
+				_ = cur.Close()
+			}
+		}
 		<-readerDone
-		return readerFile
+		return getReaderFile()
 	}
 
 	var sent int64
 	for chunk := range ready {
 		if chunk.err != nil {
-			return "", finishReader(), chunk.err
+			return "", finishReader(true), chunk.err
 		}
 		start := sent
 		end := start + int64(chunk.n)
@@ -630,14 +664,14 @@ func (u *RegistryUploader) streamNonSeekablePipelined(
 			ctx, sess, location, chunk.buf[:chunk.n], start, end, size, nil, 0,
 		)
 		if err != nil {
-			return "", finishReader(), err
+			return "", finishReader(true), err
 		}
 		select {
 		case freeBufs <- chunk.buf:
 		case <-readCtx.Done():
 		}
 	}
-	finalFile := finishReader()
+	finalFile := finishReader(false)
 	if err := ctx.Err(); err != nil {
 		return "", finalFile, err
 	}

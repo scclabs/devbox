@@ -441,7 +441,7 @@ func (s *Schedule) PrevBetween(earliest, atOrBefore time.Time) (time.Time, bool)
 			continue
 		}
 		if !s.matchHour(t.Hour()) {
-			t = t.Add(-time.Duration(t.Minute()+1) * time.Minute)
+			t = retreatBeforeCurrentHour(t)
 			continue
 		}
 		if !s.matchMinute(t.Minute()) {
@@ -451,6 +451,29 @@ func (s *Schedule) PrevBetween(earliest, atOrBefore time.Time) (time.Time, bool)
 		return t, true
 	}
 	return time.Time{}, false
+}
+
+// retreatBeforeCurrentHour returns the latest instant strictly before t that
+// falls in an earlier local hour. On normal hours this is t-(t.Minute()+1)m;
+// across sub-hour DST spring-forward jumps (e.g. Australia/Lord_Howe +30m),
+// fewer than t.Minute() real minutes elapsed in t's local hour, so the naive
+// jump overshoots valid minutes in the preceding hour and must be clamped back.
+func retreatBeforeCurrentHour(t time.Time) time.Time {
+	cand := t.Add(-time.Duration(t.Minute()+1) * time.Minute)
+	_, offBefore := t.Zone()
+	_, offAfter := cand.Zone()
+	if offAfter < offBefore {
+		adjusted := cand.Add(time.Duration(offBefore-offAfter) * time.Second)
+		if adjusted.Before(t) && (adjusted.Hour() != t.Hour() || adjusted.Day() != t.Day()) {
+			return adjusted
+		}
+		for cur := t.Add(-time.Minute); !cur.Before(cand); cur = cur.Add(-time.Minute) {
+			if cur.Hour() != t.Hour() || cur.Day() != t.Day() {
+				return cur
+			}
+		}
+	}
+	return cand
 }
 
 func retreatToPrevMonth(t time.Time, loc *time.Location) time.Time {

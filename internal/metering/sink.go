@@ -27,6 +27,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	neturl "net/url"
 	"os"
 	"slices"
 	"strings"
@@ -36,6 +38,7 @@ import (
 	"k8s.io/client-go/tools/events"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
+	"github.com/scclabs/devbox/internal/netutil"
 )
 
 const (
@@ -91,20 +94,44 @@ type WebhookSink struct {
 
 // NewWebhookSink validates cfg and builds a WebhookSink.
 func NewWebhookSink(cfg WebhookSinkConfig) (*WebhookSink, error) {
-	url := strings.TrimSpace(cfg.URL)
-	if url == "" {
+	rawURL := strings.TrimSpace(cfg.URL)
+	if rawURL == "" {
 		return nil, errors.New("metering webhook URL must not be empty")
+	}
+	parsed, err := neturl.Parse(rawURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, fmt.Errorf("invalid metering webhook URL %q: must be an http or https URL with host", netutil.SanitizeURL(rawURL))
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultWebhookTimeout
 	}
+	// Allow the operator-configured host (including cluster-local .svc or
+	// private IPs; plus loopback ONLY when the operator explicitly configured a
+	// literal loopback host such as a local sidecar or httptest server, never
+	// via DNS rebinding of a remote hostname) while unconditionally blocking
+	// cloud metadata endpoints, link-local addresses, KUBERNETES_SERVICE_HOST,
+	// ambient HTTP_PROXY, and all HTTP redirects.
+	safeOpts := netutil.SafeTransportOptions{
+		AllowedInternalHosts:  []string{parsed.Host},
+		AllowLoopback:         isExplicitLoopbackHost(parsed.Hostname()),
+		ResponseHeaderTimeout: timeout,
+	}
+	if err := netutil.ValidateTargetURL(rawURL, safeOpts); err != nil {
+		return nil, fmt.Errorf("metering webhook URL %q rejected: %w", netutil.SanitizeURL(rawURL), err)
+	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: timeout}
+		httpClient = &http.Client{
+			Timeout:   timeout,
+			Transport: netutil.NewSafeTransport(safeOpts),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("metering webhook redirects are not permitted")
+			},
+		}
 	}
 	return &WebhookSink{
-		url:             url,
+		url:             rawURL,
 		bearerToken:     strings.TrimSpace(cfg.BearerToken),
 		bearerTokenFile: strings.TrimSpace(cfg.BearerTokenFile),
 		hmacSecret:      strings.TrimSpace(cfg.HMACSecret),
@@ -144,7 +171,7 @@ func (s *WebhookSink) Emit(ctx context.Context, _ *devpilotv1alpha1.DevBox, ev E
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("post metering event %s: %w", ev.EventID, err)
+		return fmt.Errorf("post metering event %s to %s: %w", ev.EventID, netutil.SanitizeURL(s.url), sanitizeURLError(err))
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -168,6 +195,26 @@ func (s *WebhookSink) resolveBearerToken() (string, error) {
 		return strings.TrimSpace(string(raw)), nil
 	}
 	return s.bearerToken, nil
+}
+
+func isExplicitLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func sanitizeURLError(err error) error {
+	if uErr, ok := errors.AsType[*neturl.Error](err); ok {
+		return &neturl.Error{
+			Op:  uErr.Op,
+			URL: netutil.SanitizeURL(uErr.URL),
+			Err: uErr.Err,
+		}
+	}
+	return err
 }
 
 // EventSink publishes closed usage segments as Kubernetes Events on the DevBox.

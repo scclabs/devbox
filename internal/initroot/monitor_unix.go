@@ -58,7 +58,20 @@ func probePathReadOnly(probePath string) bool {
 	}
 	defer func() { _ = unix.Close(dirFD) }()
 
-	fd, err := unix.Openat(dirFD, leaf, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	// Refuse to open non-regular files (such as a FIFO or device node placed on
+	// the persistent upperdir) because O_WRONLY on a FIFO blocks indefinitely
+	// without a reader and would deadlock Monitor and PID 1 boot.
+	var st unix.Stat_t
+	if statErr := unix.Fstatat(dirFD, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return false
+		}
+	} else if !errors.Is(statErr, unix.ENOENT) {
+		return isReadOnlyFSErr(statErr)
+	}
+
+	const openFlags = unix.O_WRONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	fd, err := unix.Openat(dirFD, leaf, openFlags, 0)
 	if err == nil {
 		_ = unix.Close(fd)
 		return false
@@ -70,7 +83,7 @@ func probePathReadOnly(probePath string) bool {
 		return false
 	}
 
-	fd, createErr := unix.Openat(dirFD, leaf, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, createErr := unix.Openat(dirFD, leaf, openFlags|unix.O_CREAT|unix.O_EXCL, 0o600)
 	if createErr == nil {
 		_ = unix.Close(fd)
 		return false
@@ -79,7 +92,11 @@ func probePathReadOnly(probePath string) bool {
 		return true
 	}
 	if errors.Is(createErr, unix.EEXIST) {
-		fd, retryErr := unix.Openat(dirFD, leaf, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if statErr := unix.Fstatat(dirFD, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil &&
+			st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return false
+		}
+		fd, retryErr := unix.Openat(dirFD, leaf, openFlags, 0)
 		if retryErr == nil {
 			_ = unix.Close(fd)
 			return false

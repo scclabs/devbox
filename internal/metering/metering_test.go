@@ -304,3 +304,40 @@ func TestDispatcher_UsesAPIReaderOverStaleClientCache(t *testing.T) {
 		t.Fatalf("expected APIReader to deliver segment %d, got %v", seg.ID, sink.delivered)
 	}
 }
+
+func TestWebhookSink_BlocksMetadataRedirectsAndSanitizesURLSecrets(t *testing.T) {
+	if _, err := NewWebhookSink(WebhookSinkConfig{URL: "http://169.254.169.254/latest/meta-data"}); err == nil {
+		t.Fatal("expected NewWebhookSink to reject cloud metadata IP")
+	}
+
+	var targetHit atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	sink, err := NewWebhookSink(WebhookSinkConfig{
+		URL:         redirector.URL + "/hook?api_key=TOPSECRET",
+		BearerToken: "bearer-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookSink: %v", err)
+	}
+	box, seg := sampleBoxAndSegment()
+	err = sink.Emit(context.Background(), box, NewSegmentClosedEvent("bz1-dev1", box, seg))
+	if err == nil {
+		t.Fatal("expected redirect to be rejected")
+	}
+	if targetHit.Load() {
+		t.Fatal("redirect target was contacted despite redirect prohibition")
+	}
+	if strings.Contains(err.Error(), "TOPSECRET") {
+		t.Fatalf("error leaked URL query secret: %v", err)
+	}
+}

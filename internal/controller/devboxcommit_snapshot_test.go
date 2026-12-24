@@ -117,6 +117,8 @@ func newOnlineCommit(namespace string, mutate ...func(*devpilotv1alpha1.DevBoxCo
 	}
 	Expect(controllerutil.SetControllerReference(box, pod, k8sClient.Scheme())).To(Succeed())
 	Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+	pod.Status.Phase = corev1.PodRunning
+	Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
 	commit := &devpilotv1alpha1.DevBoxCommit{
 		ObjectMeta: metav1.ObjectMeta{Name: testCommitName, Namespace: namespace},

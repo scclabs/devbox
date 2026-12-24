@@ -917,7 +917,7 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 				RunAsUser:      new(helperNonRootUID),
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
-			ImagePullSecrets: r.effectiveImagePullSecrets(ctx, box),
+			ImagePullSecrets: r.effectiveImagePullSecretsForImage(ctx, box, info.ImageRef),
 			InitContainers:   []corev1.Container{nonRootInitContainer(r.Config.InitImage)},
 			Containers: []corev1.Container{
 				{

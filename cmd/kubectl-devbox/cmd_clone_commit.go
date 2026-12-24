@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -388,8 +389,8 @@ func validateCommitOptions(o commitBuildOptions) error {
 	if o.rebase && devpilotv1alpha1.CommitConsistency(o.consistency) == devpilotv1alpha1.ConsistencyFreeze {
 		return errUsage("--rebase cannot be combined with --consistency=Freeze")
 	}
-	if o.ttl < -1 {
-		return errUsage("--ttl must be >= 0 (or -1 to omit)")
+	if o.ttl < -1 || o.ttl > math.MaxInt32 {
+		return errUsage("--ttl must be between 0 and %d (or -1 to omit)", math.MaxInt32)
 	}
 	return nil
 }

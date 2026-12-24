@@ -1,11 +1,17 @@
 {{- $wake := .Values.wake | default dict }}
-{{- if eq (toString $wake.enabled) "true" }}
 {{- $wakeSvc := $wake.service | default dict }}
+{{- $opNS := include "devbox.namespace" . }}
+{{- $targetNS := $wakeSvc.namespace | default $opNS }}
+{{- $createSvc := true }}
+{{- if hasKey $wakeSvc "create" }}
+{{- $createSvc = eq (toString $wakeSvc.create) "true" }}
+{{- end }}
+{{- if and (eq (toString $wake.enabled) "true") $createSvc (eq $targetNS $opNS) }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "devbox.fullname" . }}-wake
-  namespace: {{ include "devbox.namespace" . }}
+  name: {{ $wakeSvc.name | default (printf "%s-wake" (include "devbox.fullname" .)) }}
+  namespace: {{ $opNS }}
   labels:
     control-plane: controller-manager
     {{- include "devbox.labels" . | nindent 4 }}

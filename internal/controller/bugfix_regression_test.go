@@ -288,7 +288,7 @@ func TestConsumeRebaseClearsOverlayResetAnnotationOnLivePod(t *testing.T) {
 			},
 		},
 	}
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(box, pod).Build()
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(box).WithObjects(box, pod).Build()
 	r := &DevBoxReconciler{Client: cl, Scheme: s}
 	info := ImageInfo{
 		ImageRef: "registry.example.com/team/app:v2",

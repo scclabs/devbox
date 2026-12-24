@@ -522,9 +522,27 @@ type keychainCandidate struct {
 	userRef bool
 }
 
+func (r *DevBoxReconciler) allowOperatorRegistrySecretForImage(namespace, targetImage string) bool {
+	if len(r.Config.CommitAllowedRepositories) == 0 {
+		return true
+	}
+	imgRepo := imageRepoFromRef(targetImage)
+	return imgRepo != "" && r.Config.RepositoryAllowed(namespace, imgRepo)
+}
+
 func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox) authn.Keychain {
+	if box == nil {
+		return authn.DefaultKeychain
+	}
+	return r.imageKeychainForImage(ctx, box, box.Spec.Image)
+}
+
+func (r *DevBoxReconciler) imageKeychainForImage(ctx context.Context, box *devpilotv1alpha1.DevBox, targetImage string) authn.Keychain {
 	if box == nil || r.reader() == nil {
 		return authn.DefaultKeychain
+	}
+	if strings.TrimSpace(targetImage) == "" {
+		targetImage = box.Spec.Image
 	}
 	candidates := make([]keychainCandidate, 0, len(box.Spec.ImagePullSecrets)+2)
 	seen := make(map[secretRefKey]struct{}, len(box.Spec.ImagePullSecrets)+2)
@@ -547,18 +565,13 @@ func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alp
 	for _, ref := range box.Spec.ImagePullSecrets {
 		addCandidate(box.Namespace, ref.Name, true)
 	}
-	// Only include the operator's RegistrySecret when the requested base image
+	// Only include the operator's RegistrySecret when the requested target image
 	// belongs to this namespace's authorized commit repository namespace (or when
 	// no commit repository restriction is configured and the secret lives in the
 	// DevBox's own namespace). Never use a shared operator registry credential
 	// to resolve another tenant's private repository.
-	if r.Config.RegistrySecret != "" {
-		imgRepo := imageRepoFromRef(box.Spec.Image)
-		allowedForNS := len(r.Config.CommitAllowedRepositories) == 0 ||
-			(imgRepo != "" && r.Config.RepositoryAllowed(box.Namespace, imgRepo))
-		if allowedForNS {
-			addCandidate(box.Namespace, r.Config.RegistrySecret, false)
-		}
+	if r.Config.RegistrySecret != "" && r.allowOperatorRegistrySecretForImage(box.Namespace, targetImage) {
+		addCandidate(box.Namespace, r.Config.RegistrySecret, false)
 	}
 	if pullSecret := strings.TrimSpace(r.Config.CommitPullSecret); pullSecret != "" && !policy.IsManagedSecretName(pullSecret) {
 		addCandidate(box.Namespace, pullSecret, false)

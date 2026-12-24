@@ -48,6 +48,10 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 | `devbox_lifecycle_events_total` | Counter | `event` | 生命周期事件计数（`idle_shutdown` / `max_run_duration` / `scheduled_stop` / `scheduled_start` / `retention_released` / `auto_wake` / `preempted`） |
 | `devbox_commit_duration_seconds` | Histogram | `mode`, `status` | `DevBoxCommit` 耗时分布 |
 | `devbox_commit_layer_bytes` | Histogram | `mode` | `DevBoxCommit` 生成的增量层体积分布 |
+| `devbox_metering_usage_seconds_total` | Counter | `namespace`, `end_reason` | 已闭合计量片段累计运行时长（秒） |
+| `devbox_metering_delivery_total` | Counter | `sink`, `result` | 计量外发 Sink 投递成功/失败次数 |
+| `devbox_metering_dropped_segments_total` | Counter | `namespace` | `status.pendingSegments` Outbox 溢出丢弃的片段数 |
+| `devbox_metering_pending_segments` | Gauge | `namespace` | 当前待外发确认的计量片段数 |
 
 **运行时诊断（`--diagnostics-interval` / Helm `diagnostics.interval`）**：
 
@@ -60,7 +64,7 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 - **快照与克隆**：通过 `DevBoxOperation` `type: Snapshot` 创建的 `VolumeSnapshot` 不挂载操作对象的 `OwnerReference`，在 `ttlSecondsAfterFinished` 清理操作记录后仍保留，请按团队策略定期清理过期快照。
 - **停机回收**：默认 `retention.reclaim: delete` 会随 DevBox 一并删除过期卷；如需先进入回收站缓冲，须部署 `voltrash` 并显式切换 `retention.reclaim: trash`（标签键可由 `retention.trashLabel` 自定义）。关键实例可设 `spec.lifecycle.retentionExempt: true` 或 `spec.lifecycle.deletionProtection: true` 豁免回收。
 - **清空根盘**：`ResetRootDisk` 会清空整个根盘，包括 `/workspace` 与 `/var/lib/devbox/.post-create-done` 标记（下次开机重新执行 `postCreateCommand`），通过 `spec.volumes` 挂载的共享 PVC 不受影响。
-- **推送凭证**：只应存在于 `<project>-build` 或项目命名空间；构建结束临时副本自动清理。
+- **推送凭证**：推荐在控制面启用 `token-exchange` 模式（业务命名空间零常驻推送凭证，Job 终态即删短效 Secret）；若使用 `namespace-secret` 模式，推送 Secret 仅置于项目命名空间且不得被用户 DevBox 挂载。
 - **HostKey 轮换**：删除 `<name>-hostkey` Secret 会轮换 SSH HostKey，客户端需要清理 `known_hosts`。
 - **容器权限**：`overlay-nri` 切根后业务进程与 SSH 会话无 `CAP_SYS_ADMIN`；不要在容器内依赖 `mount`。
 
@@ -106,7 +110,7 @@ kubectl delete devbox <name>
 未设置 `--default-root-disk-storage-class`，且 DevBox / 模板均未写 `rootDisk.storageClassName`。Operator 不会回退到集群默认 StorageClass。
 
 **SSH / SFTP 连不上**
-确认 `access.ssh.authorizedKeys` 非空（仅支持 Ed25519、ECDSA、SK 与 2048–8192 位 RSA，无 options/证书/DSA）、Pod 为 `Running`（启用 SSH 时自动带 TCP `:22` 就绪探针）；未配置网关时用 `kubectl devbox ssh <name>` 或 `port-forward svc/<name> 2222:22`。若通过 `sshgw` 接入，检查 `kubectl describe sshroute <name>`（`Accepted`、`ResolvedRefs`、目标命名空间 `SSHAccessPolicy` 与 `<name>-hostkey` 中是否已同步 `sshgw-identity` 公钥）及 `NetworkPolicy` 是否放行网关命名空间；注意 `sshgw` 仅代理 `session` 通道（Shell/`exec`/SFTP），需要 `-L` / `-R` / `-A` 转发时请使用 `kubectl devbox ssh <name> --port-forward`。HostKey 轮换后客户端需清理 `known_hosts`。开启非 root `spec.security` 后 SFTP 通过独立降权进程运行，需确认目标目录对 `runAsUser`/`fsGroup` 可访问。
+确认 `access.ssh.authorizedKeys` 非空（仅支持 Ed25519、ECDSA、SK 与 2048–8192 位 RSA，无 options/证书/DSA）、Pod 为 `Running`（启用 SSH 时自动带 TCP `:22` 就绪探针）；未配置网关时用 `kubectl devbox ssh <name>` 或 `port-forward svc/<name> 2222:22`。若通过 `sshgw` 接入，检查 `kubectl describe sshroute <name>`（`Accepted`、`ResolvedRefs`、目标命名空间 `SSHAccessPolicy` 与 `<name>-hostkey` 中是否已同步 `sshgw-trusted-keys`/`sshgw-identity` 公钥）及 `NetworkPolicy` 是否放行网关命名空间；经 `sshgw` 使用 `-L` / `-R` / `-A` 转发需由父 `SSHGateway.spec.forwarding` 与 `DevBox.spec.access.ssh.allow*Forwarding` 同时放行，网关禁用转发或运行旧版 CRD 时可改用 `kubectl devbox ssh <name> --port-forward`。HostKey 轮换后客户端需清理 `known_hosts`。开启非 root `spec.security` 后 SFTP 通过独立降权进程运行，需确认目标目录对 `runAsUser`/`fsGroup` 可访问。
 
 **`import torch` 很慢或首次启动很久**
 查看 `status.imageCacheState`：`ColdPulling` 说明节点无缓存。确认 `stickyNodeAffinity` 开启、节点 containerd 保留压缩层（`discard_unpacked_layers = false`）、`ImagePrewarm` 已覆盖常用底座、镜像体积达到阈值时 `prepull` 生效。

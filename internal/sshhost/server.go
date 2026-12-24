@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -787,13 +788,14 @@ func session(
 				_ = req.Reply(true, nil)
 				notifyActivity(cfg)
 				spec = sessionSpec{
+					exec:      req.Type == "exec",
 					term:      term,
 					dims:      dims,
 					user:      user,
 					pty:       ptyReq,
 					agentSock: agentFwd.SocketPath(),
 				}
-				if req.Type == "exec" {
+				if spec.exec {
 					spec.command = parseString(req.Payload)
 				}
 				fwd := agentFwd
@@ -832,6 +834,7 @@ func session(
 
 // sessionSpec is what the client asked for before the shell started.
 type sessionSpec struct {
+	exec    bool
 	command string
 	term    string
 	dims    *pty.Winsize
@@ -851,24 +854,25 @@ func runShell(
 	stdinWG *sync.WaitGroup,
 ) int {
 	shell, args := cfg.Shell, []string(nil)
-	if spec.command != "" {
+	if spec.exec {
 		shell, args = "/bin/sh", []string{"-c", spec.command}
 	}
 
 	cmd := commandForConfig(ctx, cfg, shell, args...)
 	cmd.Env = resolveSessionEnv(cfg.Env, spec, cfg)
-	// Sessions start in configured WorkDir when it exists, falling back to the
-	// user's home. A missing directory (a distroless image, or the test host)
-	// leaves the inherited working directory rather than failing every command.
-	cmd.Dir = resolveWorkDir(cfg.WorkDir, cmd.Env)
+	// Sessions start in configured WorkDir when it is accessible to the target
+	// credential, falling back to the user's home (or /tmp). A missing
+	// directory leaves the inherited working directory rather than failing.
+	cmd.Dir = resolveWorkDirForConfig(cfg, cmd.Env)
 	cred, credErr := applyCredential(cmd, cfg)
 	if credErr != nil {
 		logf("Could not configure session credentials", "user", spec.user, "err", credErr.Error())
 		return 1
 	}
 
-	if !spec.pty && spec.command != "" {
-		// No PTY: a plain command run, where stderr stays separate from stdout.
+	if !spec.pty {
+		// No PTY: keep stderr separate from stdout and skip the interactive
+		// diagnostic banner (covers both non-PTY exec and `ssh -T` shell).
 		err := runPipedCommand(ctx, cmd, cfg, wrapActivityReader(channel, cfg), channel, channel.Stderr(), stdinWG)
 		return exitCode(err, logf, spec)
 	}
@@ -901,8 +905,8 @@ func runShell(
 	defer stopPTY()
 
 	// Print optional diagnostic banner (e.g. recent OOM or full-disk warnings)
-	// only on interactive login shells, never on exec or SFTP streams.
-	if spec.command == "" && cfg.Banner != nil {
+	// only on interactive PTY login shells, never on exec or SFTP streams.
+	if spec.pty && !spec.exec && cfg.Banner != nil {
 		if msg := strings.TrimSpace(cfg.Banner()); msg != "" {
 			formatted := strings.ReplaceAll(msg, "\n", "\r\n") + "\r\n"
 			_, _ = io.WriteString(channel, formatted)
@@ -925,9 +929,10 @@ func runShell(
 		go copyStdin()
 	}
 	// Wait for the shell to exit in parallel with draining ptmx -> channel.
-	// If a background child inherited the slave PTY FD, ptmx.Read would never
-	// hit EOF/EIO on its own; closing ptmx shortly after the shell exits unblocks
-	// copyPooled so `ssh` exits cleanly instead of hanging forever.
+	// Use an activity-aware drain so slow consumers / high-RTT links never
+	// suffer silent output truncation while still unblocking if a background
+	// child holds the slave PTY FD open without producing output.
+	var ptyProgress drainProgress
 	waitCh := make(chan error, 1)
 	go func() {
 		waitCh <- waitFn()
@@ -935,18 +940,11 @@ func runShell(
 	copyDone := make(chan struct{})
 	go func() {
 		defer close(copyDone)
-		copyPooled(channel, ptmx)
+		copyPooledTracked(channel, ptmx, &ptyProgress)
 	}()
 
 	waitErr := <-waitCh
-	drainTimer := time.NewTimer(50 * time.Millisecond)
-	select {
-	case <-copyDone:
-		drainTimer.Stop()
-	case <-drainTimer.C:
-		_ = ptmx.Close()
-		<-copyDone
-	}
+	waitPostExitDrain(ctx, copyDone, &ptyProgress, termFile.close)
 	return exitCode(waitErr, logf, spec)
 }
 
@@ -962,7 +960,7 @@ func runSFTP(
 	stdinWG *sync.WaitGroup,
 ) int {
 	sftpEnv := resolveSessionEnv(cfg.Env, sessionSpec{user: user}, cfg)
-	dir := resolveWorkDir(cfg.WorkDir, sftpEnv)
+	dir := resolveWorkDirForConfig(cfg, sftpEnv)
 	if shouldDropCredentials(cfg) || len(cfg.SFTPCommand) > 0 {
 		return runSFTPSubprocess(ctx, channel, user, dir, sftpEnv, cfg, logf, stdinWG)
 	}
@@ -1186,14 +1184,15 @@ func runPipedCommand(
 		go copyStdin()
 	}
 
+	var outProgress drainProgress
 	var outWG sync.WaitGroup
 	outWG.Go(func() {
 		defer closeStdout()
-		copyPooled(stdout, stdoutR)
+		copyPooledTracked(stdout, stdoutR, &outProgress)
 	})
 	outWG.Go(func() {
 		defer closeStderr()
-		copyPooled(stderr, stderrR)
+		copyPooledTracked(stderr, stderrR, &outProgress)
 	})
 
 	waitErr := waitFn()
@@ -1202,16 +1201,82 @@ func runPipedCommand(
 		outWG.Wait()
 		close(outDone)
 	}()
-	drainTimer := time.NewTimer(50 * time.Millisecond)
-	select {
-	case <-outDone:
-		drainTimer.Stop()
-	case <-drainTimer.C:
+	waitPostExitDrain(ctx, outDone, &outProgress, func() {
 		closeStdout()
 		closeStderr()
-		<-outDone
-	}
+	})
 	return waitErr
+}
+
+const postExitIdleDrainWindow = 100 * time.Millisecond
+
+type drainProgress struct {
+	activeWrites atomic.Int32
+	lastProgress atomic.Int64
+}
+
+func (p *drainProgress) markProgress() {
+	p.lastProgress.Store(time.Now().UnixNano())
+}
+
+// copyPooledTracked copies src to dst using the shared 32 KiB buffer pool while
+// updating p whenever bytes are read or actively blocked in dst.Write. This
+// distinguishes active SSH channel flow-control backpressure from an idle
+// background grandchild holding an output FD open.
+func copyPooledTracked(dst io.Writer, src io.Reader, p *drainProgress) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			p.markProgress()
+			p.activeWrites.Add(1)
+			nw, werr := dst.Write(buf[:nr])
+			p.activeWrites.Add(-1)
+			if nw > 0 {
+				p.markProgress()
+			}
+			if werr != nil || nw != nr {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// waitPostExitDrain waits for copyDone to drain completely after a child exits.
+// While data is actively flowing or blocked in SSH channel Write (backpressure),
+// it keeps waiting so slow consumers and high-RTT links never lose buffered
+// bytes. Only once no write is in flight and no bytes have arrived for
+// postExitIdleDrainWindow (e.g. a silent background child holding the FD open)
+// does it invoke closeFDs to unblock the reader.
+func waitPostExitDrain(ctx context.Context, copyDone <-chan struct{}, p *drainProgress, closeFDs func()) {
+	exitAt := time.Now().UnixNano()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-copyDone:
+			return
+		case <-ctx.Done():
+			closeFDs()
+			<-copyDone
+			return
+		case <-ticker.C:
+			if p.activeWrites.Load() > 0 {
+				continue
+			}
+			last := max(p.lastProgress.Load(), exitAt)
+			if time.Since(time.Unix(0, last)) >= postExitIdleDrainWindow {
+				closeFDs()
+				<-copyDone
+				return
+			}
+		}
+	}
 }
 
 func commandForConfig(ctx context.Context, cfg Config, name string, args ...string) *exec.Cmd {

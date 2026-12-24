@@ -520,7 +520,7 @@ func (r *ImagePrewarmReconciler) syncPrewarmPullSecrets(
 		mirrorName := prewarmPodName(ipw.Name+"-pull", srcNS+"-"+ref.Name)
 		mirror := credentialCopy(prewarmNS, mirrorName, src, map[string]string{
 			LabelManagedBy:    ValueManagedBy,
-			LabelImagePrewarm: ipw.Name,
+			LabelImagePrewarm: boundedPrewarmLabelValue(ipw.Name),
 		}, map[string]string{
 			AnnotationCredentialSource: srcNS + "/" + ref.Name,
 		})
@@ -637,7 +637,7 @@ func (r *ImagePrewarmReconciler) pruneMirroredPullSecrets(
 	secrets := &corev1.SecretList{}
 	if err := r.reader().List(ctx, secrets,
 		client.InNamespace(prewarmNS),
-		client.MatchingLabels{LabelImagePrewarm: ipw.Name, LabelManagedBy: ValueManagedBy},
+		client.MatchingLabels{LabelImagePrewarm: boundedPrewarmLabelValue(ipw.Name), LabelManagedBy: ValueManagedBy},
 	); err != nil {
 		return fmt.Errorf("list mirrored pull secrets: %w", err)
 	}
@@ -689,7 +689,7 @@ func (r *ImagePrewarmReconciler) collectNodesAndPods(
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList,
 		client.InNamespace(prewarmNS),
-		client.MatchingLabels{LabelImagePrewarm: ipw.Name},
+		client.MatchingLabels{LabelImagePrewarm: boundedPrewarmLabelValue(ipw.Name)},
 	); err != nil {
 		return nil, nil, nil, fmt.Errorf("list prewarm pods: %w", err)
 	}
@@ -745,13 +745,60 @@ func (r *ImagePrewarmReconciler) evaluateNodes(
 	return counts, pendingNodes, nil
 }
 
+func prewarmPodContainerFailed(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	isFatalWait := func(w *corev1.ContainerStateWaiting) bool {
+		if w == nil {
+			return false
+		}
+		switch w.Reason {
+		case reasonImagePullBackOff, reasonInvalidImageName, reasonCreateContainerConfigError,
+			reasonCreateContainerError, reasonCrashLoopBackOff, reasonRunContainerError:
+			return true
+		default:
+			return false
+		}
+	}
+	for i := range pod.Status.InitContainerStatuses {
+		if isFatalWait(pod.Status.InitContainerStatuses[i].State.Waiting) {
+			return true
+		}
+	}
+	for i := range pod.Status.ContainerStatuses {
+		if isFatalWait(pod.Status.ContainerStatuses[i].State.Waiting) {
+			return true
+		}
+	}
+	return false
+}
+
+func prewarmSentinelRunning(pod *corev1.Pod) bool {
+	if pod == nil || pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	if len(pod.Status.ContainerStatuses) == 0 {
+		// Fake clients and unit tests often set Phase=PodRunning without
+		// populating ContainerStatuses.
+		return true
+	}
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name == "prewarm" {
+			return cs.State.Running != nil
+		}
+	}
+	return false
+}
+
 func evaluatePinnedNode(nodeName string, pod *corev1.Pod, counts *prewarmCounts, pendingNodes *[]string) {
 	switch {
 	case pod == nil:
 		*pendingNodes = append(*pendingNodes, nodeName)
-	case pod.Status.Phase == corev1.PodFailed:
+	case pod.Status.Phase == corev1.PodFailed || prewarmPodContainerFailed(pod):
 		counts.failed++
-	case pod.Status.Phase == corev1.PodRunning:
+	case prewarmSentinelRunning(pod):
 		counts.warmed++
 	default:
 		counts.inProgress++
@@ -774,7 +821,7 @@ func (r *ImagePrewarmReconciler) evaluateNoopNode(
 		}
 	case pod != nil && pod.Status.Phase == corev1.PodSucceeded:
 		counts.warmed++
-	case pod != nil && pod.Status.Phase == corev1.PodFailed:
+	case pod != nil && (pod.Status.Phase == corev1.PodFailed || prewarmPodContainerFailed(pod)):
 		counts.failed++
 	case pod != nil:
 		counts.inProgress++
@@ -906,7 +953,7 @@ func (r *ImagePrewarmReconciler) buildPrewarmPod(
 			Namespace: namespace,
 			Labels: map[string]string{
 				LabelManagedBy:    ValueManagedBy,
-				LabelImagePrewarm: ipw.Name,
+				LabelImagePrewarm: boundedPrewarmLabelValue(ipw.Name),
 				LabelPodRole:      PodRolePrewarm,
 				LabelWorkloadRole: WorkloadRoleHelper,
 			},
@@ -971,6 +1018,19 @@ func (r *ImagePrewarmReconciler) buildPrewarmPod(
 		return nil, fmt.Errorf("set owner reference on prewarm pod: %w", err)
 	}
 	return pod, nil
+}
+
+func boundedPrewarmLabelValue(prewarmName string) string {
+	if len(prewarmName) <= 63 {
+		return prewarmName
+	}
+	sum := sha256.Sum256([]byte(prewarmName))
+	suffix := "-" + hex.EncodeToString(sum[:4])
+	prefix := strings.TrimRight(prewarmName[:63-len(suffix)], "-.")
+	if prefix == "" {
+		prefix = "pw"
+	}
+	return prefix + suffix
 }
 
 func prewarmPodName(prewarmName, nodeName string) string {
@@ -1097,10 +1157,11 @@ func (r *ImagePrewarmReconciler) finalize(ctx context.Context, ipw *devpilotv1al
 		return nil
 	}
 	prewarmNS := r.Config.PrewarmNamespaceOrDefault()
+	labelVal := boundedPrewarmLabelValue(ipw.Name)
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods,
 		client.InNamespace(prewarmNS),
-		client.MatchingLabels{LabelImagePrewarm: ipw.Name},
+		client.MatchingLabels{LabelImagePrewarm: labelVal},
 	); err != nil {
 		return fmt.Errorf("list prewarm pods for cleanup: %w", err)
 	}
@@ -1118,7 +1179,7 @@ func (r *ImagePrewarmReconciler) finalize(ctx context.Context, ipw *devpilotv1al
 	secrets := &corev1.SecretList{}
 	if err := r.reader().List(ctx, secrets,
 		client.InNamespace(prewarmNS),
-		client.MatchingLabels{LabelImagePrewarm: ipw.Name},
+		client.MatchingLabels{LabelImagePrewarm: labelVal},
 	); err != nil {
 		return fmt.Errorf("list mirrored prewarm secrets for cleanup: %w", err)
 	}

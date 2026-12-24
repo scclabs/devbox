@@ -394,75 +394,8 @@ func externalEgressRules(cfg Config) []networkingv1.NetworkPolicyEgressRule {
 		},
 	}
 
-	if len(cfg.TenantNetPolAllowedInternalCIDRs) > 0 {
-		// Always exclude KUBERNETES_SERVICE_HOST, cloud metadata endpoints, and
-		// explicit TenantNetPolBlockedCIDRs from any allowed internal CIDR so
-		// additive NetworkPolicy egress rules can never re-open sensitive IPs.
-		sensitiveV4 := []string{alibabaMetadataCIDR, cloudMetadataLinkLocalCIDR}
-		sensitiveV6 := []string{awsIPv6MetadataCIDR, ipv6LinkLocalCIDR}
-		if k8sHost := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")); k8sHost != "" {
-			if addr, err := netip.ParseAddr(k8sHost); err == nil {
-				addr = addr.Unmap()
-				if addr.Is4() {
-					sensitiveV4 = appendUniqueString(sensitiveV4, addr.String()+"/32")
-				} else if addr.Is6() {
-					sensitiveV6 = appendUniqueString(sensitiveV6, addr.String()+"/128")
-				}
-			}
-		}
-		for _, raw := range cfg.TenantNetPolBlockedCIDRs {
-			if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
-				masked := pfx.Masked()
-				if masked.Addr().Is4() {
-					sensitiveV4 = appendUniqueString(sensitiveV4, masked.String())
-				} else {
-					sensitiveV6 = appendUniqueString(sensitiveV6, masked.String())
-				}
-			}
-		}
-
-		allowed := make([]netip.Prefix, 0, len(cfg.TenantNetPolAllowedInternalCIDRs))
-		seenAllowed := make(map[string]struct{}, len(cfg.TenantNetPolAllowedInternalCIDRs))
-		for _, raw := range cfg.TenantNetPolAllowedInternalCIDRs {
-			if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
-				masked := pfx.Masked()
-				s := masked.String()
-				if _, dup := seenAllowed[s]; !dup {
-					seenAllowed[s] = struct{}{}
-					allowed = append(allowed, masked)
-				}
-			}
-		}
-		slices.SortFunc(allowed, func(a, b netip.Prefix) int {
-			return strings.Compare(a.String(), b.String())
-		})
-		if len(allowed) > 0 {
-			peers := make([]networkingv1.NetworkPolicyPeer, 0, len(allowed))
-			for _, pfx := range allowed {
-				candidates := sensitiveV6
-				if pfx.Addr().Is4() {
-					candidates = sensitiveV4
-				}
-				var blockExcept []string
-				for _, ex := range candidates {
-					exPfx, err := netip.ParsePrefix(ex)
-					if err != nil {
-						continue
-					}
-					if pfx.Contains(exPfx.Addr()) && exPfx.Bits() > pfx.Bits() {
-						blockExcept = appendUniqueString(blockExcept, exPfx.String())
-					}
-				}
-				slices.Sort(blockExcept)
-				peers = append(peers, networkingv1.NetworkPolicyPeer{
-					IPBlock: &networkingv1.IPBlock{
-						CIDR:   pfx.String(),
-						Except: blockExcept,
-					},
-				})
-			}
-			rules = append(rules, networkingv1.NetworkPolicyEgressRule{To: peers})
-		}
+	if rule, ok := allowedInternalCIDREgressRule(cfg); ok {
+		rules = append(rules, rule)
 	}
 	if len(cfg.TenantNetPolAllowedEgressNamespaces) > 0 {
 		namespaces := make([]string, 0, len(cfg.TenantNetPolAllowedEgressNamespaces))
@@ -483,6 +416,94 @@ func externalEgressRules(cfg Config) []networkingv1.NetworkPolicyEgressRule {
 		}
 	}
 	return rules
+}
+
+func sensitiveInternalCIDRs(cfg Config) ([]string, []string) {
+	sensitiveV4 := []string{alibabaMetadataCIDR, cloudMetadataLinkLocalCIDR}
+	sensitiveV6 := []string{awsIPv6MetadataCIDR, ipv6LinkLocalCIDR}
+	if k8sHost := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")); k8sHost != "" {
+		if addr, err := netip.ParseAddr(k8sHost); err == nil {
+			addr = addr.Unmap()
+			if addr.Is4() {
+				sensitiveV4 = appendUniqueString(sensitiveV4, addr.String()+"/32")
+			} else if addr.Is6() {
+				sensitiveV6 = appendUniqueString(sensitiveV6, addr.String()+"/128")
+			}
+		}
+	}
+	for _, raw := range cfg.TenantNetPolBlockedCIDRs {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			masked := pfx.Masked()
+			if masked.Addr().Is4() {
+				sensitiveV4 = appendUniqueString(sensitiveV4, masked.String())
+			} else {
+				sensitiveV6 = appendUniqueString(sensitiveV6, masked.String())
+			}
+		}
+	}
+	return sensitiveV4, sensitiveV6
+}
+
+// allowedInternalCIDREgressRule builds the optional additive egress rule for
+// TenantNetPolAllowedInternalCIDRs while excluding KUBERNETES_SERVICE_HOST,
+// cloud metadata endpoints, and TenantNetPolBlockedCIDRs. Entries equal to or
+// narrower than a sensitive/blocked prefix are omitted entirely.
+func allowedInternalCIDREgressRule(cfg Config) (networkingv1.NetworkPolicyEgressRule, bool) {
+	if len(cfg.TenantNetPolAllowedInternalCIDRs) == 0 {
+		return networkingv1.NetworkPolicyEgressRule{}, false
+	}
+	sensitiveV4, sensitiveV6 := sensitiveInternalCIDRs(cfg)
+	allowed := make([]netip.Prefix, 0, len(cfg.TenantNetPolAllowedInternalCIDRs))
+	seenAllowed := make(map[string]struct{}, len(cfg.TenantNetPolAllowedInternalCIDRs))
+	for _, raw := range cfg.TenantNetPolAllowedInternalCIDRs {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			masked := pfx.Masked()
+			s := masked.String()
+			if _, dup := seenAllowed[s]; !dup {
+				seenAllowed[s] = struct{}{}
+				allowed = append(allowed, masked)
+			}
+		}
+	}
+	slices.SortFunc(allowed, func(a, b netip.Prefix) int {
+		return strings.Compare(a.String(), b.String())
+	})
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(allowed))
+	for _, pfx := range allowed {
+		candidates := sensitiveV6
+		if pfx.Addr().Is4() {
+			candidates = sensitiveV4
+		}
+		var blockExcept []string
+		fullyBlocked := false
+		for _, ex := range candidates {
+			exPfx, err := netip.ParsePrefix(ex)
+			if err != nil {
+				continue
+			}
+			if exPfx.Contains(pfx.Addr()) && exPfx.Bits() <= pfx.Bits() {
+				fullyBlocked = true
+				break
+			}
+			if pfx.Contains(exPfx.Addr()) && exPfx.Bits() > pfx.Bits() {
+				blockExcept = appendUniqueString(blockExcept, exPfx.String())
+			}
+		}
+		if fullyBlocked {
+			continue
+		}
+		slices.Sort(blockExcept)
+		peers = append(peers, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{
+				CIDR:   pfx.String(),
+				Except: blockExcept,
+			},
+		})
+	}
+	if len(peers) == 0 {
+		return networkingv1.NetworkPolicyEgressRule{}, false
+	}
+	return networkingv1.NetworkPolicyEgressRule{To: peers}, true
 }
 
 func appendUniqueString(dst []string, v string) []string {

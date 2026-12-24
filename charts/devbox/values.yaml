@@ -203,6 +203,12 @@ wake:
   enabled: false
   port: 8082
   service:
+    # Whether the chart creates the Wake ClusterIP Service in the operator
+    # namespace. Automatically skipped when service.namespace differs from the
+    # operator namespace (targeting an external/pre-existing Wake Service).
+    create: true
+    # Optional Service name override (--wake-service-name). Defaults to "<fullname>-wake".
+    name: ""
     port: 8082
     # Optional namespace override for the Wake Service and ReferenceGrant Role
     # (--wake-service-namespace). Empty defaults to the operator namespace.
@@ -244,6 +250,10 @@ wake:
   networkPolicy:
     enabled: false
     allowedNamespaces: []
+    # Optional list of namespaces allowed to scrape the HTTPS metrics port
+    # (8443) when wake.networkPolicy.enabled and metrics.enabled are both true.
+    # Empty keeps port 8443 open to any authenticated cluster scraper.
+    metricsAllowedNamespaces: []
 
 # Northbound access. With a gateway set, the operator owns the routes for
 # every DevBox and is the only writer of status.endpoints; with none set,
@@ -389,6 +399,11 @@ metrics:
   enabled: true
   service:
     port: 8443
+  # Optional TLS Secret (tls.crt / tls.key) mounted into the manager for
+  # --metrics-cert-path so Prometheus can verify a CA-signed certificate instead
+  # of the ephemeral self-signed certificate.
+  tls:
+    secretName: ""
   # Optional Prometheus Operator ServiceMonitor (monitoring.coreos.com/v1)
   # targeting the controller metrics Service above.
   serviceMonitor:

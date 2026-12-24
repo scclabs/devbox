@@ -46,3 +46,5 @@ func needsCredentialDrop(Config) bool { return false }
 func startWithNoNewPrivs(_ Config, start func() error) error { return start() }
 
 func verifyAgentPeerCred(net.Conn, Config) error { return nil }
+
+func isAccessibleDirForConfig(dir string, _ Config) bool { return isAccessibleDir(dir) }

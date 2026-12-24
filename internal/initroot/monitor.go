@@ -344,6 +344,10 @@ func (m *Monitor) hasAcceleratorNodes() bool {
 // Start performs an initial sample and runs periodic background sampling until
 // ctx is cancelled.
 func (m *Monitor) Start(ctx context.Context) {
+	m.startTracked(ctx, nil)
+}
+
+func (m *Monitor) startTracked(ctx context.Context, wg *sync.WaitGroup) {
 	if m == nil {
 		return
 	}
@@ -352,7 +356,7 @@ func (m *Monitor) Start(ctx context.Context) {
 	if interval <= 0 {
 		interval = defaultMonitorInterval
 	}
-	go func() {
+	run := func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -365,7 +369,12 @@ func (m *Monitor) Start(ctx context.Context) {
 				m.SampleOnce()
 			}
 		}
-	}()
+	}
+	if wg != nil {
+		wg.Go(run)
+		return
+	}
+	go run()
 }
 
 func readPTSSnapshots(ptsDir string) map[string]ptsSnapshot {
