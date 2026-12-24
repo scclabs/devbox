@@ -265,6 +265,13 @@ type DevBoxSpec struct {
 	// +optional
 	Security *DevBoxSecurity `json:"security,omitempty"`
 
+	// kubernetesAccess optionally mounts a Pod-bound, kubelet-rotated projected
+	// ServiceAccount token (never automountServiceAccountToken) for in-namespace
+	// Kubernetes API access. Disabled by default and gated by operator policy
+	// (--enable-kubernetes-access, allowlist, and/or required ServiceAccount label).
+	// +optional
+	KubernetesAccess *DevBoxKubernetesAccess `json:"kubernetesAccess,omitempty"`
+
 	// readinessProbe configures an optional readiness probe on the main container.
 	// +optional
 	ReadinessProbe *DevBoxProbe `json:"readinessProbe,omitempty"`
@@ -333,7 +340,7 @@ type RootDiskSpec struct {
 }
 
 // DevBoxVolume is an additional mount attached to the devbox.
-// +kubebuilder:validation:XValidation:rule="!['devbox-init', 'devbox-state', 'rootdisk', 'docker-data', 'shm', 'ssh-hostkey'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
+// +kubebuilder:validation:XValidation:rule="!['devbox-init', 'devbox-state', 'rootdisk', 'docker-data', 'shm', 'ssh-hostkey', 'kube-api-access'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
 // +kubebuilder:validation:XValidation:rule="(has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret) ? 1 : 0) + (has(self.configMap) ? 1 : 0) + (has(self.emptyDir) ? 1 : 0) == 1",message="volumes[] must specify exactly one of persistentVolumeClaim, secret, configMap, or emptyDir"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (has(self.persistentVolumeClaim.claimName) && self.persistentVolumeClaim.claimName.size() > 0)",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (!self.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !self.persistentVolumeClaim.claimName.endsWith('-docker'))",message="volumes[].persistentVolumeClaim.claimName must not reference a managed DevBox rootdisk or docker PVC"
@@ -345,7 +352,7 @@ type RootDiskSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith('/') && !self.subPath.endsWith('/') && !self.subPath.contains('//') && !self.subPath.split('/').exists(seg, seg == '.' || seg == '..'))",message="volumes[].subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
-// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/mnt/.devbox-docker', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/run/devbox-state', '/dev/shm', '/var/lib/devbox', '/etc/profile.d'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /run/devbox-state, /dev/shm, /var/lib/devbox, /etc/profile.d, /proc, /sys, /dev)"
+// +kubebuilder:validation:XValidation:rule="!['/mnt/.devbox-rootdisk', '/mnt/.devbox-docker', '/run/devbox', '/run/devbox-ssh', '/run/devbox-docker', '/run/devbox-state', '/dev/shm', '/var/lib/devbox', '/etc/profile.d', '/var/run/secrets/kubernetes.io'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/') || p.startsWith(self.mountPath + '/')) && !['/proc', '/sys', '/dev'].exists(s, self.mountPath == s || self.mountPath.startsWith(s + '/'))",message="volumes[].mountPath must not shadow or mount inside operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk, /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker, /run/devbox-state, /dev/shm, /var/lib/devbox, /etc/profile.d, /var/run/secrets/kubernetes.io, /proc, /sys, /dev)"
 type DevBoxVolume struct {
 	// name identifies the volume and must follow DNS-1123 label rules.
 	// +kubebuilder:validation:MinLength=1
@@ -668,6 +675,45 @@ type DevBoxSecurity struct {
 	// +kubebuilder:validation:items:Minimum=0
 	// +kubebuilder:validation:items:Maximum=2147483647
 	SupplementalGroups []int64 `json:"supplementalGroups,omitempty"`
+}
+
+// DefaultKubernetesTokenExpirationSeconds is the default TTL (30m) for a
+// Pod-bound projected ServiceAccount token mounted via spec.kubernetesAccess.
+const DefaultKubernetesTokenExpirationSeconds int64 = 1800
+
+// DevBoxKubernetesAccess configures opt-in in-cluster Kubernetes API access
+// backed by a Pod-bound, kubelet-rotated projected ServiceAccount token.
+// +kubebuilder:validation:XValidation:rule="self.serviceAccountName != 'default'",message="kubernetesAccess.serviceAccountName must not be 'default'"
+type DevBoxKubernetesAccess struct {
+	// serviceAccountName names an existing ServiceAccount in the same namespace
+	// permitted by operator policy (--allowed-kubernetes-service-accounts and/or
+	// --kubernetes-sa-required-label). Must not be "default".
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	ServiceAccountName string `json:"serviceAccountName"`
+
+	// expirationSeconds controls the lifetime of the kubelet-rotated Pod-bound
+	// projected token (600-3600 seconds). Defaults to 1800 (30m) when omitted.
+	// +optional
+	// +kubebuilder:validation:Minimum=600
+	// +kubebuilder:validation:Maximum=3600
+	ExpirationSeconds *int64 `json:"expirationSeconds,omitempty"`
+
+	// audience optionally binds the projected token to a specific non-default
+	// audience (for example a Kubernetes guard proxy). Empty uses the cluster
+	// API server's default audience.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	Audience string `json:"audience,omitempty"`
+}
+
+// EffectiveExpirationSeconds returns the configured token TTL or the 1800s default.
+func (k *DevBoxKubernetesAccess) EffectiveExpirationSeconds() int64 {
+	if k != nil && k.ExpirationSeconds != nil && *k.ExpirationSeconds >= 600 && *k.ExpirationSeconds <= 3600 {
+		return *k.ExpirationSeconds
+	}
+	return DefaultKubernetesTokenExpirationSeconds
 }
 
 // DefaultDockerDiskSize is the default size for spec.docker.dataDisk.size when omitted.

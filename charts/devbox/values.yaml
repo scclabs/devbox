@@ -115,6 +115,23 @@ docker:
 resourceView:
   enabled: false
 
+# Optional in-DevBox Kubernetes API access. Disabled by default (fail-closed):
+# DevBox pods always keep automountServiceAccountToken=false unless both this
+# feature gate and DevBox.spec.kubernetesAccess are enabled, in which case an
+# explicit short-lived projected ServiceAccount token volume and read-only
+# in-container kubeconfig (/run/devbox-state/kubeconfig) are mounted.
+kubernetesAccess:
+  enabled: false
+  # Optional allowlist of ServiceAccount names permitted in
+  # DevBox.spec.kubernetesAccess.serviceAccountName (e.g. ["ws-agent-view", "ws-agent-runner"]).
+  allowedServiceAccounts: []
+  # Optional exact "key=value" label required on the target ServiceAccount in
+  # the DevBox namespace (e.g. "workspace.scclabs.dev/pod-mountable-sa=true").
+  saRequiredLabel: ""
+  # Optional API server CIDR blocks allowed on TCP 443/6443 in operator-managed
+  # tenant NetworkPolicies when spec.kubernetesAccess is configured.
+  apiServerCIDRs: []
+
 # Optional RDMA support for DevBoxes requesting configured extended resources.
 # Grants IPC_LOCK and propagates k8s.v1.cni.cncf.io/networks on matching Pods.
 rdma:

@@ -74,6 +74,15 @@ type WebhookOptions struct {
 	// RegistrySecret is the configured operator registry push/pull Secret name
 	// (--devbox-registry-secret), blocked from user spec references at admission.
 	RegistrySecret string
+	// EnableKubernetesAccess permits DevBox spec.kubernetesAccess when true.
+	EnableKubernetesAccess bool
+	// AllowedKubernetesServiceAccounts optionally restricts
+	// spec.kubernetesAccess.serviceAccountName to listed ServiceAccount names.
+	AllowedKubernetesServiceAccounts []string
+	// KubernetesSARequiredLabel optionally requires the referenced
+	// ServiceAccount in the DevBox namespace to carry this exact "key=value"
+	// label.
+	KubernetesSARequiredLabel string
 }
 
 // DevBoxWebhookOptions is an alias for WebhookOptions retained for compatibility.
@@ -94,10 +103,13 @@ func SetupDevBoxWebhookWithOptions(mgr ctrl.Manager, opts WebhookOptions) error 
 	}
 	return ctrl.NewWebhookManagedBy(mgr, &devpilotv1alpha1.DevBox{}).
 		WithValidator(&DevBoxValidator{
-			AllowedImageRegistries: opts.AllowedImageRegistries,
-			MaxIdleShutdownMinutes: opts.MaxIdleShutdownMinutes,
-			RegistrySecret:         opts.RegistrySecret,
-			Reader:                 reader,
+			AllowedImageRegistries:           opts.AllowedImageRegistries,
+			MaxIdleShutdownMinutes:           opts.MaxIdleShutdownMinutes,
+			RegistrySecret:                   opts.RegistrySecret,
+			EnableKubernetesAccess:           opts.EnableKubernetesAccess,
+			AllowedKubernetesServiceAccounts: opts.AllowedKubernetesServiceAccounts,
+			KubernetesSARequiredLabel:        opts.KubernetesSARequiredLabel,
+			Reader:                           reader,
 		}).
 		WithDefaulter(&DevBoxDefaulter{
 			DefaultIdleShutdownMinutes: opts.DefaultIdleShutdownMinutes,
@@ -172,8 +184,17 @@ type DevBoxValidator struct {
 	// RegistrySecret is the configured operator registry Secret name blocked
 	// from user spec references.
 	RegistrySecret string
+	// EnableKubernetesAccess permits spec.kubernetesAccess when true.
+	EnableKubernetesAccess bool
+	// AllowedKubernetesServiceAccounts restricts spec.kubernetesAccess.serviceAccountName
+	// when non-empty.
+	AllowedKubernetesServiceAccounts []string
+	// KubernetesSARequiredLabel optionally requires the referenced ServiceAccount
+	// in the DevBox namespace to carry this exact "key=value" label.
+	KubernetesSARequiredLabel string
 	// Reader optionally looks up cluster-scoped DevBoxTemplate objects during
-	// ValidateDelete to enforce template-inherited deletionProtection. Nil is
+	// ValidateDelete to enforce template-inherited deletionProtection and
+	// namespace-scoped ServiceAccounts for kubernetesAccess label checks. Nil is
 	// gracefully skipped in stateless unit tests.
 	Reader client.Reader
 }
@@ -195,7 +216,7 @@ var (
 )
 
 // ValidateCreate implements admission.Validator so a webhook will be registered for the type DevBox.
-func (v *DevBoxValidator) ValidateCreate(_ context.Context, obj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
+func (v *DevBoxValidator) ValidateCreate(ctx context.Context, obj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
 	devboxlog.V(1).Info("Validating DevBox on creation", "name", obj.GetName())
 	var errs field.ErrorList
 	if name := obj.GetName(); name != "" {
@@ -208,17 +229,23 @@ func (v *DevBoxValidator) ValidateCreate(_ context.Context, obj *devpilotv1alpha
 	if len(errs) > 0 {
 		return nil, apierrors.NewInvalid(devBoxGroupKind, obj.GetName(), errs)
 	}
+	if err := v.validateKubernetesAccessServiceAccount(ctx, obj); err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type DevBox.
-func (v *DevBoxValidator) ValidateUpdate(_ context.Context, oldObj, newObj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
+func (v *DevBoxValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *devpilotv1alpha1.DevBox) (admission.Warnings, error) {
 	devboxlog.V(1).Info("Validating DevBox on update", "name", newObj.GetName())
 
 	errs := v.validateDevBoxSpec(newObj)
 	errs = append(errs, validateImmutableFields(oldObj, newObj)...)
 	if len(errs) > 0 {
 		return nil, apierrors.NewInvalid(devBoxGroupKind, newObj.GetName(), errs)
+	}
+	if err := v.validateKubernetesAccessServiceAccount(ctx, newObj); err != nil {
+		return nil, err
 	}
 	return nil, nil
 }
@@ -301,7 +328,61 @@ func (v *DevBoxValidator) validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field
 	errs = append(errs, validateSecurity(spec.Security, specPath.Child("security"))...)
 	errs = append(errs, validateProbe(spec.ReadinessProbe, specPath.Child("readinessProbe"), false)...)
 	errs = append(errs, validateProbe(spec.StartupProbe, specPath.Child("startupProbe"), true)...)
+	errs = append(errs, validateKubernetesAccessSpec(spec.KubernetesAccess, v.EnableKubernetesAccess, v.AllowedKubernetesServiceAccounts, specPath.Child("kubernetesAccess"))...)
 	return errs
+}
+
+func validateKubernetesAccessSpec(
+	ka *devpilotv1alpha1.DevBoxKubernetesAccess,
+	enabled bool,
+	allowedSAs []string,
+	base *field.Path,
+) field.ErrorList {
+	if ka == nil {
+		return nil
+	}
+	if err := policy.ValidateKubernetesAccess(ka.ServiceAccountName, ka.ExpirationSeconds, ka.Audience, enabled, allowedSAs); err != nil {
+		return field.ErrorList{field.Forbidden(base, err.Error())}
+	}
+	sa := strings.TrimSpace(ka.ServiceAccountName)
+	if msgs := validation.IsDNS1123Subdomain(sa); len(msgs) > 0 {
+		return field.ErrorList{field.Invalid(base.Child("serviceAccountName"), sa, strings.Join(msgs, "; "))}
+	}
+	return nil
+}
+
+func (v *DevBoxValidator) validateKubernetesAccessServiceAccount(ctx context.Context, obj *devpilotv1alpha1.DevBox) error {
+	if obj.Spec.KubernetesAccess == nil || !v.EnableKubernetesAccess || v.Reader == nil || obj.Namespace == "" {
+		return nil
+	}
+	reqLabel := strings.TrimSpace(v.KubernetesSARequiredLabel)
+	if reqLabel == "" {
+		return nil
+	}
+	key, val, ok := strings.Cut(reqLabel, "=")
+	key = strings.TrimSpace(key)
+	val = strings.TrimSpace(val)
+	if !ok || key == "" || val == "" {
+		return nil
+	}
+	saName := strings.TrimSpace(obj.Spec.KubernetesAccess.ServiceAccountName)
+	sa := &corev1.ServiceAccount{}
+	if err := v.Reader.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: saName}, sa); err != nil {
+		if apierrors.IsNotFound(err) {
+			return apierrors.NewInvalid(devBoxGroupKind, obj.GetName(), field.ErrorList{
+				field.Forbidden(field.NewPath("spec", "kubernetesAccess", "serviceAccountName"),
+					fmt.Sprintf("ServiceAccount %q does not exist in namespace %q", saName, obj.Namespace)),
+			})
+		}
+		return apierrors.NewInternalError(fmt.Errorf("resolve ServiceAccount %s/%s for kubernetesAccess check: %w", obj.Namespace, saName, err))
+	}
+	if sa.Labels[key] != val {
+		return apierrors.NewInvalid(devBoxGroupKind, obj.GetName(), field.ErrorList{
+			field.Forbidden(field.NewPath("spec", "kubernetesAccess", "serviceAccountName"),
+				fmt.Sprintf("ServiceAccount %q in namespace %q does not carry required label %s=%s", saName, obj.Namespace, key, val)),
+		})
+	}
+	return nil
 }
 
 func (v *DevBoxValidator) validateImageAndTemplate(spec *devpilotv1alpha1.DevBoxSpec, specPath *field.Path) field.ErrorList {

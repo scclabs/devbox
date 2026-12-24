@@ -275,6 +275,24 @@ type Config struct {
 	// Cgroup v2 resources instead of host hardware.
 	EnableResourceView bool
 
+	// EnableKubernetesAccess permits DevBoxes with spec.kubernetesAccess to
+	// mount a short-lived projected ServiceAccount token and generate an
+	// in-container kubeconfig. Off by default (fail-closed).
+	EnableKubernetesAccess bool
+	// AllowedKubernetesServiceAccounts optionally restricts
+	// spec.kubernetesAccess.serviceAccountName to an explicit allowlist of
+	// ServiceAccount names. Empty allows any non-default ServiceAccount that
+	// satisfies KubernetesSARequiredLabel (when configured).
+	AllowedKubernetesServiceAccounts []string
+	// KubernetesSARequiredLabel optionally requires the referenced
+	// ServiceAccount in the DevBox namespace to carry this exact "key=value"
+	// label (e.g. "workspace.scclabs.dev/pod-mountable-sa=true").
+	KubernetesSARequiredLabel string
+	// KubernetesAccessAPIServerCIDRs optionally lists API server CIDR blocks
+	// permitted on TCP ports 443 and 6443 in operator-managed tenant
+	// NetworkPolicies for DevBoxes with spec.kubernetesAccess enabled.
+	KubernetesAccessAPIServerCIDRs []string
+
 	// RootDiskAccessMode sets the PVC access mode for newly created root disk
 	// and persistent Docker disk claims: ReadWriteOnce (default) or
 	// ReadWriteOncePod (for CSI drivers supporting SINGLE_NODE_SINGLE_WRITER).
@@ -1074,6 +1092,67 @@ func (c Config) validateHardeningConfig() error {
 	}
 	if err := c.validateNetworkPolicyConfig(); err != nil {
 		errs = append(errs, err)
+	}
+	if err := c.validateKubernetesAccessConfig(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// ParseLabelRequirement parses a single "key=value" label requirement string.
+// Empty input returns ("", "", false, nil).
+func ParseLabelRequirement(raw string) (key, val string, ok bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false, nil
+	}
+	k, v, found := strings.Cut(trimmed, "=")
+	k = strings.TrimSpace(k)
+	v = strings.TrimSpace(v)
+	if !found || k == "" || v == "" {
+		return "", "", false, fmt.Errorf("invalid label requirement %q: want <key>=<value>", raw)
+	}
+	if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {
+		return "", "", false, fmt.Errorf("invalid label requirement key %q: %s", k, strings.Join(msgs, "; "))
+	}
+	if msgs := validation.IsValidLabelValue(v); len(msgs) > 0 {
+		return "", "", false, fmt.Errorf("invalid label requirement value %q for key %q: %s", v, k, strings.Join(msgs, "; "))
+	}
+	return k, v, true, nil
+}
+
+// KubernetesSARequiredLabelPair returns the parsed required label key/value
+// configured via KubernetesSARequiredLabel.
+func (c Config) KubernetesSARequiredLabelPair() (key, val string, ok bool) {
+	k, v, has, err := ParseLabelRequirement(c.KubernetesSARequiredLabel)
+	if err != nil || !has {
+		return "", "", false
+	}
+	return k, v, true
+}
+
+func (c Config) validateKubernetesAccessConfig() error {
+	var errs []error
+	for _, raw := range c.AllowedKubernetesServiceAccounts {
+		sa := strings.TrimSpace(raw)
+		if sa == "" {
+			continue
+		}
+		if sa == "default" {
+			errs = append(errs, errors.New("allowed kubernetes service account list must not contain 'default'"))
+			continue
+		}
+		if msgs := validation.IsDNS1123Subdomain(sa); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid allowed kubernetes service account %q: %s", raw, strings.Join(msgs, "; ")))
+		}
+	}
+	if _, _, _, err := ParseLabelRequirement(c.KubernetesSARequiredLabel); err != nil {
+		errs = append(errs, fmt.Errorf("invalid kubernetes SA required label: %w", err))
+	}
+	for _, raw := range c.KubernetesAccessAPIServerCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
+			errs = append(errs, fmt.Errorf("invalid kubernetes access API server CIDR %q: %w", raw, err))
+		}
 	}
 	return errors.Join(errs...)
 }

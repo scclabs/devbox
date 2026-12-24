@@ -52,6 +52,11 @@ var errRootDiskStorageClassRequired = errors.New("rootDisk.storageClassName is r
 // while the operator was started without --enable-docker.
 var errDockerDisabled = errors.New("spec.docker.enabled requires Docker support to be enabled on the operator (--enable-docker)")
 
+// errKubernetesAccessDisabled is returned when a DevBox configures
+// spec.kubernetesAccess while the operator was started without
+// --enable-kubernetes-access.
+var errKubernetesAccessDisabled = errors.New("spec.kubernetesAccess requires Kubernetes access to be enabled on the operator (--enable-kubernetes-access)")
+
 // errRootDiskRestoreInProgress signals that a RestoreRootDisk DevBoxOperation
 // is actively replacing the root disk PVC, so DevBoxReconciler must wait
 // instead of provisioning an empty replacement claim.
@@ -475,6 +480,9 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	if dockerEnabled(box) && !r.Config.EnableDocker {
 		return nil, errDockerDisabled
 	}
+	if err := r.validateKubernetesAccess(ctx, box); err != nil {
+		return nil, err
+	}
 	if err := r.validateExtraVolumes(ctx, box); err != nil {
 		return nil, err
 	}
@@ -500,6 +508,9 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		env = append(env, corev1.EnvVar{Name: "NVIDIA_DRIVER_CAPABILITIES", Value: "compute,utility"})
 	} else {
 		env = append(env, corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"})
+	}
+	if box.Spec.KubernetesAccess != nil && !hasEnvVar(box.Spec.Env, "KUBECONFIG") {
+		env = append(env, corev1.EnvVar{Name: "KUBECONFIG", Value: KubeconfigStatePath})
 	}
 	env = append(env, box.Spec.Env...)
 
@@ -582,6 +593,9 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 	}
 	if runtimeClass != "" {
 		pod.Spec.RuntimeClassName = new(runtimeClass)
+	}
+	if box.Spec.KubernetesAccess != nil {
+		pod.Spec.ServiceAccountName = strings.TrimSpace(box.Spec.KubernetesAccess.ServiceAccountName)
 	}
 	if err := ctrlSetOwner(pod, box, r.Scheme); err != nil {
 		return nil, fmt.Errorf("set owner reference on pod: %w", err)
@@ -808,7 +822,62 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 	if err := r.validateEnvFrom(ctx, box); err != nil {
 		return err
 	}
+	if err := r.validateKubernetesAccess(ctx, box); err != nil {
+		return err
+	}
 	return validateEffectivePodSecurity(box)
+}
+
+func hasEnvVar(env []corev1.EnvVar, name string) bool {
+	for i := range env {
+		if env[i].Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// validateKubernetesAccess enforces operator-side policy on spec.kubernetesAccess
+// (feature flag, non-default SA, allowlist, token TTL, and optional SA label
+// requirement) as defense-in-depth for template-merged specs or clusters without
+// admission webhooks.
+func (r *DevBoxReconciler) validateKubernetesAccess(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	if box == nil || box.Spec.KubernetesAccess == nil {
+		return nil
+	}
+	ka := box.Spec.KubernetesAccess
+	if !r.Config.EnableKubernetesAccess {
+		return errKubernetesAccessDisabled
+	}
+	if err := policy.ValidateKubernetesAccess(
+		ka.ServiceAccountName,
+		ka.ExpirationSeconds,
+		ka.Audience,
+		r.Config.EnableKubernetesAccess,
+		r.Config.AllowedKubernetesServiceAccounts,
+	); err != nil {
+		return err
+	}
+	saName := strings.TrimSpace(ka.ServiceAccountName)
+	if msgs := validation.IsDNS1123Subdomain(saName); len(msgs) > 0 {
+		return fmt.Errorf("spec.kubernetesAccess.serviceAccountName %q is invalid: %s", saName, strings.Join(msgs, "; "))
+	}
+	if key, val, ok := r.Config.KubernetesSARequiredLabelPair(); ok {
+		if r.reader() == nil {
+			return fmt.Errorf("cannot verify required label %s=%s on ServiceAccount %s/%s without API reader", key, val, box.Namespace, saName)
+		}
+		sa := &corev1.ServiceAccount{}
+		if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: saName}, sa); err != nil {
+			if isNotFound(err) {
+				return fmt.Errorf("ServiceAccount %s/%s referenced by spec.kubernetesAccess not found", box.Namespace, saName)
+			}
+			return fmt.Errorf("get ServiceAccount %s/%s for spec.kubernetesAccess: %w", box.Namespace, saName, err)
+		}
+		if sa.Labels[key] != val {
+			return fmt.Errorf("ServiceAccount %s/%s does not carry required label %s=%s", box.Namespace, saName, key, val)
+		}
+	}
+	return nil
 }
 
 func (r *DevBoxReconciler) validateImagePullSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
@@ -1220,6 +1289,13 @@ func volumeMounts(box *devpilotv1alpha1.DevBox) []corev1.VolumeMount {
 			ReadOnly:  true,
 		})
 	}
+	if box.Spec.KubernetesAccess != nil {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      KubeAPIAccessVolumeName,
+			MountPath: KubeAPIAccessMountPath,
+			ReadOnly:  true,
+		})
+	}
 	for _, extra := range extraVolumes(box) {
 		ro := extra.ReadOnly || extra.Secret != nil || extra.ConfigMap != nil ||
 			(extra.PersistentVolumeClaim != nil && extra.PersistentVolumeClaim.ReadOnly)
@@ -1390,6 +1466,9 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, re
 	if sshEnabled(box) {
 		vols = append(vols, sshVolume(box))
 	}
+	if box.Spec.KubernetesAccess != nil {
+		vols = append(vols, kubernetesAccessVolume(box.Spec.KubernetesAccess))
+	}
 	if dockerPersistent(box) {
 		vols = append(vols, corev1.Volume{
 			Name: DockerDiskVolumeName,
@@ -1437,6 +1516,52 @@ func volumes(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim, re
 		}
 	}
 	return vols
+}
+
+// kubernetesAccessVolume constructs the explicit projected ServiceAccount token
+// volume mounted at KubeAPIAccessMountPath when spec.kubernetesAccess is set.
+// Pod.Spec.AutomountServiceAccountToken remains false so kubelet never mounts
+// any implicit token volume.
+func kubernetesAccessVolume(ka *devpilotv1alpha1.DevBoxKubernetesAccess) corev1.Volume {
+	exp := ka.EffectiveExpirationSeconds()
+	return corev1.Volume{
+		Name: KubeAPIAccessVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				DefaultMode: new(int32(0444)),
+				Sources: []corev1.VolumeProjection{
+					{
+						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+							Path:              "token",
+							ExpirationSeconds: new(exp),
+							Audience:          strings.TrimSpace(ka.Audience),
+						},
+					},
+					{
+						ConfigMap: &corev1.ConfigMapProjection{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+							Items: []corev1.KeyToPath{
+								{Key: "ca.crt", Path: "ca.crt"},
+							},
+						},
+					},
+					{
+						DownwardAPI: &corev1.DownwardAPIProjection{
+							Items: []corev1.DownwardAPIVolumeFile{
+								{
+									Path: "namespace",
+									FieldRef: &corev1.ObjectFieldSelector{
+										APIVersion: "v1",
+										FieldPath:  "metadata.namespace",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
 }
 
 // extraVolumes returns the user PVC, Secret, ConfigMap, and EmptyDir volumes

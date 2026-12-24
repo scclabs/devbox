@@ -274,6 +274,17 @@ rules:
     verbs:
       - get
   {{- end }}
+  {{- $k8sAccess := .Values.kubernetesAccess | default dict }}
+  {{- if eq (toString $k8sAccess.enabled) "true" }}
+  # Optional in-DevBox Kubernetes access: read-only ServiceAccount lookup to
+  # enforce kubernetesAccess.saRequiredLabel before mounting a projected token.
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+    verbs:
+      - get
+  {{- end }}
   {{- $metrics := .Values.metrics | default dict }}
   {{- if eq (toString $metrics.enabled) "true" }}
   # Controller-runtime secures the HTTPS /metrics endpoint via

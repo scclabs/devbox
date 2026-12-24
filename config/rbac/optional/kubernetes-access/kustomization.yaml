@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Opt-in: read-only ServiceAccount lookup for --enable-kubernetes-access
+# (validating --kubernetes-sa-required-label on namespace ServiceAccounts).
+#
+# Mirrors the Helm gate kubernetesAccess.enabled. NOT included by
+# config/default: add it from your own overlay when the manager runs with
+# --enable-kubernetes-access and --kubernetes-sa-required-label.
+resources:
+- role.yaml
+- role_binding.yaml

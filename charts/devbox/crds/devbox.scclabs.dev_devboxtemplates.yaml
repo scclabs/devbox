@@ -557,6 +557,40 @@ spec:
                         DevBox hostkey, registry, or auth Secrets
                       rule: self.all(s, !has(s.name) || (!s.name.endsWith('-hostkey')
                         && !s.name.endsWith('-registry') && !s.name.endsWith('-auth')))
+                  kubernetesAccess:
+                    description: kubernetesAccess configures default opt-in in-cluster
+                      Kubernetes API access.
+                    properties:
+                      audience:
+                        description: |-
+                          audience optionally binds the projected token to a specific non-default
+                          audience (for example a Kubernetes guard proxy). Empty uses the cluster
+                          API server's default audience.
+                        maxLength: 253
+                        type: string
+                      expirationSeconds:
+                        description: |-
+                          expirationSeconds controls the lifetime of the kubelet-rotated Pod-bound
+                          projected token (600-3600 seconds). Defaults to 1800 (30m) when omitted.
+                        format: int64
+                        maximum: 3600
+                        minimum: 600
+                        type: integer
+                      serviceAccountName:
+                        description: |-
+                          serviceAccountName names an existing ServiceAccount in the same namespace
+                          permitted by operator policy (--allowed-kubernetes-service-accounts and/or
+                          --kubernetes-sa-required-label). Must not be "default".
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                        type: string
+                    required:
+                    - serviceAccountName
+                    type: object
+                    x-kubernetes-validations:
+                    - message: kubernetesAccess.serviceAccountName must not be 'default'
+                      rule: self.serviceAccountName != 'default'
                   lifecycle:
                     description: lifecycle configures default lifecycle automation
                       and FinOps guardrails.
@@ -2282,8 +2316,8 @@ spec:
                       x-kubernetes-validations:
                       - message: volumes[].name uses a reserved operator volume name
                         rule: '![''devbox-init'', ''devbox-state'', ''rootdisk'',
-                          ''docker-data'', ''shm'', ''ssh-hostkey''].exists(r, r ==
-                          self.name)'
+                          ''docker-data'', ''shm'', ''ssh-hostkey'', ''kube-api-access''].exists(r,
+                          r == self.name)'
                       - message: volumes[] must specify exactly one of persistentVolumeClaim,
                           secret, configMap, or emptyDir
                         rule: '(has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret)
@@ -2333,12 +2367,13 @@ spec:
                           operator-owned or kernel pseudo-filesystem paths (/mnt/.devbox-rootdisk,
                           /mnt/.devbox-docker, /run/devbox, /run/devbox-ssh, /run/devbox-docker,
                           /run/devbox-state, /dev/shm, /var/lib/devbox, /etc/profile.d,
-                          /proc, /sys, /dev)
+                          /var/run/secrets/kubernetes.io, /proc, /sys, /dev)
                         rule: '![''/mnt/.devbox-rootdisk'', ''/mnt/.devbox-docker'',
                           ''/run/devbox'', ''/run/devbox-ssh'', ''/run/devbox-docker'',
                           ''/run/devbox-state'', ''/dev/shm'', ''/var/lib/devbox'',
-                          ''/etc/profile.d''].exists(p, self.mountPath == p || self.mountPath.startsWith(p
-                          + ''/'') || p.startsWith(self.mountPath + ''/'')) && ![''/proc'',
+                          ''/etc/profile.d'', ''/var/run/secrets/kubernetes.io''].exists(p,
+                          self.mountPath == p || self.mountPath.startsWith(p + ''/'')
+                          || p.startsWith(self.mountPath + ''/'')) && ![''/proc'',
                           ''/sys'', ''/dev''].exists(s, self.mountPath == s || self.mountPath.startsWith(s
                           + ''/''))'
                     maxItems: 32

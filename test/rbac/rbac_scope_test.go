@@ -64,6 +64,9 @@ var optionalGrants = map[string][]triple{
 		triple{groupGateway, "gateways", verbGet}),
 	"ssh-gateway": append(expand("sshgw.scclabs.dev", controllerVerbs, "sshroutes"),
 		triple{"sshgw.scclabs.dev", "sshgateways", verbGet}),
+	"kubernetes-access": {
+		{"", "serviceaccounts", verbGet},
+	},
 	"metrics": {
 		{"authentication.k8s.io", "tokenreviews", verbCreate},
 		{"authorization.k8s.io", "subjectaccessreviews", verbCreate},
@@ -72,7 +75,7 @@ var optionalGrants = map[string][]triple{
 
 // gateComponents are the per-feature components that must stay opt-in: a
 // deployer adds them to their own overlay, config/default never includes them.
-var gateComponents = []string{"tenant-netpol", "http-gateway", "tcp-gateway", "ssh-gateway"}
+var gateComponents = []string{"tenant-netpol", "http-gateway", "tcp-gateway", "ssh-gateway", "kubernetes-access"}
 
 // forbiddenClusterScoped is the resource set that must not be granted by any
 // ClusterRole reachable from config/default. Cluster-scoped write on these
@@ -88,6 +91,7 @@ var forbiddenClusterScoped = []string{
 	"sshgw.scclabs.dev/sshroutes",
 	"sshgw.scclabs.dev/sshgateways",
 	"(core)/namespaces",
+	"(core)/serviceaccounts",
 }
 
 // totalGrants is the size of the full manager grant set across the base
@@ -95,7 +99,7 @@ var forbiddenClusterScoped = []string{
 // claim of issue #122: the sum must stay at the 134 triples the kustomize
 // install granted before the fix. Update it only when RBAC intentionally
 // changes, together with the Helm chart.
-const totalGrants = 134
+const totalGrants = 135
 
 // expectedReferenceGrant is the namespace-scoped grant the wake proxy needs;
 // internal/controller/devbox_routes.go:ensureWakeReferenceGrant only ever writes

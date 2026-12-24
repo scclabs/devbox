@@ -71,8 +71,8 @@ spec:
         object.spec.ephemeralContainers.all(c,
           !has(c.volumeMounts) ||
           c.volumeMounts.all(vm,
-            !(vm.name in ['rootdisk', 'docker-data', 'ssh-hostkey', 'ssh-authorized-keys', 'devbox-bin', 'devbox-state'])))
-      message: "ephemeralContainers on DevBox-managed Pods may not mount internal rootdisk, docker-data, or SSH secret volumes"
+            !(vm.name in ['rootdisk', 'docker-data', 'ssh-hostkey', 'ssh-authorized-keys', 'devbox-bin', 'devbox-state', 'kube-api-access'])))
+      message: "ephemeralContainers on DevBox-managed Pods may not mount internal rootdisk, docker-data, kube-api-access, or SSH secret volumes"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

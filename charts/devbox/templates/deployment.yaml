@@ -176,6 +176,19 @@ spec:
             {{- end }}
             {{- $resView := .Values.resourceView | default dict }}
             - --enable-resource-view={{ ternary true false (eq (toString $resView.enabled) "true") }}
+            {{- $k8sAccess := .Values.kubernetesAccess | default dict }}
+            - --enable-kubernetes-access={{ ternary true false (eq (toString $k8sAccess.enabled) "true") }}
+            {{- $allowedK8sSAs := include "devbox.csvList" $k8sAccess.allowedServiceAccounts }}
+            {{- if $allowedK8sSAs }}
+            - {{ printf "--allowed-kubernetes-service-accounts=%s" $allowedK8sSAs | quote }}
+            {{- end }}
+            {{- with $k8sAccess.saRequiredLabel }}
+            - {{ printf "--kubernetes-sa-required-label=%s" . | quote }}
+            {{- end }}
+            {{- $k8sAPICIDRs := include "devbox.csvList" $k8sAccess.apiServerCIDRs }}
+            {{- if $k8sAPICIDRs }}
+            - {{ printf "--kubernetes-access-apiserver-cidrs=%s" $k8sAPICIDRs | quote }}
+            {{- end }}
             {{- $rdma := .Values.rdma | default dict }}
             - --enable-rdma={{ ternary true false (eq (toString $rdma.enabled) "true") }}
             {{- if hasKey $rdma "resources" }}

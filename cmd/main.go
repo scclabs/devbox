@@ -138,6 +138,10 @@ type managerFlags struct {
 	dockerStorageLimit                  string
 	dockerNodeSelector                  string
 	enableResourceView                  bool
+	enableKubernetesAccess              bool
+	allowedKubernetesServiceAccounts    string
+	kubernetesSARequiredLabel           string
+	kubernetesAccessAPIServerCIDRs      string
 	rootDiskAccessMode                  string
 	commitPushAuthMode                  string
 	commitSystemCredentialsFile         string
@@ -395,6 +399,17 @@ func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
 			"during staged docker-nri rollout.")
 	fs.BoolVar(&f.enableResourceView, "enable-resource-view", false,
 		"Opt DevBox pods into host-side resview-nri for container-scoped free/lscpu/iostat resource views.")
+	fs.BoolVar(&f.enableKubernetesAccess, "enable-kubernetes-access", false,
+		"Allow DevBoxes with spec.kubernetesAccess to mount a short-lived projected "+
+			"ServiceAccount token and in-container kubeconfig.")
+	fs.StringVar(&f.allowedKubernetesServiceAccounts, "allowed-kubernetes-service-accounts", "",
+		"Optional comma-separated allowlist of ServiceAccount names permitted in "+
+			"DevBox spec.kubernetesAccess.serviceAccountName.")
+	fs.StringVar(&f.kubernetesSARequiredLabel, "kubernetes-sa-required-label", "",
+		"Optional key=value label required on the target ServiceAccount when spec.kubernetesAccess is enabled.")
+	fs.StringVar(&f.kubernetesAccessAPIServerCIDRs, "kubernetes-access-apiserver-cidrs", "",
+		"Optional comma-separated API server CIDR blocks allowed on TCP 443/6443 in "+
+			"operator-managed tenant NetworkPolicies when spec.kubernetesAccess is enabled.")
 	fs.StringVar(&f.meteringSink, "metering-sink", metering.SinkNone,
 		"External metering sink for closed usage segments: none (default), webhook, or event.")
 	fs.StringVar(&f.meteringCluster, "metering-cluster", "",
@@ -515,6 +530,10 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		DockerStorageLimit:                  f.dockerStorageLimit,
 		DockerNodeSelector:                  parsedDockerNodeSelector,
 		EnableResourceView:                  f.enableResourceView,
+		EnableKubernetesAccess:              f.enableKubernetesAccess,
+		AllowedKubernetesServiceAccounts:    controller.ParseStringList(f.allowedKubernetesServiceAccounts),
+		KubernetesSARequiredLabel:           strings.TrimSpace(f.kubernetesSARequiredLabel),
+		KubernetesAccessAPIServerCIDRs:      controller.ParseStringList(f.kubernetesAccessAPIServerCIDRs),
 		RootDiskAccessMode:                  corev1.PersistentVolumeAccessMode(f.rootDiskAccessMode),
 		CommitPushAuthMode:                  strings.ToLower(strings.TrimSpace(f.commitPushAuthMode)),
 		CommitSystemCredentialsFile:         strings.TrimSpace(f.commitSystemCredentialsFile),
@@ -620,6 +639,9 @@ func logOperatorConfig(cfg controller.Config) {
 		"enableDocker", cfg.EnableDocker,
 		"dockerStorageLimit", cfg.EffectiveDockerStorageLimit(),
 		"enableResourceView", cfg.EnableResourceView,
+		"enableKubernetesAccess", cfg.EnableKubernetesAccess,
+		"allowedKubernetesServiceAccounts", cfg.AllowedKubernetesServiceAccounts,
+		"kubernetesSARequiredLabel", cfg.KubernetesSARequiredLabel,
 		"meteringSink", cfg.MeteringSink,
 		"meteringCluster", cfg.MeteringCluster,
 		"meteringPendingMax", cfg.EffectiveMeteringPendingMax(),
@@ -806,10 +828,13 @@ func registerControllers(
 	}
 	if enableWebhooks {
 		webhookOpts := webhookv1alpha1.WebhookOptions{
-			AllowedImageRegistries:     cfg.AllowedImageRegistries,
-			DefaultIdleShutdownMinutes: cfg.DefaultIdleShutdownMinutes,
-			MaxIdleShutdownMinutes:     cfg.MaxIdleShutdownMinutes,
-			RegistrySecret:             cfg.RegistrySecret,
+			AllowedImageRegistries:           cfg.AllowedImageRegistries,
+			DefaultIdleShutdownMinutes:       cfg.DefaultIdleShutdownMinutes,
+			MaxIdleShutdownMinutes:           cfg.MaxIdleShutdownMinutes,
+			RegistrySecret:                   cfg.RegistrySecret,
+			EnableKubernetesAccess:           cfg.EnableKubernetesAccess,
+			AllowedKubernetesServiceAccounts: cfg.AllowedKubernetesServiceAccounts,
+			KubernetesSARequiredLabel:        cfg.KubernetesSARequiredLabel,
 		}
 		if err := webhookv1alpha1.SetupDevBoxWebhookWithOptions(mgr, webhookOpts); err != nil {
 			return fmt.Errorf("create DevBox webhook: %w", err)

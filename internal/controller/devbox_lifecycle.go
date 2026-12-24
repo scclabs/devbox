@@ -131,6 +131,16 @@ const (
 	StateVolumeName = "devbox-state"
 	// StateMountPath is where the writable runtime state emptyDir is mounted.
 	StateMountPath = "/run/devbox-state"
+	// KubeAPIAccessVolumeName is the projected volume holding the short-lived
+	// ServiceAccount token, cluster CA, and namespace downward API file when
+	// spec.kubernetesAccess is configured.
+	KubeAPIAccessVolumeName = "kube-api-access"
+	// KubeAPIAccessMountPath is the standard Kubernetes ServiceAccount mount
+	// path inside the main container.
+	KubeAPIAccessMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+	// KubeconfigStatePath is the read-only kubeconfig rendered by devbox-init
+	// inside StateMountPath when spec.kubernetesAccess is active.
+	KubeconfigStatePath = StateMountPath + "/kubeconfig"
 	// RootDiskMountPath must match initroot.DefaultRootDisk.
 	RootDiskMountPath = "/mnt/.devbox-rootdisk"
 	// DockerMountPath must match initroot.DefaultDockerMount.
@@ -660,23 +670,24 @@ func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string
 		// authorized_keys is read from the mounted secret per connection, so
 		// editing the list must not replace a running pod.
 		SSH                        bool
-		Docker                     bool                             `json:",omitempty"`
-		DockerPVC                  string                           `json:",omitempty"`
-		DockerStorageLimit         string                           `json:",omitempty"`
-		AccessPorts                []containerPortHash              `json:",omitempty"`
-		WorkingDir                 string                           `json:",omitempty"`
-		EnvFrom                    []corev1.EnvFromSource           `json:",omitempty"`
-		ReadinessProbe             *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
-		StartupProbe               *devpilotv1alpha1.DevBoxProbe    `json:",omitempty"`
-		Security                   *devpilotv1alpha1.DevBoxSecurity `json:",omitempty"`
-		PostCreateCommand          []string                         `json:",omitempty"`
-		PostStartCommand           []string                         `json:",omitempty"`
-		SSHShell                   string                           `json:",omitempty"`
-		SSHLocalForwardingDisabled bool                             `json:",omitempty"`
-		SSHAgentForwarding         bool                             `json:",omitempty"`
-		SSHReverseForwarding       bool                             `json:",omitempty"`
-		EnableRDMA                 bool                             `json:",omitempty"`
-		MultusNetworks             string                           `json:",omitempty"`
+		Docker                     bool                                     `json:",omitempty"`
+		DockerPVC                  string                                   `json:",omitempty"`
+		DockerStorageLimit         string                                   `json:",omitempty"`
+		AccessPorts                []containerPortHash                      `json:",omitempty"`
+		WorkingDir                 string                                   `json:",omitempty"`
+		EnvFrom                    []corev1.EnvFromSource                   `json:",omitempty"`
+		ReadinessProbe             *devpilotv1alpha1.DevBoxProbe            `json:",omitempty"`
+		StartupProbe               *devpilotv1alpha1.DevBoxProbe            `json:",omitempty"`
+		Security                   *devpilotv1alpha1.DevBoxSecurity         `json:",omitempty"`
+		PostCreateCommand          []string                                 `json:",omitempty"`
+		PostStartCommand           []string                                 `json:",omitempty"`
+		SSHShell                   string                                   `json:",omitempty"`
+		SSHLocalForwardingDisabled bool                                     `json:",omitempty"`
+		SSHAgentForwarding         bool                                     `json:",omitempty"`
+		SSHReverseForwarding       bool                                     `json:",omitempty"`
+		EnableRDMA                 bool                                     `json:",omitempty"`
+		MultusNetworks             string                                   `json:",omitempty"`
+		KubernetesAccess           *devpilotv1alpha1.DevBoxKubernetesAccess `json:",omitempty"`
 	}{
 		// ImageRef rather than spec.image: a pending rebase starts the pod from
 		// the committed image before spec.image is updated to match.
@@ -716,6 +727,7 @@ func specHashWithConfig(cfg Config, box *devpilotv1alpha1.DevBox, pvcName string
 		SSHReverseForwarding:       sshOn && box.Spec.Access.SSH.AllowReversePortForwarding,
 		EnableRDMA:                 rdmaOn,
 		MultusNetworks:             specHashMultusNetworks(rdmaOn, box),
+		KubernetesAccess:           box.Spec.KubernetesAccess,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
