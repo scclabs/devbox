@@ -19,7 +19,6 @@ package sshhost
 import (
 	"fmt"
 	"math"
-	"os"
 	"os/user"
 	"strconv"
 	"strings"
@@ -153,20 +152,4 @@ func resolveWorkDirForConfig(cfg Config, env []string) string {
 		return fallbackTmpHome
 	}
 	return ""
-}
-
-func isAccessibleDir(dir string) bool {
-	if dir == "" {
-		return false
-	}
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	f, err := os.Open(dir)
-	if err != nil {
-		return false
-	}
-	_ = f.Close()
-	return true
 }
