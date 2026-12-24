@@ -25,9 +25,11 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/creack/pty"
@@ -100,6 +102,83 @@ func startWithNoNewPrivs(cfg Config, start func() error) error {
 		return fmt.Errorf("apply PR_SET_NO_NEW_PRIVS: %w", err)
 	}
 	return start()
+}
+
+// isAccessibleDirForConfig checks whether dir is an existing directory that the
+// target session credential can chdir into. When dropping privileges from root
+// (which holds CAP_DAC_OVERRIDE), it evaluates POSIX traverse (x) bits along
+// every path component against the resolved target (uid, gid, groups) instead
+// of relying on os.Open as UID 0.
+func isAccessibleDirForConfig(dir string, cfg Config) bool {
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	cred, credErr := buildCredential(cfg.RunAsUser, cfg.RunAsGroup, cfg.SupplementalGroups)
+	if credErr != nil {
+		return false
+	}
+	if cred == nil {
+		return unix.Access(dir, unix.X_OK) == nil
+	}
+	if cred.Uid == 0 {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	resolved = filepath.Clean(resolved)
+	if !filepath.IsAbs(resolved) {
+		abs, absErr := filepath.Abs(resolved)
+		if absErr != nil {
+			return false
+		}
+		resolved = abs
+	}
+	return canTraversePathAs(resolved, cred.Uid, cred.Gid, cred.Groups)
+}
+
+func canTraversePathAs(absPath string, uid, gid uint32, groups []uint32) bool {
+	cur := "/"
+	if !canTraverseDirEntry(cur, uid, gid, groups) {
+		return false
+	}
+	trimmed := strings.TrimPrefix(absPath, "/")
+	if trimmed == "" {
+		return true
+	}
+	for part := range strings.SplitSeq(trimmed, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if !canTraverseDirEntry(cur, uid, gid, groups) {
+			return false
+		}
+	}
+	return true
+}
+
+func canTraverseDirEntry(path string, uid, gid uint32, groups []uint32) bool {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return false
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return false
+	}
+	switch {
+	case st.Uid == uid:
+		return st.Mode&0o100 != 0
+	case st.Gid == gid || slices.Contains(groups, st.Gid):
+		return st.Mode&0o010 != 0
+	default:
+		return st.Mode&0o001 != 0
+	}
 }
 
 type processCred struct {

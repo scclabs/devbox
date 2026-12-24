@@ -212,6 +212,27 @@ func shellQuoteArg(arg string) (string, error) {
 	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'", nil
 }
 
+func escapeOpenSSHPercent(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
+func normalizeProxyKubeconfigPath(raw string) (string, error) {
+	p := raw
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			p = filepath.Join(home, rest)
+		}
+	}
+	if !filepath.IsAbs(p) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", err
+		}
+		p = abs
+	}
+	return p, nil
+}
+
 func buildSSHProxyCommand(opts globalOptions, namespace, name string, autoStart bool) (string, error) {
 	if err := validateDNS1123Label(flagNamespace, namespace); err != nil {
 		return "", err
@@ -221,18 +242,25 @@ func buildSSHProxyCommand(opts globalOptions, namespace, name string, autoStart 
 	}
 	parts := []string{kubectlBin, "devbox", subcmdSSHProxy}
 	if opts.kubeconfig != "" {
-		q, err := shellQuoteArg(opts.kubeconfig)
+		if err := validateProxyCommand(opts.kubeconfig); err != nil {
+			return "", fmt.Errorf("invalid --kubeconfig for ProxyCommand: %w", err)
+		}
+		normKC, err := normalizeProxyKubeconfigPath(opts.kubeconfig)
+		if err != nil {
+			return "", fmt.Errorf("resolve --kubeconfig for ProxyCommand: %w", err)
+		}
+		q, err := shellQuoteArg(normKC)
 		if err != nil {
 			return "", fmt.Errorf("invalid --kubeconfig for ProxyCommand: %w", err)
 		}
-		parts = append(parts, "--kubeconfig", q)
+		parts = append(parts, "--kubeconfig", escapeOpenSSHPercent(q))
 	}
 	if opts.context != "" {
 		q, err := shellQuoteArg(opts.context)
 		if err != nil {
 			return "", fmt.Errorf("invalid --context for ProxyCommand: %w", err)
 		}
-		parts = append(parts, "--context", q)
+		parts = append(parts, "--context", escapeOpenSSHPercent(q))
 	}
 	parts = append(parts, "-n", namespace)
 	if autoStart {

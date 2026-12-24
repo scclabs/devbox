@@ -19,6 +19,7 @@ package initroot
 import (
 	"context"
 	"os"
+	"sync"
 
 	"github.com/scclabs/devbox/internal/sshhost"
 )
@@ -95,7 +96,7 @@ func (o *SSHOptions) Resolve() {
 // starts, so every session working directory and path hits the persistent root.
 // A failure is logged and otherwise ignored: a broken SSH endpoint must not
 // stop the user's own process, which is still reachable through other means.
-func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
+func startSSH(ctx context.Context, o SSHOptions, logf LogFunc, wg *sync.WaitGroup) {
 	o.Resolve()
 	serve := o.Serve
 	if serve == nil {
@@ -131,9 +132,14 @@ func startSSH(ctx context.Context, o SSHOptions, logf LogFunc) {
 		return
 	}
 
-	go func() {
+	run := func() {
 		if err := serve(ctx, cfg); err != nil {
 			logf("SSH server stopped", "err", err.Error())
 		}
-	}()
+	}
+	if wg != nil {
+		wg.Go(run)
+		return
+	}
+	go run()
 }

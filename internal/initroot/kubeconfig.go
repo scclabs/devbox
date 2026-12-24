@@ -17,6 +17,8 @@ limitations under the License.
 package initroot
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
@@ -78,8 +80,8 @@ func SetupInClusterKubeconfig(env []string, statePath string, logf LogFunc) []st
 	if host == "" || port == "" || hasUnsafeKubeconfigChars(host) || hasUnsafeKubeconfigChars(port) {
 		host = defaultKubernetesServiceHost
 		port = defaultKubernetesServicePort
-		env = setEnvIfMissing(env, "KUBERNETES_SERVICE_HOST", host)
-		env = setEnvIfMissing(env, "KUBERNETES_SERVICE_PORT", port)
+		env = setEnvValue(env, "KUBERNETES_SERVICE_HOST", host)
+		env = setEnvValue(env, "KUBERNETES_SERVICE_PORT", port)
 	}
 	serverURL := "https://" + net.JoinHostPort(host, port)
 
@@ -132,36 +134,59 @@ func resolveKubeconfigStateDir(statePath string) string {
 }
 
 func writeReadOnlyStateFile(target string, data []byte) error {
-	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %s", errSymlinkBlocked, target)
+	clean := filepath.Clean(target)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".kubeconfig-*")
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
+	defer func() { _ = root.Close() }()
+
+	if info, statErr := root.Lstat(base); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", errSymlinkBlocked, clean)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("destination %s is not a regular file", clean)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Errorf("generate temp kubeconfig name: %w", err)
+	}
+	tmpName := ".kubeconfig-" + hex.EncodeToString(rnd[:])
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
+	if err != nil {
+		return err
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpName)
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o444); err != nil {
-		_ = tmp.Close()
+	if err := f.Chmod(0o444); err != nil {
+		_ = f.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if currentEUID() == 0 {
-		_ = lchownEntry(tmpPath, 0, 0)
+		_ = lchownEntry(filepath.Join(dir, tmpName), 0, 0)
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := root.Rename(tmpName, base); err != nil {
 		return err
 	}
 	cleanup = false
@@ -187,6 +212,26 @@ func setEnvIfMissing(env []string, key, value string) []string {
 		}
 	}
 	return append(env, prefix+value)
+}
+
+func setEnvValue(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			if !replaced {
+				out = append(out, prefix+value)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, prefix+value)
+	}
+	return out
 }
 
 func hasUnsafeKubeconfigChars(s string) bool {

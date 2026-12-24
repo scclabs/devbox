@@ -86,13 +86,14 @@ func publishedTCPEndpoint(host string, publicPort int) string {
 	if _, _, err := net.SplitHostPort(host); err == nil {
 		return tcpEndpointPrefix + host
 	}
+	bare := strings.Trim(host, "[]")
 	if publicPort <= 0 {
-		if strings.Contains(host, ":") {
-			return fmt.Sprintf("%s[%s]", tcpEndpointPrefix, host)
+		if strings.Contains(bare, ":") {
+			return fmt.Sprintf("%s[%s]", tcpEndpointPrefix, bare)
 		}
-		return tcpEndpointPrefix + host
+		return tcpEndpointPrefix + bare
 	}
-	return tcpEndpointPrefix + net.JoinHostPort(host, strconv.Itoa(publicPort))
+	return tcpEndpointPrefix + net.JoinHostPort(bare, strconv.Itoa(publicPort))
 }
 
 // publishedSSHEndpoint formats a standard ssh:// URI for the gateway address,
@@ -105,7 +106,11 @@ func publishedSSHEndpoint(username, addr string) string {
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Sprintf("ssh://%s@%s", username, addr)
+		bare := strings.Trim(addr, "[]")
+		if strings.Contains(bare, ":") {
+			return fmt.Sprintf("ssh://%s@[%s]", username, bare)
+		}
+		return fmt.Sprintf("ssh://%s@%s", username, bare)
 	}
 	if port == "" || port == "22" {
 		if strings.Contains(host, ":") {

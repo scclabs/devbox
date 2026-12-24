@@ -156,4 +156,18 @@ func TestSetupInClusterKubeconfigIPv6AndFallbackAndUserOverride(t *testing.T) {
 	if string(gotVictim) != "keep" {
 		t.Fatalf("symlink target was modified: %q", string(gotVictim))
 	}
+
+	// 4. Creates missing state parent directory and replaces empty/unsafe KUBERNETES_SERVICE_HOST/PORT.
+	nestedStateDir := filepath.Join(t.TempDir(), "nested", "state")
+	outRepair := SetupInClusterKubeconfig([]string{
+		"KUBERNETES_SERVICE_HOST=",
+		"KUBERNETES_SERVICE_PORT=bad\nport",
+	}, filepath.Join(nestedStateDir, "state.json"), nil)
+	if !slices.Contains(outRepair, "KUBERNETES_SERVICE_HOST=kubernetes.default.svc") ||
+		!slices.Contains(outRepair, "KUBERNETES_SERVICE_PORT=443") {
+		t.Fatalf("expected repaired KUBERNETES_SERVICE_HOST/PORT, got %v", outRepair)
+	}
+	if _, err := os.Stat(filepath.Join(nestedStateDir, DefaultKubeconfigFileName)); err != nil {
+		t.Fatalf("expected kubeconfig written inside newly created nested state dir: %v", err)
+	}
 }

@@ -823,3 +823,41 @@ func TestWriteLayerEnforcesDoSCaps(t *testing.T) {
 		t.Fatalf("expected uncompressed size cap error, got %v", err)
 	}
 }
+
+func TestWriteLayerSkipsForgedWhiteoutDirectoryChildren(t *testing.T) {
+	upper := writeTree(t, map[string]string{
+		"app/.wh.victim/payload.txt": "should-not-leak",
+		"app/legit.txt":              "ok",
+	})
+	var buf bytes.Buffer
+	if _, err := WriteLayer(&buf, Options{UpperDir: upper}); err != nil {
+		t.Fatalf("WriteLayer: %v", err)
+	}
+	layer := readLayer(t, buf.Bytes())
+	if _, exists := layer["app/.wh.victim/payload.txt"]; exists {
+		t.Fatal("child of forged .wh.* directory leaked into OCI tar layer")
+	}
+	if _, exists := layer["app/legit.txt"]; !exists {
+		t.Fatal("expected app/legit.txt to remain in layer")
+	}
+}
+
+func TestWriteLayerEnforcesDirectoryXattrBudget(t *testing.T) {
+	src := &syntheticSource{
+		entries: []syntheticEntry{
+			{
+				rel:    "opt/huge-xattr-dir",
+				mode:   fs.ModeDir | 0o755,
+				uid:    0,
+				gid:    0,
+				hasOwn: true,
+				xattrs: map[string][]byte{
+					"user.big": bytes.Repeat([]byte("x"), 64*1024+1024),
+				},
+			},
+		},
+	}
+	if _, err := WriteLayer(io.Discard, Options{Source: src}); err == nil || !strings.Contains(err.Error(), "xattr") {
+		t.Fatalf("expected directory xattr budget error, got %v", err)
+	}
+}

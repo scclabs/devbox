@@ -281,10 +281,14 @@ func podReady(pod *corev1.Pod) bool {
 }
 
 const (
-	reasonPreempted        = "Preempted"
-	reasonCrashLoopBackOff = "CrashLoopBackOff"
-	reasonImagePullBackOff = "ImagePullBackOff"
-	reasonPodFailed        = "PodFailed"
+	reasonPreempted                  = "Preempted"
+	reasonCrashLoopBackOff           = "CrashLoopBackOff"
+	reasonImagePullBackOff           = "ImagePullBackOff"
+	reasonInvalidImageName           = "InvalidImageName"
+	reasonCreateContainerConfigError = "CreateContainerConfigError"
+	reasonCreateContainerError       = "CreateContainerError"
+	reasonRunContainerError          = "RunContainerError"
+	reasonPodFailed                  = "PodFailed"
 )
 
 // isValidConditionReason checks Kubernetes metav1.Condition.Reason syntax:
@@ -363,7 +367,7 @@ func podPendingDetail(pod *corev1.Pod) (devpilotv1alpha1.StartingStep, string, s
 			if status.State.Waiting != nil {
 				reason := status.State.Waiting.Reason
 				switch reason {
-				case "ErrImagePull", reasonImagePullBackOff, "InvalidImageName":
+				case "ErrImagePull", reasonImagePullBackOff, reasonInvalidImageName:
 					return devpilotv1alpha1.StartingStepPullingImage,
 						sanitizeConditionReason(reason, string(devpilotv1alpha1.StartingStepPullingImage)),
 						containerWaitingMessage(status, "Pulling the base image")
@@ -371,7 +375,7 @@ func podPendingDetail(pod *corev1.Pod) (devpilotv1alpha1.StartingStep, string, s
 					return devpilotv1alpha1.StartingStepStartingContainers,
 						reasonCrashLoopBackOff,
 						containerWaitingMessage(status, "Container is in CrashLoopBackOff")
-				case "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+				case reasonCreateContainerConfigError, reasonCreateContainerError, reasonRunContainerError:
 					return devpilotv1alpha1.StartingStepMountingStorage,
 						sanitizeConditionReason(reason, string(devpilotv1alpha1.StartingStepMountingStorage)),
 						containerWaitingMessage(status, "Waiting for container creation")

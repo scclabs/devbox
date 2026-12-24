@@ -185,6 +185,13 @@ var _ = Describe("DevBox Sticky Affinity, Image Cache State, and Two-Phase Prepu
 		opReconciler := &DevBoxOperationReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
 		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
 		Expect(err).NotTo(HaveOccurred())
+		terminatingPVC := &corev1.PersistentVolumeClaim{}
+		if getErr := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: updated.Name + RootDiskPVCSuffix}, terminatingPVC); getErr == nil {
+			terminatingPVC.Finalizers = nil
+			Expect(k8sClient.Update(ctx, terminatingPVC)).To(Succeed())
+			_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(op)})
+			Expect(err).NotTo(HaveOccurred())
+		}
 
 		Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
 		Expect(updated.Status.LastNodeName).To(BeEmpty())

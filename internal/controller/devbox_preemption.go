@@ -197,7 +197,7 @@ func (r *DevBoxReconciler) reclaim(ctx context.Context, box *devpilotv1alpha1.De
 // the evicted pod still exists (for example, holding a finalizer or finishing
 // termination) so Phase progresses cleanly Running -> Stopping -> Stopped
 // without oscillating back to Stopped while the pod is alive.
-func (r *DevBoxReconciler) markPreempting(box *devpilotv1alpha1.DevBox, reason, message string, now time.Time) {
+func (r *DevBoxReconciler) markPreempting(ctx context.Context, box *devpilotv1alpha1.DevBox, reason, message string, now time.Time) {
 	alreadyPreempting := box.Status.Phase == devpilotv1alpha1.PhaseStopping &&
 		box.Status.StopReason == devpilotv1alpha1.StopReasonPreempted
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -206,7 +206,7 @@ func (r *DevBoxReconciler) markPreempting(box *devpilotv1alpha1.DevBox, reason, 
 	box.Status.PrepulledNode = ""
 	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
 	box.Status.Message = message
-	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonPreempted)
+	r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonPreempted)
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 	r.setCondition(box, ConditionPreempted, metav1ConditionTrue, reason, message)
 	if !alreadyPreempting {

@@ -641,3 +641,20 @@ func TestValidatePortForwardSpec(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSSHProxyCommandEscapesPercentAndNormalizesRelativeKubeconfig(t *testing.T) {
+	t.Parallel()
+	cmd, err := buildSSHProxyCommand(globalOptions{
+		kubeconfig: "./dev%20kube.yaml",
+		context:    "team%h-ctx",
+	}, "team-a", "box1", true)
+	if err != nil {
+		t.Fatalf("buildSSHProxyCommand: %v", err)
+	}
+	if !strings.Contains(cmd, "%%20kube.yaml") || !strings.Contains(cmd, "team%%h-ctx") {
+		t.Fatalf("expected OpenSSH percent escaping (%%%%) in ProxyCommand, got: %s", cmd)
+	}
+	if strings.Contains(cmd, "'./") {
+		t.Fatalf("expected relative --kubeconfig resolved to absolute path, got: %s", cmd)
+	}
+}

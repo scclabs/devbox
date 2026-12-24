@@ -45,10 +45,26 @@ spec:
         - port: 8081
           protocol: TCP
     {{- if eq (toString (.Values.metrics).enabled) "true" }}
+    {{- $metricsAllowedNS := list }}
+    {{- if kindIs "slice" $np.metricsAllowedNamespaces }}
+    {{- range $np.metricsAllowedNamespaces }}
+    {{- if and (not (kindIs "invalid" .)) (ne (trim (toString .)) "") }}
+    {{- $metricsAllowedNS = append $metricsAllowedNS (trim (toString .)) }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
     # Keep authenticated HTTPS metrics endpoint reachable by Prometheus scrapers.
     - ports:
         - port: 8443
           protocol: TCP
+      {{- if gt (len $metricsAllowedNS) 0 }}
+      from:
+        {{- range $metricsAllowedNS }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
     {{- end }}
     {{- if (.Values.webhook).enabled }}
     # Keep admission webhook server reachable by kube-apiserver.

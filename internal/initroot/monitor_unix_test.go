@@ -22,6 +22,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestResolveRootProbePath(t *testing.T) {
@@ -104,5 +107,23 @@ func TestProbePathReadOnlyWritableAndSymlinkSafety(t *testing.T) {
 	// Non-absolute and root paths fail safe.
 	if probePathReadOnly("") || probePathReadOnly("/") || probePathReadOnly("relative/.rw-probe") {
 		t.Fatal("invalid probe paths must return false")
+	}
+
+	// A FIFO placed at .rw-probe must NOT block O_WRONLY or deadlock PID 1 boot.
+	fifoPath := filepath.Join(realDir, "var", "lib", "devbox", ".fifo-probe")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- probePathReadOnly(fifoPath)
+	}()
+	select {
+	case ro := <-done:
+		if ro {
+			t.Fatal("FIFO probe path must not be misreported as read-only")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("probePathReadOnly deadlocked on FIFO .rw-probe")
 	}
 }

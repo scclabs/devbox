@@ -326,7 +326,7 @@ func diagnosticsMateriallyChanged(prev *devpilotv1alpha1.DevBoxDiagnostics, st i
 	if newTotal != prev.RootDiskTotalBytes {
 		return true
 	}
-	if !st.LastOOMAt.IsZero() && (prev.LastOOMAt == nil || !prev.LastOOMAt.Time.Equal(st.LastOOMAt.UTC())) {
+	if !st.LastOOMAt.IsZero() && (prev.LastOOMAt == nil || !prev.LastOOMAt.Time.Truncate(time.Second).Equal(st.LastOOMAt.UTC().Truncate(time.Second))) {
 		return true
 	}
 	newUsed := clampUint64ToInt64(st.RootDiskUsed)

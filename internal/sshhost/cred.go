@@ -19,7 +19,6 @@ package sshhost
 import (
 	"fmt"
 	"math"
-	"os"
 	"os/user"
 	"strconv"
 	"strings"
@@ -134,25 +133,23 @@ func lastEnvValue(env []string, key string) string {
 // WorkDir when it exists as a directory, then the last HOME entry in env when
 // it exists, and "" otherwise so the inherited directory stands.
 func resolveWorkDir(preferred string, env []string) string {
-	if isAccessibleDir(preferred) {
-		return preferred
-	}
-	home := lastEnvValue(env, "HOME")
-	if isAccessibleDir(home) {
-		return home
-	}
-	return ""
+	return resolveWorkDirForConfig(Config{WorkDir: preferred}, env)
 }
 
-func isAccessibleDir(dir string) bool {
-	if dir == "" {
-		return false
+// resolveWorkDirForConfig resolves the starting directory verified against the
+// session's target credential (RunAsUser/RunAsGroup/SupplementalGroups) so a
+// root PID 1 with CAP_DAC_OVERRIDE never sets cmd.Dir to a directory that the
+// dropped non-root child cannot chdir into.
+func resolveWorkDirForConfig(cfg Config, env []string) string {
+	if isAccessibleDirForConfig(cfg.WorkDir, cfg) {
+		return cfg.WorkDir
 	}
-	f, err := os.Open(dir)
-	if err != nil {
-		return false
+	home := lastEnvValue(env, "HOME")
+	if isAccessibleDirForConfig(home, cfg) {
+		return home
 	}
-	info, statErr := f.Stat()
-	_ = f.Close()
-	return statErr == nil && info.IsDir()
+	if cfg.RunAsUser != nil && *cfg.RunAsUser > 0 && isAccessibleDirForConfig(fallbackTmpHome, cfg) {
+		return fallbackTmpHome
+	}
+	return ""
 }

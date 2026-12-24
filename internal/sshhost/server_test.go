@@ -1887,3 +1887,93 @@ func BenchmarkAllowedKeysCache(b *testing.B) {
 		}
 	}
 }
+
+type slowChunkWriter struct {
+	buf   bytes.Buffer
+	delay time.Duration
+}
+
+func (w *slowChunkWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return w.buf.Write(p)
+}
+
+func TestRunPipedCommandDrainsCompletelyUnderSlowConsumer(t *testing.T) {
+	const testPOSIXShell = "/bin/sh"
+	// Produce >100 KiB (multiple 32 KiB chunks) and exit immediately while the
+	// writer sleeps 75ms per chunk (> old 50ms fixed drain cutoff). Read from a
+	// temp file rather than env to stay well below Linux MAX_ARG_STRLEN (128 KiB).
+	payload := strings.Repeat("0123456789abcdef", 8192) // 128 KiB
+	payloadPath := filepath.Join(t.TempDir(), "payload.txt")
+	if err := os.WriteFile(payloadPath, []byte(payload), 0o600); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	cmd := exec.Command(testPOSIXShell, "-c", `cat "$1"`, "_", payloadPath)
+	slowOut := &slowChunkWriter{delay: 75 * time.Millisecond}
+	var errBuf bytes.Buffer
+	if err := runPipedCommand(context.Background(), cmd, Config{}, bytes.NewReader(nil), slowOut, &errBuf, nil); err != nil {
+		t.Fatalf("runPipedCommand: %v", err)
+	}
+	if slowOut.buf.Len() != len(payload) {
+		t.Fatalf("truncated output under slow consumer: got %d bytes, want %d", slowOut.buf.Len(), len(payload))
+	}
+}
+
+func TestNonPTYShellAndEmptyExecSemantics(t *testing.T) {
+	const testPOSIXShell = "/bin/sh"
+	host := newSigner(t)
+	client := newSigner(t)
+	addr := serve(t, Config{
+		HostKey:            host,
+		AuthorizedKeysPath: writeAuthorizedKeys(t, client.PublicKey()),
+		Shell:              testPOSIXShell,
+		Banner:             func() string { return "DIAG-BANNER-SHOULD-NOT-APPEAR" },
+	})
+	conn, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            testUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(client)},
+		HostKeyCallback: ssh.FixedHostKey(host.PublicKey()),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. Empty exec ("") must exit 0 cleanly without spawning an interactive shell or banner.
+	sExec, err := conn.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outExec, err := sExec.CombinedOutput("")
+	_ = sExec.Close()
+	if err != nil {
+		t.Fatalf("empty exec failed: %v (out=%q)", err, string(outExec))
+	}
+	if strings.Contains(string(outExec), "DIAG-BANNER") {
+		t.Fatalf("empty exec printed interactive banner: %q", string(outExec))
+	}
+
+	// 2. Non-PTY shell (`ssh -T`) must NOT print banner or allocate a PTY.
+	sShell, err := conn.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sShell.Stdin = strings.NewReader("echo piped-ok\nexit 0\n")
+	var stdoutBuf, stderrBuf bytes.Buffer
+	sShell.Stdout = &stdoutBuf
+	sShell.Stderr = &stderrBuf
+	if err := sShell.Shell(); err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	if err := sShell.Wait(); err != nil {
+		t.Fatalf("Wait non-PTY shell: %v", err)
+	}
+	_ = sShell.Close()
+	if strings.Contains(stdoutBuf.String(), "DIAG-BANNER") {
+		t.Fatalf("non-PTY shell leaked banner into stdout: %q", stdoutBuf.String())
+	}
+	if !strings.Contains(stdoutBuf.String(), "piped-ok") {
+		t.Fatalf("non-PTY shell stdout = %q, want piped-ok", stdoutBuf.String())
+	}
+}

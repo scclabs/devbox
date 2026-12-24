@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -345,6 +346,13 @@ func (r *DevBoxReconciler) reconcileHTTPRoutes(ctx context.Context, box *devpilo
 		}
 		authSecret, managed, err := r.ensurePortAuthSecret(ctx, box, port)
 		if err != nil {
+			// Preserve the existing route and managed auth Secret across
+			// transient API errors so pruneRoutes / prunePortAuthSecrets never
+			// tear down live traffic or destroy existing credentials.
+			wanted[gvk] = append(wanted[gvk], name)
+			if port.Auth != nil && portAuthModeAnnotation(port.Auth) != "" && port.Auth.SecretRef == nil {
+				wantedAuthSecrets = append(wantedAuthSecrets, portAuthSecretName(box.Name, port.Name))
+			}
 			errs = append(errs, err)
 			outcomes = append(outcomes, routeOutcome{reason: reasonRouteApplyFailed,
 				message: fmt.Sprintf("reconcile port %s auth secret: %v", port.Name, err)})
@@ -599,8 +607,22 @@ func wakeServiceBackendRef(cfg Config) map[string]any {
 	}
 }
 
-// ensureWakeReferenceGrant ensures the shared ReferenceGrant in WakeServiceNamespace
-// permits HTTPRoutes in tenantNS to reference the WakeServer Service.
+func wakeReferenceGrantNameForNamespace(tenantNS string) string {
+	candidate := wakeReferenceGrantName + "-" + tenantNS
+	if len(candidate) <= 63 {
+		return candidate
+	}
+	sum := sha256.Sum256([]byte(tenantNS))
+	suffix := "-" + hex.EncodeToString(sum[:4])
+	maxPrefix := 63 - len(suffix)
+	prefix := strings.TrimRight(candidate[:maxPrefix], "-.")
+	return prefix + suffix
+}
+
+// ensureWakeReferenceGrant ensures a dedicated per-namespace ReferenceGrant in
+// WakeServiceNamespace permits HTTPRoutes in tenantNS to reference the
+// WakeServer Service (avoiding Gateway API's spec.from maxItems=16 limit on a
+// single shared ReferenceGrant).
 func (r *DevBoxReconciler) ensureWakeReferenceGrant(ctx context.Context, tenantNS string) error {
 	if !r.routeAPIAvailable(referenceGrantGVK) {
 		return nil
@@ -614,7 +636,25 @@ func (r *DevBoxReconciler) ensureWakeReferenceGrant(ctx context.Context, tenantN
 	r.wakeGrantMu.Lock()
 	defer r.wakeGrantMu.Unlock()
 
-	key := types.NamespacedName{Namespace: wakeNS, Name: wakeReferenceGrantName}
+	grantName := wakeReferenceGrantNameForNamespace(tenantNS)
+	key := types.NamespacedName{Namespace: wakeNS, Name: grantName}
+	desiredSpec := map[string]any{
+		"from": []any{
+			map[string]any{
+				fieldGroup:     gatewayAPIGroup,
+				fieldKind:      kindHTTPRoute,
+				fieldNamespace: tenantNS,
+			},
+		},
+		"to": []any{
+			map[string]any{
+				fieldGroup: "",
+				fieldKind:  kindService,
+				fieldName:  wakeSvc,
+			},
+		},
+	}
+
 	for attempt := range 3 {
 		existing := &unstructured.Unstructured{}
 		existing.SetGroupVersionKind(referenceGrantGVK)
@@ -623,88 +663,34 @@ func (r *DevBoxReconciler) ensureWakeReferenceGrant(ctx context.Context, tenantN
 			grant := &unstructured.Unstructured{}
 			grant.SetGroupVersionKind(referenceGrantGVK)
 			grant.SetNamespace(wakeNS)
-			grant.SetName(wakeReferenceGrantName)
+			grant.SetName(grantName)
 			grant.SetLabels(map[string]string{LabelManagedBy: ValueManagedBy})
-			grant.Object[fieldSpec] = map[string]any{
-				"from": []any{
-					map[string]any{
-						fieldGroup:     gatewayAPIGroup,
-						fieldKind:      kindHTTPRoute,
-						fieldNamespace: tenantNS,
-					},
-				},
-				"to": []any{
-					map[string]any{
-						fieldGroup: "",
-						fieldKind:  kindService,
-						fieldName:  wakeSvc,
-					},
-				},
-			}
+			grant.Object[fieldSpec] = desiredSpec
 			if createErr := r.Create(ctx, grant); createErr != nil {
 				if apierrors.IsAlreadyExists(createErr) && attempt < 2 {
 					continue
 				}
-				return fmt.Errorf("create wake ReferenceGrant %s/%s: %w", wakeNS, wakeReferenceGrantName, createErr)
+				return fmt.Errorf("create wake ReferenceGrant %s/%s: %w", wakeNS, grantName, createErr)
 			}
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("get wake ReferenceGrant %s/%s: %w", wakeNS, wakeReferenceGrantName, err)
+			return fmt.Errorf("get wake ReferenceGrant %s/%s: %w", wakeNS, grantName, err)
 		}
 
-		fromList, _, _ := unstructured.NestedSlice(existing.Object, fieldSpec, "from")
-		namespaces := make([]string, 0, len(fromList)+1)
-		hasTenant := false
-		for _, item := range fromList {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			if m[fieldGroup] == gatewayAPIGroup && m[fieldKind] == kindHTTPRoute {
-				if ns, _ := m[fieldNamespace].(string); ns != "" {
-					if ns == tenantNS {
-						hasTenant = true
-					}
-					if !slices.Contains(namespaces, ns) {
-						namespaces = append(namespaces, ns)
-					}
-				}
-			}
-		}
-		if hasTenant {
+		if equality.Semantic.DeepEqual(existing.Object[fieldSpec], desiredSpec) {
 			return nil
 		}
-		namespaces = append(namespaces, tenantNS)
-		slices.Sort(namespaces)
-
-		newFrom := make([]any, 0, len(namespaces))
-		for _, ns := range namespaces {
-			newFrom = append(newFrom, map[string]any{
-				fieldGroup:     gatewayAPIGroup,
-				fieldKind:      kindHTTPRoute,
-				fieldNamespace: ns,
-			})
-		}
-		existing.Object[fieldSpec] = map[string]any{
-			"from": newFrom,
-			"to": []any{
-				map[string]any{
-					fieldGroup: "",
-					fieldKind:  kindService,
-					fieldName:  wakeSvc,
-				},
-			},
-		}
+		existing.Object[fieldSpec] = desiredSpec
 		if updateErr := r.Update(ctx, existing); updateErr != nil {
 			if apierrors.IsConflict(updateErr) && attempt < 2 {
 				continue
 			}
-			return fmt.Errorf("update wake ReferenceGrant %s/%s: %w", wakeNS, wakeReferenceGrantName, updateErr)
+			return fmt.Errorf("update wake ReferenceGrant %s/%s: %w", wakeNS, grantName, updateErr)
 		}
 		return nil
 	}
-	return fmt.Errorf("update wake ReferenceGrant %s/%s: exceeded conflict retries", wakeNS, wakeReferenceGrantName)
+	return fmt.Errorf("update wake ReferenceGrant %s/%s: exceeded conflict retries", wakeNS, grantName)
 }
 
 // desiredHTTPRoute renders the route for one HTTP or gRPC access port. Fields
@@ -942,6 +928,18 @@ func devBoxRoutePredicate() predicate.Predicate {
 			}
 			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
 				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				return true
+			}
+			oldL, newL := e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()
+			if oldL[LabelManagedBy] != newL[LabelManagedBy] || oldL[LabelDevBoxName] != newL[LabelDevBoxName] {
+				return true
+			}
+			oldA, newA := e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()
+			if oldA[AnnotationVisibility] != newA[AnnotationVisibility] ||
+				oldA[AnnotationAutoWake] != newA[AnnotationAutoWake] ||
+				oldA[devpilotv1alpha1.AnnotationAuthMode] != newA[devpilotv1alpha1.AnnotationAuthMode] ||
+				oldA[devpilotv1alpha1.AnnotationAuthSecret] != newA[devpilotv1alpha1.AnnotationAuthSecret] ||
+				oldA[devpilotv1alpha1.AnnotationAuthStripAuthorization] != newA[devpilotv1alpha1.AnnotationAuthStripAuthorization] {
 				return true
 			}
 			oldU, okOld := e.ObjectOld.(*unstructured.Unstructured)

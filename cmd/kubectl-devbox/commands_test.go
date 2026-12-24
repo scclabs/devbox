@@ -196,8 +196,17 @@ func (r *fakeRunner) StartBackground(
 	r.mu.Lock()
 	r.bgProcs = append(r.bgProcs, proc)
 	r.mu.Unlock()
-	if stdout != nil && slices.Contains(args, ":22") {
-		_, _ = io.WriteString(stdout, "Forwarding from 127.0.0.1:34567 -> 22\n")
+	if stdout != nil {
+		for _, a := range args {
+			if a == ":22" {
+				_, _ = io.WriteString(stdout, "Forwarding from 127.0.0.1:34567 -> 22\n")
+				break
+			}
+			if lp, ok := strings.CutSuffix(a, ":22"); ok && lp != "" {
+				_, _ = io.WriteString(stdout, "Forwarding from 127.0.0.1:"+lp+" -> 22\n")
+				break
+			}
+		}
 	}
 	return proc, nil
 }
@@ -2377,5 +2386,65 @@ func TestCmdSSHAutoWakeStopped(t *testing.T) {
 	hPF := newTestHarness(t, wakeBox.DeepCopy())
 	if code := hPF.app.run(context.Background(), []string{sshBin, "--port-forward", "sleeping-wake"}); code == 0 {
 		t.Fatal("expected ssh --port-forward on Stopped DevBox to fail")
+	}
+
+	// Stopped DevBox inheriting autoWake: true from DevBoxTemplate must succeed over gateway
+	// and write --auto-start in ssh-proxy ProxyCommand.
+	tpl := &devpilotv1alpha1.DevBoxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "wake-tpl"},
+		Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+			Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+				Access: &devpilotv1alpha1.DevBoxAccess{AutoWake: true},
+			},
+		},
+	}
+	const (
+		tplBoxName      = "tpl-wake"
+		flagPortForward = "--port-forward"
+	)
+	tplBox := sampleRunningDevBox(testNS, tplBoxName)
+	tplBox.Status.Phase = devpilotv1alpha1.PhaseStopped
+	tplBox.Spec.Access.AutoWake = false
+	tplBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "wake-tpl"}
+	hTpl := newTestHarness(t, tpl, tplBox)
+	if code := hTpl.app.run(context.Background(), []string{sshBin, tplBoxName}); code != 0 {
+		t.Fatalf("expected template-inherited autoWake ssh to succeed, code=%d stderr=%s", code, hTpl.stderr.String())
+	}
+	cfgPath := filepath.Join(t.TempDir(), "ssh_config")
+	if code := hTpl.app.run(context.Background(), []string{
+		sshBin, tplBoxName, flagPortForward, testFlagWriteSSHConfig, "--ssh-config-path=" + cfgPath,
+	}); code != 0 {
+		t.Fatalf("write-ssh-config with template autoWake failed: code=%d stderr=%s", code, hTpl.stderr.String())
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawCfg), "--auto-start") {
+		t.Fatalf("expected --auto-start from template autoWake in ssh config:\n%s", string(rawCfg))
+	}
+
+	// Explicit --local-port must fail if kubectl port-forward exits with EADDRINUSE
+	// instead of blind-dialing an unrelated listener on that port.
+	bindErrBox := sampleRunningDevBox(testNS, "bind-err")
+	hBind := newTestHarness(t, bindErrBox)
+	hBind.runner.onStartBG = func(_ string, _ []string, _, stderr io.Writer) (backgroundProcess, error) {
+		proc := newFakeBGProcess()
+		_, _ = io.WriteString(stderr, "unable to listen on any of the requested ports: address already in use\n")
+		proc.exitEarly(errors.New("exit status 1"))
+		return proc, nil
+	}
+	if code := hBind.app.run(context.Background(), []string{
+		sshBin, "bind-err", flagPortForward, "--local-port=2299",
+	}); code == 0 {
+		t.Fatal("expected ssh --local-port to fail when port-forward exits with EADDRINUSE")
+	}
+
+	// --ttl > math.MaxInt32 must fail with usage error (exit 2) instead of int32 overflow.
+	hTTL := newTestHarness(t, sampleRunningDevBox(testNS, testBoxName))
+	if code := hTTL.app.run(context.Background(), []string{
+		"snapshot", testBoxName, "--ttl", "3000000000",
+	}); code != 2 {
+		t.Fatalf("expected exit 2 for overflowing --ttl, got %d stderr=%s", code, hTTL.stderr.String())
 	}
 }

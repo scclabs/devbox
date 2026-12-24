@@ -39,7 +39,7 @@ import (
 
 func renderDevBoxChartTemplates(extraArgs ...string) ([]*unstructured.Unstructured, string) {
 	chartPath := filepath.Join("..", "..", "charts", "devbox")
-	args := append([]string{"template", ValueManagedBy, chartPath, "--namespace", "devbox-system"}, extraArgs...)
+	args := append([]string{"template", ValueManagedBy, chartPath, "--namespace", DefaultPrewarmNamespace}, extraArgs...)
 	cmd := exec.Command("helm", args...)
 	out, err := cmd.CombinedOutput()
 	Expect(err).NotTo(HaveOccurred(), "helm template failed: %s", string(out))
@@ -131,13 +131,31 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 		Expect(chartRaw).To(ContainSubstring("--devbox-registry-secret=team-push-secret"))
 		Expect(chartRaw).To(ContainSubstring("--wake-service-namespace=" + customWakeNS))
 		Expect(chartRaw).NotTo(ContainSubstring("system:masters"))
-		var foundWakeRoleInCustomNS bool
+		var foundWakeRoleInCustomNS, foundWakeSvc bool
 		for _, obj := range wakeObjs {
 			if obj.GetKind() == "Role" && obj.GetName() == "devbox-wake-referencegrant" && obj.GetNamespace() == customWakeNS {
 				foundWakeRoleInCustomNS = true
 			}
+			if obj.GetKind() == "Service" && obj.GetName() == ValueManagedBy+"-wake" {
+				foundWakeSvc = true
+			}
 		}
 		Expect(foundWakeRoleInCustomNS).To(BeTrue(), "expected wake-referencegrant Role in wake.service.namespace")
+		Expect(foundWakeSvc).To(BeFalse(), "must not render local wake Service when wake.service.namespace targets another namespace")
+
+		// Pre-existing cert-manager Certificate works when certificateName is supplied without issuerRef.name.
+		_, whRaw := renderDevBoxChartTemplates(
+			"--set", "webhook.enabled=true",
+			"--set", "webhook.certManager.enabled=true",
+			"--set", "webhook.certManager.certificateName=existing-cert",
+			"--set", "metrics.tls.secretName=metrics-cert-secret",
+			"--set", "wake.enabled=true",
+			"--set", "wake.networkPolicy.enabled=true",
+			"--set", "wake.networkPolicy.metricsAllowedNamespaces={monitoring}",
+		)
+		Expect(whRaw).To(ContainSubstring("cert-manager.io/inject-ca-from: devbox-system/existing-cert"))
+		Expect(whRaw).To(ContainSubstring("--metrics-cert-path=/tmp/k8s-metrics-server/serving-certs"))
+		Expect(whRaw).To(ContainSubstring("kubernetes.io/metadata.name: \"monitoring\""))
 	})
 
 	It("blocks forged NRI annotations on CREATE/UPDATE while allowing unchanged NRI annotations on UPDATE", func() {
@@ -235,6 +253,7 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 		}
 
 		// 2. DevBox controller creates a gated Pod with all three NRI annotation prefixes.
+		const commitRegVol = "registry"
 		devboxPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "devbox-kueue-pod",
@@ -251,10 +270,20 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 			Spec: corev1.PodSpec{
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
 				Containers:      []corev1.Container{{Name: MainContainerName, Image: testDevBoxImage}},
-				Volumes: []corev1.Volume{{
-					Name:         RootDiskVolumeName,
-					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-				}},
+				Volumes: []corev1.Volume{
+					{
+						Name:         RootDiskVolumeName,
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					},
+					{
+						Name:         InitVolumeName,
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					},
+					{
+						Name:         commitRegVol,
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					},
+				},
 			},
 		}
 		Expect(devboxCli.Create(ctx, devboxPod)).To(Succeed())
@@ -288,19 +317,29 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 		Expect(errDel).To(HaveOccurred())
 		Expect(errDel.Error()).To(ContainSubstring("devbox-nri-annotations"))
 
-		// 5. Ephemeral debug container mounting raw rootdisk volume on a DevBox Pod is DENIED,
-		// whereas a standard volumeMount-free debug container is ALLOWED.
-		ephemEscape := kueueUpdated.DeepCopy()
-		ephemEscape.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
-			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
-				Name:         "raw-disk-escape",
-				Image:        testDevBoxImage,
-				VolumeMounts: []corev1.VolumeMount{{Name: RootDiskVolumeName, MountPath: "/raw"}},
-			},
-		}}
-		errEphem := tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephemEscape)
-		Expect(errEphem).To(HaveOccurred())
-		Expect(errEphem.Error()).To(ContainSubstring("devbox-nri-annotations"))
+		// 5. Non-exempt caller trying to strip app.kubernetes.io/managed-by=devbox label on UPDATE is DENIED.
+		tamperLabel := kueueUpdated.DeepCopy()
+		delete(tamperLabel.Labels, LabelManagedBy)
+		errLabel := tenantCli.Update(ctx, tamperLabel)
+		Expect(errLabel).To(HaveOccurred())
+		Expect(errLabel.Error()).To(ContainSubstring("devbox-nri-annotations"))
+
+		// 6. Ephemeral debug containers mounting internal sensitive volumes (rootdisk,
+		// devbox-init, registry) on a DevBox-managed Pod are DENIED, whereas a
+		// volumeMount-free debug container is ALLOWED.
+		for _, badVol := range []string{RootDiskVolumeName, InitVolumeName, commitRegVol} {
+			ephemEscape := kueueUpdated.DeepCopy()
+			ephemEscape.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+					Name:         "escape-" + badVol,
+					Image:        testDevBoxImage,
+					VolumeMounts: []corev1.VolumeMount{{Name: badVol, MountPath: "/raw"}},
+				},
+			}}
+			errEphem := tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephemEscape)
+			Expect(errEphem).To(HaveOccurred(), "expected ephemeralContainer mounting %s to be denied", badVol)
+			Expect(errEphem.Error()).To(ContainSubstring("devbox-nri-annotations"))
+		}
 
 		ephemSafe := kueueUpdated.DeepCopy()
 		ephemSafe.Spec.EphemeralContainers = []corev1.EphemeralContainer{{

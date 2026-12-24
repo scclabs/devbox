@@ -181,7 +181,7 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 	// credential directories) BEFORE streaming any tar entries. This prevents
 	// hardlinks to excluded secrets from leaking regardless of DirSource vs
 	// Ext4Source, lexical path order, or directory SkipDir pruning.
-	if err := collectExcludedInodes(src, excludes, lw.excludedInodes); err != nil {
+	if err := collectExcludedInodes(src, excludes, lw.excludedInodes, limits.maxEntries); err != nil {
 		return stats, nil, err
 	}
 
@@ -247,13 +247,18 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 // directories such as .kube, .aws, .azure, .config/gcloud, and run/secrets).
 // This guarantees hardlinks pointing to excluded secrets are never packaged
 // regardless of DirSource vs Ext4Source or lexical walk order.
-func collectExcludedInodes(src Source, excludes *excludeMatcher, out map[uint64]struct{}) error {
+func collectExcludedInodes(src Source, excludes *excludeMatcher, out map[uint64]struct{}, maxEntries int) error {
 	if src == nil || excludes == nil || out == nil {
 		return nil
 	}
+	var walked int
 	return src.Walk(func(rel string, info fs.FileInfo) error {
 		if info == nil {
 			return nil
+		}
+		walked++
+		if maxEntries > 0 && walked > maxEntries {
+			return fmt.Errorf("layer entry count exceeds maximum allowed (%d)", maxEntries)
 		}
 		if !excludes.matched(rel) {
 			return nil
@@ -343,9 +348,14 @@ func (lw *layerWriter) writeEntry(e entry) error {
 	}
 
 	// Reject user-created entries already named .wh.* in upper/ or disk.img so
-	// an untrusted guest cannot forge OCI whiteouts or opaque markers.
+	// an untrusted guest cannot forge OCI whiteouts or opaque markers. When the
+	// rejected entry is a directory, skip descending into it so its children are
+	// never leaked under a forbidden .wh.* path prefix.
 	if strings.HasPrefix(path.Base(e.rel), WhiteoutPrefix) {
 		lw.stats.Skipped++
+		if mode.IsDir() {
+			return fs.SkipDir
+		}
 		return nil
 	}
 
@@ -355,6 +365,10 @@ func (lw *layerWriter) writeEntry(e entry) error {
 		xattrs, err := lw.src.Xattrs(e.rel, e.info)
 		if err != nil {
 			return fmt.Errorf("read xattrs %s: %w", e.rel, err)
+		}
+		xattrBytes, err := lw.validateXattrBudget(e.rel, 0, xattrs)
+		if err != nil {
+			return err
 		}
 		if err := lw.tw.WriteHeader(&tar.Header{
 			Typeflag:   tar.TypeDir,
@@ -368,6 +382,7 @@ func (lw *layerWriter) writeEntry(e entry) error {
 		}); err != nil {
 			return fmt.Errorf("write directory %s: %w", e.rel, err)
 		}
+		lw.stats.UncompressedBytes += xattrBytes
 		if _, ok := lw.opaque[e.rel]; ok || lw.src.Opaque(e.rel, e.info) {
 			if err := lw.tw.WriteHeader(&tar.Header{
 				Typeflag: tar.TypeReg,

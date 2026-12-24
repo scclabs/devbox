@@ -112,25 +112,40 @@ func (r *DevBoxReconciler) ReconcileDeletionProtectionFinalizer(ctx context.Cont
 	return r.reconcileDeletionProtectionFinalizer(ctx, box, nil)
 }
 
+func (r *DevBoxReconciler) isDeletionProtected(
+	ctx context.Context, box, effective *devpilotv1alpha1.DevBox,
+) (bool, error) {
+	if box == nil {
+		return false, nil
+	}
+	if effective != nil {
+		return effective.Spec.Lifecycle.IsDeletionProtected(), nil
+	}
+	if box.Spec.Lifecycle.DeletionProtection != nil {
+		return box.Spec.Lifecycle.IsDeletionProtected(), nil
+	}
+	if box.Spec.TemplateRef != nil && strings.TrimSpace(box.Spec.TemplateRef.Name) != "" {
+		resolved, err := ResolveEffectiveDevBox(ctx, r.Client, box)
+		if err != nil {
+			if !isNotFound(err) {
+				return false, err
+			}
+			return false, nil
+		}
+		return resolved.Spec.Lifecycle.IsDeletionProtected(), nil
+	}
+	return false, nil
+}
+
 func (r *DevBoxReconciler) reconcileDeletionProtectionFinalizer(
 	ctx context.Context, box, effective *devpilotv1alpha1.DevBox,
 ) error {
 	if box == nil {
 		return nil
 	}
-	protected := box.Spec.Lifecycle.IsDeletionProtected()
-	if effective != nil {
-		protected = effective.Spec.Lifecycle.IsDeletionProtected()
-	} else if box.Spec.Lifecycle.DeletionProtection == nil &&
-		box.Spec.TemplateRef != nil && strings.TrimSpace(box.Spec.TemplateRef.Name) != "" {
-		resolved, err := ResolveEffectiveDevBox(ctx, r.Client, box)
-		if err != nil {
-			if !isNotFound(err) {
-				return err
-			}
-		} else {
-			protected = resolved.Spec.Lifecycle.IsDeletionProtected()
-		}
+	protected, err := r.isDeletionProtected(ctx, box, effective)
+	if err != nil {
+		return err
 	}
 	hasFinalizer := controllerutil.ContainsFinalizer(box, DeletionProtectionFinalizer)
 	if protected {
@@ -177,7 +192,8 @@ func (r *DevBoxReconciler) reconcileDeletionProtectionFinalizer(
 func (r *DevBoxReconciler) shutdownIfIdleWithPod(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, now time.Time,
 ) (bool, error) {
-	if box.Status.Phase != devpilotv1alpha1.PhaseRunning {
+	if box.Status.Phase != devpilotv1alpha1.PhaseRunning &&
+		(!isPodLiveRunning(pod) || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped) {
 		return false, nil
 	}
 	minutes := r.Config.EffectiveIdleShutdownMinutes(box.Spec.Lifecycle.IdleShutdownMinutes)
@@ -230,7 +246,7 @@ func (r *DevBoxReconciler) shutdownIfIdleWithPod(
 	// is going down: once the pod is gone the phase is Stopped, and settling
 	// the ledger there would record the run as a user stop unless stopReason
 	// is preserved.
-	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonIdleTimeout)
+	r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonIdleTimeout)
 	message := fmt.Sprintf("No activity for %d minutes; shutting the devbox down", minutes)
 	box.Status.StopReason = devpilotv1alpha1.StopReasonIdleTimeout
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -252,10 +268,20 @@ func (r *DevBoxReconciler) ReconcileLifecycleLimitsAndSchedule(
 	box *devpilotv1alpha1.DevBox,
 	now time.Time,
 ) (bool, error) {
+	return r.reconcileLifecycleLimitsAndScheduleWithPod(ctx, box, nil, now)
+}
+
+func (r *DevBoxReconciler) reconcileLifecycleLimitsAndScheduleWithPod(
+	ctx context.Context,
+	box *devpilotv1alpha1.DevBox,
+	pod *corev1.Pod,
+	now time.Time,
+) (bool, error) {
 	if box == nil {
 		return false, nil
 	}
-	if box.Status.Phase == devpilotv1alpha1.PhaseRunning && box.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped {
+	if (box.Status.Phase == devpilotv1alpha1.PhaseRunning || isPodLiveRunning(pod)) &&
+		box.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped {
 		if stopped, err := r.shutdownIfMaxRunDuration(ctx, box, now); stopped || err != nil {
 			return stopped, err
 		}
@@ -286,7 +312,7 @@ func (r *DevBoxReconciler) shutdownIfMaxRunDuration(ctx context.Context, box *de
 	if err := r.setDesiredStateStopped(ctx, box); err != nil {
 		return false, err
 	}
-	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonMaxRunDuration)
+	r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonMaxRunDuration)
 	message := fmt.Sprintf("Maximum run duration of %d minutes reached; shutting the devbox down", maxMinutes)
 	box.Status.StopReason = devpilotv1alpha1.StopReasonMaxRunDuration
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -316,7 +342,7 @@ func (r *DevBoxReconciler) shutdownIfAutoStopAt(ctx context.Context, box *devpil
 	if err := r.setDesiredStateStopped(ctx, box); err != nil {
 		return false, err
 	}
-	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonScheduled)
+	r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonScheduled)
 	message := fmt.Sprintf("Scheduled auto-stop time %s reached; shutting the devbox down", autoStop.Format(time.RFC3339))
 	box.Status.StopReason = devpilotv1alpha1.StopReasonScheduled
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -344,7 +370,7 @@ func (r *DevBoxReconciler) shutdownIfStopCron(ctx context.Context, box *devpilot
 		return false, err
 	}
 	r.recordRVFence(box)
-	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonScheduled)
+	r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonScheduled)
 	message := fmt.Sprintf("Scheduled stop window (%s) reached; shutting the devbox down", strings.TrimSpace(box.Spec.Lifecycle.Schedule.StopCron))
 	box.Status.StopReason = devpilotv1alpha1.StopReasonScheduled
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -557,7 +583,7 @@ func (r *DevBoxReconciler) releaseRetention(ctx context.Context, box *devpilotv1
 	// A devbox that reached its release time without going through settleMetering
 	// still gets a closed ledger line, so downstream metering never sees a run
 	// that never ended.
-	r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonReleased)
+	r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonReleased)
 
 	name := fresh.Status.RootDiskPVC
 	if name == "" {
@@ -717,6 +743,10 @@ func (r *DevBoxReconciler) rollbackTrash(
 // autoStopAt, recurring startCron/stopCron schedules, or stop retention. It
 // returns 0 when no automation timer is pending.
 func AutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, cfg Config) time.Duration {
+	return automationWakeWithPod(box, nil, now, cfg)
+}
+
+func automationWakeWithPod(box *devpilotv1alpha1.DevBox, pod *corev1.Pod, now time.Time, cfg Config) time.Duration {
 	if box == nil {
 		return 0
 	}
@@ -732,10 +762,10 @@ func AutomationWake(box *devpilotv1alpha1.DevBox, now time.Time, cfg Config) tim
 		}
 	}
 
-	switch box.Status.Phase {
-	case devpilotv1alpha1.PhaseRunning:
+	switch {
+	case box.Status.Phase == devpilotv1alpha1.PhaseRunning || (isPodLiveRunning(pod) && box.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped):
 		considerRunningAutomationWake(box, now, cfg, consider)
-	case devpilotv1alpha1.PhaseStopped:
+	case box.Status.Phase == devpilotv1alpha1.PhaseStopped:
 		considerStoppedAutomationWake(box, now, cfg, consider)
 	}
 	if !hasWake {

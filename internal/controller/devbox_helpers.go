@@ -84,7 +84,9 @@ func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) erro
 	if err := indexer.IndexField(ctx, &devpilotv1alpha1.DevBoxCommit{}, indexActiveCommitByDevBox,
 		func(obj client.Object) []string {
 			c, ok := obj.(*devpilotv1alpha1.DevBoxCommit)
-			if !ok || !c.Active() || c.Spec.DevBoxName == "" {
+			if !ok || c.Spec.DevBoxName == "" ||
+				c.Status.Phase == devpilotv1alpha1.CommitPhaseSucceeded ||
+				c.Status.Phase == devpilotv1alpha1.CommitPhaseFailed {
 				return nil
 			}
 			return []string{c.Spec.DevBoxName}
@@ -435,6 +437,34 @@ func (l *boundedLRU[K, V]) Set(key K, val V) {
 	}
 	elem := l.order.PushFront(&lruEntry[K, V]{key: key, val: val})
 	l.items[key] = elem
+}
+
+// Update atomically inspects the current entry for key (if any) and writes the
+// returned value when fn reports ok=true.
+func (l *boundedLRU[K, V]) Update(key K, fn func(prev V, exists bool) (V, bool)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var prev V
+	elem, exists := l.items[key]
+	if exists {
+		prev = elem.Value.(*lruEntry[K, V]).val
+	}
+	next, write := fn(prev, exists)
+	if !write {
+		return
+	}
+	if exists {
+		elem.Value.(*lruEntry[K, V]).val = next
+		l.order.MoveToFront(elem)
+		return
+	}
+	if l.order.Len() >= l.cap {
+		if oldest := l.order.Back(); oldest != nil {
+			l.order.Remove(oldest)
+			delete(l.items, oldest.Value.(*lruEntry[K, V]).key)
+		}
+	}
+	l.items[key] = l.order.PushFront(&lruEntry[K, V]{key: key, val: next})
 }
 
 func (l *boundedLRU[K, V]) Delete(key K) {

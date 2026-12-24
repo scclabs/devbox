@@ -305,13 +305,20 @@ var _ = Describe("User Perspective Scenarios", func() {
 		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(resetOp)})
 		Expect(err).NotTo(HaveOccurred())
 
+		// Simulate kube-controller-manager clearing kubernetes.io/pvc-protection
+		// so the deleted rootdisk PVC finishes terminating before ResetRootDisk completes.
+		pvcKey := types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix}
+		terminatingPVC := &corev1.PersistentVolumeClaim{}
+		if getErr := k8sClient.Get(ctx, pvcKey, terminatingPVC); getErr == nil {
+			terminatingPVC.Finalizers = nil
+			Expect(k8sClient.Update(ctx, terminatingPVC)).To(Succeed())
+		}
+		_, err = opReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(resetOp)})
+		Expect(err).NotTo(HaveOccurred())
+
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.ActiveImageDigest).To(BeEmpty())
 		Expect(box.Status.RootDiskPVC).To(BeEmpty())
-
-		// Simulate kubelet/GC reclaiming the deleted rootdisk PVC before recreation.
-		pvcKey := types.NamespacedName{Namespace: namespace, Name: box.Name + RootDiskPVCSuffix}
-		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcKey.Name, Namespace: pvcKey.Namespace}}))
 
 		resolver.digestByRef = map[string]string{scenarioImageV2: scenarioDigestV2}
 		box.Spec.Image = scenarioImageV2

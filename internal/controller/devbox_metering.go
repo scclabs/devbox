@@ -21,10 +21,62 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
 )
+
+type meteringCloseDelta struct {
+	reason  devpilotv1alpha1.SegmentEndReason
+	seconds int64
+	dropped int
+}
+
+type meteringDeltaCollector struct {
+	deltas []meteringCloseDelta
+}
+
+type meteringCollectorCtxKey struct{}
+
+func withMeteringCollector(ctx context.Context) (context.Context, *meteringDeltaCollector) {
+	c := &meteringDeltaCollector{}
+	return context.WithValue(ctx, meteringCollectorCtxKey{}, c), c
+}
+
+func meteringCollectorFromContext(ctx context.Context) *meteringDeltaCollector {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(meteringCollectorCtxKey{}).(*meteringDeltaCollector)
+	return c
+}
+
+func (c *meteringDeltaCollector) record(delta meteringCloseDelta) {
+	if c == nil || (delta.seconds <= 0 && delta.dropped <= 0) {
+		return
+	}
+	c.deltas = append(c.deltas, delta)
+}
+
+func (c *meteringDeltaCollector) flush(namespace string) {
+	if c == nil || len(c.deltas) == 0 {
+		return
+	}
+	for _, d := range c.deltas {
+		if d.seconds > 0 {
+			RecordMeteringUsage(namespace, d.reason, d.seconds)
+		}
+		if d.dropped > 0 {
+			RecordMeteringDropped(namespace, d.dropped)
+		}
+	}
+	c.deltas = nil
+}
+
+func isPodLiveRunning(pod *corev1.Pod) bool {
+	return pod != nil && pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp.IsZero()
+}
 
 const (
 	// maxUsageSegments is the upper bound for the deprecated status.segments
@@ -40,28 +92,46 @@ const (
 	maxPendingSegmentsCap = 16
 )
 
-// settleMetering keeps metering status in step with the phase: a running devbox
-// has exactly one activeSegment, and a devbox that stops or fails closes it.
-// Pending, Starting and Stopping leave the segment alone: a pod replaced to
-// apply a new spec is a restart of the same allocation, not the end of it, and
-// closing it would split one continuous run.
-// It runs on every reconcile, the failing ones included, so an eviction is
-// still metered.
-func (r *DevBoxReconciler) settleMetering(ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time) {
-	r.settleMeteringWithPod(ctx, box, nil, now)
-}
-
+// settleMeteringWithPod keeps metering status in step with the phase: a running
+// devbox has exactly one activeSegment, and a devbox that stops or fails closes
+// it (unless a live workload Pod is still Running).
 func (r *DevBoxReconciler) settleMeteringWithPod(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, now time.Time,
 ) {
 	legacyMax := r.Config.EffectiveMeteringLegacySegmentsMax()
 	migrateLegacySegments(box, legacyMax)
 
+	ensureRunningSegment := func() {
+		curRes := r.segmentResourcesWithPod(ctx, box, pod)
+		curNode := box.Status.NodeName
+		if curNode == "" && pod != nil {
+			curNode = pod.Spec.NodeName
+		}
+		seg := openUsageSegment(box)
+		if seg == nil {
+			if box.Status.NodeName == "" && curNode != "" {
+				box.Status.NodeName = curNode
+			}
+			openSegmentWithLegacy(box, now, curRes, legacyMax)
+			return
+		}
+		// Rotate the active segment when an in-place resize or pod replacement
+		// changes the effective allocated resources or node so billing and
+		// resource metrics never stay pinned to the pre-resize shape.
+		resChanged := !equality.Semantic.DeepEqual(seg.Resources, curRes)
+		nodeChanged := curNode != "" && seg.NodeName != "" && seg.NodeName != curNode
+		if resChanged || nodeChanged {
+			r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonUserStopped)
+			if curNode != "" {
+				box.Status.NodeName = curNode
+			}
+			openSegmentWithLegacy(box, now, curRes, legacyMax)
+		}
+	}
+
 	switch box.Status.Phase {
 	case devpilotv1alpha1.PhaseRunning:
-		if openUsageSegment(box) == nil {
-			openSegmentWithLegacy(box, now, r.segmentResourcesWithPod(ctx, box, pod), legacyMax)
-		}
+		ensureRunningSegment()
 	case devpilotv1alpha1.PhaseStopped:
 		reason := devpilotv1alpha1.EndReasonUserStopped
 		switch box.Status.StopReason {
@@ -74,20 +144,29 @@ func (r *DevBoxReconciler) settleMeteringWithPod(
 		case devpilotv1alpha1.StopReasonScheduled:
 			reason = devpilotv1alpha1.EndReasonScheduled
 		}
-		r.closeMeteringSegment(box, now, reason)
+		r.closeMeteringSegment(ctx, box, now, reason)
 	case devpilotv1alpha1.PhaseFailed:
-		r.closeMeteringSegment(box, now, devpilotv1alpha1.EndReasonNodeFailure)
+		// Never close metering while a workload Pod is still Running (for
+		// example when a live spec update failed validation without stopping
+		// the running container).
+		if isPodLiveRunning(pod) {
+			ensureRunningSegment()
+			return
+		}
+		r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonNodeFailure)
 	case devpilotv1alpha1.PhasePending, devpilotv1alpha1.PhaseStarting, devpilotv1alpha1.PhaseStopping:
 	}
 }
 
 // closeMeteringSegment closes the active usage segment using the reconciler's
-// configured outbox and legacy mirror settings.
+// configured outbox and legacy mirror settings. Metric counters are deferred
+// into ctx's meteringDeltaCollector (if present) so they are only recorded once
+// the status patch succeeds.
 func (r *DevBoxReconciler) closeMeteringSegment(
-	box *devpilotv1alpha1.DevBox, now time.Time, reason devpilotv1alpha1.SegmentEndReason,
+	ctx context.Context, box *devpilotv1alpha1.DevBox, now time.Time, reason devpilotv1alpha1.SegmentEndReason,
 ) {
 	enqueuePending := r.MeteringDispatcher != nil && r.MeteringDispatcher.Enabled()
-	closeSegmentWithOptions(
+	delta := closeSegmentWithOptions(
 		box,
 		now,
 		reason,
@@ -95,6 +174,16 @@ func (r *DevBoxReconciler) closeMeteringSegment(
 		r.Config.EffectiveMeteringPendingMax(),
 		r.Config.EffectiveMeteringLegacySegmentsMax(),
 	)
+	if c := meteringCollectorFromContext(ctx); c != nil {
+		c.record(delta)
+		return
+	}
+	if delta.seconds > 0 {
+		RecordMeteringUsage(box.Namespace, delta.reason, delta.seconds)
+	}
+	if delta.dropped > 0 {
+		RecordMeteringDropped(box.Namespace, delta.dropped)
+	}
 }
 
 // migrateLegacySegments upgrades DevBox objects populated by older controller
@@ -237,10 +326,10 @@ func closeSegmentWithOptions(
 	enqueuePending bool,
 	pendingMax int,
 	legacyMax int,
-) {
+) meteringCloseDelta {
 	current := openUsageSegment(box)
 	if current == nil {
-		return
+		return meteringCloseDelta{}
 	}
 	closed := *current.DeepCopy()
 	end := now.UTC()
@@ -254,17 +343,18 @@ func closeSegmentWithOptions(
 	closed.DurationSeconds = int64(seconds)
 	closed.EndReason = reason
 
+	delta := meteringCloseDelta{reason: reason}
 	if closed.ID > box.Status.LastSegmentID {
 		box.Status.LastSegmentID = closed.ID
 	}
 	if closed.DurationSeconds > 0 {
 		box.Status.TotalUsageSeconds += closed.DurationSeconds
-		RecordMeteringUsage(box.Namespace, reason, closed.DurationSeconds)
+		delta.seconds = closed.DurationSeconds
 	}
 	box.Status.ActiveSegment = nil
 
 	if enqueuePending {
-		appendPendingSegment(box, closed, pendingMax)
+		delta.dropped = appendPendingSegment(box, closed, pendingMax)
 	}
 
 	if legacyMax > 0 {
@@ -274,9 +364,10 @@ func closeSegmentWithOptions(
 		box.Status.Segments = nil
 		box.Status.ArchivedUsageSeconds = 0
 	}
+	return delta
 }
 
-func appendPendingSegment(box *devpilotv1alpha1.DevBox, closed devpilotv1alpha1.UsageSegment, pendingMax int) {
+func appendPendingSegment(box *devpilotv1alpha1.DevBox, closed devpilotv1alpha1.UsageSegment, pendingMax int) int {
 	if pendingMax <= 0 {
 		pendingMax = defaultPendingSegmentsMax
 	}
@@ -285,14 +376,15 @@ func appendPendingSegment(box *devpilotv1alpha1.DevBox, closed devpilotv1alpha1.
 	}
 	for _, existing := range box.Status.PendingSegments {
 		if existing.ID == closed.ID {
-			return
+			return 0
 		}
 	}
 	box.Status.PendingSegments = append(box.Status.PendingSegments, closed)
 	if over := len(box.Status.PendingSegments) - pendingMax; over > 0 {
 		box.Status.PendingSegments = append([]devpilotv1alpha1.UsageSegment(nil), box.Status.PendingSegments[over:]...)
-		RecordMeteringDropped(box.Namespace, over)
+		return over
 	}
+	return 0
 }
 
 func upsertLegacySegment(box *devpilotv1alpha1.DevBox, closed devpilotv1alpha1.UsageSegment) {

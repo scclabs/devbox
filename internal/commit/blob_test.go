@@ -1046,3 +1046,40 @@ func TestRegistryUploaderPropagatesAllowedInternalHosts(t *testing.T) {
 		t.Fatal("expected unlisted internal IP redirect to be rejected")
 	}
 }
+
+type boundaryEOFLayer struct {
+	v1.Layer
+	data     []byte
+	opens    atomic.Int32
+	eofOnTry int32
+}
+
+func (l *boundaryEOFLayer) Size() (int64, error) { return int64(len(l.data)), nil }
+func (l *boundaryEOFLayer) Compressed() (io.ReadCloser, error) {
+	n := l.opens.Add(1)
+	if n <= l.eofOnTry {
+		// Return exactly 0 bytes (io.EOF) on first attempt to simulate a clean
+		// premature upstream close right at a chunk boundary.
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(l.data)), nil
+}
+
+func TestReadChunkWithRetryRetriesBoundaryEOF(t *testing.T) {
+	fake := newFakeRegistry()
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	payload := bytes.Repeat([]byte("b"), 2048)
+	base := layerOf(t, payload)
+	layer := &boundaryEOFLayer{Layer: base, data: payload, eofOnTry: 1}
+
+	u := uploaderFor(1024)
+	u.ReadRetryBackoff = -1
+	if err := u.Upload(context.Background(), server.Listener.Addr().String()+"/repo", layer); err != nil {
+		t.Fatalf("Upload after boundary io.EOF failed: %v", err)
+	}
+	if got := layer.opens.Load(); got < 2 {
+		t.Fatalf("expected reopen retry on premature io.EOF, opens=%d", got)
+	}
+}

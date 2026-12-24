@@ -357,6 +357,24 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 		return ctrl.Result{}, fmt.Errorf("delete Docker disk %s: %w", dockerPVCName, err)
 	}
 
+	// Wait until both the root disk PVC and Docker data disk PVC have fully
+	// disappeared (including kubernetes.io/pvc-protection finalizer removal)
+	// before transitioning the DevBox to Pending so DevBoxReconciler never
+	// attaches a fresh Pod to a Terminating old PVC.
+	for _, checkPVCName := range []string{pvcName, dockerPVCName} {
+		if checkPVCName == "" {
+			continue
+		}
+		check := &corev1.PersistentVolumeClaim{}
+		if getErr := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: checkPVCName}, check); getErr == nil {
+			op.Status.Message = fmt.Sprintf("Waiting for disk %s of devbox %s to terminate", checkPVCName, box.Name)
+			r.setOperationCondition(op, metav1.ConditionFalse, "WaitingForPVCDelete", op.Status.Message)
+			return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
+		} else if !isNotFound(getErr) {
+			return ctrl.Result{}, fmt.Errorf("re-check deleted disk %s: %w", checkPVCName, getErr)
+		}
+	}
+
 	if err := r.patchDevBoxStatusWithRetry(ctx, box, func(target *devpilotv1alpha1.DevBox) {
 		target.Status.ActiveImage = ""
 		target.Status.ActiveImageDigest = ""
@@ -410,8 +428,33 @@ func (r *DevBoxOperationReconciler) executeRebase(
 		r.failOperation(op, reasonImageRegistryForbidden, err.Error())
 		return ctrl.Result{}, nil
 	}
-	if err := r.markOperationRunning(ctx, original, op, box); err != nil {
-		return ctrl.Result{}, err
+	alreadyApplying := op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning
+	if alreadyApplying {
+		// Retry idempotency: if a previous reconcile already initiated the
+		// rebase (and either a post-StartTime Pod is already running/adopted
+		// targetImage, or PendingRebaseImage is already set with no old Pod
+		// left to delete), complete the operation without re-arming
+		// PendingRebaseImage or deleting the new Pod (which would double-wipe upper/).
+		pod, podErr := findDevBoxPod(ctx, r.reader(), box)
+		if podErr != nil {
+			return ctrl.Result{}, fmt.Errorf("check devbox %s pod during rebase retry: %w", box.Name, podErr)
+		}
+		if box.Status.PendingRebaseImage == "" && box.Status.ActiveImage == targetImage {
+			if pod == nil || op.Status.StartTime == nil || !pod.CreationTimestamp.Before(op.Status.StartTime) {
+				r.succeedOperation(op, fmt.Sprintf("Scheduled root disk rebase of devbox %s onto %s", box.Name, targetImage))
+				return ctrl.Result{}, nil
+			}
+		}
+		if box.Status.PendingRebaseImage == targetImage {
+			if pod == nil || (op.Status.StartTime != nil && pod.CreationTimestamp.After(op.Status.StartTime.Time)) {
+				r.succeedOperation(op, fmt.Sprintf("Scheduled root disk rebase of devbox %s onto %s", box.Name, targetImage))
+				return ctrl.Result{}, nil
+			}
+		}
+	} else {
+		if err := r.markOperationRunning(ctx, original, op, box); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// Persist PendingRebaseImage BEFORE deleting the running Pod so the

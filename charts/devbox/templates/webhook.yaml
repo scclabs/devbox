@@ -5,8 +5,8 @@
 {{- $cm := (.Values.webhook.certManager) | default dict }}
 {{- $cmEnabled := eq (toString $cm.enabled) "true" }}
 {{- $cmIssuer := $cm.issuerRef | default dict }}
-{{- if and $cmEnabled (not $cmIssuer.name) }}
-{{- fail "webhook.certManager.issuerRef.name is required when webhook.certManager.enabled is true" }}
+{{- if and $cmEnabled (not $cmIssuer.name) (not $cm.certificateName) }}
+{{- fail "webhook.certManager.issuerRef.name (or an existing webhook.certManager.certificateName) is required when webhook.certManager.enabled is true" }}
 {{- end }}
 {{- $certName := default (printf "%s-serving-cert" $fullname) $cm.certificateName }}
 {{- $failurePolicy := default "Fail" .Values.webhook.failurePolicy }}

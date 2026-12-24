@@ -153,6 +153,9 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 	if !isOwnedByDevBox(pvc, box) {
 		return nil, fmt.Errorf("%w: persistentvolumeclaim %s/%s", errResourceNotOwned, pvc.Namespace, pvc.Name)
 	}
+	if !pvc.DeletionTimestamp.IsZero() {
+		return nil, errRootDiskRestoreInProgress
+	}
 	if specSC := strings.TrimSpace(box.Spec.RootDisk.StorageClassName); specSC != "" &&
 		pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != specSC {
 		return nil, fmt.Errorf("root disk %s uses storage class %q but the spec requires %q; "+
@@ -191,7 +194,9 @@ func hasActiveRestoreOperation(
 	}
 	for i := range list.Items {
 		op := &list.Items[i]
-		if op.Spec.DevBoxName != box.Name || op.Spec.Type != devpilotv1alpha1.OperationTypeRestoreRootDisk {
+		if op.Spec.DevBoxName != box.Name ||
+			(op.Spec.Type != devpilotv1alpha1.OperationTypeRestoreRootDisk &&
+				op.Spec.Type != devpilotv1alpha1.OperationTypeResetRootDisk) {
 			continue
 		}
 		if !op.DeletionTimestamp.IsZero() {
@@ -371,6 +376,9 @@ func (r *DevBoxReconciler) ensureDockerDisk(
 	if !isOwnedByDevBox(pvc, box) {
 		return nil, fmt.Errorf("%w: persistentvolumeclaim %s/%s", errResourceNotOwned, pvc.Namespace, pvc.Name)
 	}
+	if !pvc.DeletionTimestamp.IsZero() {
+		return nil, errRootDiskRestoreInProgress
+	}
 	if specSC := strings.TrimSpace(box.Spec.Docker.DataDisk.StorageClassName); specSC != "" &&
 		pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != specSC {
 		return nil, fmt.Errorf("docker disk %s uses storage class %q but the spec requires %q; "+
@@ -426,11 +434,23 @@ func (r *DevBoxReconciler) dockerDiskPVC(
 }
 
 // effectiveImagePullSecrets merges spec.imagePullSecrets with the operator's
-// RegistrySecret (when configured) in order without duplicates, defensively
-// filtering out any operator-managed Secrets from spec.imagePullSecrets.
+// RegistrySecret (when configured and authorized for box.Spec.Image) in order
+// without duplicates, defensively filtering out any operator-managed Secrets.
 func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *devpilotv1alpha1.DevBox) []corev1.LocalObjectReference {
 	if box == nil {
 		return nil
+	}
+	return r.effectiveImagePullSecretsForImage(ctx, box, box.Spec.Image)
+}
+
+func (r *DevBoxReconciler) effectiveImagePullSecretsForImage(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, targetImage string,
+) []corev1.LocalObjectReference {
+	if box == nil {
+		return nil
+	}
+	if strings.TrimSpace(targetImage) == "" {
+		targetImage = box.Spec.Image
 	}
 	seen := make(map[string]struct{}, len(box.Spec.ImagePullSecrets)+1)
 	out := make([]corev1.LocalObjectReference, 0, len(box.Spec.ImagePullSecrets)+1)
@@ -448,7 +468,8 @@ func (r *DevBoxReconciler) effectiveImagePullSecrets(ctx context.Context, box *d
 		seen[secName] = struct{}{}
 		out = append(out, corev1.LocalObjectReference{Name: secName})
 	}
-	if regSecret := r.Config.RegistrySecret; regSecret != "" && r.reader() != nil {
+	if regSecret := r.Config.RegistrySecret; regSecret != "" && r.reader() != nil &&
+		r.allowOperatorRegistrySecretForImage(box.Namespace, targetImage) {
 		if _, dup := seen[regSecret]; !dup {
 			sec := &corev1.Secret{}
 			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: regSecret}, sec); err == nil {
@@ -564,7 +585,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 		annotations[devpilotv1alpha1.AnnotationResViewSingleProcessOOM] = annotationValueTrue
 	}
 
-	pullSecrets := r.effectiveImagePullSecrets(ctx, box)
+	pullSecrets := r.effectiveImagePullSecretsForImage(ctx, box, info.ImageRef)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        box.Name + PodSuffix,
@@ -810,6 +831,20 @@ func (r *DevBoxReconciler) validateExtraVolumes(ctx context.Context, box *devpil
 			}
 			if err := r.validateManagedSecretRef(ctx, box.Namespace, secName, fmt.Sprintf("volume %q", extra.Name), "spec.volumes"); err != nil {
 				return err
+			}
+		}
+		if extra.EmptyDir != nil {
+			switch extra.EmptyDir.Medium {
+			case corev1.StorageMediumDefault:
+				if extra.EmptyDir.SizeLimit != nil && extra.EmptyDir.SizeLimit.Sign() < 0 {
+					return fmt.Errorf("volume %q emptyDir.sizeLimit must be non-negative", extra.Name)
+				}
+			case corev1.StorageMediumMemory:
+				if extra.EmptyDir.SizeLimit == nil || extra.EmptyDir.SizeLimit.Sign() <= 0 {
+					return fmt.Errorf("volume %q emptyDir.sizeLimit must be positive when medium is Memory", extra.Name)
+				}
+			default:
+				return fmt.Errorf("volume %q emptyDir.medium %q is forbidden (only default or Memory is allowed)", extra.Name, extra.EmptyDir.Medium)
 			}
 		}
 	}

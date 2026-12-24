@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -163,15 +164,21 @@ func (r *DevBoxReconciler) recordRVFence(box *devpilotv1alpha1.DevBox) {
 	if r == nil || box == nil || box.ResourceVersion == "" {
 		return
 	}
+	now := timeNow()
 	entry := rvFenceEntry{
 		rv:        box.ResourceVersion,
-		expiresAt: timeNow().Add(rvFenceTTL),
+		expiresAt: now.Add(rvFenceTTL),
 	}
 	if n, err := strconv.ParseUint(box.ResourceVersion, 10, 64); err == nil {
 		entry.rvNum = n
 		entry.hasNum = true
 	}
-	r.rvFenceCache().Set(client.ObjectKeyFromObject(box), entry)
+	r.rvFenceCache().Update(client.ObjectKeyFromObject(box), func(prev rvFenceEntry, exists bool) (rvFenceEntry, bool) {
+		if exists && !now.After(prev.expiresAt) && prev.hasNum && entry.hasNum && entry.rvNum < prev.rvNum {
+			return prev, false
+		}
+		return entry, true
+	})
 }
 
 func (r *DevBoxReconciler) rvFenceStale(key types.NamespacedName, gotRV string) bool {
@@ -250,23 +257,11 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, r.handleDeletion(ctx, req.NamespacedName, box)
 	}
 
+	ctx, meteringDeltas := withMeteringCollector(ctx)
+
 	effective, err := ResolveEffectiveDevBox(ctx, r.Client, box)
 	if err != nil {
-		if isNotFound(err) {
-			if finErr := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); finErr != nil {
-				return ctrl.Result{}, finErr
-			}
-			original := box.DeepCopy()
-			r.setFailed(ctx, box, reasonTemplateNotFound, err)
-			r.settleMetering(ctx, box, timeNow())
-			if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			if len(box.Status.PendingSegments) > 0 {
-				r.MeteringDispatcher.Enqueue(req.NamespacedName)
-			}
-		}
-		return ctrl.Result{}, err
+		return r.handleTemplateResolutionError(ctx, req.NamespacedName, box, meteringDeltas, err)
 	}
 	if err := r.reconcileDeletionProtectionFinalizer(ctx, box, effective); err != nil {
 		return ctrl.Result{}, err
@@ -280,11 +275,17 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	result, pod, err := r.reconcileLifecycle(ctx, effective)
 	log.V(1).Info("Reconciled DevBox", "phase", effective.Status.Phase, "desiredState", effective.Spec.DesiredState)
+	if pod == nil && effective.Status.Phase == devpilotv1alpha1.PhaseFailed {
+		if livePod, podErr := r.currentPod(ctx, effective); podErr == nil {
+			pod = livePod
+		}
+	}
 
 	// The ledger is settled first, after the lifecycle wrote the phase: a segment
 	// opens as soon as the devbox is Running, so the idle check below judges the
 	// current run rather than an empty ledger, and a segment closes in the same
-	// status patch that moves the devbox to Stopped or Failed.
+	// status patch that moves the devbox to Stopped or Failed (unless a live Pod
+	// is still running).
 	now := timeNow()
 	released := false
 	r.settleMeteringWithPod(ctx, effective, pod, now)
@@ -297,7 +298,7 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if idleErr != nil {
 		err = errors.Join(err, idleErr)
 	} else if !idleStopped {
-		schedChanged, schedErr := r.ReconcileLifecycleLimitsAndSchedule(ctx, effective, now)
+		schedChanged, schedErr := r.reconcileLifecycleLimitsAndScheduleWithPod(ctx, effective, pod, now)
 		if schedErr != nil {
 			err = errors.Join(err, schedErr)
 		} else if !schedChanged {
@@ -319,18 +320,28 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	} else {
 		r.DiagnosticsPool.Forget(req.NamespacedName)
 	}
-	setEarlierRequeue(&result, AutomationWake(effective, now, r.Config))
+	setEarlierRequeue(&result, automationWakeWithPod(effective, pod, now, r.Config))
 
 	if released {
 		// Record the closed segment and release message before persisting
 		// status so an incomplete release still leaves an accurate audit trail.
-		r.closeMeteringSegment(effective, now, devpilotv1alpha1.EndReasonReleased)
+		r.closeMeteringSegment(ctx, effective, now, devpilotv1alpha1.EndReasonReleased)
 		effective.Status.Message = "The devbox was not started within its retention window and is released"
 	}
 
 	syncEffectiveToBox(box, effective)
 	if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
 		return result, statusErr
+	}
+	meteringDeltas.flush(box.Namespace)
+	// Clear the one-shot overlay-nri reset annotation on the live running Pod
+	// strictly AFTER PendingRebaseImage == "" is durable in etcd so a status
+	// patch failure can never trigger a second destructive --rebase wipe.
+	if box.Status.PendingRebaseImage == "" && isPodLiveRunning(pod) &&
+		pod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] != "" {
+		if clearErr := r.clearOverlayResetAnnotation(ctx, pod); clearErr != nil {
+			err = errors.Join(err, clearErr)
+		}
 	}
 	if released {
 		if flushErr := r.MeteringDispatcher.FlushBox(ctx, box); flushErr != nil {
@@ -346,6 +357,34 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	return result, err
 }
 
+func (r *DevBoxReconciler) handleTemplateResolutionError(
+	ctx context.Context,
+	key types.NamespacedName,
+	box *devpilotv1alpha1.DevBox,
+	meteringDeltas *meteringDeltaCollector,
+	err error,
+) (ctrl.Result, error) {
+	if !isNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	if finErr := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); finErr != nil {
+		return ctrl.Result{}, finErr
+	}
+	original := box.DeepCopy()
+	now := timeNow()
+	pod, _ := r.currentPod(ctx, box)
+	r.setFailed(ctx, box, reasonTemplateNotFound, err)
+	r.settleMeteringWithPod(ctx, box, pod, now)
+	if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
+		return ctrl.Result{}, statusErr
+	}
+	meteringDeltas.flush(box.Namespace)
+	if len(box.Status.PendingSegments) > 0 {
+		r.MeteringDispatcher.Enqueue(key)
+	}
+	return ctrl.Result{}, err
+}
+
 func (r *DevBoxReconciler) handleDeletion(
 	ctx context.Context,
 	key types.NamespacedName,
@@ -353,8 +392,34 @@ func (r *DevBoxReconciler) handleDeletion(
 ) error {
 	r.DiagnosticsPool.Forget(key)
 	r.clearSSHSecretCache(box)
+	r.clearPortAuthSecretCache(box)
+
+	// If deletion protection is active and our finalizer is holding deletion,
+	// do not close metering or emit EndReasonReleased while the DevBox remains alive.
+	if controllerutil.ContainsFinalizer(box, DeletionProtectionFinalizer) {
+		protected, err := r.isDeletionProtected(ctx, box, nil)
+		if err != nil {
+			return err
+		}
+		if protected {
+			return nil
+		}
+	}
+
+	ctx, meteringDeltas := withMeteringCollector(ctx)
+	original := box.DeepCopy()
 	if openUsageSegment(box) != nil {
-		r.closeMeteringSegment(box, timeNow(), devpilotv1alpha1.EndReasonReleased)
+		r.closeMeteringSegment(ctx, box, timeNow(), devpilotv1alpha1.EndReasonReleased)
+	}
+	if len(box.Finalizers) > 0 {
+		box.Status.Message = "Deleting devbox resources"
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Terminating", box.Status.Message)
+		if err := r.patchStatus(ctx, original, box); err != nil && !isNotFound(err) {
+			return err
+		}
+		meteringDeltas.flush(box.Namespace)
+	} else {
+		meteringDeltas.flush(box.Namespace)
 	}
 	if len(box.Status.PendingSegments) > 0 {
 		if flushErr := r.MeteringDispatcher.FlushBox(ctx, box); flushErr != nil {
@@ -363,14 +428,6 @@ func (r *DevBoxReconciler) handleDeletion(
 	}
 	if err := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); err != nil {
 		return err
-	}
-	if len(box.Finalizers) > 0 {
-		original := box.DeepCopy()
-		box.Status.Message = "Deleting devbox resources"
-		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Terminating", box.Status.Message)
-		if err := r.patchStatus(ctx, original, box); err != nil && !isNotFound(err) {
-			return err
-		}
 	}
 	// The pod and the claim carry owner references, so garbage collection
 	// releases the disk without help from the controller.
@@ -423,6 +480,9 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	}
 	if dockerPersistent(box) && r.Config.EnableDocker {
 		if err := r.reconcileDockerDisk(ctx, box, pvc); err != nil {
+			if errors.Is(err, errRootDiskRestoreInProgress) {
+				return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil, nil
+			}
 			if errors.Is(err, errResourceNotOwned) {
 				r.setFailed(ctx, box, reasonResourceConflict, err)
 				return ctrl.Result{}, nil, nil
@@ -532,6 +592,7 @@ func (r *DevBoxReconciler) reconcileDockerDisk(
 func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	r.clearSSHSecretCache(box)
+	r.clearPortAuthSecretCache(box)
 
 	if err := r.deletePrepullPod(ctx, box); err != nil {
 		return ctrl.Result{}, err
@@ -650,7 +711,7 @@ func (r *DevBoxReconciler) handlePreemption(ctx context.Context, box *devpilotv1
 		}
 	}
 	if podStillAlive {
-		r.markPreempting(box, "Preempted", message, timeNow())
+		r.markPreempting(ctx, box, "Preempted", message, timeNow())
 	} else {
 		r.markPreempted(box, "Preempted", message)
 	}
@@ -720,7 +781,7 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	box.Status.StopReason = devpilotv1alpha1.StopReasonNone
 	r.clearCondition(box, ConditionPreempted)
 
-	if blocked, err := r.checkRunningPreconditions(ctx, box); blocked || err != nil {
+	if blocked, err := r.checkRunningPreconditions(ctx, box, pod); blocked || err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -739,6 +800,9 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	info, err := r.resolveImage(ctx, box)
 	if err != nil {
 		if errors.Is(err, errImageRegistryForbidden) {
+			if err := r.deleteForbiddenRunningPod(ctx, pod); err != nil {
+				return ctrl.Result{}, err
+			}
 			r.setFailed(ctx, box, reasonImageRegistryForbidden, err)
 			return ctrl.Result{}, nil
 		}
@@ -793,8 +857,21 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 	return r.observePod(ctx, box, pod, info)
 }
 
-func (r *DevBoxReconciler) checkRunningPreconditions(ctx context.Context, box *devpilotv1alpha1.DevBox) (bool, error) {
+func (r *DevBoxReconciler) deleteForbiddenRunningPod(ctx context.Context, pod *corev1.Pod) error {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1DeleteBackground)); err != nil && !isNotFound(err) {
+		return fmt.Errorf("delete forbidden pod %s: %w", pod.Name, err)
+	}
+	return nil
+}
+
+func (r *DevBoxReconciler) checkRunningPreconditions(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (bool, error) {
 	if dockerEnabled(box) && !r.Config.EnableDocker {
+		if err := r.deleteForbiddenRunningPod(ctx, pod); err != nil {
+			return true, err
+		}
 		if err := r.deletePrepullPod(ctx, box); err != nil {
 			return true, err
 		}
@@ -802,6 +879,9 @@ func (r *DevBoxReconciler) checkRunningPreconditions(ctx context.Context, box *d
 		return true, nil
 	}
 	if box.Spec.KubernetesAccess != nil && !r.Config.EnableKubernetesAccess {
+		if err := r.deleteForbiddenRunningPod(ctx, pod); err != nil {
+			return true, err
+		}
 		if err := r.deletePrepullPod(ctx, box); err != nil {
 			return true, err
 		}
@@ -812,7 +892,13 @@ func (r *DevBoxReconciler) checkRunningPreconditions(ctx context.Context, box *d
 	if candidateImage == "" {
 		candidateImage = box.Spec.Image
 	}
+	if candidateImage == "" {
+		candidateImage = box.Status.ActiveImage
+	}
 	if err := validateImageAllowed(r.Config, candidateImage); err != nil {
+		if delErr := r.deleteForbiddenRunningPod(ctx, pod); delErr != nil {
+			return true, delErr
+		}
 		if delErr := r.deletePrepullPod(ctx, box); delErr != nil {
 			return true, delErr
 		}
@@ -1011,7 +1097,7 @@ func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *de
 	arch := targetArchForSelector(r.Config, r.effectiveNodeSelectors(box))
 	pullImage, mirrored := r.mirrorImageForBox(ctx, box, image)
 	keychainFn := func() authn.Keychain {
-		return r.imageKeychain(ctx, box)
+		return r.imageKeychainForImage(ctx, box, image)
 	}
 	info, err := resolveWithOptions(
 		ctx,
@@ -1169,32 +1255,58 @@ func (r *DevBoxReconciler) consumeRebase(
 	if err := r.Patch(ctx, live, client.MergeFrom(before)); err != nil {
 		return fmt.Errorf("adopt the rebased base image %s: %w", pending, err)
 	}
-	// Clear the one-shot overlay-nri reset annotation on the live running Pod so
-	// an in-place container restart (e.g. vertical resize or node runtime recovery)
-	// never wipes user changes written after rebase adoption.
-	if pod != nil && pod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] != "" {
-		livePod := &corev1.Pod{}
-		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(pod), livePod); err == nil &&
-			livePod.DeletionTimestamp.IsZero() &&
-			livePod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] != "" {
-			beforePod := livePod.DeepCopy()
-			delete(livePod.Annotations, devpilotv1alpha1.AnnotationOverlayReset)
-			if patchErr := r.Patch(ctx, livePod, client.MergeFrom(beforePod)); patchErr != nil && !isNotFound(patchErr) {
-				return fmt.Errorf("clear overlay reset annotation on pod %s after rebase: %w", livePod.Name, patchErr)
-			}
-			delete(pod.Annotations, devpilotv1alpha1.AnnotationOverlayReset)
-		}
+	// Persist the cleared PendingRebaseImage and updated digest/count BEFORE
+	// stripping the one-shot overlay-nri reset annotation from the live Pod so a
+	// transient status patch failure can never trigger a second destructive wipe.
+	beforeStatus := live.DeepCopy()
+	live.Status.ActiveImage = info.ImageRef
+	live.Status.ActiveImageDigest = info.Digest
+	if live.Status.PendingRebaseImage != "" {
+		live.Status.RebaseCount++
+	}
+	live.Status.PendingRebaseImage = ""
+	if err := r.Status().Patch(ctx, live, client.MergeFrom(beforeStatus)); err != nil {
+		return fmt.Errorf("clear pendingRebaseImage on devbox %s after rebase adoption: %w", box.Name, err)
 	}
 	box.Spec.Image = live.Spec.Image
 	box.Generation = live.Generation
 	box.ResourceVersion = live.ResourceVersion
 	r.recordRVFence(box)
-	box.Status.ActiveImage = info.ImageRef
-	box.Status.ActiveImageDigest = info.Digest
-	box.Status.RebaseCount++
+	box.Status.ActiveImage = live.Status.ActiveImage
+	box.Status.ActiveImageDigest = live.Status.ActiveImageDigest
+	box.Status.RebaseCount = live.Status.RebaseCount
 	box.Status.PendingRebaseImage = ""
+	if err := r.clearOverlayResetAnnotation(ctx, pod); err != nil {
+		return err
+	}
 	logf.FromContext(ctx).Info("Rebased the root disk",
 		"image", info.ImageRef, "digest", info.Digest, "rebaseCount", box.Status.RebaseCount)
+	return nil
+}
+
+// clearOverlayResetAnnotation removes the one-shot overlay-nri reset annotation
+// from a running Pod after PendingRebaseImage has been durably cleared in etcd,
+// so an in-place container restart never wipes user changes written after rebase.
+func (r *DevBoxReconciler) clearOverlayResetAnnotation(ctx context.Context, pod *corev1.Pod) error {
+	if pod == nil || pod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] == "" {
+		return nil
+	}
+	livePod := &corev1.Pod{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(pod), livePod); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("read pod %s before clearing overlay reset annotation: %w", pod.Name, err)
+	}
+	if !livePod.DeletionTimestamp.IsZero() || livePod.Annotations[devpilotv1alpha1.AnnotationOverlayReset] == "" {
+		return nil
+	}
+	beforePod := livePod.DeepCopy()
+	delete(livePod.Annotations, devpilotv1alpha1.AnnotationOverlayReset)
+	if patchErr := r.Patch(ctx, livePod, client.MergeFrom(beforePod)); patchErr != nil && !isNotFound(patchErr) {
+		return fmt.Errorf("clear overlay reset annotation on pod %s after rebase: %w", livePod.Name, patchErr)
+	}
+	delete(pod.Annotations, devpilotv1alpha1.AnnotationOverlayReset)
 	return nil
 }
 

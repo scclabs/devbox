@@ -143,10 +143,11 @@ type WakeServer struct {
 	boxLimit  *lruRateLimiter
 	wakeGroup inFlightGroup[wakeTriggerResult]
 
-	scopedMu     sync.Mutex
-	scopedTokens map[string]string
-	scopedLoaded bool
-	scopedReadAt time.Time
+	scopedMu       sync.Mutex
+	scopedTokens   map[string]string
+	scopedLoaded   bool
+	scopedReadAt   time.Time
+	scopedErrUntil time.Time
 
 	watchMu       sync.Mutex
 	watchAttached bool
@@ -712,8 +713,12 @@ func (s *WakeServer) scopedTokensFor(ctx context.Context) map[string]string {
 	if ttl == 0 {
 		ttl = defaultScopedTokensRefreshInterval
 	}
-	if s.scopedLoaded && ttl > 0 && time.Since(s.scopedReadAt) < ttl {
+	now := time.Now()
+	if s.scopedLoaded && ttl > 0 && now.Sub(s.scopedReadAt) < ttl {
 		return s.scopedTokens
+	}
+	if !s.scopedLoaded && ttl > 0 && now.Before(s.scopedErrUntil) {
+		return nil
 	}
 
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wakeScopedTokensReadTimeout)
@@ -724,11 +729,23 @@ func (s *WakeServer) scopedTokensFor(ctx context.Context) map[string]string {
 			"secret", strings.TrimSpace(s.ScopedTokensSecretName),
 			"secretNamespace", strings.TrimSpace(s.ScopedTokensSecretNamespace),
 		)
-		tokens = nil
+		s.scopedTokens = nil
+		if apierrors.IsNotFound(err) {
+			s.scopedLoaded = true
+			s.scopedReadAt = time.Now()
+			s.scopedErrUntil = time.Time{}
+		} else {
+			// Fail closed on transient API errors without caching the outage for
+			// the full 30s refresh interval; retry after a brief backoff.
+			s.scopedLoaded = false
+			s.scopedErrUntil = time.Now().Add(2 * time.Second)
+		}
+		return nil
 	}
 	s.scopedTokens = tokens
 	s.scopedLoaded = true
-	s.scopedReadAt = timeNow()
+	s.scopedReadAt = time.Now()
+	s.scopedErrUntil = time.Time{}
 	return tokens
 }
 
@@ -1226,13 +1243,33 @@ func (s *WakeServer) handleHTTPWake(w http.ResponseWriter, req *http.Request, ta
 
 	key := client.ObjectKey{Namespace: target.Namespace, Name: target.Name}
 	if isBackgroundBrowserRequest(req) {
-		// Allow through only if the DevBox is already Ready (route switch race);
-		// otherwise reject without waking so idle tabs (e.g. JupyterLab polling
-		// /api/sessions or WS reconnects) never wake a stopped instance.
+		// Allow through only if auto-wake is enabled AND the DevBox is already
+		// Ready (route switch race); otherwise reject without waking so idle
+		// tabs never wake a stopped instance and callers cannot bypass
+		// autoWake: false via Sec-Fetch-Mode headers.
 		cur := &devpilotv1alpha1.DevBox{}
-		if getErr := s.Client.Get(req.Context(), key, cur); getErr == nil && isDevBoxReady(cur) {
-			s.proxyToBackend(w, req, target, cur)
-			return
+		if getErr := s.Client.Get(req.Context(), key, cur); getErr == nil {
+			allowed, authErr := isAutoWakeAllowed(req.Context(), s.Client, cur)
+			if authErr != nil {
+				writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
+					Namespace: target.Namespace,
+					Name:      target.Name,
+					Message:   "failed to verify auto-wake policy; retry shortly",
+				})
+				return
+			}
+			if !allowed {
+				writeWakeJSON(w, http.StatusForbidden, WakeResponse{
+					Namespace: target.Namespace,
+					Name:      target.Name,
+					Message:   "auto-wake is disabled for this devbox",
+				})
+				return
+			}
+			if isDevBoxReady(cur) {
+				s.proxyToBackend(w, req, target, cur)
+				return
+			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeWakeJSON(w, http.StatusServiceUnavailable, WakeResponse{
@@ -1301,7 +1338,6 @@ func (s *WakeServer) handleHTTPWake(w http.ResponseWriter, req *http.Request, ta
 	sem := s.semaphore()
 	select {
 	case sem <- struct{}{}:
-		defer func() { <-sem }()
 	default:
 		writeWakeJSON(w, http.StatusTooManyRequests, WakeResponse{
 			Namespace: target.Namespace,
@@ -1312,6 +1348,10 @@ func (s *WakeServer) handleHTTPWake(w http.ResponseWriter, req *http.Request, ta
 	}
 
 	statusCode, fresh, msg := s.waitForDevBoxReadyResult(req.Context(), key, res.box, res.targetGen, defaultWakeTimeout)
+	// Release the wake concurrency slot as soon as waiting finishes so
+	// long-lived proxied HTTP streams / WebSockets cannot exhaust the global
+	// wake semaphore.
+	<-sem
 	if statusCode == http.StatusOK && fresh != nil {
 		s.proxyToBackend(w, req, target, fresh)
 		return
@@ -1354,11 +1394,17 @@ func (s *WakeServer) proxyToBackend(w http.ResponseWriter, req *http.Request, ta
 	}
 
 	origHost := req.Host
+	stripWakeAuth := s.credentialsConfigured()
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
 			pr.Out.Host = origHost
+			if stripWakeAuth {
+				// Strip the gateway-injected wake Bearer token before
+				// forwarding into an untrusted tenant DevBox container.
+				pr.Out.Header.Del("Authorization")
+			}
 		},
 		Transport: s.getProxyTransport(),
 		ErrorHandler: func(rw http.ResponseWriter, r *http.Request, proxyErr error) {

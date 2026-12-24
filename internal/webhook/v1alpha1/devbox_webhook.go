@@ -885,7 +885,8 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 	// rebase is the exception: the new image is the digest the commit published
 	// and devbox-init clears upper/ before it runs, so the move is safe.
 	rebase := oldObj.Status.PendingRebaseImage != "" && newObj.Spec.Image == oldObj.Status.PendingRebaseImage
-	if oldObj.Status.ActiveImageDigest != "" && oldObj.Spec.Image != newObj.Spec.Image && !rebase {
+	backfillImage := oldObj.Spec.Image == "" && oldObj.Status.ActiveImage != "" && newObj.Spec.Image == oldObj.Status.ActiveImage
+	if oldObj.Status.ActiveImageDigest != "" && oldObj.Spec.Image != newObj.Spec.Image && !rebase && !backfillImage {
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "image"),
 			fmt.Sprintf("the root disk was created from %s (%s); commit the devbox or run a DevBoxOperation (ResetRootDisk/Rebase) before changing the base image",
 				oldObj.Status.ActiveImage, oldObj.Status.ActiveImageDigest)))
