@@ -37,11 +37,13 @@ helm upgrade --install devbox oci://ghcr.io/scclabs/charts/devbox \
 | `commit.tokenExchangePublicPrefixes` | `[]` | `--commit-token-exchange-public-prefixes`（可选：允许同仓库域基础镜像在 Token Exchange 中附加只读 `:pull` scope 的公共仓库前缀，如 `["cr.example.com/public/"]`） |
 | `commit.resources` | requests `500m/512Mi`、limits `2/2Gi` | `--commit-cpu-*` / `--commit-memory-*`（Commit 构建 Job 资源上下限） |
 | `commit.scratchSizeLimit` | `"64Gi"` | `--commit-scratch-size-limit`（`/scratch` emptyDir 与临时存储上限） |
+| `commit.optimizeResources` / `commit.optimizeScratchSizeLimit` | 空（默认 `1..4` CPU、`1Gi..4Gi` 内存、`128Gi` scratch） | `--commit-optimize-*`（当 `DevBoxCommit.spec.optimizeBaseLayers: true` 转换旧基础层时的资源与暂存盘上限覆盖） |
 | `retention.daysAfterStop` | `15` | `--retention-days-after-stop`，`0` 关闭 |
 | `retention.reclaim` | `delete` | `--retention-reclaim`（`delete` 默认随 DevBox 删除卷；`trash` 需部署外部回收器如 `voltrash`） |
 | `retention.trashLabel` | `""` | `--retention-trash-label`（`reclaim: trash` 时写入 PVC 的标签键；空则默认 `voltrash.scclabs.dev/expire-at`） |
 | `prewarm.namespace` | `""` | `--prewarm-namespace`；空则 Operator 命名空间 |
-| `prepull.threshold` | `20Gi` | `--prepull-threshold`，`0` 关闭 |
+| `prewarm.auto.*` | `enabled: false`、`mirrorOnly: true`、`minSize: "5Gi"`、`maxImages: 15`、`maxConcurrency: 3`、`ttlHoursAfterComplete: 168` | `--auto-prewarm-*`（opt-in 自动 LRU 预热：公开镜像无任何 `imagePullSecrets` 且达到阈值后首次 Running 自动创建集群级 `auto-*` `ImagePrewarm`，不设 `pinImage`，超上限按 `last-used-at` LRU 淘汰） |
+| `prepull.threshold` | `20Gi` | `--prepull-threshold`，`0` 关闭（建议配合镜像加速调低至 `5Gi`） |
 | `defaults.rootDiskStorageClass` | `""` | `--default-root-disk-storage-class`；**建议必填** |
 | `defaults.rootDiskAccessMode` | `"ReadWriteOnce"` | `--root-disk-access-mode`（`ReadWriteOnce` / `ReadWriteOncePod`） |
 | `defaults.snapshotClassByStorageClass` | `{}` | `--registry-default-snapshot-class`（按集群配置 `<storageClass>: <snapshotClass>` 映射；为空时不传递该参数） |
@@ -175,6 +177,8 @@ commit:
 | `--metering-webhook-url` / `--metering-webhook-timeout` / `--metering-webhook-token-file` / `--metering-webhook-hmac-secret-file` | 空 / `5s` / 空 / 空 | Webhook 计量接收地址、请求超时、Bearer Token 文件路径（亦支持环境变量 `DEVBOX_METERING_WEBHOOK_TOKEN`，不提供明文 `--metering-webhook-token` 参数）及 HMAC-SHA256 签名密钥文件路径（亦支持环境变量 `DEVBOX_METERING_WEBHOOK_HMAC_SECRET`） |
 | `--metering-workers` / `--metering-pending-max` / `--metering-legacy-segments-max` | `4` / `8` / `0` | 计量异步投递并发 worker 数、`status.pendingSegments` 有界 Outbox 上限（最大 16）与迁移期废弃 `status.segments` 镜像上限 |
 | `--prewarm-namespace` | 空 | 回退 `DEVBOX_NAMESPACE`，再回退 `devbox-system` |
+| `--auto-prewarm-enabled` / `--auto-prewarm-mirror-only` / `--auto-prewarm-min-size` / `--auto-prewarm-max-images` / `--auto-prewarm-max-concurrency` / `--auto-prewarm-ttl-hours` / `--auto-prewarm-node-selector` / `--auto-prewarm-tolerations` | `false` / `true` / `5Gi` / `15` / `3` / `168` / 空 / 空 | 公开大镜像自动 LRU `ImagePrewarm` 策略参数（仅对无 `imagePullSecrets` 的公开镜像生效，`pinImage` 恒为 `false`） |
+| `--commit-optimize-cpu-request` / `--commit-optimize-cpu-limit` / `--commit-optimize-memory-request` / `--commit-optimize-memory-limit` / `--commit-optimize-scratch-size-limit` | 空（默认 `1`/`4`/`1Gi`/`4Gi`/`128Gi`） | `DevBoxCommit.spec.optimizeBaseLayers: true` 时的构建 Job 资源上限覆盖 |
 | `--prepull-threshold` | `20Gi` | `0` 关闭自动预拉取 |
 | `--freeze-csi-drivers` | `loop.csi.scclabs.dev` | 支持 `consistency: Freeze` 宿主机冻结的 CSI 驱动（已移除旧默认 `loop.devbox.scclabs.dev`） |
 | `--target-arch` | 空（`runtime.GOARCH`） | OCI 基础镜像 Manifest 解析与 `devbox-commit` Job 的默认目标 CPU 架构（如 `amd64`、`arm64`） |
@@ -235,7 +239,8 @@ commit:
 | `--base-image` / `--base-digest` / `--require-explicit-base` | 空 / 空 / `false` | 覆盖 `.meta/base-image.json`；启用 `--require-explicit-base` 时禁止回退盘内元数据文件 |
 | `--repository` / `--tags` | 必填 | 目标仓库（不含 tag）与逗号分隔标签 |
 | `--arch` | `runtime.GOARCH` | 解析多架构基础镜像 Manifest 的目标 CPU 架构（由控制器按 `--target-arch` 透传） |
-| `--compression` | `auto` | `auto` / `zstd` / `zstd:chunked` / `gzip`（`auto` 遇 Docker Schema 2 基础镜像自动选 `gzip`，OCI 基础镜像选 `zstd`） |
+| `--compression` | `auto` | `auto` / `zstd` / `zstd:chunked` / `gzip`（`auto` 遇 Docker Schema 2 基础镜像自动选 `gzip`，OCI 基础镜像选 `zstd`；启用 `--optimize-base` 时升级为 `zstd:chunked`） |
+| `--optimize-base` | `false` | 将 Docker Schema 2 底座升级为 OCI 1.0，并将 `>= 64 MiB` 且未分块的旧基础层流式转换为 `zstd:chunked` |
 | `--exclude` | 空 | 追加 glob，JSON 数组或逗号分隔 |
 | `--clean-package-cache` | `true` | 剔除包缓存 |
 | `--scratch-dir` | `$TMPDIR` | 暂存目录 |

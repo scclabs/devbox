@@ -1,0 +1,68 @@
+# Reference NGINX Ingress exposing Harbor's public Proxy Cache and official
+# base-image projects on a dedicated read-only hostname (proxy-cr.example.com)
+# so Spegel P2P can safely mirror public cached layers without ever exposing
+# tenant private DevBoxCommit projects hosted on the primary Harbor hostname.
+#
+# Usage:
+#   1. Replace `proxy-cr.example.com`, TLS secret name, and Harbor Service name/port.
+#   2. Point devbox Helm `defaults.registryMirrors` to `proxy-cr.example.com/proxy/<upstream>`.
+#   3. Add ONLY `https://proxy-cr.example.com` (never the primary tenant Harbor host)
+#      to `deploy/node-tuning/spegel-values.yaml` -> `spegel.registries`.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: harbor-public-proxy-ro
+  namespace: harbor
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "900"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "900"
+    # Enforce strict read-only access (GET/HEAD only) on the public proxy alias;
+    # any push/delete attempt against proxy-cr.example.com is denied with 403.
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      if ($request_method !~ ^(GET|HEAD)$) {
+        return 403;
+      }
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - proxy-cr.example.com
+      secretName: harbor-public-proxy-tls
+  rules:
+    - host: proxy-cr.example.com
+      http:
+        paths:
+          # OCI v2 version probe (exact match so arbitrary /v2/<tenant>/* paths are rejected).
+          - path: /v2/
+            pathType: Exact
+            backend:
+              service:
+                name: harbor-core
+                port:
+                  number: 80
+          # Harbor Proxy Cache projects (e.g. proxy/docker.io, proxy/nvcr.io, proxy/ghcr.io).
+          - path: /v2/proxy/
+            pathType: Prefix
+            backend:
+              service:
+                name: harbor-core
+                port:
+                  number: 80
+          # Official platform base-image templates (public read-only zstd:chunked images).
+          - path: /v2/official/
+            pathType: Prefix
+            backend:
+              service:
+                name: harbor-core
+                port:
+                  number: 80
+          # OCI Bearer token endpoint required by containerd / stargz-snapshotter pulls.
+          - path: /service/token
+            pathType: Exact
+            backend:
+              service:
+                name: harbor-core
+                port:
+                  number: 80

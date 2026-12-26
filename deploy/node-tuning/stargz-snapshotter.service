@@ -1,0 +1,21 @@
+[Unit]
+Description=stargz snapshotter for containerd (DevBox P2 lazy pulling)
+Documentation=https://github.com/containerd/stargz-snapshotter
+After=network.target local-fs.target
+Wants=network-online.target
+Before=containerd.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/containerd-stargz-grpc --config=/etc/containerd-stargz-grpc/config.toml --address=/run/containerd-stargz-grpc/containerd-stargz-grpc.sock
+Restart=always
+RestartSec=5
+Delegate=yes
+KillMode=process
+OOMScoreAdjust=-999
+LimitNOFILE=1048576
+LimitNPROC=infinity
+LimitCORE=infinity
+
+[Install]
+WantedBy=multi-user.target

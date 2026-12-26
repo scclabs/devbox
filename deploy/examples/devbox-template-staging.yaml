@@ -1,0 +1,41 @@
+# Image-staging DevBoxTemplate designed for preparing external large base
+# images before delivering them to training/inference via DevBoxCommit.
+#
+# Key guardrails:
+#   - Externalizes HuggingFace, ModelScope, and Torch Hub caches out of the
+#     root disk upper/ layer so smoke-test model weights are never committed.
+#   - Starts CPU-only (0-GPU) for fast, zero-GPU-waste dependency installation
+#     and offline kernel builds; attach GPUs temporarily only for smoke tests.
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxTemplate
+metadata:
+  name: image-staging-cpu
+spec:
+  displayName: "Image Staging Workshop (0-GPU)"
+  description: "Prepare external training/inference images without wasting GPUs or committing model weights"
+  defaults:
+    image: nvcr.io/nvidia/pytorch:25.08-py3
+    resources:
+      requests:
+        cpu: "4"
+        memory: "16Gi"
+      limits:
+        cpu: "8"
+        memory: "32Gi"
+    rootDisk:
+      size: 100Gi
+    volumes:
+      - name: hf-cache
+        mountPath: /root/.cache/huggingface
+        emptyDir: {}
+      - name: ms-cache
+        mountPath: /root/.cache/modelscope
+        emptyDir: {}
+      - name: torch-cache
+        mountPath: /root/.cache/torch/hub
+        emptyDir: {}
+    scheduling:
+      prepull: Auto
+      stickyNodeAffinity: true
+    lifecycle:
+      idleShutdownMinutes: 120

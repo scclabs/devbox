@@ -53,6 +53,7 @@ const (
 	subcmdSnapshot    = "snapshot"
 	subcmdRestore     = "restore"
 	subcmdCommit      = "commit"
+	subcmdPrewarm     = "prewarm"
 	subcmdPortForward = "port-forward"
 	subcmdSSHProxy    = "ssh-proxy"
 	subcmdLogs        = "logs"
@@ -210,6 +211,8 @@ func (a *app) dispatch(ctx context.Context, subcmd string, opts globalOptions, s
 		return a.cmdClone(ctx, opts, subArgs)
 	case subcmdCommit:
 		return a.cmdCommit(ctx, opts, subArgs)
+	case subcmdPrewarm:
+		return a.cmdPrewarm(ctx, opts, subArgs)
 	case sshBin:
 		return a.cmdSSH(ctx, opts, subArgs)
 	case subcmdSSHProxy:
@@ -241,6 +244,7 @@ Commands:
   restore           Create a RestoreRootDisk DevBoxOperation from a snapshot
   clone             Create a new DevBox cloned from a source DevBox snapshot
   commit            Create a DevBoxCommit to push root disk changes as an image
+  prewarm           Create a cluster-scoped ImagePrewarm rollout across matching nodes
   ssh               Connect to a DevBox via SSH or manage ~/.ssh/config
   ssh-proxy         Stdio SSH ProxyCommand tunnel via ephemeral port-forward
   port-forward, pf  Forward local ports to a DevBox Service or Pod

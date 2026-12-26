@@ -325,6 +325,7 @@ func newTestHarness(t *testing.T, objs ...ctrlclient.Object) *testHarness {
 			&devpilotv1alpha1.DevBox{},
 			&devpilotv1alpha1.DevBoxOperation{},
 			&devpilotv1alpha1.DevBoxCommit{},
+			&devpilotv1alpha1.ImagePrewarm{},
 		).
 		Build()
 	return newTestHarnessWithClient(t, cl)
@@ -2579,4 +2580,102 @@ func TestConcurrentWriteSSHConfigFileAndCloneTemplateAndFlagNormalization(t *tes
 		t.Fatalf("normalizeFlagArgs preserved '--' = (flags=%v, pos=%v, dash=%v), want ([--tag], [mybox], [extra])",
 			flagArgs, posArgs, dashArgs)
 	}
+}
+
+func TestCmdPrewarm(t *testing.T) {
+	t.Parallel()
+
+	t.Run("creates training-pool ImagePrewarm with selector, tolerations, pull-secret and ttl", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		code := h.app.run(context.Background(), []string{
+			subcmdPrewarm, "cr.example.com/team-a/train:v2",
+			"--name", "train-job-prewarm",
+			"--node-selector", "node-pool=training-h100",
+			"--toleration", "nvidia.com/gpu:NoSchedule,pool=ml:NoExecute",
+			"--pull-secret", "team-pull,other-ns/shared-pull",
+			"--concurrency", "15",
+			"--ttl-hours", "24",
+		})
+		if code != 0 {
+			t.Fatalf("prewarm exit=%d stderr=%s", code, h.stderr.String())
+		}
+
+		ipw := &devpilotv1alpha1.ImagePrewarm{}
+		if err := h.cl.Get(context.Background(), types.NamespacedName{Name: "train-job-prewarm"}, ipw); err != nil {
+			t.Fatalf("get ImagePrewarm: %v", err)
+		}
+		if ipw.Spec.Image != "cr.example.com/team-a/train:v2" ||
+			ipw.Spec.MaxConcurrency != 15 ||
+			ipw.Spec.TTLHoursAfterComplete != 24 ||
+			ipw.Spec.PinImage {
+			t.Fatalf("unexpected spec: %+v", ipw.Spec)
+		}
+		if ipw.Spec.NodeSelector["node-pool"] != "training-h100" {
+			t.Fatalf("NodeSelector = %v", ipw.Spec.NodeSelector)
+		}
+		if len(ipw.Spec.Tolerations) != 2 ||
+			ipw.Spec.Tolerations[0].Key != "nvidia.com/gpu" ||
+			ipw.Spec.Tolerations[0].Operator != corev1.TolerationOpExists ||
+			ipw.Spec.Tolerations[1].Key != "pool" ||
+			ipw.Spec.Tolerations[1].Value != "ml" {
+			t.Fatalf("Tolerations = %+v", ipw.Spec.Tolerations)
+		}
+		if len(ipw.Spec.ImagePullSecrets) != 2 ||
+			ipw.Spec.ImagePullSecrets[0].Namespace != testNS ||
+			ipw.Spec.ImagePullSecrets[0].Name != "team-pull" ||
+			ipw.Spec.ImagePullSecrets[1].Namespace != "other-ns" ||
+			ipw.Spec.ImagePullSecrets[1].Name != "shared-pull" {
+			t.Fatalf("ImagePullSecrets = %+v", ipw.Spec.ImagePullSecrets)
+		}
+	})
+
+	t.Run("validation rejects forbidden tolerations, managed secrets, and out-of-range concurrency", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		for _, args := range [][]string{
+			{subcmdPrewarm, testCommitImageV1, "--toleration", "node-role.kubernetes.io/control-plane:NoSchedule"},
+			{subcmdPrewarm, testCommitImageV1, "--pull-secret", "box-hostkey"},
+			{subcmdPrewarm, testCommitImageV1, "--concurrency", "0"},
+			{subcmdPrewarm, testCommitImageV1, "--node-selector", "bad-selector"},
+		} {
+			if code := h.app.run(context.Background(), args); code != 2 {
+				t.Fatalf("args=%v exit=%d, want 2", args, code)
+			}
+		}
+	})
+
+	t.Run("wait returns success on Completed and error on Degraded", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 50 {
+				time.Sleep(5 * time.Millisecond)
+				list := &devpilotv1alpha1.ImagePrewarmList{}
+				if err := h.cl.List(context.Background(), list); err == nil && len(list.Items) == 1 {
+					ipw := list.Items[0].DeepCopy()
+					ipw.Status.Phase = devpilotv1alpha1.ImagePrewarmPhaseCompleted
+					ipw.Status.DesiredNodes = 4
+					ipw.Status.WarmedNodes = 4
+					ipw.Status.ResolvedDigest = "sha256:abcd"
+					_ = h.cl.Status().Update(context.Background(), ipw)
+					return
+				}
+			}
+		}()
+
+		code := h.app.run(context.Background(), []string{
+			subcmdPrewarm, "proxy-cr.example.com/official/pytorch:25.08", "--pin", "--wait", "--timeout", "5s",
+		})
+		<-done
+		if code != 0 {
+			t.Fatalf("prewarm --wait exit=%d stderr=%s", code, h.stderr.String())
+		}
+		if !strings.Contains(h.stdout.String(), "completed (warmed=4/4, digest=sha256:abcd)") {
+			t.Fatalf("unexpected stdout: %s", h.stdout.String())
+		}
+	})
 }
