@@ -429,5 +429,40 @@ var _ = Describe("FinOps AutoStop, WakeServer Auto-Wake, ImagePrewarm & kubectl-
 
 		_, stderr, code = env.runCLI(nil, "logs", boxName, "--tail", "10")
 		Expect(code).To(Equal(0), "stderr=%s", stderr)
+
+		if len(env.workerNodes) > 0 {
+			By("testing kubectl-devbox prewarm --node-selector --concurrency 1 --wait")
+			cliPrewarmName := "devbox-e2e-cli-ipw-" + randomHex(3)
+			env.trackPrewarm(cliPrewarmName)
+			DeferCleanup(func() {
+				ipw := &devpilotv1alpha1.ImagePrewarm{ObjectMeta: metav1.ObjectMeta{Name: cliPrewarmName}}
+				_ = client.IgnoreNotFound(env.k8sClient.Delete(env.ctx, ipw))
+			})
+
+			stdout, stderr, code = env.runCLI(
+				nil,
+				"prewarm", env.prewarmImage,
+				"--name", cliPrewarmName,
+				"--node-selector", "kubernetes.io/hostname="+env.workerNodes[0],
+				"--concurrency", "1",
+				"--wait",
+				"--timeout", "180s",
+			)
+			Expect(code).To(Equal(0), "stderr=%s stdout=%s", stderr, stdout)
+			Expect(stdout).To(ContainSubstring(cliPrewarmName))
+			Expect(stdout).To(ContainSubstring("completed"))
+
+			var createdIPW devpilotv1alpha1.ImagePrewarm
+			Expect(env.k8sClient.Get(env.ctx, types.NamespacedName{Name: cliPrewarmName}, &createdIPW)).To(Succeed())
+			Expect(createdIPW.Status.Phase).To(Equal(devpilotv1alpha1.ImagePrewarmPhaseCompleted))
+			Expect(createdIPW.Status.WarmedNodes).To(Equal(int32(1)))
+			Expect(createdIPW.Status.ResolvedDigest).To(ContainSubstring("sha256:"))
+
+			Expect(env.k8sClient.Delete(env.ctx, &createdIPW)).To(Succeed())
+			Eventually(func() bool {
+				var cur devpilotv1alpha1.ImagePrewarm
+				return apierrors.IsNotFound(env.k8sClient.Get(env.ctx, types.NamespacedName{Name: cliPrewarmName}, &cur))
+			}, shortTimeout, pollInterval).Should(BeTrue())
+		}
 	})
 })
