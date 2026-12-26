@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -74,6 +75,30 @@ type Config struct {
 	// resources create their zero-GPU pre-warm and sentinel Pods. When empty,
 	// DEVBOX_NAMESPACE or DefaultPrewarmNamespace is used.
 	PrewarmNamespace string
+	// AutoPrewarmEnabled turns on automatic LRU ImagePrewarm creation for
+	// public large base images once a DevBox starts cleanly on them.
+	AutoPrewarmEnabled bool
+	// AutoPrewarmMirrorOnly restricts automatic ImagePrewarm creation to images
+	// rewritten through RegistryMirrors when true (default true when nil).
+	AutoPrewarmMirrorOnly *bool
+	// AutoPrewarmMinSizeBytes is the minimum base image manifest size eligible
+	// for automatic ImagePrewarm creation. Zero defaults to DefaultAutoPrewarmMinSize.
+	AutoPrewarmMinSizeBytes int64
+	// AutoPrewarmMaxImages caps the number of auto-managed ImagePrewarm objects
+	// retained simultaneously; older entries are evicted by last-used-at LRU.
+	AutoPrewarmMaxImages int
+	// AutoPrewarmMaxConcurrency caps concurrent prewarm Pods per auto-managed
+	// ImagePrewarm object.
+	AutoPrewarmMaxConcurrency int32
+	// AutoPrewarmTTLHours sets ttlHoursAfterComplete on auto-managed ImagePrewarm
+	// objects so idle entries expire automatically.
+	AutoPrewarmTTLHours int32
+	// AutoPrewarmNodeSelector restricts auto-managed ImagePrewarm Pods to
+	// matching nodes.
+	AutoPrewarmNodeSelector map[string]string
+	// AutoPrewarmTolerations attaches tolerations to auto-managed ImagePrewarm
+	// Pods (subject to the same safety checks as manual ImagePrewarm).
+	AutoPrewarmTolerations []corev1.Toleration
 	// PrepullThresholdBytes is the minimum base image size (sum of manifest
 	// layer sizes) that triggers automatic two-phase GPU-free pre-pulling when
 	// DevBox.spec.scheduling.prepull is Auto. Zero disables Auto pre-pulling.
@@ -337,6 +362,13 @@ type Config struct {
 	CommitMemoryRequest    string
 	CommitMemoryLimit      string
 	CommitScratchSizeLimit string
+	// CommitOptimize* optionally override DevBoxCommit build Job resources when
+	// spec.optimizeBaseLayers is true (re-compressing legacy base layers).
+	CommitOptimizeCPURequest       string
+	CommitOptimizeCPULimit         string
+	CommitOptimizeMemoryRequest    string
+	CommitOptimizeMemoryLimit      string
+	CommitOptimizeScratchSizeLimit string
 
 	// MeteringSink selects the external metering destination: "none" (default),
 	// "webhook", or "event".
@@ -505,6 +537,16 @@ const DefaultPrewarmNamespace = "devbox-system"
 // GPU-free pre-pulling.
 const DefaultPrepullThreshold = "20Gi"
 
+// Default settings for automatic LRU public-image ImagePrewarm management.
+const (
+	DefaultAutoPrewarmMinSize              = "5Gi"
+	DefaultAutoPrewarmMinSizeBytes   int64 = 5 << 30
+	DefaultAutoPrewarmMaxImages            = 15
+	DefaultAutoPrewarmMaxConcurrency int32 = 3
+	DefaultAutoPrewarmTTLHours       int32 = 168
+	maxAutoPrewarmImagesCap                = 200
+)
+
 // DefaultDockerStorageLimit is the default per-DevBox Docker storage quota
 // enforced by docker-nri when --docker-storage-limit is omitted.
 const DefaultDockerStorageLimit = "50Gi"
@@ -522,11 +564,16 @@ const (
 
 // Default resource bounds for DevBoxCommit build Jobs.
 const (
-	DefaultCommitCPURequest       = "500m"
-	DefaultCommitCPULimit         = "2"
-	DefaultCommitMemoryRequest    = "512Mi"
-	DefaultCommitMemoryLimit      = "2Gi"
-	DefaultCommitScratchSizeLimit = "64Gi"
+	DefaultCommitCPURequest               = "500m"
+	DefaultCommitCPULimit                 = "2"
+	DefaultCommitMemoryRequest            = "512Mi"
+	DefaultCommitMemoryLimit              = "2Gi"
+	DefaultCommitScratchSizeLimit         = "64Gi"
+	DefaultCommitOptimizeCPURequest       = "1"
+	DefaultCommitOptimizeCPULimit         = "4"
+	DefaultCommitOptimizeMemoryRequest    = "1Gi"
+	DefaultCommitOptimizeMemoryLimit      = "4Gi"
+	DefaultCommitOptimizeScratchSizeLimit = "128Gi"
 )
 
 // PingGroupRangeSysctl is the Linux network-namespaced safe sysctl that enables
@@ -841,6 +888,7 @@ func (c Config) Validate() error {
 	if c.PrepullThresholdBytes < 0 {
 		errs = append(errs, fmt.Errorf("prepull threshold %d must be non-negative", c.PrepullThresholdBytes))
 	}
+	errs = append(errs, c.validateAutoPrewarmConfig()...)
 	errs = append(errs, c.validateAccessConfig()...)
 	errs = append(errs, c.validateStorageAndCommitConfig()...)
 	if err := c.validateV090Config(); err != nil {
@@ -947,6 +995,11 @@ func (c Config) validateStorageAndCommitConfig() []error {
 		{"commit memory request", c.CommitMemoryRequest},
 		{"commit memory limit", c.CommitMemoryLimit},
 		{"commit scratch size limit", c.CommitScratchSizeLimit},
+		{"commit optimize CPU request", c.CommitOptimizeCPURequest},
+		{"commit optimize CPU limit", c.CommitOptimizeCPULimit},
+		{"commit optimize memory request", c.CommitOptimizeMemoryRequest},
+		{"commit optimize memory limit", c.CommitOptimizeMemoryLimit},
+		{"commit optimize scratch size limit", c.CommitOptimizeScratchSizeLimit},
 	} {
 		if raw := strings.TrimSpace(field.value); raw != "" {
 			if err := validatePositiveQuantity(field.name, raw); err != nil {
@@ -1299,23 +1352,72 @@ func (c Config) EffectiveRootDiskAccessMode() corev1.PersistentVolumeAccessMode 
 // EffectiveCommitScratchSizeLimit returns the sizeLimit applied to a commit
 // build Job's /scratch emptyDir and container ephemeral-storage limit.
 func (c Config) EffectiveCommitScratchSizeLimit() apiresource.Quantity {
+	return c.EffectiveCommitScratchSizeLimitForCommit(false)
+}
+
+// EffectiveCommitScratchSizeLimitForCommit returns the /scratch sizeLimit for
+// a commit build Job, using the higher optimize-base budget when optimizeBase
+// is true.
+func (c Config) EffectiveCommitScratchSizeLimitForCommit(optimizeBase bool) apiresource.Quantity {
+	if optimizeBase {
+		if raw := strings.TrimSpace(c.CommitOptimizeScratchSizeLimit); raw != "" {
+			return parseQuantityOrDefault(raw, DefaultCommitOptimizeScratchSizeLimit)
+		}
+		base := parseQuantityOrDefault(c.CommitScratchSizeLimit, DefaultCommitScratchSizeLimit)
+		optDefault := parseQuantityOrDefault("", DefaultCommitOptimizeScratchSizeLimit)
+		if base.Cmp(optDefault) > 0 {
+			return base
+		}
+		return optDefault
+	}
 	return parseQuantityOrDefault(c.CommitScratchSizeLimit, DefaultCommitScratchSizeLimit)
 }
 
 // EffectiveCommitResources returns bounded CPU, memory and ephemeral-storage
 // requirements for DevBoxCommit build Job containers.
 func (c Config) EffectiveCommitResources() corev1.ResourceRequirements {
-	cpuReq := parseQuantityOrDefault(c.CommitCPURequest, DefaultCommitCPURequest)
-	cpuLim := parseQuantityOrDefault(c.CommitCPULimit, DefaultCommitCPULimit)
+	return c.EffectiveCommitResourcesForCommit(false)
+}
+
+// EffectiveCommitResourcesForCommit returns bounded CPU, memory and
+// ephemeral-storage requirements for DevBoxCommit build Job containers, using
+// the optimize-base budget when optimizeBase is true.
+func (c Config) EffectiveCommitResourcesForCommit(optimizeBase bool) corev1.ResourceRequirements {
+	var cpuReq, cpuLim, memReq, memLim apiresource.Quantity
+	if optimizeBase {
+		cpuReq = maxQuantity(
+			parseQuantityOrDefault(c.CommitOptimizeCPURequest, DefaultCommitOptimizeCPURequest),
+			parseQuantityOrDefault(c.CommitCPURequest, DefaultCommitCPURequest),
+			c.CommitOptimizeCPURequest != "",
+		)
+		cpuLim = maxQuantity(
+			parseQuantityOrDefault(c.CommitOptimizeCPULimit, DefaultCommitOptimizeCPULimit),
+			parseQuantityOrDefault(c.CommitCPULimit, DefaultCommitCPULimit),
+			c.CommitOptimizeCPULimit != "",
+		)
+		memReq = maxQuantity(
+			parseQuantityOrDefault(c.CommitOptimizeMemoryRequest, DefaultCommitOptimizeMemoryRequest),
+			parseQuantityOrDefault(c.CommitMemoryRequest, DefaultCommitMemoryRequest),
+			c.CommitOptimizeMemoryRequest != "",
+		)
+		memLim = maxQuantity(
+			parseQuantityOrDefault(c.CommitOptimizeMemoryLimit, DefaultCommitOptimizeMemoryLimit),
+			parseQuantityOrDefault(c.CommitMemoryLimit, DefaultCommitMemoryLimit),
+			c.CommitOptimizeMemoryLimit != "",
+		)
+	} else {
+		cpuReq = parseQuantityOrDefault(c.CommitCPURequest, DefaultCommitCPURequest)
+		cpuLim = parseQuantityOrDefault(c.CommitCPULimit, DefaultCommitCPULimit)
+		memReq = parseQuantityOrDefault(c.CommitMemoryRequest, DefaultCommitMemoryRequest)
+		memLim = parseQuantityOrDefault(c.CommitMemoryLimit, DefaultCommitMemoryLimit)
+	}
 	if cpuReq.Cmp(cpuLim) > 0 {
 		cpuReq = cpuLim.DeepCopy()
 	}
-	memReq := parseQuantityOrDefault(c.CommitMemoryRequest, DefaultCommitMemoryRequest)
-	memLim := parseQuantityOrDefault(c.CommitMemoryLimit, DefaultCommitMemoryLimit)
 	if memReq.Cmp(memLim) > 0 {
 		memReq = memLim.DeepCopy()
 	}
-	scratchLim := c.EffectiveCommitScratchSizeLimit()
+	scratchLim := c.EffectiveCommitScratchSizeLimitForCommit(optimizeBase)
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
 			corev1.ResourceCPU:    cpuReq,
@@ -1327,6 +1429,138 @@ func (c Config) EffectiveCommitResources() corev1.ResourceRequirements {
 			corev1.ResourceEphemeralStorage: scratchLim,
 		},
 	}
+}
+
+func maxQuantity(opt, base apiresource.Quantity, explicit bool) apiresource.Quantity {
+	if explicit || opt.Cmp(base) >= 0 {
+		return opt
+	}
+	return base
+}
+
+func (c Config) validateAutoPrewarmConfig() []error {
+	var errs []error
+	if c.AutoPrewarmMinSizeBytes < 0 {
+		errs = append(errs, fmt.Errorf("auto prewarm min size %d must be non-negative", c.AutoPrewarmMinSizeBytes))
+	}
+	if c.AutoPrewarmMaxImages < 0 || c.AutoPrewarmMaxImages > maxAutoPrewarmImagesCap {
+		errs = append(errs, fmt.Errorf("auto prewarm max images %d must be between 0 and %d", c.AutoPrewarmMaxImages, maxAutoPrewarmImagesCap))
+	}
+	if c.AutoPrewarmMaxConcurrency < 0 || c.AutoPrewarmMaxConcurrency > 200 {
+		errs = append(errs, fmt.Errorf("auto prewarm max concurrency %d must be between 0 and 200", c.AutoPrewarmMaxConcurrency))
+	}
+	if c.AutoPrewarmTTLHours < 0 {
+		errs = append(errs, fmt.Errorf("auto prewarm TTL hours %d must be non-negative", c.AutoPrewarmTTLHours))
+	}
+	if len(c.AutoPrewarmTolerations) > 0 {
+		if err := validatePrewarmTolerations(c.AutoPrewarmTolerations); err != nil {
+			errs = append(errs, fmt.Errorf("auto prewarm tolerations: %w", err))
+		}
+	}
+	return errs
+}
+
+// EffectiveAutoPrewarmMirrorOnly reports whether automatic ImagePrewarm creation
+// is restricted to mirror-rewritten public images (default true).
+func (c Config) EffectiveAutoPrewarmMirrorOnly() bool {
+	if c.AutoPrewarmMirrorOnly == nil {
+		return true
+	}
+	return *c.AutoPrewarmMirrorOnly
+}
+
+// EffectiveAutoPrewarmMinSizeBytes returns the minimum base image size eligible
+// for automatic ImagePrewarm creation.
+func (c Config) EffectiveAutoPrewarmMinSizeBytes() int64 {
+	if c.AutoPrewarmMinSizeBytes > 0 {
+		return c.AutoPrewarmMinSizeBytes
+	}
+	return DefaultAutoPrewarmMinSizeBytes
+}
+
+// EffectiveAutoPrewarmMaxImages returns the LRU cap for auto-managed ImagePrewarms.
+func (c Config) EffectiveAutoPrewarmMaxImages() int {
+	if c.AutoPrewarmMaxImages > 0 {
+		return c.AutoPrewarmMaxImages
+	}
+	return DefaultAutoPrewarmMaxImages
+}
+
+// EffectiveAutoPrewarmMaxConcurrency returns per-object prewarm Pod concurrency.
+func (c Config) EffectiveAutoPrewarmMaxConcurrency() int32 {
+	if c.AutoPrewarmMaxConcurrency > 0 {
+		return c.AutoPrewarmMaxConcurrency
+	}
+	return DefaultAutoPrewarmMaxConcurrency
+}
+
+// EffectiveAutoPrewarmTTLHours returns the post-completion TTL for auto-managed
+// ImagePrewarm objects.
+func (c Config) EffectiveAutoPrewarmTTLHours() int32 {
+	if c.AutoPrewarmTTLHours > 0 {
+		return c.AutoPrewarmTTLHours
+	}
+	return DefaultAutoPrewarmTTLHours
+}
+
+// ParseTolerations parses either a JSON array of Kubernetes Toleration objects
+// or a compact comma-separated list of "key[=value][:effect]" entries (where an
+// omitted value uses operator Exists and an explicit "=value" uses Equal).
+func ParseTolerations(raw string) ([]corev1.Toleration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var out []corev1.Toleration
+		if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+			return nil, fmt.Errorf("parse JSON tolerations: %w", err)
+		}
+		if len(out) == 0 {
+			return nil, nil
+		}
+		return out, nil
+	}
+	var out []corev1.Toleration
+	for entry := range strings.SplitSeq(trimmed, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		keyVal, effectRaw, hasEffect := strings.Cut(entry, ":")
+		keyVal = strings.TrimSpace(keyVal)
+		effectRaw = strings.TrimSpace(effectRaw)
+		var effect corev1.TaintEffect
+		if hasEffect {
+			switch corev1.TaintEffect(effectRaw) {
+			case corev1.TaintEffectNoSchedule, corev1.TaintEffectPreferNoSchedule, corev1.TaintEffectNoExecute:
+				effect = corev1.TaintEffect(effectRaw)
+			default:
+				return nil, fmt.Errorf("invalid toleration %q: unsupported effect %q", entry, effectRaw)
+			}
+		}
+		key, val, hasEq := strings.Cut(keyVal, "=")
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if key == "" {
+			return nil, fmt.Errorf("invalid toleration %q: key is required", entry)
+		}
+		tol := corev1.Toleration{
+			Key:    key,
+			Effect: effect,
+		}
+		if hasEq {
+			tol.Operator = corev1.TolerationOpEqual
+			tol.Value = val
+		} else {
+			tol.Operator = corev1.TolerationOpExists
+		}
+		out = append(out, tol)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func parseQuantityOrDefault(raw, fallback string) apiresource.Quantity {

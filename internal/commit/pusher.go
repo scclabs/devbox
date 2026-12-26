@@ -19,15 +19,19 @@ package commit
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/containerd/stargz-snapshotter/estargz"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
@@ -90,6 +94,14 @@ type PushRequest struct {
 	// Compression is CompressionAuto, CompressionZstd, CompressionGzip, or
 	// CompressionZstdChunked. Empty defaults to CompressionAuto.
 	Compression string
+	// OptimizeBaseLayers upgrades Docker Schema 2 base manifests to OCI 1.0 and
+	// converts legacy non-chunked base layers (>= OptimizeBaseMinLayerBytes) to
+	// zstd:chunked so the full image supports lazy pulling. Requires Compression
+	// to be empty, CompressionAuto, or CompressionZstdChunked.
+	OptimizeBaseLayers bool
+	// OptimizeBaseMinLayerBytes overrides DefaultOptimizeBaseLayerMinBytes
+	// (64 MiB) when positive.
+	OptimizeBaseMinLayerBytes int64
 	// Changes are config overlays.
 	Changes Changes
 	// ScratchDir holds the staged layer; defaults to the OS temp dir.
@@ -128,12 +140,13 @@ type PushRequest struct {
 
 // PushResult reports what was published.
 type PushResult struct {
-	BaseDigest     string
-	BaseMediaType  types.MediaType
-	ConfigDigest   v1.Hash
-	ManifestDigest v1.Hash
-	DiffID         v1.Hash
-	LayerSize      int64
+	BaseDigest          string
+	BaseMediaType       types.MediaType
+	ConfigDigest        v1.Hash
+	ManifestDigest      v1.Hash
+	DiffID              v1.Hash
+	LayerSize           int64
+	OptimizedBaseLayers int
 	// Images are the pushed references in repo:tag@digest form.
 	Images []string
 	Stats  Stats
@@ -173,6 +186,10 @@ func preparePush(req PushRequest) (*preparedPush, error) {
 	compression := req.Compression
 	if compression == "" {
 		compression = CompressionAuto
+	}
+	if req.OptimizeBaseLayers && compression != CompressionAuto && compression != CompressionZstdChunked {
+		return nil, fmt.Errorf("optimize base layers requires compression %q or %q, got %q",
+			CompressionAuto, CompressionZstdChunked, compression)
 	}
 
 	destRepo, err := name.NewRepository(req.Repository, req.NameOptions...)
@@ -257,14 +274,43 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 	// layers during cross-registry pushes is not truncated.
 	baseMetaTransport.allowStreaming()
 
+	targetMedia := base.media
 	docker := base.media == types.DockerManifestSchema2
 	effectiveCompression := resolveCompression(prep.compression, docker)
+	if req.OptimizeBaseLayers {
+		effectiveCompression = CompressionZstdChunked
+		targetMedia = types.OCIManifestSchema1
+		docker = false
+	}
 	media, err := layerMediaType(effectiveCompression, docker)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkLayerMedia(docker, media, base.ref, effectiveCompression); err != nil {
 		return nil, err
+	}
+
+	baseImg := base.image
+	baseCfg := base.config
+	var (
+		optimizedBaseCount int
+		stagedBaseLayers   []*stagedLayer
+	)
+	defer func() {
+		for _, sl := range stagedBaseLayers {
+			sl.Discard()
+		}
+	}()
+	if req.OptimizeBaseLayers {
+		minBytes := req.OptimizeBaseMinLayerBytes
+		if minBytes <= 0 {
+			minBytes = DefaultOptimizeBaseLayerMinBytes
+		}
+		var optErr error
+		baseImg, baseCfg, optimizedBaseCount, stagedBaseLayers, optErr = optimizeBaseImage(base, req.ScratchDir, minBytes)
+		if optErr != nil {
+			return nil, optErr
+		}
 	}
 
 	layer, err := stageLayer(Options{
@@ -290,9 +336,9 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 		created = time.Now()
 	}
 	created = created.Truncate(time.Second)
-	config := applyChanges(base.config, req.Changes, created)
+	config := applyChanges(baseCfg, req.Changes, created)
 
-	image, err := mutate.ConfigFile(base.image, config)
+	image, err := mutate.ConfigFile(baseImg, config)
 	if err != nil {
 		return nil, fmt.Errorf("apply config: %w", err)
 	}
@@ -309,11 +355,13 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("append layer: %w", err)
 	}
-	// The manifest format follows the base image, otherwise a docker base would
-	// silently turn into an OCI image and lose consumer compatibility.
-	image = mutate.MediaType(image, base.media)
-	if base.media == types.DockerManifestSchema2 {
+	// The manifest format follows the base image unless optimizeBaseLayers
+	// explicitly upgrades a Docker Schema 2 base to OCI 1.0 for zstd:chunked.
+	image = mutate.MediaType(image, targetMedia)
+	if targetMedia == types.DockerManifestSchema2 {
 		image = mutate.ConfigMediaType(image, types.DockerConfigJSON)
+	} else if req.OptimizeBaseLayers {
+		image = mutate.ConfigMediaType(image, types.OCIConfigJSON)
 	}
 
 	configDigest, err := image.ConfigName()
@@ -330,14 +378,15 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 	}
 
 	result := &PushResult{
-		BaseDigest:     base.digest.String(),
-		BaseMediaType:  base.media,
-		ConfigDigest:   configDigest,
-		ManifestDigest: manifestDigest,
-		DiffID:         diffID,
-		LayerSize:      size,
-		Images:         make([]string, 0, len(prep.tagRefs)),
-		Stats:          layer.Stats(),
+		BaseDigest:          base.digest.String(),
+		BaseMediaType:       base.media,
+		ConfigDigest:        configDigest,
+		ManifestDigest:      manifestDigest,
+		DiffID:              diffID,
+		LayerSize:           size,
+		OptimizedBaseLayers: optimizedBaseCount,
+		Images:              make([]string, 0, len(prep.tagRefs)),
+		Stats:               layer.Stats(),
 	}
 
 	if req.DryRun {
@@ -661,6 +710,151 @@ func uploadBlobsConcurrent(
 		return firstErr
 	}
 	return ctx.Err()
+}
+
+// optimizeBaseImage upgrades a Docker Schema 2 base manifest to OCI 1.0 and
+// re-compresses eligible legacy non-chunked base layers (>= minBytes) into
+// seekable zstd:chunked layers. Small or already-chunked layers are kept by
+// digest so same-registry pushes still mount them without re-uploading.
+func optimizeBaseImage(
+	base *baseImage, scratchDir string, minBytes int64,
+) (v1.Image, *v1.ConfigFile, int, []*stagedLayer, error) {
+	baseLayers, err := base.image.Layers()
+	if err != nil {
+		return nil, nil, 0, nil, fmt.Errorf("read base layers for optimization: %w", err)
+	}
+	baseManifest, err := base.image.Manifest()
+	if err != nil {
+		return nil, nil, 0, nil, fmt.Errorf("read base manifest for optimization: %w", err)
+	}
+
+	convertMask := make([]bool, len(baseLayers))
+	toConvert := 0
+	for i, bl := range baseLayers {
+		var desc v1.Descriptor
+		if i < len(baseManifest.Layers) {
+			desc = baseManifest.Layers[i]
+		}
+		need, checkErr := needsBaseLayerOptimization(desc, bl, minBytes)
+		if checkErr != nil {
+			return nil, nil, 0, nil, fmt.Errorf("inspect base layer %d: %w", i, checkErr)
+		}
+		if need {
+			convertMask[i] = true
+			toConvert++
+		}
+	}
+
+	if toConvert == 0 && base.media != types.DockerManifestSchema2 {
+		return base.image, base.config, 0, nil, nil
+	}
+
+	rebuilt := mutate.MediaType(empty.Image, types.OCIManifestSchema1)
+	rebuilt = mutate.ConfigMediaType(rebuilt, types.OCIConfigJSON)
+	seedCfg := base.config.DeepCopy()
+	seedCfg.RootFS = v1.RootFS{Type: "layers"}
+	seedCfg.History = nil
+	rebuilt, err = mutate.ConfigFile(rebuilt, seedCfg)
+	if err != nil {
+		return nil, nil, 0, nil, fmt.Errorf("seed optimized OCI config: %w", err)
+	}
+
+	staged := make([]*stagedLayer, 0, toConvert)
+	cleanup := func() {
+		for _, sl := range staged {
+			sl.Discard()
+		}
+	}
+	addenda := make([]mutate.Addendum, 0, len(baseLayers))
+	for i, bl := range baseLayers {
+		if convertMask[i] {
+			conv, convErr := convertLayerToZstdChunked(bl, scratchDir)
+			if convErr != nil {
+				cleanup()
+				return nil, nil, 0, nil, fmt.Errorf("convert base layer %d to zstd:chunked: %w", i, convErr)
+			}
+			staged = append(staged, conv)
+			addenda = append(addenda, mutate.Addendum{
+				Layer:       conv,
+				MediaType:   types.OCILayerZStd,
+				Annotations: conv.Annotations(),
+			})
+			continue
+		}
+		var desc v1.Descriptor
+		if i < len(baseManifest.Layers) {
+			desc = baseManifest.Layers[i]
+		}
+		mt := desc.MediaType
+		if mt == "" {
+			if lmt, mtErr := bl.MediaType(); mtErr == nil {
+				mt = lmt
+			}
+		}
+		addenda = append(addenda, mutate.Addendum{
+			Layer:       bl,
+			MediaType:   ociLayerMediaType(mt),
+			Annotations: maps.Clone(desc.Annotations),
+		})
+	}
+
+	rebuilt, err = mutate.Append(rebuilt, addenda...)
+	if err != nil {
+		cleanup()
+		return nil, nil, 0, nil, fmt.Errorf("assemble optimized base image: %w", err)
+	}
+	rebuilt = mutate.MediaType(rebuilt, types.OCIManifestSchema1)
+	rebuilt = mutate.ConfigMediaType(rebuilt, types.OCIConfigJSON)
+
+	rebuiltCfg, err := rebuilt.ConfigFile()
+	if err != nil {
+		cleanup()
+		return nil, nil, 0, nil, fmt.Errorf("read optimized base config: %w", err)
+	}
+	rebuiltCfg = rebuiltCfg.DeepCopy()
+	rebuiltCfg.History = slices.Clone(base.config.History)
+	return rebuilt, rebuiltCfg, toConvert, staged, nil
+}
+
+func needsBaseLayerOptimization(desc v1.Descriptor, layer v1.Layer, minBytes int64) (bool, error) {
+	if desc.Annotations != nil && desc.Annotations[estargz.TOCJSONDigestAnnotation] != "" {
+		return false, nil
+	}
+	mt := desc.MediaType
+	if mt == "" {
+		var err error
+		mt, err = layer.MediaType()
+		if err != nil {
+			return false, err
+		}
+	}
+	switch mt {
+	case types.DockerLayer, types.OCILayer, types.OCILayerZStd:
+	default:
+		return false, nil
+	}
+	size := desc.Size
+	if size <= 0 {
+		var err error
+		size, err = layer.Size()
+		if err != nil {
+			return false, err
+		}
+	}
+	return size >= minBytes, nil
+}
+
+func ociLayerMediaType(mt types.MediaType) types.MediaType {
+	switch mt {
+	case types.DockerLayer:
+		return types.OCILayer
+	case types.DockerUncompressedLayer:
+		return types.OCIUncompressedLayer
+	case types.DockerForeignLayer:
+		return types.OCILayer
+	default:
+		return mt
+	}
 }
 
 // applyChanges clones the base config and overlays the requested metadata.

@@ -358,7 +358,7 @@ func TestWriteEntryLeavesRealDevicesAndPipesOut(t *testing.T) {
 			if got := names(readLayer(t, buf.Bytes())); len(got) != 0 {
 				t.Errorf("layer members = %v, want none", got)
 			}
-			if stats != (Stats{}) {
+			if !reflect.DeepEqual(stats, Stats{}) {
 				t.Errorf("stats = %+v, want zero", stats)
 			}
 		})

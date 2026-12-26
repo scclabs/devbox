@@ -73,6 +73,17 @@ commit:
       memory: "2Gi"
   # Size limit for the build Job's /scratch emptyDir and ephemeral-storage limit.
   scratchSizeLimit: "64Gi"
+  # Optional higher resource bounds used when DevBoxCommit.spec.optimizeBaseLayers
+  # is true (re-compressing legacy base layers to zstd:chunked). Empty fields
+  # fall back to controller defaults (1..4 CPU, 1Gi..4Gi RAM, 128Gi scratch).
+  optimizeResources:
+    requests:
+      cpu: ""
+      memory: ""
+    limits:
+      cpu: ""
+      memory: ""
+  optimizeScratchSizeLimit: ""
 
 retention:
   # Number of days a stopped DevBox is retained before automatic release.
@@ -90,6 +101,26 @@ prewarm:
   # Namespace where ImagePrewarm zero-GPU Pods run. Empty defaults to the
   # operator's DEVBOX_NAMESPACE (release namespace).
   namespace: ""
+  # Optional automatic LRU ImagePrewarm management for public large base images
+  # once a DevBox starts cleanly on them (opt-in; disabled by default).
+  auto:
+    enabled: false
+    # Restrict auto-prewarming to public images rewritten through
+    # defaults.registryMirrors.
+    mirrorOnly: true
+    # Minimum base image manifest size eligible for auto-prewarming.
+    minSize: "5Gi"
+    # Maximum number of auto-managed ImagePrewarm objects kept simultaneously
+    # (oldest evicted by last-used-at LRU; pinImage is always false).
+    maxImages: 15
+    # Maximum concurrent prewarm Pods per auto-managed ImagePrewarm.
+    maxConcurrency: 3
+    # ttlHoursAfterComplete set on auto-managed ImagePrewarm objects.
+    ttlHoursAfterComplete: 168
+    # Optional nodeSelector map (or "k=v,...") targeting nodes to pre-warm.
+    nodeSelector: {}
+    # Optional list of Kubernetes Toleration objects (e.g. GPU taints).
+    tolerations: []
 
 prepull:
   # Minimum base image manifest size that triggers automatic two-phase

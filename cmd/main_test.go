@@ -388,3 +388,54 @@ func TestResolveLeaderElectionNamespace(t *testing.T) {
 		t.Fatalf("resolveLeaderElectionNamespace() = %q, want %q", got, "devbox-system")
 	}
 }
+
+func TestManagerFlagsAutoPrewarmAndCommitOptimize(t *testing.T) {
+	t.Parallel()
+
+	fs := flag.NewFlagSet("manager-p1", flag.ContinueOnError)
+	var f managerFlags
+	f.bind(fs)
+	err := fs.Parse([]string{
+		testInitImageArg,
+		"--auto-prewarm-enabled=true",
+		"--auto-prewarm-mirror-only=false",
+		"--auto-prewarm-min-size=8Gi",
+		"--auto-prewarm-max-images=20",
+		"--auto-prewarm-max-concurrency=4",
+		"--auto-prewarm-ttl-hours=48",
+		"--auto-prewarm-node-selector=pool=gpu,zone=az1",
+		"--auto-prewarm-tolerations=nvidia.com/gpu:NoSchedule",
+		"--commit-optimize-cpu-limit=6",
+		"--commit-optimize-memory-limit=8Gi",
+		"--commit-optimize-scratch-size-limit=200Gi",
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	cfg, err := f.buildOperatorConfig()
+	if err != nil {
+		t.Fatalf("buildOperatorConfig() error = %v", err)
+	}
+	if !cfg.AutoPrewarmEnabled || cfg.EffectiveAutoPrewarmMirrorOnly() {
+		t.Fatalf("unexpected auto prewarm flags: enabled=%v mirrorOnly=%v",
+			cfg.AutoPrewarmEnabled, cfg.EffectiveAutoPrewarmMirrorOnly())
+	}
+	if cfg.EffectiveAutoPrewarmMinSizeBytes() != 8<<30 ||
+		cfg.EffectiveAutoPrewarmMaxImages() != 20 ||
+		cfg.EffectiveAutoPrewarmMaxConcurrency() != 4 ||
+		cfg.EffectiveAutoPrewarmTTLHours() != 48 {
+		t.Fatalf("unexpected auto prewarm sizing: %+v", cfg)
+	}
+	if cfg.AutoPrewarmNodeSelector["pool"] != "gpu" || cfg.AutoPrewarmNodeSelector["zone"] != "az1" {
+		t.Fatalf("AutoPrewarmNodeSelector = %v", cfg.AutoPrewarmNodeSelector)
+	}
+	if len(cfg.AutoPrewarmTolerations) != 1 || cfg.AutoPrewarmTolerations[0].Key != "nvidia.com/gpu" {
+		t.Fatalf("AutoPrewarmTolerations = %+v", cfg.AutoPrewarmTolerations)
+	}
+	optRes := cfg.EffectiveCommitResourcesForCommit(true)
+	if optRes.Limits.Cpu().String() != "6" ||
+		optRes.Limits.Memory().String() != "8Gi" ||
+		optRes.Limits.StorageEphemeral().String() != "200Gi" {
+		t.Fatalf("EffectiveCommitResourcesForCommit(true) = %+v", optRes.Limits)
+	}
+}

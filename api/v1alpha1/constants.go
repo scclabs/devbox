@@ -34,6 +34,9 @@ const (
 	LabelCommitAuth = "devbox.scclabs.dev/commit-auth"
 	// LabelImagePrewarm links pre-warm Pods and synced pull Secrets to an ImagePrewarm.
 	LabelImagePrewarm = "devbox.scclabs.dev/imageprewarm"
+	// LabelAutoPrewarm marks ImagePrewarm objects automatically managed by the
+	// operator's LRU public-image auto-prewarm policy.
+	LabelAutoPrewarm = "devbox.scclabs.dev/auto-prewarm"
 	// LabelPodRole distinguishes auxiliary helper Pods (prepull, prewarm) from workload Pods.
 	LabelPodRole = "devbox.scclabs.dev/role"
 	// LabelWorkloadRole classifies operator-owned Pods so admission/queueing systems
@@ -95,6 +98,9 @@ const (
 	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.
 	AnnotationPrewarmNode = "devbox.scclabs.dev/prewarm-node"
+	// AnnotationAutoPrewarmLastUsed records the RFC 3339 UTC timestamp when an
+	// auto-managed ImagePrewarm was last referenced by a starting DevBox.
+	AnnotationAutoPrewarmLastUsed = "devbox.scclabs.dev/last-used-at"
 	// AnnotationSnapshotBaseImage records the DevBox base image reference on a
 	// managed VolumeSnapshot so clones can detect base-image compatibility.
 	AnnotationSnapshotBaseImage = "devbox.scclabs.dev/base-image"

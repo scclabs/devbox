@@ -229,6 +229,7 @@ func (r *DevBoxReconciler) getDevBoxFresh(ctx context.Context, key types.Namespa
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes/finalizers,verbs=update
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=imageprewarms,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;update;delete
@@ -1164,6 +1165,7 @@ func (r *DevBoxReconciler) observePod(ctx context.Context, box *devpilotv1alpha1
 		r.setCondition(box, ConditionReady, metav1ConditionTrue, "PodReady", "The devbox is running on "+pod.Spec.NodeName)
 		if !wasRunning {
 			log.Info("DevBox running", "pod", pod.Name, "node", pod.Spec.NodeName)
+			r.ensureAutoPrewarm(ctx, box, pod, info)
 		}
 		return ctrl.Result{}, nil
 	case corev1.PodFailed:

@@ -133,27 +133,36 @@ const (
 
 	requeueWhileCommitting = 5 * time.Second
 	modelCacheWarningBytes = int64(5) << 30
+	largeUpperWarningBytes = int64(10) << 30
 )
 
 // CommitConditionReady summarises whether the image was published.
 const CommitConditionReady = devpilotv1alpha1.ConditionReady
 
+type buildDirUsage struct {
+	Path  string `json:"path"`
+	Bytes int64  `json:"bytes"`
+}
+
 type buildStats struct {
-	ModelCacheBytes int64 `json:"modelCacheBytes"`
+	UncompressedBytes int64           `json:"uncompressedBytes"`
+	ModelCacheBytes   int64           `json:"modelCacheBytes"`
+	TopDirs           []buildDirUsage `json:"topDirs"`
 }
 
 // buildResult is the JSON summary devbox-commit writes to the termination log.
 // Every field is optional here so a failure payload, which carries only error,
 // decodes into the same struct.
 type buildResult struct {
-	BaseDigest     string     `json:"baseDigest"`
-	ManifestDigest string     `json:"manifestDigest"`
-	ConfigDigest   string     `json:"configDigest"`
-	DiffID         string     `json:"diffID"`
-	LayerSize      int64      `json:"layerSize"`
-	Images         []string   `json:"images"`
-	Stats          buildStats `json:"stats"`
-	Error          string     `json:"error"`
+	BaseDigest          string     `json:"baseDigest"`
+	ManifestDigest      string     `json:"manifestDigest"`
+	ConfigDigest        string     `json:"configDigest"`
+	DiffID              string     `json:"diffID"`
+	LayerSize           int64      `json:"layerSize"`
+	OptimizedBaseLayers int32      `json:"optimizedBaseLayers"`
+	Images              []string   `json:"images"`
+	Stats               buildStats `json:"stats"`
+	Error               string     `json:"error"`
 }
 
 func isTerminalCommitPhase(phase devpilotv1alpha1.CommitPhase) bool {
@@ -1016,7 +1025,7 @@ func (r *DevBoxCommitReconciler) buildJobWithCredentials(
 							Type: corev1.SeccompProfileTypeRuntimeDefault,
 						},
 					},
-					Volumes:    r.commitVolumesWithCredentials(source.PVCName, cred),
+					Volumes:    r.commitVolumesWithCredentials(source.PVCName, cred, commit.Spec.OptimizeBaseLayers),
 					Containers: []corev1.Container{r.commitContainerWithCredentials(commit, box, cred, arch, baseImage)},
 				},
 			},
@@ -1035,8 +1044,8 @@ func (r *DevBoxCommitReconciler) buildJobWithCredentials(
 // still declares USER nonroot; only the pod overrides it.
 const commitUserID = 0
 
-func (r *DevBoxCommitReconciler) commitVolumesWithCredentials(pvcName string, cred commitCredentials) []corev1.Volume {
-	scratchLimit := r.Config.EffectiveCommitScratchSizeLimit()
+func (r *DevBoxCommitReconciler) commitVolumesWithCredentials(pvcName string, cred commitCredentials, optimizeBase bool) []corev1.Volume {
+	scratchLimit := r.Config.EffectiveCommitScratchSizeLimitForCommit(optimizeBase)
 	vols := []corev1.Volume{
 		{
 			Name: RootDiskVolumeName,
@@ -1130,6 +1139,9 @@ func (r *DevBoxCommitReconciler) commitContainerWithCredentials(
 		"--result-file=" + CommitResultPath,
 		"--arch=" + arch,
 	}
+	if spec.OptimizeBaseLayers {
+		args = append(args, "--optimize-base=true")
+	}
 	if allowedInternal := r.Config.EffectiveAllowedInternalRegistries(); len(allowedInternal) > 0 {
 		args = append(args, "--allowed-internal-registries="+strings.Join(allowedInternal, ","))
 	}
@@ -1221,7 +1233,7 @@ func (r *DevBoxCommitReconciler) commitContainerWithCredentials(
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Args:            args,
 		Env:             env,
-		Resources:       r.Config.EffectiveCommitResources(),
+		Resources:       r.Config.EffectiveCommitResourcesForCommit(spec.OptimizeBaseLayers),
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: &allowPrivilege,
 			ReadOnlyRootFilesystem:   &readOnlyRoot,
@@ -1318,9 +1330,13 @@ func (r *DevBoxCommitReconciler) finishBuild(
 	commit.Status.LayerDiffID = result.DiffID
 	commit.Status.LayerSize = result.LayerSize
 	commit.Status.ModelCacheBytes = result.Stats.ModelCacheBytes
+	commit.Status.OptimizedBaseLayers = result.OptimizedBaseLayers
 	commit.Status.BaseImageDigest = result.BaseDigest
 	commit.Status.CompletionTime = &now
 	commit.Status.Message = fmt.Sprintf("Pushed %s", result.Images[0])
+	if result.OptimizedBaseLayers > 0 {
+		commit.Status.Message += fmt.Sprintf(" (optimized %d base layers to zstd:chunked)", result.OptimizedBaseLayers)
+	}
 	if result.Stats.ModelCacheBytes >= modelCacheWarningBytes {
 		warnMsg := fmt.Sprintf(
 			"detected %.1f GiB of ML model caches under ~/.cache; move HF_HOME or model weights to a shared PVC to keep images lean",
@@ -1329,6 +1345,13 @@ func (r *DevBoxCommitReconciler) finishBuild(
 		commit.Status.Message += "; warning: " + warnMsg
 		if r.Recorder != nil {
 			r.Recorder.Eventf(commit, nil, corev1.EventTypeWarning, "LargeModelCache", "LargeModelCache", warnMsg)
+		}
+	}
+	if result.Stats.UncompressedBytes >= largeUpperWarningBytes {
+		warnMsg := formatLargeUpperWarning(result.Stats.UncompressedBytes, result.Stats.TopDirs)
+		commit.Status.Message += "; warning: " + warnMsg
+		if r.Recorder != nil {
+			r.Recorder.Eventf(commit, nil, corev1.EventTypeWarning, "LargeUpperLayer", "LargeUpperLayer", warnMsg)
 		}
 	}
 	if commit.Spec.RebaseDevBox {
@@ -1349,6 +1372,20 @@ func shouldPrewarmCommitNode(commit *devpilotv1alpha1.DevBoxCommit) bool {
 		return *commit.Spec.PrewarmNode
 	}
 	return commit.Spec.RebaseDevBox
+}
+
+func formatLargeUpperWarning(uncompressedBytes int64, topDirs []buildDirUsage) string {
+	const gib = float64(1 << 30)
+	base := fmt.Sprintf("large upper layer (%.1f GiB", float64(uncompressedBytes)/gib)
+	if len(topDirs) > 0 {
+		limit := min(len(topDirs), 3)
+		parts := make([]string, 0, limit)
+		for _, d := range topDirs[:limit] {
+			parts = append(parts, fmt.Sprintf("%s=%.1f GiB", d.Path, float64(d.Bytes)/gib))
+		}
+		base += "; top dirs: " + strings.Join(parts, ", ")
+	}
+	return base + "); check for accidental chmod/chown copy-up or unmounted caches"
 }
 
 func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
