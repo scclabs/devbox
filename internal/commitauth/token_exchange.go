@@ -705,32 +705,66 @@ type jwtAccessEntry struct {
 	Actions []string `json:"actions"`
 }
 
+// TokenGrantsRepositoryPull reports whether token allows pulling from
+// targetRepoPath. Opaque non-JWT tokens and JWTs without an OCI "access" claim
+// return true; OCI Distribution JWTs with an "access" array return true only
+// when an entry for targetRepoPath (or "*") includes "pull" or "*".
+func TokenGrantsRepositoryPull(token, targetRepoPath string) bool {
+	entries, hasAccess := parseJWTAccessEntries(token)
+	if !hasAccess {
+		return true
+	}
+	repo := strings.Trim(strings.TrimSpace(targetRepoPath), "/")
+	if repo == "" {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Type != "repository" || (entry.Name != repo && entry.Name != "*") {
+			continue
+		}
+		for _, act := range entry.Actions {
+			if act == "pull" || act == "*" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseJWTAccessEntries(token string) ([]jwtAccessEntry, bool) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return nil, false
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, false
+	}
+	var claims map[string]json.RawMessage
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return nil, false
+	}
+	rawAccess, hasAccess := claims["access"]
+	if !hasAccess {
+		return nil, false
+	}
+	var entries []jwtAccessEntry
+	if strings.TrimSpace(string(rawAccess)) != "null" {
+		if err := json.Unmarshal(rawAccess, &entries); err != nil {
+			return nil, false
+		}
+	}
+	return entries, true
+}
+
 // verifyGrantedJWTAccess inspects the standard OCI Distribution JWT "access"
 // claim when present. Harbor returns HTTP 200 with an empty "access": [] (or
 // without the target repository entry) when the target project does not exist.
 // Opaque non-JWT tokens or JWTs without an "access" field are accepted as-is.
 func verifyGrantedJWTAccess(token, destRepo, targetRepoPath string) error {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return nil
-	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil
-	}
-	var claims map[string]json.RawMessage
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil
-	}
-	rawAccess, hasAccess := claims["access"]
+	entries, hasAccess := parseJWTAccessEntries(token)
 	if !hasAccess {
 		return nil
-	}
-	var entries []jwtAccessEntry
-	if strings.TrimSpace(string(rawAccess)) != "null" {
-		if err := json.Unmarshal(rawAccess, &entries); err != nil {
-			return nil
-		}
 	}
 	foundRepo := false
 	hasAnyAction := false
@@ -796,7 +830,11 @@ func canonicalRegistryHost(raw string) string {
 		}
 		return net.JoinHostPort(h, p)
 	}
-	return strings.TrimRight(strings.Trim(s, "[]"), ".")
+	h := strings.TrimRight(strings.Trim(s, "[]"), ".")
+	if h != "" && strings.Contains(h, ":") {
+		return "[" + h + "]"
+	}
+	return h
 }
 
 func sameOriginURL(a, b *url.URL) bool {

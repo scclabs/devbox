@@ -290,6 +290,34 @@ func (s *WakeServer) AttachCache(ctx context.Context, c cache.Cache) error {
 	}); err != nil {
 		return fmt.Errorf("add WakeServer DevBox event handler: %w", err)
 	}
+	if tplInf, err := c.GetInformer(ctx, &devpilotv1alpha1.DevBoxTemplate{}); err == nil {
+		syncTemplateBoxes := func(obj any) {
+			tpl, ok := obj.(*devpilotv1alpha1.DevBoxTemplate)
+			if !ok {
+				if tomb, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+					tpl, _ = tomb.Obj.(*devpilotv1alpha1.DevBoxTemplate)
+				}
+			}
+			if tpl == nil || tpl.Name == "" || s.Client == nil {
+				return
+			}
+			list := &devpilotv1alpha1.DevBoxList{}
+			if err := s.Client.List(ctx, list); err != nil {
+				return
+			}
+			for i := range list.Items {
+				b := &list.Items[i]
+				if b.Spec.TemplateRef != nil && strings.TrimSpace(b.Spec.TemplateRef.Name) == tpl.Name {
+					s.SyncDevBoxHostIndex(b)
+				}
+			}
+		}
+		_, _ = tplInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+			AddFunc:    syncTemplateBoxes,
+			UpdateFunc: func(_, newObj any) { syncTemplateBoxes(newObj) },
+			DeleteFunc: syncTemplateBoxes,
+		})
+	}
 	s.EnableWatchMode()
 	return nil
 }
@@ -301,14 +329,61 @@ func (s *WakeServer) SyncDevBoxHostIndex(box *devpilotv1alpha1.DevBox) {
 		return
 	}
 	key := client.ObjectKeyFromObject(box)
+	effectivePorts := s.effectivePortsForHostIndex(box)
+	targets, canonicalHosts := collectWakeHostTargets(box, effectivePorts, s.AccessDomain)
+
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	if s.hostIndex == nil {
+		s.hostIndex = make(map[string]wakeHostTarget)
+	}
+	if s.boxHosts == nil {
+		s.boxHosts = make(map[client.ObjectKey][]string)
+	}
+	for _, oldHost := range s.boxHosts[key] {
+		if cur, ok := s.hostIndex[oldHost]; ok && cur.Namespace == key.Namespace && cur.Name == key.Name {
+			delete(s.hostIndex, oldHost)
+		}
+	}
+	if len(targets) == 0 {
+		delete(s.boxHosts, key)
+		return
+	}
+	hosts := make([]string, 0, len(targets))
+	for host, target := range targets {
+		if _, isCanonical := canonicalHosts[host]; !isCanonical {
+			if cur, occupied := s.hostIndex[host]; occupied && (cur.Namespace != key.Namespace || cur.Name != key.Name) {
+				continue
+			}
+		}
+		s.hostIndex[host] = target
+		hosts = append(hosts, host)
+	}
+	s.boxHosts[key] = hosts
+}
+
+func (s *WakeServer) effectivePortsForHostIndex(box *devpilotv1alpha1.DevBox) []devpilotv1alpha1.DevBoxPort {
+	if s.Client != nil && box.Spec.TemplateRef != nil && strings.TrimSpace(box.Spec.TemplateRef.Name) != "" {
+		if effective, err := ResolveEffectiveDevBox(context.Background(), s.Client, box); err == nil && effective != nil {
+			return effective.Spec.Access.Ports
+		}
+	}
+	return box.Spec.Access.Ports
+}
+
+func collectWakeHostTargets(
+	box *devpilotv1alpha1.DevBox, effectivePorts []devpilotv1alpha1.DevBoxPort, rawDomain string,
+) (map[string]wakeHostTarget, map[string]struct{}) {
 	targets := make(map[string]wakeHostTarget)
-	domain := strings.Trim(strings.TrimSpace(s.AccessDomain), ".")
+	canonicalHosts := make(map[string]struct{})
+	domain := strings.Trim(strings.TrimSpace(rawDomain), ".")
 	if domain != "" {
-		for _, port := range box.Spec.Access.Ports {
+		for _, port := range effectivePorts {
 			if port.Protocol == ProtocolTCP || port.Protocol == ProtocolGRPC {
 				continue
 			}
 			host := strings.ToLower(publishedHost(box, port.Name, domain))
+			canonicalHosts[host] = struct{}{}
 			targets[host] = wakeHostTarget{
 				Namespace: box.Namespace,
 				Name:      box.Name,
@@ -331,7 +406,7 @@ func (s *WakeServer) SyncDevBoxHostIndex(box *devpilotv1alpha1.DevBox) {
 				continue
 			}
 			var portNum int32
-			for _, p := range box.Spec.Access.Ports {
+			for _, p := range effectivePorts {
 				if p.Name == portName {
 					portNum = p.Port
 					break
@@ -345,30 +420,7 @@ func (s *WakeServer) SyncDevBoxHostIndex(box *devpilotv1alpha1.DevBox) {
 			}
 		}
 	}
-
-	s.hostMu.Lock()
-	defer s.hostMu.Unlock()
-	if s.hostIndex == nil {
-		s.hostIndex = make(map[string]wakeHostTarget)
-	}
-	if s.boxHosts == nil {
-		s.boxHosts = make(map[client.ObjectKey][]string)
-	}
-	for _, oldHost := range s.boxHosts[key] {
-		if cur, ok := s.hostIndex[oldHost]; ok && cur.Namespace == key.Namespace && cur.Name == key.Name {
-			delete(s.hostIndex, oldHost)
-		}
-	}
-	if len(targets) == 0 {
-		delete(s.boxHosts, key)
-		return
-	}
-	hosts := make([]string, 0, len(targets))
-	for host, target := range targets {
-		s.hostIndex[host] = target
-		hosts = append(hosts, host)
-	}
-	s.boxHosts[key] = hosts
+	return targets, canonicalHosts
 }
 
 func (s *WakeServer) removeDevBoxHostIndex(key client.ObjectKey) {
@@ -1025,31 +1077,8 @@ func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey, 
 
 	isStopped := box.Status.Phase == devpilotv1alpha1.PhaseStopped || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped
 	if isStopped {
-		if box.Status.StopReason == devpilotv1alpha1.StopReasonUserStopped {
-			log.Info("Skipped auto-wake for manually stopped DevBox",
-				"namespace", key.Namespace, "devbox", key.Name,
-				"source", meta.Source, "method", meta.Method, "path", meta.Path, "remoteIP", meta.RemoteIP)
-			return wakeTriggerResult{
-				box:        box,
-				statusCode: http.StatusConflict,
-				message:    "devbox was manually stopped; start it explicitly to resume",
-				done:       true,
-			}
-		}
-		if cooldown := s.stopCooldown(); cooldown > 0 && box.Status.StoppedAt != nil {
-			if elapsed := now.Sub(box.Status.StoppedAt.Time); elapsed >= 0 && elapsed < cooldown {
-				remaining := max(1, int((cooldown-elapsed+time.Second-1)/time.Second))
-				log.Info("Deferred auto-wake during stop cooldown",
-					"namespace", key.Namespace, "devbox", key.Name,
-					"source", meta.Source, "remainingSeconds", remaining,
-					"method", meta.Method, "path", meta.Path, "remoteIP", meta.RemoteIP)
-				return wakeTriggerResult{
-					box:        box,
-					statusCode: http.StatusServiceUnavailable,
-					message:    fmt.Sprintf("devbox recently stopped; retry auto-wake in %ds", remaining),
-					done:       true,
-				}
-			}
+		if gateRes, blocked := s.checkStoppedWakeGate(box, key, meta, now); blocked {
+			return gateRes
 		}
 	}
 
@@ -1082,6 +1111,58 @@ func (s *WakeServer) triggerWakeOnce(ctx context.Context, key client.ObjectKey, 
 			"remoteIP", meta.RemoteIP, "userAgent", meta.UserAgent)
 	}
 	return wakeTriggerResult{box: box, targetGen: targetGen}
+}
+
+func (s *WakeServer) checkStoppedWakeGate(
+	box *devpilotv1alpha1.DevBox, key client.ObjectKey, meta wakeRequestMeta, now time.Time,
+) (wakeTriggerResult, bool) {
+	log := logf.Log.WithName("wake-server")
+	if box.Status.StopReason == devpilotv1alpha1.StopReasonUserStopped {
+		log.Info("Skipped auto-wake for manually stopped DevBox",
+			"namespace", key.Namespace, "devbox", key.Name,
+			"source", meta.Source, "method", meta.Method, "path", meta.Path, "remoteIP", meta.RemoteIP)
+		return wakeTriggerResult{
+			box:        box,
+			statusCode: http.StatusConflict,
+			message:    "devbox was manually stopped; start it explicitly to resume",
+			done:       true,
+		}, true
+	}
+	cooldown := s.stopCooldown()
+	if cooldown <= 0 {
+		return wakeTriggerResult{}, false
+	}
+	if box.Status.Phase == devpilotv1alpha1.PhaseStopping ||
+		box.Status.Phase == devpilotv1alpha1.PhaseRunning ||
+		box.Status.Phase == devpilotv1alpha1.PhaseStarting {
+		remaining := max(1, int((cooldown+time.Second-1)/time.Second))
+		log.Info("Deferred auto-wake while DevBox is stopping",
+			"namespace", key.Namespace, "devbox", key.Name,
+			"source", meta.Source, "remainingSeconds", remaining,
+			"method", meta.Method, "path", meta.Path, "remoteIP", meta.RemoteIP)
+		return wakeTriggerResult{
+			box:        box,
+			statusCode: http.StatusServiceUnavailable,
+			message:    fmt.Sprintf("devbox is stopping; retry auto-wake in %ds", remaining),
+			done:       true,
+		}, true
+	}
+	if box.Status.StoppedAt != nil {
+		if elapsed := now.Sub(box.Status.StoppedAt.Time); elapsed >= 0 && elapsed < cooldown {
+			remaining := max(1, int((cooldown-elapsed+time.Second-1)/time.Second))
+			log.Info("Deferred auto-wake during stop cooldown",
+				"namespace", key.Namespace, "devbox", key.Name,
+				"source", meta.Source, "remainingSeconds", remaining,
+				"method", meta.Method, "path", meta.Path, "remoteIP", meta.RemoteIP)
+			return wakeTriggerResult{
+				box:        box,
+				statusCode: http.StatusServiceUnavailable,
+				message:    fmt.Sprintf("devbox recently stopped; retry auto-wake in %ds", remaining),
+				done:       true,
+			}, true
+		}
+	}
+	return wakeTriggerResult{}, false
 }
 
 func shouldRefreshWakeLastActive(box *devpilotv1alpha1.DevBox, now time.Time) bool {

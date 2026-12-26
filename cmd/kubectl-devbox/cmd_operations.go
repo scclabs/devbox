@@ -154,7 +154,7 @@ func (a *app) confirmResetRootDisk(ctx context.Context, namespace, name string) 
 	}
 	_, _ = fmt.Fprintf(
 		a.stderr,
-		"WARNING: This permanently deletes the root disk PVC of DevBox %s/%s.\n"+
+		"WARNING: This permanently deletes the root disk PVC (and any persistent Docker data disk PVC) of DevBox %s/%s.\n"+
 			"Type %q or \"yes\" to confirm: ",
 		namespace, name, name,
 	)
@@ -258,6 +258,9 @@ func buildTypedOperation(
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      makeObjectName(spec.DevBoxName, suffix),
 			Namespace: namespace,
+			Labels: map[string]string{
+				devpilotv1alpha1.LabelDevBoxName: spec.DevBoxName,
+			},
 		},
 		Spec: spec,
 	}

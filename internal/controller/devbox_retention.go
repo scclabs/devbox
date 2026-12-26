@@ -49,6 +49,10 @@ const (
 	// are disabled. It is removed only after deletionProtection is set to false.
 	DeletionProtectionFinalizer = "devbox.scclabs.dev/deletion-protection"
 
+	// MeteringFinalizer ensures active and queued UsageSegments are closed and
+	// flushed with EndReasonReleased before a DevBox is removed from etcd.
+	MeteringFinalizer = devpilotv1alpha1.FinalizerMetering
+
 	// LabelExpireAt marks a root disk that has left its devbox for the
 	// voltrash recycler, which deletes the volume once the buffer expires.
 	// The value is the instant the disk became eligible in the compact RFC 3339
@@ -181,6 +185,82 @@ func (r *DevBoxReconciler) reconcileDeletionProtectionFinalizer(
 	}
 	r.recordRVFence(box)
 	logf.FromContext(ctx).Info("Removed deletion protection finalizer from DevBox", "devbox", box.Name)
+	return nil
+}
+
+func (r *DevBoxReconciler) wantsMeteringFinalizer(box *devpilotv1alpha1.DevBox) bool {
+	if box == nil || !box.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if r.MeteringDispatcher != nil && r.MeteringDispatcher.Enabled() {
+		return true
+	}
+	return openUsageSegment(box) != nil || len(box.Status.PendingSegments) > 0
+}
+
+func (r *DevBoxReconciler) reconcileMeteringFinalizer(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	if box == nil || !box.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	want := r.wantsMeteringFinalizer(box)
+	has := controllerutil.ContainsFinalizer(box, MeteringFinalizer)
+	if want == has {
+		return nil
+	}
+	before := box.DeepCopy()
+	patched := box.DeepCopy()
+	if want {
+		controllerutil.AddFinalizer(patched, MeteringFinalizer)
+	} else {
+		controllerutil.RemoveFinalizer(patched, MeteringFinalizer)
+	}
+	if err := r.Patch(ctx, patched, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("reconcile metering finalizer on devbox %s: %w", box.Name, err)
+	}
+	box.Finalizers = patched.Finalizers
+	if patched.ResourceVersion != "" {
+		box.ResourceVersion = patched.ResourceVersion
+	}
+	r.recordRVFence(box)
+	return nil
+}
+
+func hasNonOperatorFinalizers(box *devpilotv1alpha1.DevBox) bool {
+	if box == nil {
+		return false
+	}
+	for _, f := range box.Finalizers {
+		if f != DeletionProtectionFinalizer && f != MeteringFinalizer {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *DevBoxReconciler) removeOperatorFinalizersOnDelete(ctx context.Context, box *devpilotv1alpha1.DevBox) error {
+	if box == nil {
+		return nil
+	}
+	hasProt := controllerutil.ContainsFinalizer(box, DeletionProtectionFinalizer)
+	hasMeter := controllerutil.ContainsFinalizer(box, MeteringFinalizer)
+	if !hasProt && !hasMeter {
+		return nil
+	}
+	before := box.DeepCopy()
+	patched := box.DeepCopy()
+	controllerutil.RemoveFinalizer(patched, DeletionProtectionFinalizer)
+	controllerutil.RemoveFinalizer(patched, MeteringFinalizer)
+	if err := r.Patch(ctx, patched, client.MergeFrom(before)); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("remove operator finalizers on devbox %s: %w", box.Name, err)
+	}
+	box.Finalizers = patched.Finalizers
+	if patched.ResourceVersion != "" {
+		box.ResourceVersion = patched.ResourceVersion
+	}
+	r.recordRVFence(box)
 	return nil
 }
 

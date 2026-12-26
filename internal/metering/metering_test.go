@@ -341,3 +341,44 @@ func TestWebhookSink_BlocksMetadataRedirectsAndSanitizesURLSecrets(t *testing.T)
 		t.Fatalf("error leaked URL query secret: %v", err)
 	}
 }
+
+func TestDispatcher_SeedsExistingPendingSegmentsOnStart(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := devpilotv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	box, seg := sampleBoxAndSegment()
+	cli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&devpilotv1alpha1.DevBox{}).
+		WithObjects(box).
+		Build()
+
+	sink := &flakySink{}
+	disp := &Dispatcher{Client: cli, APIReader: cli, Sink: sink, Workers: 1}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- disp.Start(ctx)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var cur devpilotv1alpha1.DevBox
+		if err := cli.Get(context.Background(), types.NamespacedName{Namespace: box.Namespace, Name: box.Name}, &cur); err == nil {
+			if len(cur.Status.PendingSegments) == 0 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Dispatcher.Start: %v", err)
+	}
+	if len(sink.delivered) != 1 || sink.delivered[0] != seg.ID {
+		t.Fatalf("expected startup scan to deliver pre-existing pending segment %d, got %v", seg.ID, sink.delivered)
+	}
+}

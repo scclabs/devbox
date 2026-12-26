@@ -235,12 +235,17 @@ func Push(ctx context.Context, req PushRequest) (*PushResult, error) {
 	baseOpts := []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithPlatform(prep.platform),
-		remote.WithTransport(baseMetaTransport),
+	}
+	if req.BaseTransport == nil {
+		baseOpts = append(baseOpts, remote.WithTransport(baseMetaTransport))
 	}
 	if req.BaseOptions != nil {
 		baseOpts = append(baseOpts, req.BaseOptions...)
 	} else {
 		baseOpts = append(baseOpts, req.Options...)
+	}
+	if req.BaseTransport != nil {
+		baseOpts = append(baseOpts, remote.WithTransport(baseMetaTransport))
 	}
 
 	base, err := readBase(prep.baseRef, baseOpts)

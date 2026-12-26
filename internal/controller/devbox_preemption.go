@@ -205,6 +205,7 @@ func (r *DevBoxReconciler) markPreempting(ctx context.Context, box *devpilotv1al
 	box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 	box.Status.PrepulledNode = ""
 	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
+	clearPerPodDiagnostics(box)
 	box.Status.Message = message
 	r.closeMeteringSegment(ctx, box, now, devpilotv1alpha1.EndReasonPreempted)
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
@@ -235,6 +236,7 @@ func (r *DevBoxReconciler) markPreempted(box *devpilotv1alpha1.DevBox, reason, m
 	box.Status.PodName = ""
 	box.Status.PrepulledNode = ""
 	box.Status.ImageCacheState = devpilotv1alpha1.ImageCacheStateNone
+	clearPerPodDiagnostics(box)
 	box.Status.Message = message
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, reason, message)
 	r.setCondition(box, ConditionPreempted, metav1ConditionTrue, reason, message)

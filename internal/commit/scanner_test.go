@@ -613,6 +613,7 @@ type syntheticEntry struct {
 	uid     int
 	gid     int
 	hasOwn  bool
+	ino     uint64
 	xattrs  map[string][]byte
 }
 
@@ -638,7 +639,10 @@ func (s *syntheticSource) Open(_ string, info fs.FileInfo) (io.ReadCloser, error
 	se := info.(syntheticFileInfo).e
 	return io.NopCloser(strings.NewReader(se.content)), nil
 }
-func (s *syntheticSource) Inode(fs.FileInfo) (uint64, bool) { return 0, false }
+func (s *syntheticSource) Inode(info fs.FileInfo) (uint64, bool) {
+	se := info.(syntheticFileInfo).e
+	return se.ino, se.ino != 0
+}
 func (s *syntheticSource) Owner(info fs.FileInfo) (int, int, bool) {
 	se := info.(syntheticFileInfo).e
 	return se.uid, se.gid, se.hasOwn
@@ -859,5 +863,60 @@ func TestWriteLayerEnforcesDirectoryXattrBudget(t *testing.T) {
 	}
 	if _, err := WriteLayer(io.Discard, Options{Source: src}); err == nil || !strings.Contains(err.Error(), "xattr") {
 		t.Fatalf("expected directory xattr budget error, got %v", err)
+	}
+}
+
+func TestWriteLayerWildcardExcludeDoesNotDropNestedSubdirsAndBlocksHardlinkEscape(t *testing.T) {
+	upper := writeTree(t, map[string]string{
+		"home/alice/scratch/direct.tmp":      "drop-direct\n",
+		"home/alice/scratch/nested/keep.txt": "keep-nested\n",
+		"keep/ok.txt":                        "ok\n",
+	})
+
+	var buf bytes.Buffer
+	if _, err := WriteLayer(&buf, Options{
+		UpperDir:     upper,
+		ExcludePaths: []string{"home/*/scratch/*"},
+	}); err != nil {
+		t.Fatalf("WriteLayer: %v", err)
+	}
+
+	layer := readLayer(t, buf.Bytes())
+	if _, exists := layer["home/alice/scratch/direct.tmp"]; exists {
+		t.Error("direct child matched by home/*/scratch/* should be excluded")
+	}
+	if got, exists := layer["home/alice/scratch/nested/keep.txt"]; !exists || got.content != "keep-nested\n" {
+		t.Errorf("nested child under home/*/scratch/* should be preserved, got exists=%v entry=%+v", exists, got)
+	}
+	if _, exists := layer["keep/ok.txt"]; !exists {
+		t.Error("expected keep/ok.txt in layer")
+	}
+
+	// Verify hardlink alias pointing to a file inside an excluded directory subtree
+	// is caught by collectExcludedInodes regardless of lexical walk order.
+	hardlinkSrc := &syntheticSource{
+		entries: []syntheticEntry{
+			{rel: "aaa-public-link.key", mode: 0o600, content: "TOPSECRET\n", ino: 777},
+			{rel: "secrets", mode: fs.ModeDir | 0o700},
+			{rel: "secrets/private.key", mode: 0o600, content: "TOPSECRET\n", ino: 777},
+			{rel: "keep.txt", mode: 0o644, content: "ok\n", ino: 888},
+		},
+	}
+	var hlBuf bytes.Buffer
+	if _, err := WriteLayer(&hlBuf, Options{
+		Source:       hardlinkSrc,
+		ExcludePaths: []string{"secrets"},
+	}); err != nil {
+		t.Fatalf("WriteLayer(hardlinkSrc): %v", err)
+	}
+	hlLayer := readLayer(t, hlBuf.Bytes())
+	if _, exists := hlLayer["secrets/private.key"]; exists {
+		t.Error("excluded secrets/private.key leaked into layer")
+	}
+	if _, exists := hlLayer["aaa-public-link.key"]; exists {
+		t.Error("hardlink alias pointing to excluded subtree leaked into layer")
+	}
+	if _, exists := hlLayer["keep.txt"]; !exists {
+		t.Error("expected keep.txt in layer")
 	}
 }

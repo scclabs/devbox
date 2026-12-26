@@ -95,6 +95,12 @@ func effectiveRootDiskSize(box *devpilotv1alpha1.DevBox) apiresource.Quantity {
 // ensureRootDisk creates the claim when missing and grows it in place when the
 // user raises spec.rootDisk.size.
 func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1alpha1.DevBox) (*corev1.PersistentVolumeClaim, error) {
+	return r.ensureRootDiskWithCreate(ctx, box, true)
+}
+
+func (r *DevBoxReconciler) ensureRootDiskWithCreate(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, allowCreate bool,
+) (*corev1.PersistentVolumeClaim, error) {
 	name := box.Name + RootDiskPVCSuffix
 	size := effectiveRootDiskSize(box)
 	pvc := &corev1.PersistentVolumeClaim{}
@@ -111,6 +117,9 @@ func (r *DevBoxReconciler) ensureRootDisk(ctx context.Context, box *devpilotv1al
 		}
 	}
 	if isNotFound(err) {
+		if !allowCreate {
+			return nil, nil
+		}
 		// A brand-new DevBox (no recorded root disk PVC and empty phase) has
 		// never had a root disk to restore, so skip listing DevBoxOperations.
 		if box.Status.RootDiskPVC != "" || box.Status.Phase != "" {
@@ -348,11 +357,20 @@ func effectiveDockerDiskSize(box *devpilotv1alpha1.DevBox) apiresource.Quantity 
 func (r *DevBoxReconciler) ensureDockerDisk(
 	ctx context.Context, box *devpilotv1alpha1.DevBox, rootDiskPVC *corev1.PersistentVolumeClaim,
 ) (*corev1.PersistentVolumeClaim, error) {
+	return r.ensureDockerDiskWithCreate(ctx, box, rootDiskPVC, true)
+}
+
+func (r *DevBoxReconciler) ensureDockerDiskWithCreate(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, rootDiskPVC *corev1.PersistentVolumeClaim, allowCreate bool,
+) (*corev1.PersistentVolumeClaim, error) {
 	name := box.Name + DockerDiskPVCSuffix
 	size := effectiveDockerDiskSize(box)
 	pvc := &corev1.PersistentVolumeClaim{}
 	err := r.Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: name}, pvc)
 	if isNotFound(err) {
+		if !allowCreate {
+			return nil, nil
+		}
 		wanted, buildErr := r.dockerDiskPVC(box, name, rootDiskPVC)
 		if buildErr != nil {
 			return nil, buildErr
@@ -472,8 +490,23 @@ func (r *DevBoxReconciler) effectiveImagePullSecretsForImage(
 		r.allowOperatorRegistrySecretForImage(box.Namespace, targetImage) {
 		if _, dup := seen[regSecret]; !dup {
 			sec := &corev1.Secret{}
-			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: regSecret}, sec); err == nil {
+			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: regSecret}, sec); err == nil &&
+				!isManagedDevBoxSecret(sec) {
+				seen[regSecret] = struct{}{}
 				out = append(out, corev1.LocalObjectReference{Name: regSecret})
+			}
+		}
+	}
+	if pullSecret := strings.TrimSpace(r.Config.CommitPullSecret); pullSecret != "" &&
+		!policy.IsManagedSecretName(pullSecret) && r.reader() != nil &&
+		r.Config.AllowOperatorCommitPullSecretForImage(box.Namespace, targetImage) {
+		if _, dup := seen[pullSecret]; !dup {
+			sec := &corev1.Secret{}
+			if err := r.reader().Get(ctx, client.ObjectKey{Namespace: box.Namespace, Name: pullSecret}, sec); err == nil &&
+				!isManagedDevBoxSecret(sec) &&
+				(sec.Type == corev1.SecretTypeDockerConfigJson || sec.Type == corev1.SecretTypeDockercfg) {
+				seen[pullSecret] = struct{}{}
+				out = append(out, corev1.LocalObjectReference{Name: pullSecret})
 			}
 		}
 	}
@@ -484,7 +517,9 @@ func (r *DevBoxReconciler) effectiveImagePullSecretsForImage(
 }
 
 func (r *DevBoxReconciler) isForbiddenUserSecretRef(ctx context.Context, namespace, secName string) bool {
-	if policy.IsManagedSecretName(secName) || (r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) {
+	if policy.IsManagedSecretName(secName) ||
+		(r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) ||
+		(strings.TrimSpace(r.Config.CommitPullSecret) != "" && secName == strings.TrimSpace(r.Config.CommitPullSecret)) {
 		return true
 	}
 	if r.reader() == nil {
@@ -1073,7 +1108,8 @@ func (r *DevBoxReconciler) validateManagedSecretRef(
 	ctx context.Context, namespace, secName, refDesc, fieldDesc string,
 ) error {
 	if policy.IsManagedSecretName(secName) ||
-		(r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) {
+		(r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) ||
+		(strings.TrimSpace(r.Config.CommitPullSecret) != "" && secName == strings.TrimSpace(r.Config.CommitPullSecret)) {
 		return fmt.Errorf("%s references managed DevBox Secret %q, which cannot be mounted via %s", refDesc, secName, fieldDesc)
 	}
 	if r.reader() == nil {
@@ -1666,7 +1702,13 @@ func (r *DevBoxReconciler) clearCondition(box *devpilotv1alpha1.DevBox, condType
 // status so a concurrent writer's changes are not clobbered, and skipping the
 // API write when nothing changed.
 func (r *DevBoxReconciler) patchStatus(ctx context.Context, before, after *devpilotv1alpha1.DevBox) error {
-	after.Status.ObservedGeneration = after.Generation
+	return r.patchStatusWithGeneration(ctx, before, after, after.Generation)
+}
+
+func (r *DevBoxReconciler) patchStatusWithGeneration(
+	ctx context.Context, before, after *devpilotv1alpha1.DevBox, observedGen int64,
+) error {
+	after.Status.ObservedGeneration = observedGen
 	if equality.Semantic.DeepEqual(before.Status, after.Status) {
 		return nil
 	}

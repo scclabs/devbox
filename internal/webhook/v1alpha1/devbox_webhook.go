@@ -74,6 +74,9 @@ type WebhookOptions struct {
 	// RegistrySecret is the configured operator registry push/pull Secret name
 	// (--devbox-registry-secret), blocked from user spec references at admission.
 	RegistrySecret string
+	// CommitPullSecret is the configured operator registry pull Secret name
+	// (--commit-pull-secret), blocked from user spec references at admission.
+	CommitPullSecret string
 	// EnableKubernetesAccess permits DevBox spec.kubernetesAccess when true.
 	EnableKubernetesAccess bool
 	// AllowedKubernetesServiceAccounts optionally restricts
@@ -106,6 +109,7 @@ func SetupDevBoxWebhookWithOptions(mgr ctrl.Manager, opts WebhookOptions) error 
 			AllowedImageRegistries:           opts.AllowedImageRegistries,
 			MaxIdleShutdownMinutes:           opts.MaxIdleShutdownMinutes,
 			RegistrySecret:                   opts.RegistrySecret,
+			CommitPullSecret:                 opts.CommitPullSecret,
 			EnableKubernetesAccess:           opts.EnableKubernetesAccess,
 			AllowedKubernetesServiceAccounts: opts.AllowedKubernetesServiceAccounts,
 			KubernetesSARequiredLabel:        opts.KubernetesSARequiredLabel,
@@ -184,6 +188,9 @@ type DevBoxValidator struct {
 	// RegistrySecret is the configured operator registry Secret name blocked
 	// from user spec references.
 	RegistrySecret string
+	// CommitPullSecret is the configured operator commit pull Secret name
+	// blocked from user spec references.
+	CommitPullSecret string
 	// EnableKubernetesAccess permits spec.kubernetesAccess when true.
 	EnableKubernetesAccess bool
 	// AllowedKubernetesServiceAccounts restricts spec.kubernetesAccess.serviceAccountName
@@ -226,10 +233,15 @@ func (v *DevBoxValidator) ValidateCreate(ctx context.Context, obj *devpilotv1alp
 		}
 	}
 	errs = append(errs, v.validateDevBoxSpec(obj)...)
+	tpl, tplErr := v.resolveTemplateIfNeeded(ctx, obj)
+	if tplErr != nil {
+		return nil, tplErr
+	}
+	errs = append(errs, v.validateTemplateMergedSpec(obj, tpl)...)
 	if len(errs) > 0 {
 		return nil, apierrors.NewInvalid(devBoxGroupKind, obj.GetName(), errs)
 	}
-	if err := v.validateKubernetesAccessServiceAccount(ctx, obj); err != nil {
+	if err := v.validateKubernetesAccessServiceAccount(ctx, obj, tpl); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -240,14 +252,74 @@ func (v *DevBoxValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *de
 	devboxlog.V(1).Info("Validating DevBox on update", "name", newObj.GetName())
 
 	errs := v.validateDevBoxSpec(newObj)
-	errs = append(errs, validateImmutableFields(oldObj, newObj)...)
+	tpl, tplErr := v.resolveTemplateIfNeeded(ctx, newObj)
+	if tplErr != nil {
+		return nil, tplErr
+	}
+	errs = append(errs, v.validateTemplateMergedSpec(newObj, tpl)...)
+	errs = append(errs, validateImmutableFieldsWithTemplate(oldObj, newObj, tpl)...)
 	if len(errs) > 0 {
 		return nil, apierrors.NewInvalid(devBoxGroupKind, newObj.GetName(), errs)
 	}
-	if err := v.validateKubernetesAccessServiceAccount(ctx, newObj); err != nil {
+	if err := v.validateKubernetesAccessServiceAccount(ctx, newObj, tpl); err != nil {
 		return nil, err
 	}
 	return nil, nil
+}
+
+func (v *DevBoxValidator) resolveTemplateIfNeeded(
+	ctx context.Context, obj *devpilotv1alpha1.DevBox,
+) (*devpilotv1alpha1.DevBoxTemplate, error) {
+	if obj == nil || obj.Spec.TemplateRef == nil || v.Reader == nil {
+		return nil, nil
+	}
+	tplName := strings.TrimSpace(obj.Spec.TemplateRef.Name)
+	if tplName == "" {
+		return nil, nil
+	}
+	tpl := &devpilotv1alpha1.DevBoxTemplate{}
+	if err := v.Reader.Get(ctx, client.ObjectKey{Name: tplName}, tpl); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, apierrors.NewInternalError(
+			fmt.Errorf("resolve DevBoxTemplate %q: %w", tplName, err),
+		)
+	}
+	return tpl, nil
+}
+
+func (v *DevBoxValidator) validateTemplateMergedSpec(
+	obj *devpilotv1alpha1.DevBox, tpl *devpilotv1alpha1.DevBoxTemplate,
+) field.ErrorList {
+	if obj == nil || tpl == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	// Reject port 22 on DevBox when SSH is enabled via DevBoxTemplate defaults
+	// and not overridden by an explicit empty SSH block on the DevBox.
+	tplSSHOn := obj.Spec.Access.SSH == nil &&
+		tpl.Spec.Defaults.Access != nil &&
+		tpl.Spec.Defaults.Access.SSH != nil &&
+		len(tpl.Spec.Defaults.Access.SSH.AuthorizedKeys) > 0
+	if tplSSHOn {
+		portsPath := field.NewPath("spec", "access", "ports")
+		for i, extra := range obj.Spec.Access.Ports {
+			if extra.Port == 22 {
+				errs = append(errs, field.Forbidden(portsPath.Index(i).Child("port"),
+					"port 22 is reserved by the built-in SSH server inherited from DevBoxTemplate"))
+			}
+		}
+	}
+	if obj.Spec.KubernetesAccess == nil && tpl.Spec.Defaults.KubernetesAccess != nil {
+		errs = append(errs, validateKubernetesAccessSpec(
+			tpl.Spec.Defaults.KubernetesAccess,
+			v.EnableKubernetesAccess,
+			v.AllowedKubernetesServiceAccounts,
+			field.NewPath("spec", "templateRef"),
+		)...)
+	}
+	return errs
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type DevBox.
@@ -318,12 +390,12 @@ func (v *DevBoxValidator) validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field
 		errs = append(errs, field.Invalid(specPath.Child("shmSizePercent"),
 			*p, "shmSizePercent must be between 1 and 100"))
 	}
-	errs = append(errs, validateImagePullSecrets(spec.ImagePullSecrets, v.RegistrySecret, specPath.Child("imagePullSecrets"))...)
-	errs = append(errs, validateEnv(spec.Env, v.RegistrySecret, specPath.Child("env"))...)
-	errs = append(errs, validateEnvFrom(spec.EnvFrom, v.RegistrySecret, specPath.Child("envFrom"))...)
+	errs = append(errs, validateImagePullSecrets(spec.ImagePullSecrets, specPath.Child("imagePullSecrets"), v.RegistrySecret, v.CommitPullSecret)...)
+	errs = append(errs, validateEnv(spec.Env, specPath.Child("env"), v.RegistrySecret, v.CommitPullSecret)...)
+	errs = append(errs, validateEnvFrom(spec.EnvFrom, specPath.Child("envFrom"), v.RegistrySecret, v.CommitPullSecret)...)
 	errs = append(errs, validateTolerations(spec.Tolerations, specPath.Child("tolerations"))...)
-	errs = append(errs, validateVolumes(spec.Volumes, v.RegistrySecret, specPath.Child("volumes"))...)
-	errs = append(errs, validateAccess(spec.Access, v.RegistrySecret, specPath.Child("access"))...)
+	errs = append(errs, validateVolumes(spec.Volumes, specPath.Child("volumes"), v.RegistrySecret, v.CommitPullSecret)...)
+	errs = append(errs, validateAccess(spec.Access, specPath.Child("access"), v.RegistrySecret, v.CommitPullSecret)...)
 	errs = append(errs, validateLifecycle(spec.Lifecycle, v.MaxIdleShutdownMinutes, specPath.Child("lifecycle"))...)
 	errs = append(errs, validateSecurity(spec.Security, specPath.Child("security"))...)
 	errs = append(errs, validateProbe(spec.ReadinessProbe, specPath.Child("readinessProbe"), false)...)
@@ -351,8 +423,14 @@ func validateKubernetesAccessSpec(
 	return nil
 }
 
-func (v *DevBoxValidator) validateKubernetesAccessServiceAccount(ctx context.Context, obj *devpilotv1alpha1.DevBox) error {
-	if obj.Spec.KubernetesAccess == nil || !v.EnableKubernetesAccess || v.Reader == nil || obj.Namespace == "" {
+func (v *DevBoxValidator) validateKubernetesAccessServiceAccount(
+	ctx context.Context, obj *devpilotv1alpha1.DevBox, tpl *devpilotv1alpha1.DevBoxTemplate,
+) error {
+	ka := obj.Spec.KubernetesAccess
+	if ka == nil && tpl != nil {
+		ka = tpl.Spec.Defaults.KubernetesAccess
+	}
+	if ka == nil || !v.EnableKubernetesAccess || v.Reader == nil || obj.Namespace == "" {
 		return nil
 	}
 	reqLabel := strings.TrimSpace(v.KubernetesSARequiredLabel)
@@ -365,7 +443,7 @@ func (v *DevBoxValidator) validateKubernetesAccessServiceAccount(ctx context.Con
 	if !ok || key == "" || val == "" {
 		return nil
 	}
-	saName := strings.TrimSpace(obj.Spec.KubernetesAccess.ServiceAccountName)
+	saName := strings.TrimSpace(ka.ServiceAccountName)
 	sa := &corev1.ServiceAccount{}
 	if err := v.Reader.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: saName}, sa); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -406,12 +484,21 @@ func (v *DevBoxValidator) validateImageAndTemplate(spec *devpilotv1alpha1.DevBox
 	return errs
 }
 
-func isForbiddenSecretRefName(secName, registrySecret string) bool {
-	return policy.IsManagedSecretName(secName) ||
-		(registrySecret != "" && secName == strings.TrimSpace(registrySecret))
+func isForbiddenSecretRefName(secName string, operatorSecrets ...string) bool {
+	if policy.IsManagedSecretName(secName) {
+		return true
+	}
+	for _, opSec := range operatorSecrets {
+		if trimmed := strings.TrimSpace(opSec); trimmed != "" && secName == trimmed {
+			return true
+		}
+	}
+	return false
 }
 
-func validateImagePullSecrets(secrets []corev1.LocalObjectReference, registrySecret string, base *field.Path) field.ErrorList {
+func validateImagePullSecrets(
+	secrets []corev1.LocalObjectReference, base *field.Path, operatorSecrets ...string,
+) field.ErrorList {
 	var errs field.ErrorList
 	if len(secrets) > maxImagePullSecrets {
 		errs = append(errs, field.TooMany(base, len(secrets), maxImagePullSecrets))
@@ -421,7 +508,7 @@ func validateImagePullSecrets(secrets []corev1.LocalObjectReference, registrySec
 		idxPath := base.Index(i).Child("name")
 		if name == "" {
 			errs = append(errs, field.Required(idxPath, "imagePullSecrets[].name is required"))
-		} else if isForbiddenSecretRefName(name, registrySecret) {
+		} else if isForbiddenSecretRefName(name, operatorSecrets...) {
 			errs = append(errs, field.Forbidden(idxPath,
 				fmt.Sprintf("imagePullSecrets[].name %q must not reference a managed DevBox hostkey, registry, or auth Secret", name)))
 		}
@@ -429,7 +516,7 @@ func validateImagePullSecrets(secrets []corev1.LocalObjectReference, registrySec
 	return errs
 }
 
-func validateEnv(env []corev1.EnvVar, registrySecret string, base *field.Path) field.ErrorList {
+func validateEnv(env []corev1.EnvVar, base *field.Path, operatorSecrets ...string) field.ErrorList {
 	var errs field.ErrorList
 	for i, entry := range env {
 		if policy.IsForbiddenEnvName(entry.Name) {
@@ -439,7 +526,7 @@ func validateEnv(env []corev1.EnvVar, registrySecret string, base *field.Path) f
 		}
 		if entry.ValueFrom != nil && entry.ValueFrom.SecretKeyRef != nil {
 			secName := strings.TrimSpace(entry.ValueFrom.SecretKeyRef.Name)
-			if isForbiddenSecretRefName(secName, registrySecret) {
+			if isForbiddenSecretRefName(secName, operatorSecrets...) {
 				errs = append(errs, field.Forbidden(
 					base.Index(i).Child("valueFrom", "secretKeyRef", "name"),
 					fmt.Sprintf("secretKeyRef.name %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
@@ -449,7 +536,7 @@ func validateEnv(env []corev1.EnvVar, registrySecret string, base *field.Path) f
 	return errs
 }
 
-func validateEnvFrom(envFrom []corev1.EnvFromSource, registrySecret string, base *field.Path) field.ErrorList {
+func validateEnvFrom(envFrom []corev1.EnvFromSource, base *field.Path, operatorSecrets ...string) field.ErrorList {
 	var errs field.ErrorList
 	if len(envFrom) > maxEnvFromEntries {
 		errs = append(errs, field.TooMany(base, len(envFrom), maxEnvFromEntries))
@@ -479,7 +566,7 @@ func validateEnvFrom(envFrom []corev1.EnvFromSource, registrySecret string, base
 			if secName == "" {
 				errs = append(errs, field.Required(idx.Child("secretRef", "name"),
 					"secretRef.name is required"))
-			} else if isForbiddenSecretRefName(secName, registrySecret) {
+			} else if isForbiddenSecretRefName(secName, operatorSecrets...) {
 				errs = append(errs, field.Forbidden(idx.Child("secretRef", "name"),
 					fmt.Sprintf("secretRef.name %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
 			}
@@ -507,7 +594,9 @@ func validateTolerations(tolerations []corev1.Toleration, base *field.Path) fiel
 	return errs
 }
 
-func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, registrySecret string, volumesPath *field.Path) field.ErrorList {
+func validateVolumes(
+	volumes []devpilotv1alpha1.DevBoxVolume, volumesPath *field.Path, operatorSecrets ...string,
+) field.ErrorList {
 	var errs field.ErrorList
 	if len(volumes) > maxVolumes {
 		errs = append(errs, field.TooMany(volumesPath, len(volumes), maxVolumes))
@@ -527,7 +616,7 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, registrySecret str
 		} else {
 			seenNames[volume.Name] = struct{}{}
 		}
-		errs = append(errs, validateVolumeSource(volume, registrySecret, idxPath)...)
+		errs = append(errs, validateVolumeSource(volume, idxPath, operatorSecrets...)...)
 		if volume.SubPath != "" && !policy.IsCleanRelativePath(volume.SubPath) {
 			errs = append(errs, field.Invalid(idxPath.Child("subPath"), volume.SubPath,
 				"subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"))
@@ -552,7 +641,9 @@ func validateVolumes(volumes []devpilotv1alpha1.DevBoxVolume, registrySecret str
 	return errs
 }
 
-func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, registrySecret string, idxPath *field.Path) field.ErrorList {
+func validateVolumeSource(
+	volume devpilotv1alpha1.DevBoxVolume, idxPath *field.Path, operatorSecrets ...string,
+) field.ErrorList {
 	var errs field.ErrorList
 	sources := 0
 	if volume.PersistentVolumeClaim != nil {
@@ -588,7 +679,7 @@ func validateVolumeSource(volume devpilotv1alpha1.DevBoxVolume, registrySecret s
 		if secName == "" {
 			errs = append(errs, field.Required(idxPath.Child("secret", "secretName"),
 				"secretName is required"))
-		} else if isForbiddenSecretRefName(secName, registrySecret) {
+		} else if isForbiddenSecretRefName(secName, operatorSecrets...) {
 			errs = append(errs, field.Forbidden(idxPath.Child("secret", "secretName"),
 				fmt.Sprintf("secretName %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
 		}
@@ -636,7 +727,9 @@ func validateSSHAuthorizedKey(line string) error {
 }
 
 // validateAccess checks SSH settings and port layouts on access.
-func validateAccess(access devpilotv1alpha1.DevBoxAccess, registrySecret string, base *field.Path) field.ErrorList {
+func validateAccess(
+	access devpilotv1alpha1.DevBoxAccess, base *field.Path, operatorSecrets ...string,
+) field.ErrorList {
 	var errs field.ErrorList
 	if access.SSH != nil {
 		sshPath := base.Child("ssh")
@@ -711,7 +804,7 @@ func validateAccess(access devpilotv1alpha1.DevBoxAccess, registrySecret string,
 				if secName == "" {
 					errs = append(errs, field.Required(authPath.Child("secretRef", "name"),
 						"secretRef.name must not be empty"))
-				} else if isForbiddenSecretRefName(secName, registrySecret) {
+				} else if isForbiddenSecretRefName(secName, operatorSecrets...) {
 					errs = append(errs, field.Forbidden(authPath.Child("secretRef", "name"),
 						fmt.Sprintf("auth.secretRef.name %q must not reference a managed DevBox hostkey, registry, or auth Secret", secName)))
 				}
@@ -917,11 +1010,53 @@ func validateImmutableFields(oldObj, newObj *devpilotv1alpha1.DevBox) field.Erro
 		errs = append(errs, field.Invalid(field.NewPath("spec", "rootDisk", "size"),
 			newObj.Spec.RootDisk.Size.String(), "the root disk may only grow"))
 	}
-	errs = append(errs, validateImmutableDockerDisk(oldObj, newObj)...)
+	errs = append(errs, validateImmutableDockerDisk(oldObj, newObj, nil)...)
 	return errs
 }
 
-func validateImmutableDockerDisk(oldObj, newObj *devpilotv1alpha1.DevBox) field.ErrorList {
+func validateImmutableFieldsWithTemplate(
+	oldObj, newObj *devpilotv1alpha1.DevBox, newTpl *devpilotv1alpha1.DevBoxTemplate,
+) field.ErrorList {
+	errs := validateImmutableFields(oldObj, newObj)
+	if len(errs) > 0 {
+		return errs
+	}
+	return validateImmutableDockerDiskTemplateDetach(oldObj, newObj, newTpl)
+}
+
+func validateImmutableDockerDiskTemplateDetach(
+	oldObj, newObj *devpilotv1alpha1.DevBox, newTpl *devpilotv1alpha1.DevBoxTemplate,
+) field.ErrorList {
+	hasDockerDisk := oldObj.Status.DockerDiskPVC != "" ||
+		(oldObj.Status.DockerDisk != nil && oldObj.Status.DockerDisk.StorageClassName != "")
+	if !hasDockerDisk || (oldObj.Spec.Docker != nil && oldObj.Spec.Docker.DataDisk != nil) {
+		return nil
+	}
+	if newObj.Spec.Docker != nil && newObj.Spec.Docker.DataDisk != nil {
+		return nil
+	}
+	// Docker disk originally came from a DevBoxTemplate; ensure the updated
+	// DevBox still retains persistent Docker via template defaults.
+	hasNewTemplateRef := newObj.Spec.TemplateRef != nil && strings.TrimSpace(newObj.Spec.TemplateRef.Name) != ""
+	if !hasNewTemplateRef {
+		return field.ErrorList{field.Forbidden(field.NewPath("spec", "docker", "dataDisk"),
+			"docker.dataDisk cannot be removed while a Docker disk exists; stop the DevBox and run ResetRootDisk first")}
+	}
+	if newTpl != nil {
+		tplPersistent := newTpl.Spec.Defaults.Docker != nil &&
+			newTpl.Spec.Defaults.Docker.Enabled &&
+			newTpl.Spec.Defaults.Docker.DataDisk != nil
+		if !tplPersistent {
+			return field.ErrorList{field.Forbidden(field.NewPath("spec", "docker", "dataDisk"),
+				"docker.dataDisk cannot be removed while a Docker disk exists; stop the DevBox and run ResetRootDisk first")}
+		}
+	}
+	return nil
+}
+
+func validateImmutableDockerDisk(
+	oldObj, newObj *devpilotv1alpha1.DevBox, _ *devpilotv1alpha1.DevBoxTemplate,
+) field.ErrorList {
 	var errs field.ErrorList
 	hasDockerDisk := oldObj.Status.DockerDiskPVC != "" ||
 		(oldObj.Status.DockerDisk != nil && oldObj.Status.DockerDisk.StorageClassName != "")

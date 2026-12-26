@@ -1010,3 +1010,66 @@ func TestRegistryTokenDirectBearerPushWithoutBasicAuthLogin(t *testing.T) {
 		t.Fatal("expected base image reads to use isolated --base-docker-config pull credential")
 	}
 }
+
+func TestWriteResultTruncatesOversizedErrorWithinTerminationLogCap(t *testing.T) {
+	resultPath := filepath.Join(t.TempDir(), "termination-log")
+	hugeErr := strings.Repeat("镜像构建失败-", 600) // multi-byte UTF-8 > 4096 bytes
+	writeResult(os.Stderr, resultPath, map[string]any{
+		"error": hugeErr,
+	})
+	raw, err := os.ReadFile(resultPath)
+	if err != nil {
+		t.Fatalf("read result file: %v", err)
+	}
+	if len(raw) > maxTerminationLogBytes {
+		t.Fatalf("termination-log payload length = %d, exceeds %d-byte kubelet cap", len(raw), maxTerminationLogBytes)
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("truncated termination-log JSON is invalid: %v", err)
+	}
+	if !strings.HasSuffix(decoded["error"], "...") {
+		t.Fatalf("expected truncated error suffix '...', got %q", decoded["error"])
+	}
+}
+
+func TestSameRegistryPublicBaseFallsBackToAnonymousWhenDestJWTIsSingleRepo(t *testing.T) {
+	// Same Harbor registry hosts both a public base image (library/ubuntu:v1)
+	// and a tenant repo (team-a/custom). When DOCKER_CONFIG holds a single-repo
+	// registrytoken JWT scoped ONLY to team-a/custom, destKeychainAllowsBasePull
+	// must return false so base reads fall back to anonymous instead of sending
+	// the out-of-scope JWT.
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	body := base64.RawURLEncoding.EncodeToString([]byte(
+		`{"access":[{"type":"repository","name":"team-a/custom","actions":["pull","push"]}]}`,
+	))
+	singleRepoJWT := hdr + "." + body + ".sig"
+
+	const host = "cr.example.com:7443"
+	pushCfgBytes, err := commitauth.MarshalDockerConfigJSON(host, singleRepoJWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, pushCfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kc, err := loadDockerConfigKeychain(cfgPath)
+	if err != nil {
+		t.Fatalf("loadDockerConfigKeychain: %v", err)
+	}
+	publicBaseRepo, err := name.NewRepository(host + "/library/ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameDestRepo, err := name.NewRepository(host + "/team-a/custom")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if destKeychainAllowsBasePull(kc, "", "", publicBaseRepo) {
+		t.Fatal("expected destKeychainAllowsBasePull=false when single-repo JWT lacks pull scope on base repo")
+	}
+	if !destKeychainAllowsBasePull(kc, "", "", sameDestRepo) {
+		t.Fatal("expected destKeychainAllowsBasePull=true when JWT includes pull scope on repo")
+	}
+}

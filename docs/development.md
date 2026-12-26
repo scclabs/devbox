@@ -16,12 +16,16 @@ internal/initroot/             PID 1 进程监管、信号转发、钩子、环�
 internal/sshhost/              纯 Go SSH/SFTP 服务器、Agent 转发、回环反向端口转发与凭证降权
 internal/ext4/                 非特权只读 ext4 解析
 internal/commit/               层压缩、跨仓库 Blob 挂载、分块断点续传与 OCI 推送
+internal/commitauth/           OCI Distribution v2 单仓库短效 Bearer Token Exchange
+internal/metering/             运行计量段异步有界 Outbox 分发器与 Event/Webhook Sink
 internal/webhook/v1alpha1/     DevBox 与 DevBoxTemplate 准入校验（含模板感知 deletionProtection、SSH 公钥、探针空 host、镜像白名单、Cron/时区）与默认值
 charts/devbox/                 Helm Chart（内置 Webhook/ServiceMonitor/Wake 模板；crds/ 由 make manifests 同步）
-config/                        Kustomize 清单
+config/                        Kustomize 清单（含 config/rbac/optional/ 按需特性最小权限组件）
 deploy/examples/               场景示例 CR（模板、快照克隆、FinOps 定时与 Scale-to-Zero 等）
 deploy/node-tuning/            节点调优参考
 test/e2e/                      Kind e2e
+test/e2e_process/              真实二进制重启、主备切换与故障注入 e2e
+test/rbac/                     Kustomize 与 Helm 按需特性 RBAC 最小权限对齐校验
 ```
 
 ## 构建与校验
@@ -31,8 +35,10 @@ make manifests        # 重新生成 CRD / RBAC / Webhook，并同步 CRD 到 ch
 make generate         # 重新生成 DeepCopy
 make fmt && make vet
 make test             # 单元测试 + envtest（真实 API Server + etcd）
+make test-e2e-process # 真实二进制控制器重启与主备故障切换测试
 make lint             # golangci-lint
 make helm-lint        # helm lint charts/devbox
+make vulncheck        # govulncheck 漏洞扫描（锁定 go.mod 工具链版本）
 make helm-template    # 渲染到 dist/helm.yaml
 make build            # 构建 bin/manager
 make build-init       # 静态编译 devbox-init（默认 linux/amd64）

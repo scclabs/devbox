@@ -1,5 +1,6 @@
 {{- $wake := .Values.wake | default dict }}
-{{- if and .Values.rbac.create (eq (toString $wake.enabled) "true") }}
+{{- $wakeSvcName := include "devbox.wakeServiceName" . }}
+{{- if and .Values.rbac.create (eq (toString $wake.enabled) "true") $wakeSvcName }}
 {{- $wakeSvc := $wake.service | default dict }}
 {{- $wakeNS := $wakeSvc.namespace | default (include "devbox.namespace" .) }}
 apiVersion: rbac.authorization.k8s.io/v1

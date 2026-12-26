@@ -236,6 +236,9 @@ spec:
             - {{ printf "--tenant-netpol-skip-namespace-label-keys=%s" $netPolSkipNSLabels | quote }}
             {{- end }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
+            {{- if and $httpGateway (not (trim (toString .Values.access.domain))) }}
+            {{- fail "access.domain is required when access.httpGateway is set or access.gateway.create is true" }}
+            {{- end }}
             {{- with $httpGateway }}
             - --access-http-gateway={{ . }}
             {{- end }}
@@ -282,13 +285,17 @@ spec:
             {{- $wakeSvc := $wake.service | default dict }}
             {{- if eq (toString $wake.enabled) "true" }}
             - --wake-bind-address=:{{ $wake.port | default 8082 }}
-            - --wake-service-name={{ $wakeSvc.name | default (printf "%s-wake" (include "devbox.fullname" .)) }}
+            {{- $wakeSvcName := include "devbox.wakeServiceName" . }}
+            {{- if $wakeSvcName }}
+            - --wake-service-name={{ $wakeSvcName }}
             - --wake-service-port={{ $wakeSvc.port | default 8082 }}
             {{- with $wakeSvc.namespace }}
             - --wake-service-namespace={{ . }}
             {{- end }}
-            {{- with $wake.authTokenNamespaces }}
-            - --wake-auth-token-namespaces={{ join "," . }}
+            {{- end }}
+            {{- $wakeAuthNS := include "devbox.csvList" $wake.authTokenNamespaces }}
+            {{- if $wakeAuthNS }}
+            - {{ printf "--wake-auth-token-namespaces=%s" $wakeAuthNS | quote }}
             {{- end }}
             {{- with $wake.scopedTokensSecretName }}
             - --wake-scoped-tokens-secret-name={{ . }}
@@ -305,6 +312,9 @@ spec:
             {{- end }}
             {{- $metering := .Values.metering | default dict }}
             {{- $meteringWebhook := $metering.webhook | default dict }}
+            {{- if and (eq (lower (trim (toString $metering.sink))) "webhook") (not (regexMatch "^https?://" (trim (toString $meteringWebhook.url)))) }}
+            {{- fail "metering.webhook.url must be an http:// or https:// URL when metering.sink is 'webhook'" }}
+            {{- end }}
             {{- with $metering.sink }}
             - --metering-sink={{ . }}
             {{- end }}

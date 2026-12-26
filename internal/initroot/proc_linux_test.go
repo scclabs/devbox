@@ -328,3 +328,39 @@ func TestComputeDiskUsageNoOverflowAbove184PiB(t *testing.T) {
 		t.Fatalf("computeDiskUsage(saturated) total=%d pct=%d, want (MaxUint64, 75)", satTotal, satPct)
 	}
 }
+
+func TestReapOnceAllIgnoresStoppedTraceeWithoutClosingWaiter(t *testing.T) {
+	origWait4 := wait4Fn
+	t.Cleanup(func() { wait4Fn = origWait4 })
+
+	const tracedPID = 9898
+	ch := make(chan unix.WaitStatus, 1)
+	reapMu.Lock()
+	reapWaiters[tracedPID] = ch
+	reapMu.Unlock()
+	t.Cleanup(func() {
+		reapMu.Lock()
+		delete(reapWaiters, tracedPID)
+		reapMu.Unlock()
+	})
+
+	calls := 0
+	wait4Fn = func(_ int, wstatus *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+		calls++
+		if calls == 1 {
+			// WSTOPPED status: low byte 0x7f (e.g. SIGTRAP << 8 | 0x7f).
+			*wstatus = unix.WaitStatus((int(unix.SIGTRAP) << 8) | 0x7f)
+			return tracedPID, nil
+		}
+		return -1, unix.ECHILD
+	}
+
+	if reaped := reapOnceAll(); reaped {
+		t.Fatal("reapOnceAll() = true on non-terminal WSTOPPED status, want false")
+	}
+	select {
+	case ws := <-ch:
+		t.Fatalf("waiter channel prematurely received non-terminal WSTOPPED status: %v", ws)
+	default:
+	}
+}

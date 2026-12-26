@@ -156,6 +156,32 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 		Expect(whRaw).To(ContainSubstring("cert-manager.io/inject-ca-from: devbox-system/existing-cert"))
 		Expect(whRaw).To(ContainSubstring("--metrics-cert-path=/tmp/k8s-metrics-server/serving-certs"))
 		Expect(whRaw).To(ContainSubstring("kubernetes.io/metadata.name: \"monitoring\""))
+
+		// wake.service.create=false without wake.service.name omits --wake-service-* and wake-rbac.yaml,
+		// and wake.authTokenNamespaces quotes CSV values properly.
+		noSvcObjs, noSvcRaw := renderDevBoxChartTemplates(
+			"--set", "wake.enabled=true",
+			"--set", "wake.service.create=false",
+			"--set", "wake.authTokenNamespaces={gateway-system,ssh-gateway}",
+		)
+		Expect(noSvcRaw).NotTo(ContainSubstring("--wake-service-name="))
+		Expect(noSvcRaw).NotTo(ContainSubstring("--wake-service-namespace="))
+		Expect(noSvcRaw).To(ContainSubstring("\"--wake-auth-token-namespaces=gateway-system,ssh-gateway\""))
+		for _, obj := range noSvcObjs {
+			Expect(obj.GetName()).NotTo(Equal("devbox-wake-referencegrant"))
+		}
+
+		// Invalid httpGateway without access.domain and webhook metering without URL must fail Helm render.
+		chartPath := filepath.Join("..", "..", "charts", "devbox")
+		outGW, errGW := exec.Command("helm", "template", ValueManagedBy, chartPath,
+			"--set", "access.httpGateway=envoy-gw", "--set", "access.domain=").CombinedOutput()
+		Expect(errGW).To(HaveOccurred())
+		Expect(string(outGW)).To(ContainSubstring("access.domain is required"))
+
+		outMeter, errMeter := exec.Command("helm", "template", ValueManagedBy, chartPath,
+			"--set", "metering.sink=webhook", "--set", "metering.webhook.url=").CombinedOutput()
+		Expect(errMeter).To(HaveOccurred())
+		Expect(string(outMeter)).To(ContainSubstring("metering.webhook.url must be an http:// or https:// URL"))
 	})
 
 	It("blocks forged NRI annotations on CREATE/UPDATE while allowing unchanged NRI annotations on UPDATE", func() {
@@ -349,5 +375,33 @@ var _ = Describe("Chart NRI ValidatingAdmissionPolicy & NetworkPolicy Templates"
 			},
 		}}
 		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephemSafe)).To(Succeed())
+
+		// 7. Helper / DevBoxCommit build pods deny ALL ephemeralContainers from non-exempt callers.
+		commitPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "commit-build-pod",
+				Namespace: ns.Name,
+				Labels: map[string]string{
+					LabelManagedBy:    ValueManagedBy,
+					CommitJobLabel:    "mybox-commit-1",
+					LabelWorkloadRole: WorkloadRoleHelper,
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "commit", Image: testDevBoxImage}},
+			},
+		}
+		Expect(devboxCli.Create(ctx, commitPod)).To(Succeed())
+
+		commitEphem := commitPod.DeepCopy()
+		commitEphem.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:  "steal-registry-token",
+				Image: testDevBoxImage,
+			},
+		}}
+		errCommitEphem := tenantCli.SubResource("ephemeralcontainers").Update(ctx, commitEphem)
+		Expect(errCommitEphem).To(HaveOccurred())
+		Expect(errCommitEphem.Error()).To(ContainSubstring("devbox-nri-annotations"))
 	})
 })

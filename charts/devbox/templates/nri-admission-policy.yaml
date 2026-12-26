@@ -39,9 +39,20 @@ spec:
          has(oldObject.metadata.labels) &&
          ('app.kubernetes.io/managed-by' in oldObject.metadata.labels) &&
          oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'devbox')
+    - name: isHelperOrCommitPod
+      expression: >-
+        (has(object.metadata.labels) &&
+         (('devbox.scclabs.dev/commit' in object.metadata.labels) ||
+          (('devbox.scclabs.dev/workload-role' in object.metadata.labels) &&
+           object.metadata.labels['devbox.scclabs.dev/workload-role'] == 'helper'))) ||
+        (!variables.isCreate &&
+         has(oldObject.metadata.labels) &&
+         (('devbox.scclabs.dev/commit' in oldObject.metadata.labels) ||
+          (('devbox.scclabs.dev/workload-role' in oldObject.metadata.labels) &&
+           oldObject.metadata.labels['devbox.scclabs.dev/workload-role'] == 'helper')))
   validations:
-    # Prevent non-exempt callers from stripping or altering the managed-by label
-    # on DevBox-managed Pods to bypass ephemeralContainers volume restrictions.
+    # Prevent non-exempt callers from stripping or altering operator classification
+    # labels on DevBox-managed Pods to bypass ephemeralContainers restrictions.
     - expression: >-
         variables.isCreate ||
         !has(oldObject.metadata.labels) ||
@@ -49,8 +60,14 @@ spec:
         oldObject.metadata.labels['app.kubernetes.io/managed-by'] != 'devbox' ||
         (has(object.metadata.labels) &&
          ('app.kubernetes.io/managed-by' in object.metadata.labels) &&
-         object.metadata.labels['app.kubernetes.io/managed-by'] == 'devbox')
-      message: "app.kubernetes.io/managed-by=devbox label on DevBox-managed Pods may not be modified or removed by non-exempt callers"
+         object.metadata.labels['app.kubernetes.io/managed-by'] == 'devbox' &&
+         (!('devbox.scclabs.dev/commit' in oldObject.metadata.labels) ||
+          (('devbox.scclabs.dev/commit' in object.metadata.labels) &&
+           object.metadata.labels['devbox.scclabs.dev/commit'] == oldObject.metadata.labels['devbox.scclabs.dev/commit'])) &&
+         (!('devbox.scclabs.dev/workload-role' in oldObject.metadata.labels) ||
+          (('devbox.scclabs.dev/workload-role' in object.metadata.labels) &&
+           object.metadata.labels['devbox.scclabs.dev/workload-role'] == oldObject.metadata.labels['devbox.scclabs.dev/workload-role'])))
+      message: "app.kubernetes.io/managed-by=devbox, devbox.scclabs.dev/commit, and devbox.scclabs.dev/workload-role labels on DevBox-managed Pods may not be modified or removed by non-exempt callers"
     # On CREATE forbid any DevBox NRI annotation from non-exempt callers.
     # On UPDATE allow legitimate controllers (e.g. Kueue unsuspending schedulingGates,
     # VPA, Descheduler) when all NRI annotations remain identical to oldObject, while
@@ -77,9 +94,19 @@ spec:
                 (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
                  object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
       message: "overlay.nri.scclabs.dev/*, docker.nri.scclabs.dev/*, and resview.nri.scclabs.dev/* Pod annotations may only be added, modified, or removed by the DevBox controller"
+    # Forbid ephemeral debug containers completely on privileged helper / commit
+    # Pods (which run as UID 0 or mount registry push/pull tokens, where
+    # targetContainerName shares /proc/1/root even without volumeMounts).
+    - expression: >-
+        request.subResource != 'ephemeralcontainers' ||
+        !variables.isDevBoxManagedPod ||
+        !variables.isHelperOrCommitPod ||
+        !has(object.spec.ephemeralContainers) ||
+        size(object.spec.ephemeralContainers) == 0
+      message: "ephemeralContainers are forbidden on DevBox helper and DevBoxCommit build Pods"
     # Prevent non-exempt ephemeral debug containers from mounting raw rootdisk,
     # docker-data, devbox-init helper binary, commit registry credential volumes,
-    # kube-api-access, or SSH secret volumes directly on DevBox-managed Pods.
+    # scratch staging, kube-api-access, or SSH secret volumes directly on DevBox-managed Pods.
     - expression: >-
         request.subResource != 'ephemeralcontainers' ||
         !variables.isDevBoxManagedPod ||
@@ -87,8 +114,8 @@ spec:
         object.spec.ephemeralContainers.all(c,
           !has(c.volumeMounts) ||
           c.volumeMounts.all(vm,
-            !(vm.name in ['rootdisk', 'docker-data', 'ssh-hostkey', 'devbox-init', 'devbox-state', 'kube-api-access', 'registry', 'pull-registry', 'registry-ca'])))
-      message: "ephemeralContainers on DevBox-managed Pods may not mount internal rootdisk, docker-data, devbox-init, devbox-state, kube-api-access, registry credential, or SSH secret volumes"
+            !(vm.name in ['rootdisk', 'docker-data', 'ssh-hostkey', 'devbox-init', 'devbox-state', 'kube-api-access', 'registry', 'pull-registry', 'registry-ca', 'scratch'])))
+      message: "ephemeralContainers on DevBox-managed Pods may not mount internal rootdisk, docker-data, devbox-init, devbox-state, kube-api-access, scratch, registry credential, or SSH secret volumes"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	devpilotv1alpha1 "github.com/scclabs/devbox/api/v1alpha1"
@@ -144,11 +145,20 @@ func (r *DevBoxReconciler) ensureTenantNetworkPolicy(ctx context.Context, box *d
 }
 
 func (r *DevBoxReconciler) namespaceSkipsTenantNetworkPolicy(ctx context.Context, namespace string) (bool, error) {
+	return namespaceSkipsTenantNetPol(ctx, r.reader(), namespace, r.Config.TenantNetPolSkipNamespaceLabelKeys)
+}
+
+func namespaceSkipsTenantNetPol(
+	ctx context.Context, reader client.Reader, namespace string, skipLabelKeys []string,
+) (bool, error) {
+	if len(skipLabelKeys) == 0 {
+		return false, nil
+	}
 	ns := &corev1.Namespace{}
-	if err := r.reader().Get(ctx, client.ObjectKey{Name: namespace}, ns); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Name: namespace}, ns); err != nil {
 		return false, fmt.Errorf("get namespace %s for tenant network policy opt-out: %w", namespace, err)
 	}
-	for _, rawKey := range r.Config.TenantNetPolSkipNamespaceLabelKeys {
+	for _, rawKey := range skipLabelKeys {
 		if k := strings.TrimSpace(rawKey); k != "" {
 			if _, ok := ns.Labels[k]; ok {
 				return true, nil
@@ -283,8 +293,12 @@ func resolveTenantNetPolGatewayNamespaces(cfg Config) []string {
 			raw = append(raw, cfg.AccessTCPGateway.Namespace)
 		}
 		if cfg.WakeProxyEnabled() {
-			if opNS := strings.TrimSpace(os.Getenv("DEVBOX_NAMESPACE")); opNS != "" {
-				raw = append(raw, opNS)
+			wakeNS := strings.TrimSpace(cfg.WakeServiceNamespace)
+			if wakeNS == "" {
+				wakeNS = strings.TrimSpace(os.Getenv("DEVBOX_NAMESPACE"))
+			}
+			if wakeNS != "" {
+				raw = append(raw, wakeNS)
 			}
 		}
 	}
@@ -557,4 +571,128 @@ func tenantNetworkPolicyIngressPorts(box *devpilotv1alpha1.DevBox) []networkingv
 		})
 	}
 	return ports
+}
+
+func commitNetworkPolicyName(commit *devpilotv1alpha1.DevBoxCommit) string {
+	return boundedCommitChildName(commit.Name, CommitJobSuffix+NetworkPolicySuffix)
+}
+
+func commitBuildNetworkPolicy(commit *devpilotv1alpha1.DevBoxCommit, cfg Config) *networkingv1.NetworkPolicy {
+	commitLabelVal := boundedCommitLabelValue(commit.Name)
+	external := externalEgressRules(cfg)
+	egress := make([]networkingv1.NetworkPolicyEgressRule, 0, 2+len(external))
+	egress = append(egress,
+		dnsEgressRule(),
+		networkingv1.NetworkPolicyEgressRule{
+			To: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: &metav1.LabelSelector{}},
+			},
+		},
+	)
+	egress = append(egress, external...)
+
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      commitNetworkPolicyName(commit),
+			Namespace: commit.Namespace,
+			Labels: map[string]string{
+				LabelManagedBy:  ValueManagedBy,
+				LabelDevBoxName: commit.Spec.DevBoxName,
+				CommitJobLabel:  commitLabelVal,
+			},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					LabelManagedBy: ValueManagedBy,
+					CommitJobLabel: commitLabelVal,
+				},
+			},
+			PolicyTypes: []networkingv1.PolicyType{
+				networkingv1.PolicyTypeIngress,
+				networkingv1.PolicyTypeEgress,
+			},
+			Egress: egress,
+		},
+	}
+}
+
+// ensureCommitNetworkPolicy reconciles a DevBoxCommit-owned egress NetworkPolicy
+// for the commit build Job Pod so deleting the source DevBox while a commit is
+// in Building phase neither severs registry egress under Cilium default-deny nor
+// drops cloud IMDS / RFC1918 egress isolation on standard CNIs.
+func (r *DevBoxCommitReconciler) ensureCommitNetworkPolicy(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
+) error {
+	if !r.Config.EnableTenantNetworkPolicy {
+		return nil
+	}
+	skip, err := namespaceSkipsTenantNetPol(ctx, r.reader(), commit.Namespace, r.Config.TenantNetPolSkipNamespaceLabelKeys)
+	if err != nil {
+		return err
+	}
+	if skip {
+		return r.releaseCommitNetworkPolicy(ctx, commit)
+	}
+
+	wanted := commitBuildNetworkPolicy(commit, r.Config)
+	key := client.ObjectKeyFromObject(wanted)
+	existing := &networkingv1.NetworkPolicy{}
+	getErr := r.Get(ctx, key, existing)
+	if isNotFound(getErr) {
+		if ownerErr := controllerutil.SetControllerReference(commit, wanted, r.Scheme); ownerErr != nil {
+			return fmt.Errorf("set owner reference on commit networkpolicy %s: %w", wanted.Name, ownerErr)
+		}
+		if createErr := r.Create(ctx, wanted); createErr != nil {
+			if isAlreadyExists(createErr) {
+				if liveErr := r.reader().Get(ctx, key, existing); liveErr != nil {
+					return fmt.Errorf("get commit networkpolicy %s: %w", wanted.Name, liveErr)
+				}
+			} else {
+				return fmt.Errorf("create commit networkpolicy %s: %w", wanted.Name, createErr)
+			}
+		} else {
+			logf.FromContext(ctx).Info("Created commit NetworkPolicy", "networkPolicy", wanted.Name, "commit", commit.Name)
+			return nil
+		}
+	} else if getErr != nil {
+		return fmt.Errorf("get commit networkpolicy %s: %w", wanted.Name, getErr)
+	}
+
+	if !isOwnedByCommit(existing, commit) {
+		return fmt.Errorf("%w: networkpolicy %s/%s", errResourceNotOwned, existing.Namespace, existing.Name)
+	}
+	commitLabelVal := boundedCommitLabelValue(commit.Name)
+	if equality.Semantic.DeepEqual(existing.Spec, wanted.Spec) &&
+		existing.Labels[LabelManagedBy] == ValueManagedBy &&
+		existing.Labels[CommitJobLabel] == commitLabelVal {
+		return nil
+	}
+	before := existing.DeepCopy()
+	if existing.Labels == nil {
+		existing.Labels = map[string]string{}
+	}
+	existing.Labels[LabelManagedBy] = ValueManagedBy
+	existing.Labels[LabelDevBoxName] = commit.Spec.DevBoxName
+	existing.Labels[CommitJobLabel] = commitLabelVal
+	existing.Spec = wanted.Spec
+	if patchErr := r.Patch(ctx, existing, client.MergeFrom(before)); patchErr != nil {
+		return fmt.Errorf("update commit networkpolicy %s: %w", wanted.Name, patchErr)
+	}
+	return nil
+}
+
+func (r *DevBoxCommitReconciler) releaseCommitNetworkPolicy(
+	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
+) error {
+	if !r.Config.EnableTenantNetworkPolicy {
+		return nil
+	}
+	np := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      commitNetworkPolicyName(commit),
+			Namespace: commit.Namespace,
+		},
+	}
+	return r.deleteOwnedByCommit(ctx, commit, np)
 }

@@ -353,5 +353,14 @@ var _ = Describe("DevBoxTemplate Webhook", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(warnings).To(BeEmpty())
 		})
+
+		It("rejects CommitPullSecret references in template defaults", func() {
+			v := DevBoxTemplateCustomValidator{CommitPullSecret: testCommitPullSecret}
+			badTpl := newDevBoxTemplate()
+			badTpl.Spec.Defaults.ImagePullSecrets = []corev1.LocalObjectReference{{Name: testCommitPullSecret}}
+			_, err := v.ValidateCreate(ctx, badTpl)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(testCommitPullSecret))
+		})
 	})
 })

@@ -1083,3 +1083,32 @@ func TestReadChunkWithRetryRetriesBoundaryEOF(t *testing.T) {
 		t.Fatalf("expected reopen retry on premature io.EOF, opens=%d", got)
 	}
 }
+
+func TestRegistryUploaderCapsOversizedMetadataResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.WriteHeader(http.StatusOK)
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPost:
+			w.WriteHeader(http.StatusInternalServerError)
+			// Write more than MaxRegistryMetadataBytes + 4096 so the capped body trips.
+			chunk := bytes.Repeat([]byte("E"), 64*1024)
+			for written := 0; written < int(MaxRegistryMetadataBytes)+64*1024; written += len(chunk) {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u := uploaderFor(1024)
+	err := u.Upload(context.Background(), srv.Listener.Addr().String()+"/team/app", layerOf(t, []byte("payload")))
+	if err == nil || !strings.Contains(err.Error(), "response body exceeds maximum allowed") {
+		t.Fatalf("expected oversized registry metadata cap error, got %v", err)
+	}
+}

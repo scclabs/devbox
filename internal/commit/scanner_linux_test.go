@@ -144,3 +144,44 @@ func TestIsOpenat2UnavailableMatchesSeccompEPERMAndENOSYS(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenatBeneathFallbackBlocksSymlinkEscapeAndReadsXattrs(t *testing.T) {
+	upper := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "host-secret.txt")
+	if err := os.WriteFile(outside, []byte("host-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(upper, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, "sub", "ok.txt"), []byte("safe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(upper, "sub", "escape-leaf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(outside), filepath.Join(upper, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := openDirHandle(upper)
+	if err != nil {
+		t.Fatalf("openDirHandle: %v", err)
+	}
+	defer func() { _ = h.close() }()
+
+	fd, err := openatBeneathFallback(h, upper, "sub/ok.txt", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW)
+	if err != nil {
+		t.Fatalf("openatBeneathFallback valid file: %v", err)
+	}
+	_ = unix.Close(fd)
+
+	if badFD, err := openatBeneathFallback(h, upper, "sub/escape-leaf", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW); err == nil {
+		_ = unix.Close(badFD)
+		t.Fatal("expected symlink leaf to fail under O_NOFOLLOW")
+	}
+	if badFD, err := openatBeneathFallback(h, upper, "escape-dir/host-secret.txt", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW); err == nil {
+		_ = unix.Close(badFD)
+		t.Fatal("expected intermediate directory symlink to fail under openatBeneathFallback")
+	}
+}

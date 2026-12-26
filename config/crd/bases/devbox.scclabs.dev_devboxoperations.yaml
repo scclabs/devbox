@@ -95,11 +95,12 @@ spec:
               type:
                 description: |-
                   type selects the operation: Restart replaces the Pod of a Running/Failed
-                  DevBox while preserving the root disk; ResetRootDisk wipes the persistent
-                  root disk claim of a Stopped or Failed DevBox; Rebase clears upper/ onto
-                  targetImage on the next start, restarting a running DevBox right away;
-                  RestoreRootDisk replaces the root disk of a Stopped or Failed DevBox with
-                  a new PVC provisioned from snapshotName; Snapshot creates a named
+                  DevBox while preserving the root disk; ResetRootDisk permanently deletes
+                  the persistent root disk claim (<name>-rootdisk) and any persistent Docker
+                  data disk claim (<name>-docker) of a Stopped or Failed DevBox; Rebase clears
+                  upper/ onto targetImage on the next start, restarting a running DevBox right
+                  away; RestoreRootDisk replaces the root disk of a Stopped or Failed DevBox
+                  with a new PVC provisioned from snapshotName; Snapshot creates a named
                   VolumeSnapshot of the DevBox root disk for backup or CoW cloning.
                 enum:
                 - Restart

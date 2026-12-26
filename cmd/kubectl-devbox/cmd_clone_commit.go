@@ -25,6 +25,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -87,7 +88,22 @@ func (a *app) cmdClone(ctx context.Context, opts globalOptions, args []string) e
 		return fmt.Errorf("get source devbox %s/%s: %w", ns, sourceName, err)
 	}
 
-	cloned, err := buildClonedDevBox(source, newName, snapshot, strings.TrimSpace(image), stopped)
+	var tpl *devpilotv1alpha1.DevBoxTemplate
+	if hasTemplateRef(source) {
+		tplName := strings.TrimSpace(source.Spec.TemplateRef.Name)
+		if tplName != "" {
+			fetched := &devpilotv1alpha1.DevBoxTemplate{}
+			if getErr := cl.Get(ctx, types.NamespacedName{Name: tplName}, fetched); getErr == nil {
+				tpl = fetched
+			} else if !apierrors.IsNotFound(getErr) {
+				return fmt.Errorf("get referenced devboxtemplate %s: %w", tplName, getErr)
+			}
+		}
+	}
+
+	cloned, err := buildClonedDevBoxWithTemplate(
+		source, tpl, newName, snapshot, strings.TrimSpace(image), stopped, a.getNow(),
+	)
 	if err != nil {
 		return err
 	}
@@ -110,21 +126,24 @@ func (a *app) cmdClone(ctx context.Context, opts globalOptions, args []string) e
 	if opts.output == outputJSON || opts.output == outputYAML {
 		return writeFormattedObject(a.stdout, opts.output, cloned)
 	}
+	displayImage := cloned.Spec.Image
+	if displayImage == "" && tpl != nil && strings.TrimSpace(tpl.Spec.Defaults.Image) != "" {
+		displayImage = strings.TrimSpace(tpl.Spec.Defaults.Image)
+	}
 	_, _ = fmt.Fprintf(
 		a.stdout,
 		"DevBox %s/%s cloned from %s (snapshot=%s, image=%s)\n",
-		ns, cloned.Name, source.Name, snapshot, cloned.Spec.Image,
+		ns, cloned.Name, source.Name, snapshot, dashIfEmpty(displayImage),
 	)
 	return nil
 }
 
-// buildClonedDevBox constructs a new DevBox inheriting source spec fields,
-// initializing spec.rootDisk.fromSnapshot, and pinning source.status.activeImageDigest
-// unless an explicit image override is provided.
-func buildClonedDevBox(
+func buildClonedDevBoxWithTemplate(
 	source *devpilotv1alpha1.DevBox,
+	tpl *devpilotv1alpha1.DevBoxTemplate,
 	newName, snapshot, imageOverride string,
 	stopped bool,
+	now time.Time,
 ) (*devpilotv1alpha1.DevBox, error) {
 	if newName == "" {
 		return nil, errUsage("clone target name must not be empty")
@@ -136,8 +155,8 @@ func buildClonedDevBox(
 		return nil, errUsage("clone requires --snapshot <name>")
 	}
 
-	resolvedImage := resolveCloneImage(source, imageOverride)
-	if resolvedImage == "" {
+	resolvedImage := resolveCloneImageWithTemplate(source, tpl, imageOverride)
+	if resolvedImage == "" && !hasTemplateRef(source) {
 		return nil, fmt.Errorf(
 			"cannot determine base image from source devbox %s/%s; pass --image explicitly",
 			source.Namespace, source.Name,
@@ -148,8 +167,19 @@ func buildClonedDevBox(
 	specCopy.DisplayName = ""
 	specCopy.Image = resolvedImage
 	// Do not inherit deletion protection or expired one-shot autoStopAt on clones.
-	specCopy.Lifecycle.DeletionProtection = nil
-	if specCopy.Lifecycle.AutoStopAt != nil && !specCopy.Lifecycle.AutoStopAt.After(time.Now()) {
+	// When referencing a DevBoxTemplate whose defaults set deletionProtection=true
+	// (or when source explicitly opted out), explicitly set false instead of nil.
+	tplProtected := tpl != nil && tpl.Spec.Defaults.Lifecycle != nil &&
+		tpl.Spec.Defaults.Lifecycle.IsDeletionProtected()
+	srcOptedOut := hasTemplateRef(source) &&
+		source.Spec.Lifecycle.DeletionProtection != nil &&
+		!*source.Spec.Lifecycle.DeletionProtection
+	if tplProtected || srcOptedOut {
+		specCopy.Lifecycle.DeletionProtection = new(false)
+	} else {
+		specCopy.Lifecycle.DeletionProtection = nil
+	}
+	if specCopy.Lifecycle.AutoStopAt != nil && !specCopy.Lifecycle.AutoStopAt.After(now) {
 		specCopy.Lifecycle.AutoStopAt = nil
 	}
 	if stopped {
@@ -194,13 +224,18 @@ func copyAllowedKeys(src map[string]string, keys ...string) map[string]string {
 	return dst
 }
 
-func resolveCloneImage(source *devpilotv1alpha1.DevBox, imageOverride string) string {
+func resolveCloneImageWithTemplate(
+	source *devpilotv1alpha1.DevBox, tpl *devpilotv1alpha1.DevBoxTemplate, imageOverride string,
+) string {
 	if imageOverride != "" {
 		return imageOverride
 	}
 	base := source.Status.ActiveImage
 	if base == "" {
 		base = source.Spec.Image
+	}
+	if base == "" && tpl != nil {
+		base = strings.TrimSpace(tpl.Spec.Defaults.Image)
 	}
 	return pinImageDigest(base, source.Status.ActiveImageDigest)
 }
@@ -480,6 +515,9 @@ func buildDevBoxCommit(namespace string, o commitBuildOptions) *devpilotv1alpha1
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      makeObjectName(o.devboxName, subcmdCommit),
 			Namespace: namespace,
+			Labels: map[string]string{
+				devpilotv1alpha1.LabelDevBoxName: o.devboxName,
+			},
 		},
 		Spec: spec,
 	}

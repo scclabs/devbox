@@ -172,7 +172,7 @@ commit:
 | `--wake-scoped-tokens-secret-name` | 空 | 按命名空间 token 的 Secret 名称（`Secret.Data` 键=命名空间，值=Bearer Token）；token 只能唤醒同名键命名空间。多租户推荐，更新 Secret 后最迟 30 秒生效 |
 | `--wake-scoped-tokens-secret-namespace` | 空（回退 `DEVBOX_NAMESPACE`） | 承载上述 Secret 的命名空间；为空且 `DEVBOX_NAMESPACE` 未设置时按 fail-closed 处理（不会回退 `devbox-system`） |
 | `--metering-sink` / `--metering-cluster` | `none` / 空 | 计量片段外发模式（`none` / `webhook` / `event`）与外发事件携带的集群标识 |
-| `--metering-webhook-url` / `--metering-webhook-timeout` / `--metering-webhook-token` / `--metering-webhook-token-file` / `--metering-webhook-hmac-secret` | 空 / `5s` / 空 / 空 / 空 | Webhook 计量接收地址、请求超时、Bearer Token（支持环境变量 `DEVBOX_METERING_WEBHOOK_TOKEN`）及 HMAC-SHA256 签名密钥（支持 `DEVBOX_METERING_WEBHOOK_HMAC_SECRET`） |
+| `--metering-webhook-url` / `--metering-webhook-timeout` / `--metering-webhook-token-file` / `--metering-webhook-hmac-secret-file` | 空 / `5s` / 空 / 空 | Webhook 计量接收地址、请求超时、Bearer Token 文件路径（亦支持环境变量 `DEVBOX_METERING_WEBHOOK_TOKEN`，不提供明文 `--metering-webhook-token` 参数）及 HMAC-SHA256 签名密钥文件路径（亦支持环境变量 `DEVBOX_METERING_WEBHOOK_HMAC_SECRET`） |
 | `--metering-workers` / `--metering-pending-max` / `--metering-legacy-segments-max` | `4` / `8` / `0` | 计量异步投递并发 worker 数、`status.pendingSegments` 有界 Outbox 上限（最大 16）与迁移期废弃 `status.segments` 镜像上限 |
 | `--prewarm-namespace` | 空 | 回退 `DEVBOX_NAMESPACE`，再回退 `devbox-system` |
 | `--prepull-threshold` | `20Gi` | `0` 关闭自动预拉取 |
@@ -182,7 +182,8 @@ commit:
 | `--enable-docker` | `false` | 允许创建 `spec.docker.enabled: true` 的 DevBox Pod |
 | `--docker-storage-limit` | `50Gi` | 无状态模式单 Pod 默认内置 Docker 存储配额 |
 | `--docker-node-selector` | 空 | `key=value,...`，仅对启用内置 Docker 的 DevBox Pod 注入 |
-| `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"` 与 `single-process-oom.devbox: "true"` |
+| `--enable-resource-view` | `false` | 为 DevBox Pod 注入 `resview.nri.scclabs.dev/enable.devbox: "true"`、`scope.devbox: "pod"` 与 `single-process-oom.devbox: "true"` |
+| `--enable-tenant-network-policy` / `--tenant-netpol-allowed-internal-cidrs` / `--tenant-netpol-allowed-egress-namespaces` / `--tenant-netpol-blocked-cidrs` / `--tenant-netpol-skip-namespace-label-keys` | `false` / 空 / 空 / 空 / 空 | 为 DevBox 与 `DevBoxCommit` 构建 Job 托管租户隔离 `NetworkPolicy`，支持显式放行内网 CIDR、集群内目标命名空间（如 Cilium 下 Harbor/Ingress）与按命名空间标签跳过托管 |
 | `--enable-kubernetes-access` / `--allowed-kubernetes-service-accounts` / `--kubernetes-sa-required-label` / `--kubernetes-access-apiserver-cidrs` | `false` / 空 / 空 / 空 | 按需启用 `spec.kubernetesAccess`（短效 Projected SA Token + 只读 `/run/devbox-state/kubeconfig`），限定允许的 SA 名称白名单、必需 `key=value` 标签及可选独立 tenant NetworkPolicy 的 API Server CIDR |
 | `--kube-api-qps` / `--kube-api-burst` | `50` / `100` | Kubernetes API 客户端 QPS 与 Burst 上限 |
 | `--max-concurrent-reconciles` | `10` | 每个控制器的最大并发调谐 worker 数 |
@@ -733,6 +734,9 @@ spec:
 ```bash
 kubectl apply -f shared-http-gateway.yaml
 ```
+
+> [!NOTE]
+> 若开启 `wake.authTokenSecretName` 或 `wake.scopedTokensSecretName` 以启用浏览器主机名直连自动唤醒，前置网关需仅在路由指向 `WakeServer` 时注入唤醒令牌（或在业务 `HTTPRoute` 上剥离网关令牌），避免网关唤醒令牌透传至运行中的租户应用容器。
 
 ### 4. DevBox Operator（`devbox-system`）
 

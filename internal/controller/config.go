@@ -118,8 +118,9 @@ type Config struct {
 	AccessSSHHost string
 	// SSHGatewayTrustedKeys names a ConfigMap or Secret whose authorized keys
 	// hold the public keys the SSH gateway logs in to backends with. When empty
-	// and AccessSSHGateway is set, defaults to Secret
-	// <AccessSSHGateway.Namespace>/sshgw-identity.
+	// and AccessSSHGateway is set, auto-discovers ConfigMap
+	// <AccessSSHGateway.Namespace>/sshgw-trusted-keys first, falling back to
+	// Secret <AccessSSHGateway.Namespace>/sshgw-identity.
 	SSHGatewayTrustedKeys types.NamespacedName
 	// SSHGatewayTrustedKeysKind pins the object kind for SSHGatewayTrustedKeys
 	// ("", "ConfigMap", or "Secret"). Empty tries ConfigMap with Secret fallback.

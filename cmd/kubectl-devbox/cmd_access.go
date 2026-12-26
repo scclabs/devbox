@@ -95,6 +95,22 @@ func (a *app) cmdSSH(ctx context.Context, opts globalOptions, args []string) err
 			ns, box.Name, ns, box.Name,
 		)
 	}
+	if !useGateway {
+		if box.Status.Phase == devpilotv1alpha1.PhaseFailed {
+			msg := strings.TrimSpace(box.Status.Message)
+			if msg == "" {
+				msg = "devbox is in Failed phase"
+			}
+			return fmt.Errorf("devbox %s/%s failed: %s", ns, box.Name, msg)
+		}
+		if box.Status.Phase != "" && box.Status.Phase != devpilotv1alpha1.PhaseRunning {
+			key := types.NamespacedName{Namespace: ns, Name: box.Name}
+			box, err = a.waitForDevBoxPhase(ctx, cl, key, devpilotv1alpha1.PhaseRunning, box.Generation, 5*time.Minute)
+			if err != nil {
+				return err
+			}
+		}
+	}
 
 	if useGateway {
 		return a.connectSSHGateway(ctx, ns, box.Name, gatewayURI, sshUser, extraSSHArgs)
@@ -240,23 +256,9 @@ func (a *app) cmdSSHProxy(ctx context.Context, opts globalOptions, args []string
 		return err
 	}
 
-	if box.Status.Phase == devpilotv1alpha1.PhaseStopped || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
-		if !autoStart {
-			return fmt.Errorf(
-				"devbox %s/%s is Stopped; run 'kubectl devbox start -n %s %s --wait' or pass --auto-start",
-				ns, box.Name, ns, box.Name,
-			)
-		}
-		_, _ = fmt.Fprintf(a.stderr, "DevBox %s/%s is Stopped; starting...\n", ns, box.Name)
-		patchBytes := fmt.Appendf(nil, `{"spec":{"desiredState":%q}}`, devpilotv1alpha1.DesiredStateRunning)
-		if err := cl.Patch(ctx, box, ctrlclient.RawPatch(types.MergePatchType, patchBytes)); err != nil {
-			return fmt.Errorf("start devbox %s/%s: %w", ns, box.Name, err)
-		}
-		key := types.NamespacedName{Namespace: ns, Name: box.Name}
-		box, err = a.waitForDevBoxPhase(ctx, cl, key, devpilotv1alpha1.PhaseRunning, box.Generation, waitTimeout)
-		if err != nil {
-			return err
-		}
+	box, err = a.ensureSSHProxyDevBoxRunning(ctx, cl, ns, box, autoStart, waitTimeout)
+	if err != nil {
+		return err
 	}
 
 	svcName := box.Status.ServiceName
@@ -317,6 +319,9 @@ func (a *app) cmdSSHProxy(ctx context.Context, opts globalOptions, args []string
 	addr := net.JoinHostPort(loopbackAddr, strconv.Itoa(lp))
 	conn, err := dial(ctx, addr)
 	if err != nil {
+		if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+			return fmt.Errorf("connect to forwarded SSH port %s: %w: %s", addr, err, detail)
+		}
 		return fmt.Errorf("connect to forwarded SSH port %s: %w", addr, err)
 	}
 	defer func() { _ = conn.Close() }()
@@ -338,9 +343,59 @@ func (a *app) cmdSSHProxy(ctx context.Context, opts globalOptions, args []string
 		return nil
 	}
 	if copyErr != nil && !errors.Is(copyErr, net.ErrClosed) {
+		if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+			return fmt.Errorf("%w: %s", copyErr, detail)
+		}
 		return copyErr
 	}
+	if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+		select {
+		case <-bgExited:
+			if exitErr := getBGErr(); exitErr != nil {
+				_, _ = fmt.Fprintf(a.stderr, "%s\n", detail)
+			}
+		default:
+		}
+	}
 	return nil
+}
+
+func (a *app) ensureSSHProxyDevBoxRunning(
+	ctx context.Context,
+	cl ctrlclient.Client,
+	ns string,
+	box *devpilotv1alpha1.DevBox,
+	autoStart bool,
+	waitTimeout time.Duration,
+) (*devpilotv1alpha1.DevBox, error) {
+	key := types.NamespacedName{Namespace: ns, Name: box.Name}
+	if box.Status.Phase == devpilotv1alpha1.PhaseStopped || box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		if !autoStart {
+			return nil, fmt.Errorf(
+				"devbox %s/%s is Stopped; run 'kubectl devbox start -n %s %s --wait' or pass --auto-start",
+				ns, box.Name, ns, box.Name,
+			)
+		}
+		_, _ = fmt.Fprintf(a.stderr, "DevBox %s/%s is Stopped; starting...\n", ns, box.Name)
+		patchBytes := fmt.Appendf(nil, `{"spec":{"desiredState":%q}}`, devpilotv1alpha1.DesiredStateRunning)
+		if err := cl.Patch(ctx, box, ctrlclient.RawPatch(types.MergePatchType, patchBytes)); err != nil {
+			return nil, fmt.Errorf("start devbox %s/%s: %w", ns, box.Name, err)
+		}
+		return a.waitForDevBoxPhase(ctx, cl, key, devpilotv1alpha1.PhaseRunning, box.Generation, waitTimeout)
+	}
+	if box.Status.Phase != devpilotv1alpha1.PhaseRunning {
+		if !autoStart && box.Status.Phase == devpilotv1alpha1.PhaseFailed {
+			msg := strings.TrimSpace(box.Status.Message)
+			if msg == "" {
+				msg = "devbox is in Failed phase"
+			}
+			return nil, fmt.Errorf("devbox %s/%s failed: %s", ns, box.Name, msg)
+		}
+		if autoStart {
+			return a.waitForDevBoxPhase(ctx, cl, key, devpilotv1alpha1.PhaseRunning, box.Generation, waitTimeout)
+		}
+	}
+	return box, nil
 }
 
 func (a *app) resolveSSHConfigPath(cfgPath string) (string, error) {
@@ -513,7 +568,13 @@ func (a *app) connectSSHPortForward(
 	sshArgs = append(sshArgs, sshOpts...)
 	sshArgs = append(sshArgs, "--", user+"@"+loopbackAddr)
 	sshArgs = append(sshArgs, remoteCmd...)
-	return a.execRunner.RunInteractive(ctx, sshBin, sshArgs, a.stdin, a.stdout, a.stderr)
+	runErr := a.execRunner.RunInteractive(ctx, sshBin, sshArgs, a.stdin, a.stdout, a.stderr)
+	if runErr != nil {
+		if detail := strings.TrimSpace(pfStderr.String()); detail != "" {
+			_, _ = fmt.Fprintf(a.stderr, "%s\n", detail)
+		}
+	}
+	return runErr
 }
 
 type portForwardPortWatcher struct {

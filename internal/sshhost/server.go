@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,8 @@ const (
 	// ptyEOF is the terminal driver's end-of-file character (Ctrl-D). Writing it is
 	// how a client that has nothing more to send says so without hanging up.
 	ptyEOF = 0x04
+
+	sshReqExec = "exec"
 
 	// defaultHandshakeTimeout bounds how long an unauthenticated TCP connection
 	// may hold a server goroutine before completing the SSH handshake.
@@ -475,7 +478,11 @@ func Serve(ctx context.Context, cfg Config) error {
 		return err
 	}
 	if cfg.Shell == "" {
-		cfg.Shell = "/bin/bash"
+		if _, err := exec.LookPath("/bin/bash"); err == nil {
+			cfg.Shell = "/bin/bash"
+		} else {
+			cfg.Shell = "/bin/sh"
+		}
 	}
 	logf := logger(cfg)
 	keyCache := newAuthorizedKeysCache(cfg.AuthorizedKeysPath, cfg.AuthorizedKeys)
@@ -779,24 +786,33 @@ func session(
 				}
 				agentFwd = fwd
 				_ = req.Reply(true, nil)
-			case "shell", "exec":
+			case "shell", sshReqExec:
 				if started {
 					_ = req.Reply(false, nil)
 					continue
+				}
+				var execCmd string
+				if req.Type == sshReqExec {
+					var payload struct {
+						Command string
+					}
+					if err := ssh.Unmarshal(req.Payload, &payload); err != nil {
+						_ = req.Reply(false, nil)
+						continue
+					}
+					execCmd = payload.Command
 				}
 				started = true
 				_ = req.Reply(true, nil)
 				notifyActivity(cfg)
 				spec = sessionSpec{
-					exec:      req.Type == "exec",
+					exec:      req.Type == sshReqExec,
+					command:   execCmd,
 					term:      term,
 					dims:      dims,
 					user:      user,
 					pty:       ptyReq,
 					agentSock: agentFwd.SocketPath(),
-				}
-				if spec.exec {
-					spec.command = parseString(req.Payload)
 				}
 				fwd := agentFwd
 				go func() {
@@ -859,6 +875,13 @@ func runShell(
 	}
 
 	cmd := commandForConfig(ctx, cfg, shell, args...)
+	if !spec.exec && len(cmd.Args) > 0 {
+		// Prefix argv[0] with "-" (matching OpenSSH sshd) so interactive shells
+		// run as login shells and source /etc/profile + /etc/profile.d/*.sh.
+		if base := filepath.Base(shell); base != "" && base != "." && base != "/" {
+			cmd.Args[0] = "-" + base
+		}
+	}
 	cmd.Env = resolveSessionEnv(cfg.Env, spec, cfg)
 	// Sessions start in configured WorkDir when it is accessible to the target
 	// credential, falling back to the user's home (or /tmp). A missing
@@ -1474,11 +1497,12 @@ func parseStringWithRest(payload []byte) (string, []byte) {
 	if len(payload) < 4 {
 		return "", nil
 	}
-	length := int(payload[0])<<24 | int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
-	if length < 0 || 4+length > len(payload) {
+	length := binary.BigEndian.Uint32(payload[:4])
+	if uint64(length) > uint64(len(payload)-4) {
 		return "", nil
 	}
-	return string(payload[4 : 4+length]), payload[4+length:]
+	end := 4 + int(length)
+	return string(payload[4:end]), payload[end:]
 }
 
 // directTCPIP is the payload of a direct-tcpip channel open (RFC 4254 7.2).

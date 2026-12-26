@@ -287,7 +287,8 @@ access:
   sshSection: ""
   # Gateway backend identity public keys as secret/<ns>/<name>,
   # configmap/<ns>/<name>, or <ns>/<name> (ConfigMap with Secret fallback).
-  # Empty auto-discovers Secret <sshGateway-namespace>/sshgw-identity
+  # Empty auto-discovers ConfigMap <sshGateway-namespace>/sshgw-trusted-keys
+  # first, falling back to Secret <sshGateway-namespace>/sshgw-identity
   # (supporting authorized-publickeys / ssh-publickey and 3-phase rotation)
   # when sshGateway is set. Rendered into DevBox authorized_keys, never spec.
   sshTrustedKeys: ""

@@ -530,6 +530,27 @@ func (r *DevBoxReconciler) allowOperatorRegistrySecretForImage(namespace, target
 	return imgRepo != "" && r.Config.RepositoryAllowed(namespace, imgRepo)
 }
 
+// AllowOperatorCommitPullSecretForImage reports whether the operator's
+// --commit-pull-secret in namespace may be used to resolve or pull targetImage.
+// When CommitAllowedRepositories is configured, targetImage must belong either
+// to namespace's allowed repository pattern or to an explicit
+// CommitTokenExchangePublicPrefixes entry so a shared pull robot cannot be used
+// to inspect or warm-node-boot another tenant's private repository.
+func (c Config) AllowOperatorCommitPullSecretForImage(namespace, targetImage string) bool {
+	if len(c.CommitAllowedRepositories) == 0 {
+		return true
+	}
+	ref, err := name.ParseReference(strings.TrimSpace(targetImage), name.WeakValidation)
+	if err != nil {
+		return false
+	}
+	repoFull := ref.Context().Name()
+	if repoFull != "" && c.RepositoryAllowed(namespace, repoFull) {
+		return true
+	}
+	return c.TokenExchangePublicPrefixAllowed(ref.Context().RegistryStr(), ref.Context().RepositoryStr())
+}
+
 func (r *DevBoxReconciler) imageKeychain(ctx context.Context, box *devpilotv1alpha1.DevBox) authn.Keychain {
 	if box == nil {
 		return authn.DefaultKeychain
@@ -552,7 +573,8 @@ func (r *DevBoxReconciler) imageKeychainForImage(ctx context.Context, box *devpi
 			return
 		}
 		if userRef && (policy.IsManagedSecretName(secretName) ||
-			(r.Config.RegistrySecret != "" && secretName == r.Config.RegistrySecret)) {
+			(r.Config.RegistrySecret != "" && secretName == r.Config.RegistrySecret) ||
+			(strings.TrimSpace(r.Config.CommitPullSecret) != "" && secretName == strings.TrimSpace(r.Config.CommitPullSecret))) {
 			return
 		}
 		k := secretRefKey{namespace: ns, secret: secretName}
@@ -573,7 +595,9 @@ func (r *DevBoxReconciler) imageKeychainForImage(ctx context.Context, box *devpi
 	if r.Config.RegistrySecret != "" && r.allowOperatorRegistrySecretForImage(box.Namespace, targetImage) {
 		addCandidate(box.Namespace, r.Config.RegistrySecret, false)
 	}
-	if pullSecret := strings.TrimSpace(r.Config.CommitPullSecret); pullSecret != "" && !policy.IsManagedSecretName(pullSecret) {
+	if pullSecret := strings.TrimSpace(r.Config.CommitPullSecret); pullSecret != "" &&
+		!policy.IsManagedSecretName(pullSecret) &&
+		r.Config.AllowOperatorCommitPullSecretForImage(box.Namespace, targetImage) {
 		addCandidate(box.Namespace, pullSecret, false)
 	}
 	if len(candidates) == 0 {
@@ -583,7 +607,7 @@ func (r *DevBoxReconciler) imageKeychainForImage(ctx context.Context, box *devpi
 	for _, c := range candidates {
 		sec := &corev1.Secret{}
 		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.key.namespace, Name: c.key.secret}, sec); err == nil {
-			if c.userRef && isManagedDevBoxSecret(sec) {
+			if isManagedDevBoxSecret(sec) {
 				continue
 			}
 			secrets = append(secrets, sec)

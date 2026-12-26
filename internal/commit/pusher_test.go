@@ -927,3 +927,42 @@ func TestUploadBlobsMatchesCanonicalDockerHubAliasForMount(t *testing.T) {
 		t.Fatalf("mountFrom = %q, want library/ubuntu", capUploader.mountFrom)
 	}
 }
+
+type roundTripRecorder struct {
+	hits atomic.Int32
+	next http.RoundTripper
+}
+
+func (r *roundTripRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.hits.Add(1)
+	base := r.next
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
+func TestPushBaseTransportOverridesBaseOptionsTransport(t *testing.T) {
+	host := testRegistry(t)
+	base := seedBase(t, host)
+
+	otherTransport := &roundTripRecorder{}
+	cappedBase := &roundTripRecorder{}
+
+	if _, err := Push(context.Background(), PushRequest{
+		BaseReference: base,
+		Repository:    host + "/library/transport-precedence",
+		Tags:          []string{"v1"},
+		UpperDir:      writeTree(t, map[string]string{testModelPath: testModelBody}),
+		BaseOptions:   []remote.Option{remote.WithTransport(otherTransport)},
+		BaseTransport: cappedBase,
+	}); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	if cappedBase.hits.Load() == 0 {
+		t.Fatal("expected PushRequest.BaseTransport (metadata-capped) to execute for base manifest/config reads")
+	}
+	if otherTransport.hits.Load() != 0 {
+		t.Fatalf("expected BaseTransport to override BaseOptions transport, but BaseOptions transport had %d hits", otherTransport.hits.Load())
+	}
+}

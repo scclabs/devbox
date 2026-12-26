@@ -63,7 +63,7 @@ kubectl logs -n devbox-system deploy/devbox-controller-manager -f
 - **根盘扩容**：在线扩容依赖 StorageClass `allowVolumeExpansion: true`；缩容不被允许。
 - **快照与克隆**：通过 `DevBoxOperation` `type: Snapshot` 创建的 `VolumeSnapshot` 不挂载操作对象的 `OwnerReference`，在 `ttlSecondsAfterFinished` 清理操作记录后仍保留，请按团队策略定期清理过期快照。
 - **停机回收**：默认 `retention.reclaim: delete` 会随 DevBox 一并删除过期卷；如需先进入回收站缓冲，须部署 `voltrash` 并显式切换 `retention.reclaim: trash`（标签键可由 `retention.trashLabel` 自定义）。关键实例可设 `spec.lifecycle.retentionExempt: true` 或 `spec.lifecycle.deletionProtection: true` 豁免回收。
-- **清空根盘**：`ResetRootDisk` 会清空整个根盘，包括 `/workspace` 与 `/var/lib/devbox/.post-create-done` 标记（下次开机重新执行 `postCreateCommand`），通过 `spec.volumes` 挂载的共享 PVC 不受影响。
+- **清空根盘**：`ResetRootDisk` 会永久删除 `<name>-rootdisk` 根盘 PVC 以及任何持久化 `<name>-docker` 数据盘 PVC（清空 `/workspace`、内置持久化 Docker 数据与 `/var/lib/devbox/.post-create-done` 标记，下次开机重新执行 `postCreateCommand`），通过 `spec.volumes` 挂载的共享 PVC 不受影响。
 - **推送凭证**：推荐在控制面启用 `token-exchange` 模式（业务命名空间零常驻推送凭证，Job 终态即删短效 Secret）；若使用 `namespace-secret` 模式，推送 Secret 仅置于项目命名空间且不得被用户 DevBox 挂载。
 - **HostKey 轮换**：删除 `<name>-hostkey` Secret 会轮换 SSH HostKey，客户端需要清理 `known_hosts`。
 - **容器权限**：`overlay-nri` 切根后业务进程与 SSH 会话无 `CAP_SYS_ADMIN`；不要在容器内依赖 `mount`。

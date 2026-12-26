@@ -564,3 +564,29 @@ func TestSplitRepositoryAndMarshalDockerConfigJSON(t *testing.T) {
 		t.Error("expected error for control char in token")
 	}
 }
+
+func TestTokenGrantsRepositoryPullAndIPv6CanonicalHost(t *testing.T) {
+	makeJWT := func(payload string) string {
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+		body := base64.RawURLEncoding.EncodeToString([]byte(payload))
+		return hdr + "." + body + ".sig"
+	}
+
+	singleRepoPushJWT := makeJWT(`{"access":[{"type":"repository","name":"team-a/my-app","actions":["pull","push"]}]}`)
+	if !TokenGrantsRepositoryPull(singleRepoPushJWT, "team-a/my-app") {
+		t.Fatal("expected TokenGrantsRepositoryPull=true for matching repository")
+	}
+	if TokenGrantsRepositoryPull(singleRepoPushJWT, "library/pytorch") {
+		t.Fatal("expected TokenGrantsRepositoryPull=false for unrelated public base repository on same registry")
+	}
+	if !TokenGrantsRepositoryPull("opaque-non-jwt-token", "library/pytorch") {
+		t.Fatal("expected opaque non-JWT token to assume pull allowed conservatively")
+	}
+
+	if got := canonicalRegistryHost("https://[fd00::1]/v2/"); got != "[fd00::1]" {
+		t.Fatalf("canonicalRegistryHost(portless IPv6) = %q, want [fd00::1]", got)
+	}
+	if got := canonicalRegistryHost("[fd00::1]:5000"); got != "[fd00::1]:5000" {
+		t.Fatalf("canonicalRegistryHost(IPv6:5000) = %q, want [fd00::1]:5000", got)
+	}
+}

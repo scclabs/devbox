@@ -363,7 +363,7 @@ func (s *Schedule) Next(after time.Time) (time.Time, bool) {
 			continue
 		}
 		if !s.matchHour(t.Hour()) {
-			t = t.Add(time.Duration(60-t.Minute()) * time.Minute)
+			t = advanceAfterCurrentHour(t)
 			continue
 		}
 		if !s.matchMinute(t.Minute()) {
@@ -373,6 +373,29 @@ func (s *Schedule) Next(after time.Time) (time.Time, bool) {
 		return t, true
 	}
 	return time.Time{}, false
+}
+
+// advanceAfterCurrentHour returns the earliest instant strictly after t that
+// falls in a subsequent local hour. On normal hours this is t+(60-t.Minute())m;
+// across non-:00 DST spring-forward transitions (e.g. Pacific/Chatham 02:45 -> 03:45),
+// fewer than 60-t.Minute() real minutes remain in t's local hour, so the naive
+// jump overshoots valid post-transition minutes (03:45..03:59) and must clamp back.
+func advanceAfterCurrentHour(t time.Time) time.Time {
+	cand := t.Add(time.Duration(60-t.Minute()) * time.Minute)
+	_, offBefore := t.Zone()
+	_, offAfter := cand.Zone()
+	if offAfter > offBefore {
+		adjusted := cand.Add(-time.Duration(offAfter-offBefore) * time.Second)
+		if adjusted.After(t) && (adjusted.Hour() != t.Hour() || adjusted.Day() != t.Day()) {
+			return adjusted
+		}
+		for cur := t.Add(time.Minute); !cur.After(cand); cur = cur.Add(time.Minute) {
+			if cur.Hour() != t.Hour() || cur.Day() != t.Day() {
+				return cur
+			}
+		}
+	}
+	return cand
 }
 
 // advanceToNextMonth returns the earliest valid local instant on or after the

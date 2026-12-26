@@ -1,5 +1,8 @@
 # DevBox 及其依赖项目：零安全漏洞、零权限泄露与零缺陷实施方案
 
+> [!NOTE]
+> 本文档为早期安全加固阶段的历史实施方案归档；最新 CRD 字段、Helm 默认值、CLI 参数与部署契约请以 [crd.md](./crd.md)、[deployment.md](./deployment.md) 与 [security.md](./security.md) 为准。
+
 > **审计基线**：
 > - `scclabs/devbox`：`main`（Commit `3ce16be`，含 `#99`–`#103`）
 > - 宿主机节点插件依赖：`scclabs/overlay-nri`（`v0.1.2` / `9737a1b`）、`scclabs/docker-nri`（`a879ba8`）、`scclabs/resview-nri`（`b3aa542`）、`scclabs/loop-csi`（`e46e508`）
