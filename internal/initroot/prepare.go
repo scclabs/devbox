@@ -259,6 +259,7 @@ func Boot(opts BootOptions) (int, error) {
 type bootSignalRelay struct {
 	preCtx    context.Context
 	cancelPre context.CancelFunc
+	srcSigs   <-chan os.Signal
 	supSigs   chan os.Signal
 
 	caughtMu  sync.Mutex
@@ -280,6 +281,7 @@ func startBootSignalRelay(bootCtx context.Context, injected <-chan os.Signal) (*
 	r := &bootSignalRelay{
 		preCtx:    preCtx,
 		cancelPre: cancelPre,
+		srcSigs:   srcSigs,
 		supSigs:   make(chan os.Signal, 8),
 	}
 	stopCh := make(chan struct{})
@@ -315,12 +317,7 @@ func startBootSignalRelay(bootCtx context.Context, injected <-chan os.Signal) (*
 	return r, cleanup
 }
 
-func (r *bootSignalRelay) recordPreSignal(sig os.Signal) bool {
-	r.handOffMu.Lock()
-	defer r.handOffMu.Unlock()
-	if r.handedOff {
-		return false
-	}
+func (r *bootSignalRelay) recordPreSignalLocked(sig os.Signal) {
 	switch sig {
 	case syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT:
 		r.caughtMu.Lock()
@@ -330,12 +327,39 @@ func (r *bootSignalRelay) recordPreSignal(sig os.Signal) bool {
 		r.caughtMu.Unlock()
 		r.cancelPre()
 	}
+}
+
+func (r *bootSignalRelay) drainPreSignalsLocked() {
+	if r.handedOff || r.srcSigs == nil {
+		return
+	}
+	for {
+		select {
+		case sig, ok := <-r.srcSigs:
+			if !ok {
+				return
+			}
+			r.recordPreSignalLocked(sig)
+		default:
+			return
+		}
+	}
+}
+
+func (r *bootSignalRelay) recordPreSignal(sig os.Signal) bool {
+	r.handOffMu.Lock()
+	defer r.handOffMu.Unlock()
+	if r.handedOff {
+		return false
+	}
+	r.recordPreSignalLocked(sig)
 	return true
 }
 
 func (r *bootSignalRelay) handOffToSupervisor() bool {
 	r.handOffMu.Lock()
 	defer r.handOffMu.Unlock()
+	r.drainPreSignalsLocked()
 	r.caughtMu.Lock()
 	preSignaled := r.caughtSig != nil
 	r.caughtMu.Unlock()
@@ -346,6 +370,10 @@ func (r *bootSignalRelay) handOffToSupervisor() bool {
 }
 
 func (r *bootSignalRelay) abortIfSignaled(syncFn func() error, logf LogFunc) (int, bool) {
+	r.handOffMu.Lock()
+	r.drainPreSignalsLocked()
+	r.handOffMu.Unlock()
+
 	r.caughtMu.Lock()
 	sig := r.caughtSig
 	r.caughtMu.Unlock()

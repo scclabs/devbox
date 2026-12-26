@@ -82,7 +82,7 @@ const (
 	defaultPrewarmImage    = "docker.io/library/busybox:1.37.0"
 	defaultRootDiskSizeStr = "2Gi"
 
-	defaultTimeout = 3 * time.Minute
+	defaultTimeout = 5 * time.Minute
 	shortTimeout   = 60 * time.Second
 	pollInterval   = 1 * time.Second
 

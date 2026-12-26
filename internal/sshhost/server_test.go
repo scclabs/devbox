@@ -1431,9 +1431,20 @@ func TestServeMultiplexedSessionCloseCancelsPromptlyAndFreesSlot(t *testing.T) {
 	// Verify both non-PTY exec and PTY sessions cancel promptly on channel close
 	// without closing the multiplexed SSH connection.
 	for _, withPTY := range []bool{false, true} {
-		longSess, sessErr := conn.NewSession()
-		if sessErr != nil {
-			t.Fatalf("long session (pty=%v): %v", withPTY, sessErr)
+		// Wait briefly for the previous iteration's closed probeSess to release
+		// its server-side channel slot (MaxChannelsPerConn == 2).
+		var longSess *ssh.Session
+		var sessErr error
+		openDeadline := time.Now().Add(3 * time.Second)
+		for {
+			longSess, sessErr = conn.NewSession()
+			if sessErr == nil {
+				break
+			}
+			if time.Now().After(openDeadline) {
+				t.Fatalf("long session (pty=%v): %v", withPTY, sessErr)
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
 		if withPTY {
 			if ptyErr := longSess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); ptyErr != nil {

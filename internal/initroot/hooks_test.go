@@ -540,9 +540,15 @@ func TestBootHonorsSignalDuringHooksAndFlushesRootFS(t *testing.T) {
 		StatePath:        filepath.Join(t.TempDir(), "state.json"),
 		PostStartCommand: []string{testTrueBin},
 		Signals:          sigCh,
-		HookRunner: func(_ context.Context, _ Command) error {
-			// Simulate SIGTERM arriving right as the lifecycle hook completes.
+		HookRunner: func(ctx context.Context, _ Command) error {
+			// Simulate SIGTERM arriving right as the lifecycle hook completes
+			// and wait until the signal relay observes it before returning nil.
 			sigCh <- os.Interrupt
+			select {
+			case <-ctx.Done():
+			case <-time.After(2 * time.Second):
+				t.Error("timed out waiting for boot signal relay to cancel hook context")
+			}
 			return nil
 		},
 		Command:      Command{Path: testTrueBin},
