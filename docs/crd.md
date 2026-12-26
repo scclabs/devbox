@@ -130,7 +130,8 @@
 | `destination.repository` | string，必填 | — | `registry/project/repo`，不得带 tag 或 digest |
 | `destination.tags` | []string，1–16 | — | 推送标签，匹配 `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$` |
 | `consistency` | `Sync` \| `Freeze` \| `OfflineOnly` | `Sync` | `Sync`：容器内 `syncfs` 刷盘后打 CSI 快照；`Freeze`：仅限支持宿主机侧快照冻结的 CSI 驱动（如 `loop.csi.scclabs.dev`）；`OfflineOnly`：等 DevBox 停机后离线构建 |
-| `compression` | `auto` \| `zstd` \| `gzip` \| `zstd:chunked` | `auto` | `auto` 按基础镜像 Manifest 类型自动选 `zstd`（OCI）或 `gzip`（Docker Schema 2）；docker 基础镜像显式指定 `zstd` 会报错 |
+| `compression` | `auto` \| `zstd` \| `gzip` \| `zstd:chunked` | `auto` | `auto` 按基础镜像 Manifest 类型自动选 `zstd`（OCI）或 `gzip`（Docker Schema 2）；docker 基础镜像显式指定 `zstd` 会报错（除非开启 `optimizeBaseLayers`） |
+| `optimizeBaseLayers` | bool | `false` | 将 Docker Schema 2 基础镜像升级为标准 OCI 1.0，并将 `>= 64 MiB` 且未分块的旧基础层流式转换为 `zstd:chunked` 供下游 `stargz-snapshotter` 全层懒加载；仅允许与 `compression: auto` 或 `zstd:chunked` 组合 |
 | `cleanPackageCache` | *bool | `true` | 剔除 apt archives 与 pip / uv / npm 缓存 |
 | `excludePaths` | []string，≤128 | — | 追加的 upper 相对 glob |
 | `changes` | object | — | 覆盖 OCI config：`author`、`comment`、`env`、`workingDir`、`cmd`；禁配 `DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH` |
@@ -138,7 +139,7 @@
 | `prewarmNode` | *bool | 随 `rebaseDevBox` | 推送成功后为源 DevBox 上次所在节点创建一次短期 `ImagePrewarm` |
 | `ttlSecondsAfterFinished` | *int32，≥0 | — | 终态后自动删除本对象 |
 
-`status`：`phase`（`Pending` / `Snapshotting` / `Building` / `Succeeded` / `Failed`）、`mode`（`OfflinePVC` / `OnlineSnapshot`）、`message`、`baseImageDigest`、`layerDiffID`、`layerSize`、`modelCacheBytes`、`digest`、`images[]`、`snapshotName`、`buildJobName`、`startTime`、`completionTime`、`conditions[]`。
+`status`：`phase`（`Pending` / `Snapshotting` / `Building` / `Succeeded` / `Failed`）、`mode`（`OfflinePVC` / `OnlineSnapshot`）、`message`、`baseImageDigest`、`layerDiffID`、`layerSize`、`modelCacheBytes`、`optimizedBaseLayers`、`digest`、`images[]`、`snapshotName`、`buildJobName`、`startTime`、`completionTime`、`conditions[]`。
 
 ### 镜像固化工作流与规则
 
@@ -159,7 +160,7 @@
   - 用户凭证（`**/...` 任意目录深度匹配，覆盖 `/root`、`/home/*` 及自定义工作目录）：`**/.ssh/{id_*,*.pem,*.key,authorized_keys}`、`**/.kube/**`、`**/.docker/config.json`、`**/.netrc`、`**/.npmrc`、`**/.pypirc`、`**/.pgpass`、`**/.git-credentials`、`**/.aws/{credentials,sso/cache/**}`、`**/.config/gh/hosts.yml`、`**/.config/gcloud/**`、`**/.azure/**`、`**/.vault-token`、`**/.cache/huggingface/{token,stored_tokens}`。
   - 包管理缓存（`cleanPackageCache: true` 时）：`var/cache/apt/archives/**`、`{root,home/*}/.cache/pip/**`、`{root,home/*}/.cache/uv/**`、`{root,home/*}/.npm/_cacache/**`。
   - 扫描器保留文件真实数字 UID/GID 属主，自动剥离非 root/未知属主文件的 `setuid`/`setgid` 位与 `security.capability` 扩展属性；推送时在同仓库域优先执行跨仓库 Blob 挂载（cross-repo mount）并按 `64Mi` 并发断点续传。
-- **Rebase 与并发约束**：同一 DevBox 串行提交；Rebase 仅离线允许（在线提交若有 Pod 持有根盘以 `RebaseOnLiveCommit` 失败）；`consistency: Freeze` 遇到不在 `--freeze-csi-drivers` 的驱动以 `FreezeUnsupported` 失败；模型缓存 ≥ 5 GiB 发出 `LargeModelCache` Warning 事件；离线提交期间请勿开机，以免 RWO Multi-Attach 阻塞。
+- **Rebase 与并发约束**：同一 DevBox 串行提交；Rebase 仅离线允许（在线提交若有 Pod 持有根盘以 `RebaseOnLiveCommit` 失败）；`consistency: Freeze` 遇到不在 `--freeze-csi-drivers` 的驱动以 `FreezeUnsupported` 失败；模型缓存 ≥ 5 GiB 发出 `LargeModelCache` Warning 事件，未压缩增量层 ≥ 10 GiB 发出 `LargeUpperLayer` Warning 事件并列出 Top 目录提示排查 Copy-Up；离线提交期间请勿开机，以免 RWO Multi-Attach 阻塞。
 - **推送凭证**：构建 Job、在线快照与克隆 PVC 均运行在 `DevBoxCommit` 所在的租户命名空间。默认 `namespace-secret` 模式直接挂载同命名空间下的 `--devbox-registry-secret`（`kubernetes.io/dockerconfigjson`）；推荐的 `token-exchange` 模式由控制器用 `devbox-system` 独立 System Robot 换取单仓库短效 Bearer JWT，写入绑定 `OwnerReference` 的临时 Secret `devbox-commit-<hash>-auth`（终态立即删除），并可配合 `--commit-pull-secret` 分离基础镜像只读拉取凭证。
 
 ---

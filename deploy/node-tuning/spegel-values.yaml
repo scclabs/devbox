@@ -1,5 +1,10 @@
 # Reference Helm values for Spegel (stateless P2P OCI registry mirror)
-# tuned for DevBox GPU clusters.
+# tuned for DevBox GPU clusters (P2).
+#
+# Install / upgrade:
+#   helm upgrade --install spegel oci://ghcr.io/spegel-org/helm-charts/spegel \
+#     --namespace spegel --create-namespace \
+#     -f deploy/node-tuning/spegel-values.yaml
 
 spegel:
   # DevBox resolves every image reference to an immutable @sha256:... digest
@@ -7,12 +12,20 @@ spegel:
   resolveLatestTag: false
 
   # SECURITY WARNING: Spegel distributes cached containerd layers peer-to-peer
-  # without per-tenant registry authentication checks. NEVER leave `registries`
-  # empty and NEVER include private Harbor/project registries that store
-  # tenant DevBoxCommit snapshots here — doing so allows cross-tenant pulls of
-  # private committed images cached on cluster nodes.
-  # Explicitly restrict this list to public base-image registries only.
+  # without per-tenant registry authentication checks, and filters strictly by
+  # registry hostname (not Harbor project path).
+  #
+  # NEVER leave `registries` empty and NEVER include the primary Harbor host
+  # that stores private tenant DevBoxCommit images here.
+  #
+  # To P2P-accelerate Harbor Proxy Cache layers safely, expose Harbor's public
+  # `/v2/proxy/*` and `/v2/official/*` projects on a dedicated read-only host
+  # (see deploy/node-tuning/harbor-public-proxy-ingress.yaml) and list ONLY
+  # that read-only host plus public upstream registries below.
   registries:
+    # Uncomment after deploying harbor-public-proxy-ingress.yaml and pointing
+    # devbox defaults.registryMirrors to proxy-cr.example.com/proxy/<upstream>:
+    # - https://proxy-cr.example.com
     - https://nvcr.io
     - https://docker.io
     - https://ghcr.io

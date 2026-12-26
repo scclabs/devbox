@@ -1,0 +1,25 @@
+# Production delivery DevBoxCommit that upgrades Docker Schema 2 base images
+# to OCI 1.0 and re-compresses legacy non-chunked base layers (>= 64 MiB) into
+# seekable OCI zstd:chunked layers so downstream inference and elastic worker
+# nodes with stargz-snapshotter can lazy-pull the full image in 5-8 seconds.
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: DevBoxCommit
+metadata:
+  name: commit-vllm-prod-v1
+  namespace: default
+spec:
+  devBoxName: pytorch-staging
+  destination:
+    repository: cr.example.com/team-a/vllm-custom
+    tags:
+      - v1.0.0
+  consistency: Sync
+  compression: zstd:chunked
+  optimizeBaseLayers: true
+  cleanPackageCache: true
+  excludePaths:
+    - "root/scratch/**"
+  changes:
+    author: "ml-platform@example.com"
+    comment: "Production inference image with full-layer zstd:chunked"
+  rebaseDevBox: false

@@ -113,7 +113,13 @@ kubectl delete devbox <name>
 确认 `access.ssh.authorizedKeys` 非空（仅支持 Ed25519、ECDSA、SK 与 2048–8192 位 RSA，无 options/证书/DSA）、Pod 为 `Running`（启用 SSH 时自动带 TCP `:22` 就绪探针）；未配置网关时用 `kubectl devbox ssh <name>` 或 `port-forward svc/<name> 2222:22`。若通过 `sshgw` 接入，检查 `kubectl describe sshroute <name>`（`Accepted`、`ResolvedRefs`、目标命名空间 `SSHAccessPolicy` 与 `<name>-hostkey` 中是否已同步 `sshgw-trusted-keys`/`sshgw-identity` 公钥）及 `NetworkPolicy` 是否放行网关命名空间；经 `sshgw` 使用 `-L` / `-R` / `-A` 转发需由父 `SSHGateway.spec.forwarding` 与 `DevBox.spec.access.ssh.allow*Forwarding` 同时放行，网关禁用转发或运行旧版 CRD 时可改用 `kubectl devbox ssh <name> --port-forward`。HostKey 轮换后客户端需清理 `known_hosts`。开启非 root `spec.security` 后 SFTP 通过独立降权进程运行，需确认目标目录对 `runAsUser`/`fsGroup` 可访问。
 
 **`import torch` 很慢或首次启动很久**
-查看 `status.imageCacheState`：`ColdPulling` 说明节点无缓存。确认 `stickyNodeAffinity` 开启、节点 containerd 保留压缩层（`discard_unpacked_layers = false`）、`ImagePrewarm` 已覆盖常用底座、镜像体积达到阈值时 `prepull` 生效。
+查看 `status.imageCacheState`：`ColdPulling` 说明节点无缓存。按 [大镜像加速落地方案](./image-startup-acceleration-plan.md) 检查：
+1. **P0 节点基座**：确认 `/var/lib/containerd` 位于本地 NVMe、已安装 `igzip`（`deploy/node-tuning/install-node-accel.sh --check`）、containerd 开启 `discard_unpacked_layers = false` 与 `max_concurrent_downloads = 10`；
+2. **P1 控制器与固化**：确认 `stickyNodeAffinity` 开启、已按需启用 `prewarm.auto.enabled` 自动 LRU 预热；交付推理/训练时使用 `kubectl devbox commit --optimize-base` 洗掉外部老 `gzip` 底座；
+3. **P2 Spegel P2P 与 `stargz-snapshotter`**：
+   - Spegel 必须严格隔离公共代理与租户私有库：使用 `deploy/node-tuning/harbor-public-proxy-ingress.yaml` 暴露独立只读公共代理域名（仅 `/v2/proxy/*`、`/v2/official/*`、`/service/token`），仅将该域名与公共仓库加入 `deploy/node-tuning/spegel-values.yaml`，**严禁加入存放租户私有 `DevBoxCommit` 镜像的 Harbor 主域名**；
+   - 在推理/弹性节点池执行 `deploy/node-tuning/install-node-accel.sh --phase p2` 灰度开启 `stargz-snapshotter`（异常时 `--rollback-stargz` 秒级回退 `overlayfs`，所有标准 OCI `zstd:chunked` 镜像无需重打即可继续运行）；
+   - 分布式训练私有大镜像可在作业排队期调用 `kubectl devbox prewarm <image> --node-selector ... --toleration ... --pull-secret ... --concurrency 15 --ttl-hours 24`（或套用 `deploy/examples/image-prewarm-training-pool.yaml`）提前铺底。
 
 **集群没有块存储 CSI**
 部署 `scclabs/loop-csi`，使用它的 StorageClass，并把对应 `VolumeSnapshotClass` 加入 `defaults.snapshotClassByStorageClass`，见 [架构与持久化](./architecture.md#共享存储根盘)。

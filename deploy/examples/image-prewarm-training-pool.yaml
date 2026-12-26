@@ -1,0 +1,23 @@
+# Directed ImagePrewarm triggered during distributed training job queuing
+# (e.g. Volcano / Kueue pre-scheduling hook or `kubectl devbox prewarm`) so
+# private committed training images are staged across the target GPU node pool
+# with bounded Harbor concurrency before GPUs are allocated.
+apiVersion: devbox.scclabs.dev/v1alpha1
+kind: ImagePrewarm
+metadata:
+  name: train-job-20260410-prewarm
+spec:
+  image: cr.example.com/team-a/train-custom:v2.1
+  nodeSelector:
+    node-pool: training-h100
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  imagePullSecrets:
+    - name: team-a-registry-pull
+      namespace: team-a
+  # Cap parallel Harbor pulls across the training pool; auto-expire after 24h.
+  maxConcurrency: 15
+  pinImage: false
+  ttlHoursAfterComplete: 24
