@@ -116,7 +116,8 @@ spec:
                 default: auto
                 description: |-
                   compression is the layer compression algorithm. "auto" selects zstd for
-                  OCI base images and gzip for Docker Schema 2 base images.
+                  OCI base images and gzip for Docker Schema 2 base images (or zstd:chunked
+                  when optimizeBaseLayers is true).
                 enum:
                 - auto
                 - zstd
@@ -172,6 +173,14 @@ spec:
                   type: string
                 maxItems: 128
                 type: array
+              optimizeBaseLayers:
+                description: |-
+                  optimizeBaseLayers upgrades Docker Schema 2 base manifests to OCI 1.0 and
+                  re-compresses legacy non-chunked base layers (>= 64 MiB) into zstd:chunked
+                  so downstream inference/training nodes can lazy-pull the entire image.
+                  Requires compression to be "auto" or "zstd:chunked". Defaults to false for
+                  fast incremental commits.
+                type: boolean
               prewarmNode:
                 description: |-
                   prewarmNode creates a short-lived ImagePrewarm targeting the source
@@ -203,6 +212,9 @@ spec:
                 is only allowed for offline commits
               rule: '!(has(self.rebaseDevBox) && self.rebaseDevBox && has(self.consistency)
                 && self.consistency == ''Freeze'')'
+            - message: optimizeBaseLayers requires compression to be auto or zstd:chunked
+              rule: '!(has(self.optimizeBaseLayers) && self.optimizeBaseLayers &&
+                has(self.compression) && !(self.compression in [''auto'', ''zstd:chunked'']))'
           status:
             description: status defines the observed state of DevBoxCommit
             properties:
@@ -304,6 +316,12 @@ spec:
                 type: integer
               observedGeneration:
                 format: int64
+                type: integer
+              optimizedBaseLayers:
+                description: |-
+                  optimizedBaseLayers records how many base image layers were converted to
+                  zstd:chunked during an optimizeBaseLayers commit.
+                format: int32
                 type: integer
               phase:
                 description: CommitPhase is the lifecycle phase of a DevBoxCommit.

@@ -88,6 +88,14 @@ type managerFlags struct {
 	retentionTrashLabel         string
 	retentionDaysAfterStop      int
 	prewarmNamespace            string
+	autoPrewarmEnabled          bool
+	autoPrewarmMirrorOnly       bool
+	autoPrewarmMinSize          string
+	autoPrewarmMaxImages        int
+	autoPrewarmMaxConcurrency   int
+	autoPrewarmTTLHours         int
+	autoPrewarmNodeSelector     string
+	autoPrewarmTolerations      string
 	prepullThreshold            string
 	freezeCSIDrivers            string
 	targetArch                  string
@@ -154,6 +162,11 @@ type managerFlags struct {
 	commitMemoryRequest                 string
 	commitMemoryLimit                   string
 	commitScratchSizeLimit              string
+	commitOptimizeCPURequest            string
+	commitOptimizeCPULimit              string
+	commitOptimizeMemoryRequest         string
+	commitOptimizeMemoryLimit           string
+	commitOptimizeScratchSizeLimit      string
 	meteringSink                        string
 	meteringCluster                     string
 	meteringWebhookURL                  string
@@ -226,6 +239,24 @@ func (f *managerFlags) bindStorageAndCommitFlags(fs *flag.FlagSet) {
 		"Number of days a stopped DevBox is retained before automatic release. 0 disables automatic release.")
 	fs.StringVar(&f.prewarmNamespace, "prewarm-namespace", "",
 		"Namespace where ImagePrewarm zero-GPU Pods run. Defaults to DEVBOX_NAMESPACE or devbox-system.")
+	fs.BoolVar(&f.autoPrewarmEnabled, "auto-prewarm-enabled", false,
+		"Automatically create LRU cluster-scoped ImagePrewarm objects for public large base images "+
+			"once a DevBox starts cleanly.")
+	fs.BoolVar(&f.autoPrewarmMirrorOnly, "auto-prewarm-mirror-only", true,
+		"Restrict automatic ImagePrewarm creation to public images rewritten via --registry-mirrors.")
+	fs.StringVar(&f.autoPrewarmMinSize, "auto-prewarm-min-size", controller.DefaultAutoPrewarmMinSize,
+		"Minimum base image manifest size eligible for automatic ImagePrewarm creation (e.g. 5Gi).")
+	fs.IntVar(&f.autoPrewarmMaxImages, "auto-prewarm-max-images", controller.DefaultAutoPrewarmMaxImages,
+		"Maximum number of auto-managed ImagePrewarm objects retained simultaneously (oldest evicted by LRU).")
+	fs.IntVar(&f.autoPrewarmMaxConcurrency, "auto-prewarm-max-concurrency",
+		int(controller.DefaultAutoPrewarmMaxConcurrency),
+		"Maximum concurrent pre-warm Pods per auto-managed ImagePrewarm.")
+	fs.IntVar(&f.autoPrewarmTTLHours, "auto-prewarm-ttl-hours", int(controller.DefaultAutoPrewarmTTLHours),
+		"ttlHoursAfterComplete set on auto-managed ImagePrewarm objects.")
+	fs.StringVar(&f.autoPrewarmNodeSelector, "auto-prewarm-node-selector", "",
+		"Optional comma-separated node selector (key=value,...) applied to auto-managed ImagePrewarm objects.")
+	fs.StringVar(&f.autoPrewarmTolerations, "auto-prewarm-tolerations", "",
+		"Optional tolerations for auto-managed ImagePrewarm objects (JSON array or comma-separated key[=value][:effect]).")
 	fs.StringVar(&f.prepullThreshold, "prepull-threshold", controller.DefaultPrepullThreshold,
 		"Minimum base image manifest size that triggers automatic two-phase GPU-free pre-pulling "+
 			"(e.g. 20Gi). Set to 0 to disable automatic pre-pulling.")
@@ -265,6 +296,16 @@ func (f *managerFlags) bindStorageAndCommitFlags(fs *flag.FlagSet) {
 		"Memory limit for DevBoxCommit build Job containers.")
 	fs.StringVar(&f.commitScratchSizeLimit, "commit-scratch-size-limit", controller.DefaultCommitScratchSizeLimit,
 		"Size limit for the DevBoxCommit build Job /scratch emptyDir and ephemeral-storage limit.")
+	fs.StringVar(&f.commitOptimizeCPURequest, "commit-optimize-cpu-request", "",
+		"Optional CPU request override for DevBoxCommit Jobs with optimizeBaseLayers=true.")
+	fs.StringVar(&f.commitOptimizeCPULimit, "commit-optimize-cpu-limit", "",
+		"Optional CPU limit override for DevBoxCommit Jobs with optimizeBaseLayers=true.")
+	fs.StringVar(&f.commitOptimizeMemoryRequest, "commit-optimize-memory-request", "",
+		"Optional memory request override for DevBoxCommit Jobs with optimizeBaseLayers=true.")
+	fs.StringVar(&f.commitOptimizeMemoryLimit, "commit-optimize-memory-limit", "",
+		"Optional memory limit override for DevBoxCommit Jobs with optimizeBaseLayers=true.")
+	fs.StringVar(&f.commitOptimizeScratchSizeLimit, "commit-optimize-scratch-size-limit", "",
+		"Optional /scratch size limit override for DevBoxCommit Jobs with optimizeBaseLayers=true.")
 }
 
 func (f *managerFlags) bindAccessFlags(fs *flag.FlagSet) {
@@ -439,6 +480,18 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 	if err != nil {
 		return controller.Config{}, fmt.Errorf("parse --prepull-threshold: %w", err)
 	}
+	autoPrewarmMinSizeBytes, err := controller.ParsePrepullThreshold(f.autoPrewarmMinSize)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --auto-prewarm-min-size: %w", err)
+	}
+	parsedAutoPrewarmNodeSelector, err := controller.ParseNodeSelector(f.autoPrewarmNodeSelector)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --auto-prewarm-node-selector: %w", err)
+	}
+	parsedAutoPrewarmTolerations, err := controller.ParseTolerations(f.autoPrewarmTolerations)
+	if err != nil {
+		return controller.Config{}, fmt.Errorf("parse --auto-prewarm-tolerations: %w", err)
+	}
 	gatewayRefs, err := parseGatewayRefs(
 		f.accessHTTPGateway, f.accessSSHGateway, f.accessTCPGateway,
 	)
@@ -481,6 +534,14 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		RetentionTrashLabel:                 f.retentionTrashLabel,
 		RetentionDaysAfterStop:              &retentionDays,
 		PrewarmNamespace:                    f.prewarmNamespace,
+		AutoPrewarmEnabled:                  f.autoPrewarmEnabled,
+		AutoPrewarmMirrorOnly:               new(f.autoPrewarmMirrorOnly),
+		AutoPrewarmMinSizeBytes:             autoPrewarmMinSizeBytes,
+		AutoPrewarmMaxImages:                f.autoPrewarmMaxImages,
+		AutoPrewarmMaxConcurrency:           int32(f.autoPrewarmMaxConcurrency),
+		AutoPrewarmTTLHours:                 int32(f.autoPrewarmTTLHours),
+		AutoPrewarmNodeSelector:             parsedAutoPrewarmNodeSelector,
+		AutoPrewarmTolerations:              parsedAutoPrewarmTolerations,
 		PrepullThresholdBytes:               prepullThresholdBytes,
 		FreezeCSIDrivers:                    controller.ParseCSIDriverList(f.freezeCSIDrivers),
 		TargetArch:                          f.targetArch,
@@ -546,6 +607,11 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 		CommitMemoryRequest:                 f.commitMemoryRequest,
 		CommitMemoryLimit:                   f.commitMemoryLimit,
 		CommitScratchSizeLimit:              f.commitScratchSizeLimit,
+		CommitOptimizeCPURequest:            f.commitOptimizeCPURequest,
+		CommitOptimizeCPULimit:              f.commitOptimizeCPULimit,
+		CommitOptimizeMemoryRequest:         f.commitOptimizeMemoryRequest,
+		CommitOptimizeMemoryLimit:           f.commitOptimizeMemoryLimit,
+		CommitOptimizeScratchSizeLimit:      f.commitOptimizeScratchSizeLimit,
 		MeteringSink:                        strings.ToLower(strings.TrimSpace(f.meteringSink)),
 		MeteringCluster:                     strings.TrimSpace(f.meteringCluster),
 		MeteringWebhookURL:                  strings.TrimSpace(f.meteringWebhookURL),

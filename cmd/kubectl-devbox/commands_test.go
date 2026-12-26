@@ -1891,6 +1891,35 @@ func TestCmdCommitAndValidation(t *testing.T) {
 		}); code != 2 {
 			t.Fatalf("expected usage exit 2 for tagged --repo, got %d", code)
 		}
+		if code := h.app.run(context.Background(), []string{
+			subcmdCommit, testBox1, testFlagRepo, testCommitRepo, testFlagTag, "v1",
+			"--optimize-base", "--compression", "gzip",
+		}); code != 2 {
+			t.Fatalf("expected usage exit 2 for --optimize-base + gzip, got %d", code)
+		}
+	})
+
+	t.Run("commit --optimize-base defaults compression to zstd:chunked", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		if code := h.app.run(context.Background(), []string{
+			subcmdCommit, testBox1, testFlagRepo, testCommitRepo, testFlagTag, "prod",
+			"--optimize-base",
+		}); code != 0 {
+			t.Fatalf("commit --optimize-base exit=%d stderr=%s", code, h.stderr.String())
+		}
+		list := &devpilotv1alpha1.DevBoxCommitList{}
+		if err := h.cl.List(context.Background(), list, ctrlclient.InNamespace(testNS)); err != nil {
+			t.Fatalf("list commits: %v", err)
+		}
+		if len(list.Items) != 1 {
+			t.Fatalf("expected 1 DevBoxCommit, got %d", len(list.Items))
+		}
+		spec := list.Items[0].Spec
+		if !spec.OptimizeBaseLayers || spec.Compression != devpilotv1alpha1.CompressionZstdChunked {
+			t.Fatalf("spec.OptimizeBaseLayers=%v Compression=%q, want true / zstd:chunked",
+				spec.OptimizeBaseLayers, spec.Compression)
+		}
 	})
 
 	t.Run("commit --wait prints digest and pushed images", func(t *testing.T) {

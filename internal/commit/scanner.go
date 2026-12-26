@@ -26,6 +26,7 @@ package commit
 
 import (
 	"archive/tar"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -60,7 +62,15 @@ const (
 	fileBufferSize = 4 << 20 // 4 MiB scratch file writer buffer
 
 	paxSchilyXattrPrefix = "SCHILY.xattr."
+	maxTopDirs           = 5
 )
+
+// DirUsage summarizes regular file payload bytes grouped under a directory
+// bucket (up to two path components deep, e.g. "/opt/conda" or "/workspace").
+type DirUsage struct {
+	Path  string `json:"path"`
+	Bytes int64  `json:"bytes"`
+}
 
 // Options configures one scan.
 type Options struct {
@@ -96,6 +106,9 @@ type Stats struct {
 	// ModelCacheBytes is the sum of regular file bytes detected under common
 	// ML model cache directories (HuggingFace, ModelScope, Torch Hub).
 	ModelCacheBytes int64 `json:"modelCacheBytes,omitempty"`
+	// TopDirs lists the largest directory buckets by regular file bytes in the
+	// packaged layer (up to 5 entries, sorted descending by Bytes).
+	TopDirs []DirUsage `json:"topDirs,omitempty"`
 }
 
 type writeLimits struct {
@@ -244,6 +257,7 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 	if err := tw.Close(); err != nil {
 		return stats, nil, fmt.Errorf("close tar stream: %w", err)
 	}
+	stats.TopDirs = summarizeTopDirs(lw.dirBytes, maxTopDirs)
 	return stats, lw.keptFiles, nil
 }
 
@@ -324,6 +338,7 @@ type layerWriter struct {
 	copyBuf        []byte
 	collectAll     bool
 	keptFiles      []string
+	dirBytes       map[string]int64
 }
 
 // writeEntry renders one discovered path: a whiteout, an opaque marker, a
@@ -552,6 +567,12 @@ func (lw *layerWriter) writeRegular(e entry, uid, gid int, hasOwner bool) error 
 
 	lw.stats.Files++
 	lw.stats.UncompressedBytes += size + xattrBytes
+	if size > 0 {
+		if lw.dirBytes == nil {
+			lw.dirBytes = make(map[string]int64)
+		}
+		lw.dirBytes[topDirBucket(e.rel)] += size
+	}
 	if isModelCachePath(e.rel) {
 		lw.stats.ModelCacheBytes += size
 	}
@@ -632,26 +653,104 @@ func prioritizedLandmarkFiles(paths []string) []string {
 }
 
 func isLandmarkFile(rel string) bool {
+	rel = strings.TrimPrefix(strings.TrimPrefix(rel, "./"), "/")
 	switch {
 	case strings.HasPrefix(rel, "etc/"),
 		strings.HasPrefix(rel, "usr/bin/"),
 		rel == "usr/sbin/sshd",
 		strings.HasPrefix(rel, "opt/conda/bin/"):
 		return true
-	case (strings.HasPrefix(rel, "opt/conda/lib/python") ||
-		strings.HasPrefix(rel, "usr/local/lib/python") ||
-		strings.HasPrefix(rel, "usr/lib/python")) &&
-		(strings.Contains(rel, "/site-packages/torch/") ||
-			strings.Contains(rel, "/dist-packages/torch/")):
+	case isPythonPackageTree(rel) && hasLandmarkPythonPackage(rel):
 		return true
-	case strings.Contains(rel, "libcudart") ||
-		strings.Contains(rel, "libcublas") ||
-		strings.Contains(rel, "libcudnn") ||
-		strings.Contains(rel, "libnccl"):
+	case isLandmarkSharedLib(rel):
 		return true
 	default:
 		return false
 	}
+}
+
+func isPythonPackageTree(rel string) bool {
+	return strings.HasPrefix(rel, "opt/conda/lib/python") ||
+		strings.HasPrefix(rel, "usr/local/lib/python") ||
+		strings.HasPrefix(rel, "usr/lib/python")
+}
+
+func hasLandmarkPythonPackage(rel string) bool {
+	for _, pkg := range []string{
+		"torch/",
+		"vllm/",
+		"sglang/",
+		"transformers/",
+		"triton/",
+		"flash_attn/",
+		"accelerate/",
+		"deepspeed/",
+		"safetensors/",
+		"tokenizers/",
+		"numpy/",
+	} {
+		if strings.Contains(rel, "/site-packages/"+pkg) ||
+			strings.Contains(rel, "/dist-packages/"+pkg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLandmarkSharedLib(rel string) bool {
+	for _, lib := range []string{
+		"libcudart",
+		"libcublas",
+		"libcudnn",
+		"libnccl",
+		"libcuda",
+		"libnvidia",
+		"libcusparse",
+		"libcurand",
+	} {
+		if strings.Contains(rel, lib) {
+			return true
+		}
+	}
+	return false
+}
+
+func topDirBucket(rel string) string {
+	clean := strings.TrimPrefix(path.Clean(strings.TrimPrefix(rel, "./")), "/")
+	if clean == "" || clean == "." {
+		return "/"
+	}
+	first, rest, ok := strings.Cut(clean, "/")
+	if !ok {
+		return "/"
+	}
+	second, _, ok := strings.Cut(rest, "/")
+	if !ok {
+		return "/" + first
+	}
+	return "/" + first + "/" + second
+}
+
+func summarizeTopDirs(dirBytes map[string]int64, limit int) []DirUsage {
+	if len(dirBytes) == 0 || limit <= 0 {
+		return nil
+	}
+	out := make([]DirUsage, 0, len(dirBytes))
+	for dir, size := range dirBytes {
+		if size > 0 {
+			out = append(out, DirUsage{Path: dir, Bytes: size})
+		}
+	}
+	slices.SortFunc(out, func(a, b DirUsage) int {
+		if c := cmp.Compare(b.Bytes, a.Bytes); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // isZeroDevice reports whether a character device is OverlayFS's deletion

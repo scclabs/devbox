@@ -69,6 +69,7 @@ const (
 // immutable: every commit is an independent, auditable build record.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="DevBoxCommit spec is immutable"
 // +kubebuilder:validation:XValidation:rule="!(has(self.rebaseDevBox) && self.rebaseDevBox && has(self.consistency) && self.consistency == 'Freeze')",message="rebaseDevBox cannot be combined with consistency=Freeze; rebase is only allowed for offline commits"
+// +kubebuilder:validation:XValidation:rule="!(has(self.optimizeBaseLayers) && self.optimizeBaseLayers && has(self.compression) && !(self.compression in ['auto', 'zstd:chunked']))",message="optimizeBaseLayers requires compression to be auto or zstd:chunked"
 type DevBoxCommitSpec struct {
 	// devBoxName is the source DevBox in this namespace.
 	// +kubebuilder:validation:MinLength=1
@@ -83,10 +84,19 @@ type DevBoxCommitSpec struct {
 	Consistency CommitConsistency `json:"consistency,omitempty"`
 
 	// compression is the layer compression algorithm. "auto" selects zstd for
-	// OCI base images and gzip for Docker Schema 2 base images.
+	// OCI base images and gzip for Docker Schema 2 base images (or zstd:chunked
+	// when optimizeBaseLayers is true).
 	// +optional
 	// +kubebuilder:default=auto
 	Compression CommitCompression `json:"compression,omitempty"`
+
+	// optimizeBaseLayers upgrades Docker Schema 2 base manifests to OCI 1.0 and
+	// re-compresses legacy non-chunked base layers (>= 64 MiB) into zstd:chunked
+	// so downstream inference/training nodes can lazy-pull the entire image.
+	// Requires compression to be "auto" or "zstd:chunked". Defaults to false for
+	// fast incremental commits.
+	// +optional
+	OptimizeBaseLayers bool `json:"optimizeBaseLayers,omitempty"`
 
 	// cleanPackageCache strips apt archives and pip http caches. A pointer so
 	// an explicit false survives the omitempty round trip against the default.
@@ -208,6 +218,11 @@ type DevBoxCommitStatus struct {
 	// (e.g. ~/.cache/huggingface) in upper/.
 	// +optional
 	ModelCacheBytes int64 `json:"modelCacheBytes,omitempty"`
+
+	// optimizedBaseLayers records how many base image layers were converted to
+	// zstd:chunked during an optimizeBaseLayers commit.
+	// +optional
+	OptimizedBaseLayers int32 `json:"optimizedBaseLayers,omitempty"`
 
 	// digest is the new manifest digest.
 	// +optional

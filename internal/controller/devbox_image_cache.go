@@ -47,8 +47,11 @@ const (
 	// PrepullPodSuffix is appended to the DevBox name for the GPU-free pre-pull pod.
 	PrepullPodSuffix = "-prepull"
 
-	// LabelImagePrewarm marks Pods created by an ImagePrewarm resource.
+	// LabelImagePrewarm links pre-warm Pods and synced pull Secrets to an ImagePrewarm.
 	LabelImagePrewarm = devpilotv1alpha1.LabelImagePrewarm
+	// LabelAutoPrewarm marks ImagePrewarm objects managed by the operator's LRU
+	// public-image auto-prewarm policy.
+	LabelAutoPrewarm = devpilotv1alpha1.LabelAutoPrewarm
 	// LabelPodRole distinguishes auxiliary prewarm/prepull Pods from DevBox pods.
 	LabelPodRole = devpilotv1alpha1.LabelPodRole
 	// PodRolePrepull marks two-phase DevBox pre-pull Pods.
@@ -62,9 +65,15 @@ const (
 
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.
 	AnnotationPrewarmNode = devpilotv1alpha1.AnnotationPrewarmNode
+	// AnnotationAutoPrewarmLastUsed records the RFC 3339 UTC timestamp when an
+	// auto-managed ImagePrewarm was last refreshed by a starting DevBox.
+	AnnotationAutoPrewarmLastUsed = devpilotv1alpha1.AnnotationAutoPrewarmLastUsed
 
+	cachedNodeAffinityWeight    int32 = 40
 	stickyNodeAffinityWeight    int32 = 80
 	prepulledNodeAffinityWeight int32 = 100
+	maxCachedNodeAffinityValues       = 16
+	autoPrewarmTouchInterval          = time.Hour
 	requeueAfterQuotaExceeded         = 30 * time.Second
 )
 
@@ -389,6 +398,64 @@ func (idx *NodeImageIndex) EligibleNodes(
 	return eligible, cached
 }
 
+// CachedEligibleNodes returns up to limit sorted Ready node names that match
+// selector and tolerations and already cache imageRef or imageDigest, excluding
+// excludeNode (typically covered by a higher-weight affinity term).
+func (idx *NodeImageIndex) CachedEligibleNodes(
+	imageRef, imageDigest, excludeNode string,
+	selector map[string]string,
+	tolerations []corev1.Toleration,
+	limit int,
+) []string {
+	if idx == nil || limit <= 0 {
+		return nil
+	}
+	tokens := imageLookupTokens(imageRef, imageDigest)
+	if tokens[0] == "" && tokens[1] == "" && tokens[2] == "" {
+		return nil
+	}
+
+	idx.mu.RLock()
+	var (
+		seen    map[string]struct{}
+		matched []string
+	)
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		peers := idx.byImage[tok]
+		if len(peers) == 0 {
+			continue
+		}
+		for nodeName := range peers {
+			if nodeName == "" || nodeName == excludeNode {
+				continue
+			}
+			if _, dup := seen[nodeName]; dup {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{}, len(peers))
+			}
+			seen[nodeName] = struct{}{}
+			if node := idx.nodes[nodeName]; node != nil && node.matches(selector, tolerations) {
+				matched = append(matched, nodeName)
+			}
+		}
+	}
+	idx.mu.RUnlock()
+
+	if len(matched) == 0 {
+		return nil
+	}
+	slices.Sort(matched)
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	return matched
+}
+
 // NodeCount returns the number of nodes currently tracked in the index.
 func (idx *NodeImageIndex) NodeCount() int {
 	if idx == nil {
@@ -414,30 +481,72 @@ func stickyNodeAffinityEnabled(box *devpilotv1alpha1.DevBox) bool {
 	return *box.Spec.Scheduling.StickyNodeAffinity
 }
 
-// nodeAffinityForBox builds Pod Affinity merging user-defined spec.scheduling.affinity
-// with soft node affinity preferring the pre-pulled node (weight 100) or the
-// previous node (weight 80) so containerd reuses cached layers.
-func nodeAffinityForBox(box *devpilotv1alpha1.DevBox) *corev1.Affinity {
-	var target string
-	var weight int32
+// nodeAffinityForBoxWithCached builds Pod Affinity merging user-defined
+// spec.scheduling.affinity with up to two soft locality terms:
+//   - primary single-node target: prepulledNode (weight 100) or lastNodeName (weight 80)
+//   - secondary multi-node cached pool: other Ready eligible nodes caching the
+//     base image (weight 40)
+func nodeAffinityForBoxWithCached(box *devpilotv1alpha1.DevBox, cachedNodes []string) *corev1.Affinity {
+	target, weight := primaryAffinityTarget(box)
+	out := mergeHostnameAffinity(box.Spec.Scheduling.Affinity, target, weight)
+	if len(cachedNodes) == 0 {
+		return out
+	}
+	return mergeHostnamesAffinity(out, cachedNodes, cachedNodeAffinityWeight)
+}
+
+func primaryAffinityTarget(box *devpilotv1alpha1.DevBox) (string, int32) {
 	switch {
 	case box.Status.PrepulledNode != "":
-		target = box.Status.PrepulledNode
-		weight = prepulledNodeAffinityWeight
+		return box.Status.PrepulledNode, prepulledNodeAffinityWeight
 	case stickyNodeAffinityEnabled(box) && box.Status.LastNodeName != "":
-		target = box.Status.LastNodeName
-		weight = stickyNodeAffinityWeight
+		return box.Status.LastNodeName, stickyNodeAffinityWeight
+	default:
+		return "", 0
 	}
-	return mergeHostnameAffinity(box.Spec.Scheduling.Affinity, target, weight)
+}
+
+func (r *DevBoxReconciler) nodeAffinityForBox(box *devpilotv1alpha1.DevBox, info ImageInfo) *corev1.Affinity {
+	var cachedNodes []string
+	if r != nil && r.NodeIndex != nil {
+		pullRef := info.EffectivePullImageRef()
+		if pullRef != "" || info.Digest != "" {
+			primary, _ := primaryAffinityTarget(box)
+			cachedNodes = r.NodeIndex.CachedEligibleNodes(
+				pullRef,
+				info.Digest,
+				primary,
+				r.effectiveNodeSelectors(box),
+				box.Spec.Tolerations,
+				maxCachedNodeAffinityValues,
+			)
+		}
+	}
+	return nodeAffinityForBoxWithCached(box, cachedNodes)
 }
 
 func mergeHostnameAffinity(base *corev1.Affinity, nodeName string, weight int32) *corev1.Affinity {
-	if base == nil {
-		return hostnameAffinity(nodeName, weight)
-	}
-	out := base.DeepCopy()
 	if nodeName == "" {
-		return out
+		if base == nil {
+			return nil
+		}
+		return base.DeepCopy()
+	}
+	return mergeHostnamesAffinity(base, []string{nodeName}, weight)
+}
+
+func mergeHostnamesAffinity(base *corev1.Affinity, nodeNames []string, weight int32) *corev1.Affinity {
+	if len(nodeNames) == 0 {
+		if base == nil {
+			return nil
+		}
+		return base.DeepCopy()
+	}
+	var out *corev1.Affinity
+	if base != nil {
+		out = base.DeepCopy()
+	} else {
+		out = &corev1.Affinity{}
 	}
 	if out.NodeAffinity == nil {
 		out.NodeAffinity = &corev1.NodeAffinity{}
@@ -451,37 +560,13 @@ func mergeHostnameAffinity(base *corev1.Affinity, nodeName string, weight int32)
 					{
 						Key:      corev1.LabelHostname,
 						Operator: corev1.NodeSelectorOpIn,
-						Values:   []string{nodeName},
+						Values:   slices.Clone(nodeNames),
 					},
 				},
 			},
 		},
 	)
 	return out
-}
-
-func hostnameAffinity(nodeName string, weight int32) *corev1.Affinity {
-	if nodeName == "" {
-		return nil
-	}
-	return &corev1.Affinity{
-		NodeAffinity: &corev1.NodeAffinity{
-			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{
-				{
-					Weight: weight,
-					Preference: corev1.NodeSelectorTerm{
-						MatchExpressions: []corev1.NodeSelectorRequirement{
-							{
-								Key:      corev1.LabelHostname,
-								Operator: corev1.NodeSelectorOpIn,
-								Values:   []string{nodeName},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
 }
 
 // nodeReady reports whether a node has Ready=True and is schedulable.
@@ -972,4 +1057,180 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 		return nil, fmt.Errorf("set owner reference on prepull pod: %w", err)
 	}
 	return pod, nil
+}
+
+// autoPrewarmName returns a deterministic DNS-1123 name for an auto-managed
+// ImagePrewarm covering pinnedImage.
+func autoPrewarmName(pinnedImage string) string {
+	sum := sha256.Sum256([]byte(pinnedImage))
+	return "auto-" + hex.EncodeToString(sum[:6])
+}
+
+// ensureAutoPrewarm creates or refreshes a cluster-scoped LRU ImagePrewarm for
+// public large images once a DevBox Pod reaches Running/Ready. Errors are
+// logged and swallowed so background prewarm bookkeeping never disrupts a
+// healthy DevBox reconcile.
+func (r *DevBoxReconciler) ensureAutoPrewarm(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, info ImageInfo,
+) {
+	r.ensureAutoPrewarmAt(ctx, box, pod, info, timeNow().UTC())
+}
+
+func (r *DevBoxReconciler) ensureAutoPrewarmAt(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod, info ImageInfo, now time.Time,
+) {
+	if !r.Config.AutoPrewarmEnabled || box == nil || pod == nil {
+		return
+	}
+	// Never auto-prewarm private images or anything carrying pull credentials.
+	if len(box.Spec.ImagePullSecrets) > 0 || len(pod.Spec.ImagePullSecrets) > 0 {
+		return
+	}
+	if r.Config.EffectiveAutoPrewarmMirrorOnly() && strings.TrimSpace(info.PullImageRef) == "" {
+		return
+	}
+	if strings.TrimSpace(info.Digest) == "" || info.TotalSizeBytes < r.Config.EffectiveAutoPrewarmMinSizeBytes() {
+		return
+	}
+
+	pinned := pinnedImageRef(info.EffectivePullImageRef(), info.Digest)
+	if pinned == "" {
+		return
+	}
+	name := autoPrewarmName(pinned)
+	now = now.UTC()
+	nowStr := now.Format(time.RFC3339)
+	log := logf.FromContext(ctx)
+
+	existing := &devpilotv1alpha1.ImagePrewarm{}
+	err := r.Get(ctx, types.NamespacedName{Name: name}, existing)
+	if err == nil {
+		if existing.Labels[LabelAutoPrewarm] != annotationValueTrue || !existing.DeletionTimestamp.IsZero() {
+			return
+		}
+		lastUsed, ok := parseAutoPrewarmLastUsed(existing)
+		if ok && now.Sub(lastUsed) < autoPrewarmTouchInterval {
+			return
+		}
+		before := existing.DeepCopy()
+		if existing.Annotations == nil {
+			existing.Annotations = make(map[string]string, 1)
+		}
+		existing.Annotations[AnnotationAutoPrewarmLastUsed] = nowStr
+		if patchErr := r.Patch(ctx, existing, client.MergeFrom(before)); patchErr != nil && !isNotFound(patchErr) {
+			log.Error(patchErr, "Could not refresh auto ImagePrewarm timestamp", "imageprewarm", name)
+		}
+		return
+	}
+	if !isNotFound(err) {
+		log.Error(err, "Could not look up auto ImagePrewarm", "imageprewarm", name)
+		return
+	}
+
+	ipw := &devpilotv1alpha1.ImagePrewarm{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			Labels: map[string]string{
+				LabelManagedBy:   ValueManagedBy,
+				LabelAutoPrewarm: annotationValueTrue,
+			},
+			Annotations: map[string]string{
+				AnnotationAutoPrewarmLastUsed: nowStr,
+			},
+		},
+		Spec: devpilotv1alpha1.ImagePrewarmSpec{
+			Image:                 pinned,
+			NodeSelector:          maps.Clone(r.Config.AutoPrewarmNodeSelector),
+			Tolerations:           slices.Clone(r.Config.AutoPrewarmTolerations),
+			MaxConcurrency:        r.Config.EffectiveAutoPrewarmMaxConcurrency(),
+			PinImage:              false,
+			TTLHoursAfterComplete: r.Config.EffectiveAutoPrewarmTTLHours(),
+		},
+	}
+	if createErr := r.Create(ctx, ipw); createErr != nil {
+		if !isAlreadyExists(createErr) {
+			log.Error(createErr, "Could not create auto ImagePrewarm", "imageprewarm", name, "image", pinned)
+		}
+		return
+	}
+	log.Info("Created auto ImagePrewarm", "imageprewarm", name, "image", pinned, "sizeBytes", info.TotalSizeBytes)
+	r.pruneAutoPrewarms(ctx, name)
+}
+
+func parseAutoPrewarmLastUsed(ipw *devpilotv1alpha1.ImagePrewarm) (time.Time, bool) {
+	if ipw == nil || ipw.Annotations == nil {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(ipw.Annotations[AnnotationAutoPrewarmLastUsed])
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func autoPrewarmSortKey(ipw *devpilotv1alpha1.ImagePrewarm) time.Time {
+	if t, ok := parseAutoPrewarmLastUsed(ipw); ok {
+		return t
+	}
+	return ipw.CreationTimestamp.Time
+}
+
+func (r *DevBoxReconciler) pruneAutoPrewarms(ctx context.Context, keepName string) {
+	maxImages := r.Config.EffectiveAutoPrewarmMaxImages()
+	if maxImages <= 0 {
+		return
+	}
+	list := &devpilotv1alpha1.ImagePrewarmList{}
+	if err := r.List(ctx, list, client.MatchingLabels{LabelAutoPrewarm: annotationValueTrue}); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not list auto ImagePrewarms for LRU eviction")
+		return
+	}
+
+	activeCount := 0
+	candidates := make([]*devpilotv1alpha1.ImagePrewarm, 0, len(list.Items))
+	for i := range list.Items {
+		item := &list.Items[i]
+		if !item.DeletionTimestamp.IsZero() {
+			continue
+		}
+		activeCount++
+		if item.Name != keepName {
+			candidates = append(candidates, item)
+		}
+	}
+	excess := activeCount - maxImages
+	if excess <= 0 || len(candidates) == 0 {
+		return
+	}
+
+	slices.SortFunc(candidates, func(a, b *devpilotv1alpha1.ImagePrewarm) int {
+		ta, tb := autoPrewarmSortKey(a), autoPrewarmSortKey(b)
+		if !ta.Equal(tb) {
+			if ta.Before(tb) {
+				return -1
+			}
+			return 1
+		}
+		if a.Name < b.Name {
+			return -1
+		}
+		if a.Name > b.Name {
+			return 1
+		}
+		return 0
+	})
+
+	log := logf.FromContext(ctx)
+	for i := 0; i < excess && i < len(candidates); i++ {
+		victim := candidates[i]
+		if err := r.Delete(ctx, victim); err != nil && !isNotFound(err) {
+			log.Error(err, "Could not evict stale auto ImagePrewarm", "imageprewarm", victim.Name)
+			continue
+		}
+		log.Info("Evicted stale auto ImagePrewarm", "imageprewarm", victim.Name, "image", victim.Spec.Image)
+	}
 }

@@ -128,6 +128,21 @@ spec:
             {{- with $commit.scratchSizeLimit }}
             - --commit-scratch-size-limit={{ . }}
             {{- end }}
+            {{- with (($commit.optimizeResources).requests).cpu }}
+            - --commit-optimize-cpu-request={{ . }}
+            {{- end }}
+            {{- with (($commit.optimizeResources).limits).cpu }}
+            - --commit-optimize-cpu-limit={{ . }}
+            {{- end }}
+            {{- with (($commit.optimizeResources).requests).memory }}
+            - --commit-optimize-memory-request={{ . }}
+            {{- end }}
+            {{- with (($commit.optimizeResources).limits).memory }}
+            - --commit-optimize-memory-limit={{ . }}
+            {{- end }}
+            {{- with $commit.optimizeScratchSizeLimit }}
+            - --commit-optimize-scratch-size-limit={{ . }}
+            {{- end }}
             {{- if and (hasKey $defaults "freezeCSIDrivers") (kindIs "slice" $defaults.freezeCSIDrivers) }}
             - {{ printf "--freeze-csi-drivers=%s" (include "devbox.csvList" $defaults.freezeCSIDrivers) | quote }}
             {{- end }}
@@ -167,6 +182,36 @@ spec:
             - --retention-days-after-stop={{ .Values.retention.daysAfterStop }}
             {{- with .Values.prewarm.namespace }}
             - --prewarm-namespace={{ . }}
+            {{- end }}
+            {{- $autoPrewarm := (.Values.prewarm | default dict).auto | default dict }}
+            {{- if eq (toString $autoPrewarm.enabled) "true" }}
+            - --auto-prewarm-enabled=true
+            {{- if hasKey $autoPrewarm "mirrorOnly" }}
+            - --auto-prewarm-mirror-only={{ ternary true false (eq (toString $autoPrewarm.mirrorOnly) "true") }}
+            {{- end }}
+            {{- with $autoPrewarm.minSize }}
+            - --auto-prewarm-min-size={{ . }}
+            {{- end }}
+            {{- with $autoPrewarm.maxImages }}
+            - --auto-prewarm-max-images={{ . }}
+            {{- end }}
+            {{- with $autoPrewarm.maxConcurrency }}
+            - --auto-prewarm-max-concurrency={{ . }}
+            {{- end }}
+            {{- with $autoPrewarm.ttlHoursAfterComplete }}
+            - --auto-prewarm-ttl-hours={{ . }}
+            {{- end }}
+            {{- $autoNodeSel := include "devbox.autoPrewarmNodeSelector" . }}
+            {{- if $autoNodeSel }}
+            - {{ printf "--auto-prewarm-node-selector=%s" $autoNodeSel | quote }}
+            {{- end }}
+            {{- if $autoPrewarm.tolerations }}
+            {{- if kindIs "slice" $autoPrewarm.tolerations }}
+            - {{ printf "--auto-prewarm-tolerations=%s" (toJson $autoPrewarm.tolerations) | quote }}
+            {{- else }}
+            - {{ printf "--auto-prewarm-tolerations=%s" (toString $autoPrewarm.tolerations) | quote }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             - --prepull-threshold={{ .Values.prepull.threshold }}
             {{- $docker := .Values.docker | default dict }}

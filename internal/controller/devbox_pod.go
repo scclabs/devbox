@@ -644,7 +644,7 @@ func (r *DevBoxReconciler) buildPod(ctx context.Context, box *devpilotv1alpha1.D
 			Volumes:          volumes(box, pvc, resources),
 			NodeSelector:     r.effectiveNodeSelectors(box),
 			Tolerations:      box.Spec.Tolerations,
-			Affinity:         nodeAffinityForBox(box),
+			Affinity:         r.nodeAffinityForBox(box, info),
 		},
 	}
 	if runtimeClass != "" {

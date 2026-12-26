@@ -17,9 +17,11 @@ limitations under the License.
 package commit
 
 import (
+	"archive/tar"
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -27,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/containerd/stargz-snapshotter/estargz"
 	"github.com/containerd/stargz-snapshotter/estargz/zstdchunked"
@@ -34,6 +37,10 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/klauspost/compress/zstd"
 )
+
+// DefaultOptimizeBaseLayerMinBytes is the minimum compressed base layer size
+// converted to zstd:chunked when PushRequest.OptimizeBaseLayers is enabled.
+const DefaultOptimizeBaseLayerMinBytes int64 = 64 << 20
 
 // stagedLayer is a finished layer blob on local scratch disk.
 //
@@ -149,7 +156,88 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 	if err != nil {
 		return nil, fmt.Errorf("stat raw tar scratch file: %w", err)
 	}
+	return buildZstdChunkedFromRawTar(rawFile, rawInfo.Size(), media, prioritizedLandmarkFiles(keptFiles), stats, scratchDir)
+}
 
+// convertLayerToZstdChunked streams an existing base image layer's uncompressed
+// tar to scratchDir, extracts startup landmark paths, and rebuilds it as a
+// seekable OCI zstd:chunked layer. The caller owns the returned stagedLayer and
+// must call Discard when finished.
+func convertLayerToZstdChunked(src v1.Layer, scratchDir string) (*stagedLayer, error) {
+	if scratchDir == "" {
+		scratchDir = os.TempDir()
+	}
+	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create scratch dir: %w", err)
+	}
+	rc, err := src.Uncompressed()
+	if err != nil {
+		return nil, fmt.Errorf("decompress base layer: %w", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	rawFile, err := os.CreateTemp(scratchDir, "devbox-base-raw-*.tar")
+	if err != nil {
+		return nil, fmt.Errorf("create base layer raw scratch file: %w", err)
+	}
+	rawPath := rawFile.Name()
+	defer func() {
+		_ = rawFile.Close()
+		_ = os.Remove(rawPath)
+	}()
+
+	bw := bufio.NewWriterSize(rawFile, fileBufferSize)
+	copyBuf := make([]byte, copyBufferSize)
+	if _, err := io.CopyBuffer(bw, rc, copyBuf); err != nil {
+		return nil, fmt.Errorf("stream uncompressed base layer: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return nil, fmt.Errorf("flush base layer scratch file: %w", err)
+	}
+	rawInfo, err := rawFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat base layer scratch file: %w", err)
+	}
+
+	prioritized, err := collectTarLandmarkFiles(rawFile, rawInfo.Size())
+	if err != nil {
+		return nil, fmt.Errorf("scan base layer tar headers: %w", err)
+	}
+	return buildZstdChunkedFromRawTar(rawFile, rawInfo.Size(), types.OCILayerZStd, prioritized, Stats{}, scratchDir)
+}
+
+// collectTarLandmarkFiles scans regular/hardlink entries in rawFile and returns
+// those matching isLandmarkFile so estargz places them before PrefetchLandmark.
+func collectTarLandmarkFiles(rawFile *os.File, rawSize int64) ([]string, error) {
+	tr := tar.NewReader(io.NewSectionReader(rawFile, 0, rawSize))
+	var prioritized []string
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeLink {
+			continue
+		}
+		clean := strings.TrimPrefix(strings.TrimPrefix(hdr.Name, "./"), "/")
+		if isLandmarkFile(clean) {
+			prioritized = append(prioritized, clean)
+		}
+	}
+	return prioritized, nil
+}
+
+func buildZstdChunkedFromRawTar(
+	rawFile *os.File,
+	rawSize int64,
+	media types.MediaType,
+	prioritized []string,
+	stats Stats,
+	scratchDir string,
+) (*stagedLayer, error) {
 	metadata := make(map[string]string)
 	zc := struct {
 		*zstdchunked.Compressor
@@ -161,7 +249,6 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 		},
 		Decompressor: &zstdchunked.Decompressor{},
 	}
-	prioritized := prioritizedLandmarkFiles(keptFiles)
 	var missed []string
 	buildOpts := []estargz.Option{
 		estargz.WithCompression(zc),
@@ -170,7 +257,7 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 	if len(prioritized) > 0 {
 		buildOpts = append(buildOpts, estargz.WithPrioritizedFiles(prioritized))
 	}
-	blob, err := estargz.Build(io.NewSectionReader(rawFile, 0, rawInfo.Size()), buildOpts...)
+	blob, err := estargz.Build(io.NewSectionReader(rawFile, 0, rawSize), buildOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("build zstd:chunked layer: %w", err)
 	}
@@ -210,7 +297,7 @@ func stageZstdChunkedLayer(opts Options, media types.MediaType, scratchDir strin
 
 	annotations := map[string]string{
 		estargz.TOCJSONDigestAnnotation:         blob.TOCDigest().String(),
-		estargz.StoreUncompressedSizeAnnotation: strconv.FormatInt(rawInfo.Size(), 10),
+		estargz.StoreUncompressedSizeAnnotation: strconv.FormatInt(rawSize, 10),
 	}
 	maps.Copy(annotations, metadata)
 

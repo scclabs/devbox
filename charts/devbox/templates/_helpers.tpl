@@ -126,6 +126,25 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end }}
 
+{{/* Rendered "key=value,..." selector for auto-managed ImagePrewarm Pods. */}}
+{{- define "devbox.autoPrewarmNodeSelector" -}}
+{{- $prewarm := .Values.prewarm | default dict -}}
+{{- $auto := $prewarm.auto | default dict -}}
+{{- $v := $auto.nodeSelector -}}
+{{- if kindIs "map" $v -}}
+{{- $pairs := list -}}
+{{- range $k := keys $v | sortAlpha -}}
+{{- $val := index $v $k -}}
+{{- if and $k (not (kindIs "invalid" $val)) (ne (toString $val) "") -}}
+{{- $pairs = append $pairs (printf "%s=%s" $k (toString $val)) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $pairs -}}
+{{- else if and (not (kindIs "invalid" $v)) (ne (toString $v) "") -}}
+{{- toString $v -}}
+{{- end -}}
+{{- end }}
+
 {{/* Rendered "key=value,..." selector for tenant NetworkPolicy gateway pods. */}}
 {{- define "devbox.tenantNetPolGatewayPodSelector" -}}
 {{- $netPol := .Values.networkPolicy | default dict -}}

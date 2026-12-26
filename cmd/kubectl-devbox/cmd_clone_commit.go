@@ -312,6 +312,7 @@ func (a *app) cmdCommit(ctx context.Context, opts globalOptions, args []string) 
 		tagsFlag     stringSliceFlag
 		consistency  string
 		compression  string
+		optimizeBase bool
 		rebase       bool
 		noCleanCache bool
 		ttl          int
@@ -322,6 +323,8 @@ func (a *app) cmdCommit(ctx context.Context, opts globalOptions, args []string) 
 	fs.Var(&tagsFlag, "tag", "Destination image tag (repeatable or comma-separated, required)")
 	fs.StringVar(&consistency, flagConsistency, "", "Snapshot consistency mode: Sync, Freeze, or OfflineOnly")
 	fs.StringVar(&compression, "compression", "", "Layer compression: auto, zstd, gzip, or zstd:chunked")
+	fs.BoolVar(&optimizeBase, "optimize-base", false,
+		"Upgrade Docker Schema 2 bases to OCI 1.0 and convert legacy base layers (>= 64 MiB) to zstd:chunked")
 	fs.BoolVar(&rebase, subcmdRebase, false, "Rebase DevBox onto the committed image after push")
 	fs.BoolVar(&noCleanCache, "no-clean-package-cache", false, "Keep apt/pip/uv/npm caches in the committed layer")
 	fs.IntVar(&ttl, "ttl", -1, "Optional ttlSecondsAfterFinished for the DevBoxCommit (>= 0)")
@@ -349,6 +352,7 @@ func (a *app) cmdCommit(ctx context.Context, opts globalOptions, args []string) 
 		tags:         dedupeStrings(tagsFlag.values),
 		consistency:  strings.TrimSpace(consistency),
 		compression:  strings.TrimSpace(compression),
+		optimizeBase: optimizeBase,
 		rebase:       rebase,
 		noCleanCache: noCleanCache,
 		ttl:          ttl,
@@ -395,6 +399,7 @@ type commitBuildOptions struct {
 	tags         []string
 	consistency  string
 	compression  string
+	optimizeBase bool
 	rebase       bool
 	noCleanCache bool
 	ttl          int
@@ -420,6 +425,11 @@ func validateCommitOptions(o commitBuildOptions) error {
 	}
 	if err := validateCompression(o.compression); err != nil {
 		return err
+	}
+	if o.optimizeBase && o.compression != "" &&
+		devpilotv1alpha1.CommitCompression(o.compression) != devpilotv1alpha1.CompressionAuto &&
+		devpilotv1alpha1.CommitCompression(o.compression) != devpilotv1alpha1.CompressionZstdChunked {
+		return errUsage("--optimize-base requires --compression to be auto or zstd:chunked (got %q)", o.compression)
 	}
 	if o.rebase && devpilotv1alpha1.CommitConsistency(o.consistency) == devpilotv1alpha1.ConsistencyFreeze {
 		return errUsage("--rebase cannot be combined with --consistency=Freeze")
@@ -491,15 +501,20 @@ func dedupeStrings(in []string) []string {
 }
 
 func buildDevBoxCommit(namespace string, o commitBuildOptions) *devpilotv1alpha1.DevBoxCommit {
+	comp := devpilotv1alpha1.CommitCompression(o.compression)
+	if o.optimizeBase && comp == "" {
+		comp = devpilotv1alpha1.CompressionZstdChunked
+	}
 	spec := devpilotv1alpha1.DevBoxCommitSpec{
 		DevBoxName: o.devboxName,
 		Destination: devpilotv1alpha1.CommitDestination{
 			Repository: o.repo,
 			Tags:       o.tags,
 		},
-		Consistency:  devpilotv1alpha1.CommitConsistency(o.consistency),
-		Compression:  devpilotv1alpha1.CommitCompression(o.compression),
-		RebaseDevBox: o.rebase,
+		Consistency:        devpilotv1alpha1.CommitConsistency(o.consistency),
+		Compression:        comp,
+		OptimizeBaseLayers: o.optimizeBase,
+		RebaseDevBox:       o.rebase,
 	}
 	if o.noCleanCache {
 		spec.CleanPackageCache = new(false)

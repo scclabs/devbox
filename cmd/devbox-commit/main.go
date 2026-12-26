@@ -83,6 +83,7 @@ type cliOptions struct {
 	tags                      string
 	arch                      string
 	compression               string
+	optimizeBase              bool
 	excludes                  string
 	cleanCache                bool
 	scratchDir                string
@@ -127,6 +128,9 @@ func parseCLI(args []string, stderr io.Writer) (*cliOptions, error) {
 	flags.StringVar(&opts.compression, "compression", commit.CompressionAuto,
 		"Layer compression: auto, zstd, zstd:chunked, or gzip. "+
 			"auto selects zstd for OCI bases and gzip for Docker Schema 2 bases.")
+	flags.BoolVar(&opts.optimizeBase, "optimize-base", false,
+		"Upgrade Docker Schema 2 base manifests to OCI 1.0 and convert legacy non-chunked "+
+			"base layers (>= 64 MiB) to zstd:chunked.")
 	flags.StringVar(&opts.excludes, "exclude", "",
 		"Extra globs to skip, relative to the layer root: a JSON string array, or a comma separated list.")
 	flags.BoolVar(&opts.cleanCache, "clean-package-cache", true,
@@ -287,26 +291,27 @@ func run(args []string, stdout, stderr *os.File) int {
 	}
 
 	request := commit.PushRequest{
-		BaseReference:     opts.baseImage,
-		BaseDigest:        opts.baseDigest,
-		Repository:        opts.repository,
-		Tags:              destinationTags,
-		Platform:          &v1.Platform{OS: "linux", Architecture: arch},
-		UpperDir:          input.upperDir,
-		Source:            input.source,
-		OpaqueDirs:        input.opaque,
-		ExcludePaths:      excludePaths,
-		CleanPackageCache: opts.cleanCache,
-		Compression:       opts.compression,
-		Changes:           changes,
-		ScratchDir:        opts.scratchDir,
-		DryRun:            opts.dryRun,
-		Options:           regCfg.destOptions,
-		BaseOptions:       regCfg.baseOptions,
-		BaseTransport:     regCfg.baseTransport,
-		NameOptions:       regCfg.destNameOptions,
-		BaseNameOptions:   regCfg.baseNameOptions,
-		Uploader:          uploader,
+		BaseReference:      opts.baseImage,
+		BaseDigest:         opts.baseDigest,
+		Repository:         opts.repository,
+		Tags:               destinationTags,
+		Platform:           &v1.Platform{OS: "linux", Architecture: arch},
+		UpperDir:           input.upperDir,
+		Source:             input.source,
+		OpaqueDirs:         input.opaque,
+		ExcludePaths:       excludePaths,
+		CleanPackageCache:  opts.cleanCache,
+		Compression:        opts.compression,
+		OptimizeBaseLayers: opts.optimizeBase,
+		Changes:            changes,
+		ScratchDir:         opts.scratchDir,
+		DryRun:             opts.dryRun,
+		Options:            regCfg.destOptions,
+		BaseOptions:        regCfg.baseOptions,
+		BaseTransport:      regCfg.baseTransport,
+		NameOptions:        regCfg.destNameOptions,
+		BaseNameOptions:    regCfg.baseNameOptions,
+		Uploader:           uploader,
 	}
 
 	logf("Starting commit", "base", opts.baseImage, "digest", opts.baseDigest,
@@ -322,6 +327,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	logf("Commit succeeded",
 		"manifest", result.ManifestDigest.String(),
 		"layer-size", result.LayerSize,
+		"optimized-base-layers", result.OptimizedBaseLayers,
 		"files", result.Stats.Files,
 		"whiteouts", result.Stats.Whiteouts,
 		"opaque-dirs", result.Stats.OpaqueDirs,
@@ -329,13 +335,14 @@ func run(args []string, stdout, stderr *os.File) int {
 		"skipped", result.Stats.Skipped)
 
 	summary := map[string]any{
-		"baseDigest":     result.BaseDigest,
-		"manifestDigest": result.ManifestDigest.String(),
-		"configDigest":   result.ConfigDigest.String(),
-		"diffID":         result.DiffID.String(),
-		"layerSize":      result.LayerSize,
-		"images":         result.Images,
-		"stats":          result.Stats,
+		"baseDigest":          result.BaseDigest,
+		"manifestDigest":      result.ManifestDigest.String(),
+		"configDigest":        result.ConfigDigest.String(),
+		"diffID":              result.DiffID.String(),
+		"layerSize":           result.LayerSize,
+		"optimizedBaseLayers": result.OptimizedBaseLayers,
+		"images":              result.Images,
+		"stats":               result.Stats,
 	}
 	writeResult(stderr, opts.resultFile, summary)
 	printSummary(stdout, result)
@@ -1152,10 +1159,38 @@ func printSummary(stdout *os.File, result *commit.PushResult) {
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintf(w, "MANIFEST\t%s\n", result.ManifestDigest.String())
 	_, _ = fmt.Fprintf(w, "LAYER\t%s\t%d bytes\n", result.DiffID.String(), result.LayerSize)
+	if result.OptimizedBaseLayers > 0 {
+		_, _ = fmt.Fprintf(w, "OPTIMIZED_BASE_LAYERS\t%d\n", result.OptimizedBaseLayers)
+	}
 	for _, image := range result.Images {
 		_, _ = fmt.Fprintf(w, "IMAGE\t%s\n", image)
 	}
+	if len(result.Stats.TopDirs) > 0 {
+		parts := make([]string, 0, len(result.Stats.TopDirs))
+		for _, d := range result.Stats.TopDirs {
+			parts = append(parts, fmt.Sprintf("%s=%s", d.Path, formatHumanBytes(d.Bytes)))
+		}
+		_, _ = fmt.Fprintf(w, "TOP_DIRS\t%s\n", strings.Join(parts, ", "))
+	}
 	_ = w.Flush()
+}
+
+func formatHumanBytes(b int64) string {
+	const (
+		kib = int64(1) << 10
+		mib = int64(1) << 20
+		gib = int64(1) << 30
+	)
+	switch {
+	case b >= gib:
+		return fmt.Sprintf("%.1fGiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1fMiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1fKiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%dB", b)
+	}
 }
 
 // parseList reads a list flag. A JSON string array keeps entries verbatim, so a
