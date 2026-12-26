@@ -197,7 +197,12 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 	var walkErr error
 	if fw, ok := src.(filteredWalker); ok {
 		walkErr = fw.WalkFiltered(
-			func(rel string, _ fs.FileMode) bool { return excludes.matched(rel) },
+			func(rel string, typ fs.FileMode) (bool, bool) {
+				if !excludes.matched(rel) {
+					return false, false
+				}
+				return true, typ.IsDir() && excludes.shouldSkipDir(rel)
+			},
 			func(string) error {
 				stats.Skipped++
 				return checkEntryLimit()
@@ -221,7 +226,7 @@ func writeLayerWithLimits(w io.Writer, opts Options, collectKeptFiles bool, limi
 				if err := checkEntryLimit(); err != nil {
 					return err
 				}
-				if info.IsDir() {
+				if info.IsDir() && excludes.shouldSkipDir(rel) {
 					return fs.SkipDir
 				}
 				return nil
@@ -251,7 +256,10 @@ func collectExcludedInodes(src Source, excludes *excludeMatcher, out map[uint64]
 	if src == nil || excludes == nil || out == nil {
 		return nil
 	}
-	var walked int
+	var (
+		walked           int
+		excludedPrefixes []string
+	)
 	return src.Walk(func(rel string, info fs.FileInfo) error {
 		if info == nil {
 			return nil
@@ -260,7 +268,11 @@ func collectExcludedInodes(src Source, excludes *excludeMatcher, out map[uint64]
 		if maxEntries > 0 && walked > maxEntries {
 			return fmt.Errorf("layer entry count exceeds maximum allowed (%d)", maxEntries)
 		}
-		if !excludes.matched(rel) {
+		for len(excludedPrefixes) > 0 && !strings.HasPrefix(rel, excludedPrefixes[len(excludedPrefixes)-1]) {
+			excludedPrefixes = excludedPrefixes[:len(excludedPrefixes)-1]
+		}
+		underExcludedDir := len(excludedPrefixes) > 0
+		if !underExcludedDir && !excludes.matched(rel) {
 			return nil
 		}
 		if info.Mode().IsRegular() {
@@ -270,10 +282,15 @@ func collectExcludedInodes(src Source, excludes *excludeMatcher, out map[uint64]
 			return nil
 		}
 		// Skip descending into non-credential pseudo/cache subtrees for speed,
-		// while descending into excluded credential directories so hardlinks to
-		// files inside them (e.g. .kube/config, run/secrets/...) are caught.
-		if info.IsDir() && isFastSkipNonSecretDir(rel) {
-			return fs.SkipDir
+		// while descending into excluded credential or user-excluded directories
+		// so hardlinks to files inside them (e.g. .kube/config, secrets/key) are caught.
+		if info.IsDir() {
+			if isFastSkipNonSecretDir(rel) {
+				return fs.SkipDir
+			}
+			if !underExcludedDir && excludes.shouldSkipDir(rel) {
+				excludedPrefixes = append(excludedPrefixes, rel+"/")
+			}
 		}
 		return nil
 	})

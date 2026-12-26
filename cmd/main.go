@@ -281,8 +281,8 @@ func (f *managerFlags) bindAccessFlags(fs *flag.FlagSet) {
 		"Listener (sectionName) on --access-ssh-gateway that SSHRoutes bind to. Empty binds to every compatible listener.")
 	fs.StringVar(&f.sshGatewayTrustedKeys, "ssh-gateway-trusted-keys", "",
 		"Gateway backend identity public keys as secret/<ns>/<name>, configmap/<ns>/<name>, or <ns>/<name> "+
-			"(ConfigMap with Secret fallback). Empty auto-discovers Secret <ssh-gateway-namespace>/sshgw-identity "+
-			"when --access-ssh-gateway is set.")
+			"(ConfigMap with Secret fallback). Empty auto-discovers ConfigMap <ssh-gateway-namespace>/sshgw-trusted-keys "+
+			"first, falling back to Secret <ssh-gateway-namespace>/sshgw-identity when --access-ssh-gateway is set.")
 	fs.StringVar(&f.accessDomain, "access-domain", "",
 		"Public DNS suffix of HTTP/gRPC route hostnames, <port>-<devbox>-<namespace>-<hash>.<domain> "+
 			"(for example dev.example.com). Required with --access-http-gateway.")
@@ -832,6 +832,7 @@ func registerControllers(
 			DefaultIdleShutdownMinutes:       cfg.DefaultIdleShutdownMinutes,
 			MaxIdleShutdownMinutes:           cfg.MaxIdleShutdownMinutes,
 			RegistrySecret:                   cfg.RegistrySecret,
+			CommitPullSecret:                 cfg.CommitPullSecret,
 			EnableKubernetesAccess:           cfg.EnableKubernetesAccess,
 			AllowedKubernetesServiceAccounts: cfg.AllowedKubernetesServiceAccounts,
 			KubernetesSARequiredLabel:        cfg.KubernetesSARequiredLabel,

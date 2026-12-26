@@ -1976,4 +1976,23 @@ func TestNonPTYShellAndEmptyExecSemantics(t *testing.T) {
 	if !strings.Contains(stdoutBuf.String(), "piped-ok") {
 		t.Fatalf("non-PTY shell stdout = %q, want piped-ok", stdoutBuf.String())
 	}
+
+	// 3. Interactive shell passes "-<shell>" in argv[0] so login shells source /etc/profile.d/*.sh.
+	sArgv0, err := conn.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sArgv0.Stdin = strings.NewReader("printf 'argv0=%s\\n' \"$0\"\nexit 0\n")
+	var argv0Out bytes.Buffer
+	sArgv0.Stdout = &argv0Out
+	if err := sArgv0.Shell(); err != nil {
+		t.Fatalf("Shell(argv0): %v", err)
+	}
+	if err := sArgv0.Wait(); err != nil {
+		t.Fatalf("Wait(argv0): %v", err)
+	}
+	_ = sArgv0.Close()
+	if !strings.Contains(argv0Out.String(), "argv0=-sh") {
+		t.Fatalf("interactive shell argv[0] = %q, want argv0=-sh", argv0Out.String())
+	}
 }

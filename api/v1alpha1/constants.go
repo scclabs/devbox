@@ -88,6 +88,9 @@ const (
 	// DevBoxes (also attached as a finalizer) while spec.lifecycle.deletionProtection
 	// is enabled.
 	AnnotationDeletionProtection = "devbox.scclabs.dev/deletion-protection"
+	// FinalizerMetering ensures active and queued UsageSegments are closed and
+	// flushed with EndReasonReleased before a DevBox is removed from etcd.
+	FinalizerMetering = "devbox.scclabs.dev/metering"
 	// AnnotationSpecHash fingerprints the rendered Pod template on a DevBox Pod.
 	AnnotationSpecHash = "devbox.scclabs.dev/spec-hash"
 	// AnnotationPrewarmNode records the target node on an ImagePrewarm Pod.

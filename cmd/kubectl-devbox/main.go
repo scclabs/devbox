@@ -360,7 +360,7 @@ func normalizeFlagArgs(fs *flag.FlagSet, args []string) ([]string, []string, []s
 		if f == nil || isBoolFlag(f) {
 			continue
 		}
-		if i+1 < len(args) {
+		if i+1 < len(args) && args[i+1] != "--" {
 			i++
 			flagArgs = append(flagArgs, args[i])
 		}

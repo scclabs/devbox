@@ -50,9 +50,10 @@ var forbiddenDynamicLoaderEnvKeys = map[string]struct{}{
 	"NLSPATH":           {},
 }
 
-// SanitizeEnv returns a copy of env with forbidden dynamic loader / glibc
-// variables (LD_PRELOAD, LD_AUDIT, LD_ORIGIN_PATH, GCONV_PATH) removed while
-// preserving LD_LIBRARY_PATH for CUDA/NCCL workloads.
+// SanitizeEnv returns a copy of env with all forbidden dynamic loader and
+// glibc module-loading variables (LD_PRELOAD, LD_AUDIT, LD_ORIGIN_PATH,
+// LD_DEBUG_OUTPUT, LD_PROFILE, LD_PROFILE_OUTPUT, GLIBC_TUNABLES, GCONV_PATH,
+// HOSTALIASES, NLSPATH) removed while preserving LD_LIBRARY_PATH for CUDA/NCCL workloads.
 func SanitizeEnv(env []string) []string {
 	if len(env) == 0 {
 		return nil

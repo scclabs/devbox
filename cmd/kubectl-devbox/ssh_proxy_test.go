@@ -34,6 +34,7 @@ import (
 )
 
 func TestCmdSSHProxyBridgesStdioAndAutoStart(t *testing.T) {
+	const flagAutoStart = "--auto-start"
 	t.Parallel()
 
 	t.Run("bridges stdin and stdout over ephemeral port-forward", func(t *testing.T) {
@@ -130,7 +131,7 @@ func TestCmdSSHProxyBridgesStdioAndAutoStart(t *testing.T) {
 		}()
 
 		code := hStart.app.run(context.Background(), []string{
-			subcmdSSHProxy, testBoxName, "--auto-start", "--wait-timeout", "3s",
+			subcmdSSHProxy, testBoxName, flagAutoStart, "--wait-timeout", "3s",
 		})
 		if code != 0 {
 			t.Fatalf("ssh-proxy --auto-start exit=%d stderr=%s", code, hStart.stderr.String())
@@ -206,5 +207,59 @@ func TestBuildSSHProxyCommandAndConfigRendering(t *testing.T) {
 	}
 	if !strings.Contains(hStatic.stderr.String(), "before connecting to "+testHostAlias) {
 		t.Errorf("expected namespace-scoped hint in stderr, got: %s", hStatic.stderr.String())
+	}
+
+	// ssh-proxy --auto-start waits when DevBox is already Starting (DesiredState=Running)
+	// and fails fast when Phase=Failed.
+	startingBox := sampleRunningDevBox(testNS, "waking-box")
+	startingBox.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
+	startingBox.Status.Phase = devpilotv1alpha1.PhaseStarting
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	port := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		if c, acceptErr := ln.Accept(); acceptErr == nil {
+			_, _ = c.Write([]byte("SSH-2.0-ready\r\n"))
+			_ = c.Close()
+		}
+	}()
+	hWaking := newTestHarness(t, startingBox)
+	hWaking.app.stdin = bytes.NewReader(nil)
+	hWaking.app.pollInterval = 10 * time.Millisecond
+	hWaking.runner.onStartBG = func(_ string, _ []string, stdout, _ io.Writer) (backgroundProcess, error) {
+		_, _ = fmt.Fprintf(stdout, "Forwarding from 127.0.0.1:%d -> 22\n", port)
+		return newFakeBGProcess(), nil
+	}
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		var cur devpilotv1alpha1.DevBox
+		wakingKey := types.NamespacedName{Namespace: testNS, Name: "waking-box"}
+		if getErr := hWaking.cl.Get(context.Background(), wakingKey, &cur); getErr == nil {
+			cur.Status.Phase = devpilotv1alpha1.PhaseRunning
+			_ = hWaking.cl.Status().Update(context.Background(), &cur)
+		}
+	}()
+	const flagAutoStart = "--auto-start"
+	if code := hWaking.app.run(context.Background(), []string{subcmdSSHProxy, flagAutoStart, "waking-box"}); code != 0 {
+		t.Fatalf(
+			"expected ssh-proxy --auto-start on Starting DevBox to wait for Running, got code=%d stderr=%s",
+			code, hWaking.stderr.String(),
+		)
+	}
+
+	failedBox := sampleRunningDevBox(testNS, "failed-box")
+	failedBox.Spec.DesiredState = devpilotv1alpha1.DesiredStateRunning
+	failedBox.Status.Phase = devpilotv1alpha1.PhaseFailed
+	failedBox.Status.Message = "hook postCreateCommand exited 1"
+	hFailed := newTestHarness(t, failedBox)
+	hFailed.app.pollInterval = 10 * time.Millisecond
+	if code := hFailed.app.run(context.Background(), []string{subcmdSSHProxy, flagAutoStart, "failed-box"}); code == 0 {
+		t.Fatal("expected ssh-proxy --auto-start to fail fast on Phase=Failed")
+	}
+	if !strings.Contains(hFailed.stderr.String(), "Failed") {
+		t.Fatalf("expected Failed phase error message, got %s", hFailed.stderr.String())
 	}
 }

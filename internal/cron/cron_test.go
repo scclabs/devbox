@@ -414,3 +414,28 @@ func BenchmarkNextAndPrev(b *testing.B) {
 		_, _ = sched.Prev(ref)
 	}
 }
+
+func TestScheduleNextHandlesMidHourDSTTransition(t *testing.T) {
+	t.Parallel()
+	// Pacific/Chatham springs forward by 45 minutes from 02:45 -> 03:30 on the
+	// last Sunday of September (2026-09-27). Minute 50 of hour 2 does not exist,
+	// so Next("50 2 * * *") from 2026-09-27 02:00 must advance past the 02:xx
+	// hour without getting trapped at 02:00 -> +1h = 02:45 -> truncate = 02:00.
+	chatham, err := LoadLocation("Pacific/Chatham")
+	if err != nil {
+		t.Skipf("Pacific/Chatham tzdata unavailable: %v", err)
+	}
+	sched, err := Parse("50 2 * * *")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	start := time.Date(2026, 9, 27, 2, 0, 0, 0, chatham)
+	next, ok := sched.Next(start)
+	if !ok {
+		t.Fatal("Next(Pacific/Chatham spring-forward) returned ok=false")
+	}
+	want := time.Date(2026, 9, 28, 2, 50, 0, 0, chatham)
+	if !next.Equal(want) {
+		t.Fatalf("Next(Pacific/Chatham spring-forward) = %v, want %v", next, want)
+	}
+}

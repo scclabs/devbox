@@ -346,35 +346,35 @@ sequenceDiagram
 
 ### 5.1 控制面 `RegistryResolver` 支持私有 CA（消除自签 CA Harbor 场景下的静默回退）
 
-- **现状问题**：当前 `--commit-registry-ca-file`（Helm `commit.registryCAConfigMap`）仅传入 `commitauth.NewTokenExchanger` 与 `devbox-commit` Job，未接入控制面镜像解析器 [devbox_image.go:203](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/devbox_image.go:203)（`safeRegistryTransportFor`）。当集群 Harbor Proxy Cache 使用私有 CA（与 `docker-nri` `registryCerts` 相同场景）时，`devbox` 解析 `defaults.registryMirrors` 重写后的镜像会因 `x509: unknown authority` 失败并静默回退至公网上游（离线环境直接启动失败）。
+- **现状问题**：当前 `--commit-registry-ca-file`（Helm `commit.registryCAConfigMap`）仅传入 `commitauth.NewTokenExchanger` 与 `devbox-commit` Job，未接入控制面镜像解析器 [`internal/controller/devbox_image.go`](../internal/controller/devbox_image.go)（`safeRegistryTransportFor`）。当集群 Harbor Proxy Cache 使用私有 CA（与 `docker-nri` `registryCerts` 相同场景）时，`devbox` 解析 `defaults.registryMirrors` 重写后的镜像会因 `x509: unknown authority` 失败并静默回退至公网上游（离线环境直接启动失败）。
 - **改造点**：
-  1. [internal/controller/devbox_image.go](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/devbox_image.go)：
+  1. [`internal/controller/devbox_image.go`](../internal/controller/devbox_image.go)：
      - `RegistryResolver` 新增 `CAFile string`；
      - `safeRegistryTransportFor(allowedInternalHosts []string, caFile string)` 在 `caFile != ""` 时加载 PEM CA（复用 `commitauth.LoadCAPEM` 或 `x509.SystemCertPool` 追加，以 `caFile + mtime/size` 纳入 transport cacheKey 以支持 ConfigMap 热轮换），通过 `netutil.SafeTransportOptions.TLSClientConfig` 注入；
      - `resolveWithOptions` 增加 `caFile` 参数并在返回错误时不吞掉私有 CA 文件损坏错误。
-  2. [internal/controller/devbox_controller.go](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/devbox_controller.go) 与 [internal/controller/imageprewarm_controller.go](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/imageprewarm_controller.go)：
+  2. [`internal/controller/devbox_controller.go`](../internal/controller/devbox_controller.go) 与 [`internal/controller/imageprewarm_controller.go`](../internal/controller/imageprewarm_controller.go)：
      - 统一传入 `r.Config.CommitRegistryCAFile`。
-  3. [internal/controller/registry_mirror_test.go](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/registry_mirror_test.go)：
+  3. [`internal/controller/registry_mirror_test.go`](../internal/controller/registry_mirror_test.go)：
      - 补充使用自签 CA `httptest.NewTLSServer` 的 `RegistryResolver` 镜像解析单测。
 
 ### 5.2 `EffectiveAllowedInternalRegistries()` 自动纳入 `RegistryMirrors` 中明确的集群内部主机
 
-- **现状问题**：[internal/controller/config.go:640](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/config.go:640) 会自动放行 `InitImage` / `CommitImage` 中明确的内部主机（`*.svc`、`*.cluster.local`、私网 IP 字面量），但未检查 `RegistryMirrors`。若管理员配置 `docker.io: harbor.harbor.svc/proxy/docker.io` 而漏配 `defaults.allowedInternalRegistries`，控制面 `SafeRoundTripper` 会拦截该镜像代理请求。
+- **现状问题**：[`internal/controller/config.go`](../internal/controller/config.go) 会自动放行 `InitImage` / `CommitImage` 中明确的内部主机（`*.svc`、`*.cluster.local`、私网 IP 字面量），但未检查 `RegistryMirrors`。若管理员配置 `docker.io: harbor.harbor.svc/proxy/docker.io` 而漏配 `defaults.allowedInternalRegistries`，控制面 `SafeRoundTripper` 会拦截该镜像代理请求。
 - **改造点**：
-  1. [internal/controller/config.go](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/config.go)：
+  1. [`internal/controller/config.go`](../internal/controller/config.go)：
      - 在 `EffectiveAllowedInternalRegistries()` 中遍历 `c.RegistryMirrors` 的 target host，对满足 `isUnambiguousInternalRegistryHost(h)` 的条目自动 `addHost(h)`；
      - 对公网形态域名（如 `cr.example.com` 解析为 RFC1918 私网 IP），仍保持**必须显式配置在 `defaults.allowedInternalRegistries`**（不放宽 SSRF 策略）。
-  2. [internal/controller/registry_mirror_test.go](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/internal/controller/registry_mirror_test.go)：
+  2. [`internal/controller/registry_mirror_test.go`](../internal/controller/registry_mirror_test.go)：
      - 补充单测：验证 `*.svc` / 私网 IP mirror target 自动放行，公网 FQDN mirror target 不自动放行。
 
 ### 5.3 启动期协同健检告警（非阻断）
 
-- **改造点**：[cmd/main.go](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/cmd/main.go) 在管理器启动日志处增加一条 `Warn` 检测：
+- **改造点**：[`cmd/main.go`](../cmd/main.go) 在管理器启动日志处增加一条结构化 `Info`（`WARNING: ...`）检测：
   - 当 `cfg.EnableDocker && cfg.EnableTenantNetworkPolicy && len(cfg.RegistryMirrors) > 0` 且 `len(cfg.TenantNetPolAllowedInternalCIDRs) == 0 && len(cfg.TenantNetPolAllowedEgressNamespaces) == 0` 时，输出结构化提示日志（提醒运维确保租户 `NetworkPolicy` 已放行内网镜像代理，否则开发机内 `docker-nri` 拉取内网代理将被拦截）。
 
 ### 5.4 `devbox` 部署文档与运维排障文档同步
 
-1. **[docs/deployment.md](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/docs/deployment.md)**：
+1. **[`docs/deployment.md`](./deployment.md)**：
    - Helm values 表补齐 `networkPolicy.tenant.allowedEgressNamespaces` 说明；
    - Manager 参数表补齐 `--registry-mirrors` 与 `--tenant-netpol-allowed-egress-namespaces` 说明；
    - 在“生产环境部署示例”中将 `docker-nri-values.yaml` 与 `devbox-values.yaml` 同步对齐，示例片段如下：
@@ -426,7 +426,7 @@ networkPolicy:
       - ingress-nginx
 ```
 
-2. **[docs/operations.md](/Users/wutz/.t3/worktrees/devbox/t3-343b42b4-b780f0111eb1c179/docs/operations.md)**：
+2. **[`docs/operations.md`](./operations.md)**：
    - 在“常见问题排查”新增条目：**开发机内 `docker pull` / `docker build` 未命中内网镜像代理、超时或报证书错误**，给出排查顺序：
      1. 核对 `kube-system` ConfigMap `docker-nri-config` 中的 `daemon.registryMirrors` 与 `devbox` 的 `defaults.registryMirrors` 是否一致；
      2. 在开发机内查看 `/run/devbox-docker/status.json` 的 `lastLogTail` 或节点 `/run/docker-nri/<podKey>/private/dockerd.log`；

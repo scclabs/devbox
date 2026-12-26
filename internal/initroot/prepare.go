@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -99,11 +100,12 @@ type BootOptions struct {
 	// Logf receives lifecycle messages; nil discards them.
 	Logf LogFunc
 
-	// VerifyRootFn, Starter, SyncFn, and HookRunner are injectable for tests.
+	// VerifyRootFn, Starter, SyncFn, HookRunner, and Signals are injectable for tests.
 	VerifyRootFn func(root string) error
 	Starter      Starter
 	SyncFn       func() error
 	HookRunner   HookRunner
+	Signals      <-chan os.Signal
 }
 
 func (o BootOptions) logf(msg string, kv ...any) {
@@ -155,6 +157,16 @@ func Boot(opts BootOptions) (int, error) {
 		opts.Command.SupplementalGroups = opts.SupplementalGroups
 	}
 
+	bootCtx := opts.Context
+	if bootCtx == nil {
+		bootCtx = context.Background()
+	}
+
+	relay, stopSignals := startBootSignalRelay(bootCtx, opts.Signals)
+	defer stopSignals()
+	preCtx := relay.preCtx
+	supSigs := relay.supSigs
+
 	if err := opts.VerifyRootFn(opts.Root); err != nil {
 		return 1, err
 	}
@@ -167,26 +179,36 @@ func Boot(opts BootOptions) (int, error) {
 		if err := SetupDocker(*opts.Docker); err != nil {
 			return 1, err
 		}
+		opts.Command.Env = ApplyDockerEnvDefaults(opts.Command.Env, opts.Docker.MountDir)
 	}
 	if err := noNewPrivsFn(resolveNoNewPrivsUser(opts)); err != nil {
 		return 1, fmt.Errorf("apply PR_SET_NO_NEW_PRIVS: %w", err)
 	}
 
-	bootCtx := opts.Context
-	if bootCtx == nil {
-		bootCtx = context.Background()
+	if code, signaled := relay.abortIfSignaled(opts.SyncFn, opts.logf); signaled {
+		return code, nil
 	}
-	if err := runBootLifecycleHooks(bootCtx, opts); err != nil {
-		return 1, err
+	hookErr := runLifecycleHooks(preCtx, opts)
+	if code, signaled := relay.abortIfSignaled(opts.SyncFn, opts.logf); signaled {
+		return code, nil
+	}
+	if hookErr != nil {
+		return 1, hookErr
 	}
 	if err := bootCtx.Err(); err != nil {
 		return 1, fmt.Errorf("boot cancelled before starting managed command: %w", err)
 	}
 
-	accessCtx, stopAccess := context.WithCancel(bootCtx)
-	defer stopAccess()
-
 	var accessWG sync.WaitGroup
+	accessCtx, stopAccess := context.WithCancel(bootCtx)
+	var quiesced atomic.Bool
+	defer func() {
+		stopAccess()
+		if !quiesced.Load() {
+			quiesceBootAccess(stopAccess, &accessWG, opts.GracePeriod, opts.logf)
+		}
+	}()
+
 	monitor := NewMonitor(opts.StatePath)
 	if opts.Docker != nil {
 		mountDir := opts.Docker.MountDir
@@ -201,12 +223,20 @@ func Boot(opts BootOptions) (int, error) {
 		startSSH(accessCtx, buildBootSSHOptions(opts, monitor), opts.logf, &accessWG)
 	}
 
+	if !relay.handOffToSupervisor() {
+		quiesced.Store(true)
+		quiesceBootAccess(stopAccess, &accessWG, opts.GracePeriod, opts.logf)
+		code, _ := relay.abortIfSignaled(opts.SyncFn, opts.logf)
+		return code, nil
+	}
+
 	if err := bootCtx.Err(); err != nil {
 		return 1, fmt.Errorf("boot cancelled before starting managed command: %w", err)
 	}
 
 	return RunContext(bootCtx, opts.Command, opts.Starter, ShutdownConfig{
 		GracePeriod: opts.GracePeriod,
+		Signals:     supSigs,
 		EarlySync: func() error {
 			// Stop accepting new SSH connections and begin draining active
 			// sessions as soon as shutdown starts.
@@ -218,6 +248,7 @@ func Boot(opts BootOptions) (int, error) {
 			// the monitor goroutine to finish before issuing the final syncfs,
 			// so writes in flight during SIGTERM or managed-command exit are
 			// flushed to the persistent root disk.
+			quiesced.Store(true)
 			quiesceBootAccess(stopAccess, &accessWG, opts.GracePeriod, opts.logf)
 			return opts.SyncFn()
 		},
@@ -225,21 +256,160 @@ func Boot(opts BootOptions) (int, error) {
 	})
 }
 
-func runBootLifecycleHooks(bootCtx context.Context, opts BootOptions) error {
-	// Install a scoped signal context for lifecycle hooks because PID 1 in a
-	// Linux PID namespace ignores SIGTERM/SIGINT/SIGQUIT until RunContext
-	// registers its signal channel. Stopping stopHookSig immediately after
-	// hooks return prevents any overlap with supervisor.RunContext.
-	hookCtx, stopHookSig := signal.NotifyContext(bootCtx, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
-	hookErr := runLifecycleHooks(hookCtx, opts)
-	hookSignaled := hookCtx.Err() != nil && bootCtx.Err() == nil
-	stopHookSig()
-	if hookErr != nil && hookSignaled {
-		if syncErr := opts.SyncFn(); syncErr != nil {
-			opts.logf("Could not flush the root filesystem after hook signal", "err", syncErr.Error())
+type bootSignalRelay struct {
+	preCtx    context.Context
+	cancelPre context.CancelFunc
+	supSigs   chan os.Signal
+
+	caughtMu  sync.Mutex
+	caughtSig os.Signal
+
+	handOffMu sync.Mutex
+	handedOff bool
+}
+
+func startBootSignalRelay(bootCtx context.Context, injected <-chan os.Signal) (*bootSignalRelay, func()) {
+	var osSigs chan os.Signal
+	srcSigs := injected
+	if srcSigs == nil {
+		osSigs = make(chan os.Signal, 8)
+		signal.Notify(osSigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGHUP)
+		srcSigs = osSigs
+	}
+	preCtx, cancelPre := context.WithCancel(bootCtx)
+	r := &bootSignalRelay{
+		preCtx:    preCtx,
+		cancelPre: cancelPre,
+		supSigs:   make(chan os.Signal, 8),
+	}
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stopCh:
+				return
+			case sig, ok := <-srcSigs:
+				if !ok {
+					return
+				}
+				if r.recordPreSignal(sig) {
+					continue
+				}
+				select {
+				case r.supSigs <- sig:
+				case <-stopCh:
+					return
+				}
+			}
+		}
+	})
+	cleanup := func() {
+		cancelPre()
+		if osSigs != nil {
+			signal.Stop(osSigs)
+		}
+		close(stopCh)
+		wg.Wait()
+	}
+	return r, cleanup
+}
+
+func (r *bootSignalRelay) recordPreSignal(sig os.Signal) bool {
+	r.handOffMu.Lock()
+	defer r.handOffMu.Unlock()
+	if r.handedOff {
+		return false
+	}
+	switch sig {
+	case syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT:
+		r.caughtMu.Lock()
+		if r.caughtSig == nil {
+			r.caughtSig = sig
+		}
+		r.caughtMu.Unlock()
+		r.cancelPre()
+	}
+	return true
+}
+
+func (r *bootSignalRelay) handOffToSupervisor() bool {
+	r.handOffMu.Lock()
+	defer r.handOffMu.Unlock()
+	r.caughtMu.Lock()
+	preSignaled := r.caughtSig != nil
+	r.caughtMu.Unlock()
+	if !preSignaled {
+		r.handedOff = true
+	}
+	return !preSignaled
+}
+
+func (r *bootSignalRelay) abortIfSignaled(syncFn func() error, logf LogFunc) (int, bool) {
+	r.caughtMu.Lock()
+	sig := r.caughtSig
+	r.caughtMu.Unlock()
+	if sig == nil {
+		return 0, false
+	}
+	if syncFn != nil {
+		if syncErr := syncFn(); syncErr != nil && logf != nil {
+			logf("Could not flush the root filesystem after shutdown signal", "err", syncErr.Error())
 		}
 	}
-	return hookErr
+	if sysSig, ok := sig.(syscall.Signal); ok {
+		return 128 + int(sysSig), true
+	}
+	return 1, true
+}
+
+// ApplyDockerEnvDefaults prepends <mountDir>/bin to PATH (when absent) and sets
+// DOCKER_HOST=unix://<mountDir>/docker.sock (when unset) so non-login processes
+// (postCreateCommand, postStartCommand, supervised command, and SSH exec) locate
+// the per-Pod Docker CLI and socket without relying on /etc/profile.d.
+func ApplyDockerEnvDefaults(env []string, mountDir string) []string {
+	if mountDir == "" {
+		mountDir = DefaultDockerMount
+	}
+	binDir := filepath.Join(mountDir, "bin")
+	sockURI := "unix://" + filepath.Join(mountDir, "docker.sock")
+
+	out := make([]string, 0, len(env)+2)
+	pathIdx := -1
+	pathVal := ""
+	hasDockerHost := false
+	for _, entry := range env {
+		key, val, hasEq := strings.Cut(entry, "=")
+		if hasEq && key == "PATH" {
+			pathIdx = len(out)
+			pathVal = val
+		} else if hasEq && key == "DOCKER_HOST" && strings.TrimSpace(val) != "" {
+			hasDockerHost = true
+		}
+		out = append(out, entry)
+	}
+	if pathIdx >= 0 {
+		hasBin := false
+		for p := range strings.SplitSeq(pathVal, string(os.PathListSeparator)) {
+			if p == binDir {
+				hasBin = true
+				break
+			}
+		}
+		if !hasBin {
+			if pathVal == "" {
+				out[pathIdx] = "PATH=" + binDir
+			} else {
+				out[pathIdx] = "PATH=" + binDir + string(os.PathListSeparator) + pathVal
+			}
+		}
+	} else {
+		out = append(out, "PATH="+binDir+":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	}
+	if !hasDockerHost {
+		out = append(out, "DOCKER_HOST="+sockURI)
+	}
+	return out
 }
 
 func quiesceBootAccess(stopAccess context.CancelFunc, accessWG *sync.WaitGroup, grace time.Duration, logf LogFunc) {

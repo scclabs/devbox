@@ -16,15 +16,16 @@
 
 | 字段 | 类型 / 取值 | 默认 | 说明 |
 | --- | --- | --- | --- |
+| `metadata.name` | DNS-1035 label，≤63 | — | 必须以小写字母开头、小写字母或数字结尾（仅含 `[a-z0-9-]`），最长 63 字符（同时作为共享 `Service` 名与子资源 `devbox.scclabs.dev/devbox` 标签值；CRD CEL 与 Webhook 双重校验） |
 | `displayName` | string，≤128 | — | 控制台展示名 |
 | `templateRef.name` | string，1–253 | — | 引用集群级 `DevBoxTemplate`，以模板 `defaults` 填充本对象省略字段（显式字段始终优先） |
 | `desiredState` | `Running` \| `Stopped` | `Running` | 声明式开关机。闲置超时、最长运行限制、定时停机与抢占也会由控制器以独立 fieldManager（`devbox-lifecycle`）改写为 `Stopped`；定时开机与 Auto-Wake 改写为 `Running` |
 | `image` | string | — | 基础镜像（当设置了 `templateRef.name` 且模板提供 `defaults.image` 时可省略）。首次启动把解析出的不可变摘要写入 `status.activeImageDigest`；若集群配置了 `--allowed-image-registries`，须满足仓库白名单 |
-| `imagePullSecrets` | []LocalObjectReference，≤16 | — | 同命名空间拉取凭证；名称非空且禁止引用受管 `*-hostkey`/`*-registry` Secret |
+| `imagePullSecrets` | []LocalObjectReference，≤16 | — | 同命名空间拉取凭证；名称非空且禁止引用受管 `*-hostkey`、`*-registry`、`*-auth`、`devbox-commit-*` 及 `--devbox-registry-secret` / `--commit-pull-secret` Secret |
 | `command` / `args` | []string，≤64 / ≤128 | — | 覆盖镜像 ENTRYPOINT/CMD；无常驻命令时兜底 `sleep infinity` |
 | `workingDir` | string，≤512 | — | 主容器进程、生命周期钩子与交互式 SSH/SFTP 会话的默认工作目录；须为规范化绝对路径 |
-| `env` | []EnvVar，≤128 | — | 追加环境变量；`DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH` 为保留/禁用名 |
-| `envFrom` | []EnvFromSource，≤16 | — | 从同命名空间 `ConfigMap` 或 `Secret` 批量注入环境变量；每项须二选一且名称非空，禁止引用受管 `*-hostkey`/`*-registry` Secret，禁止 `DEVBOX_`、`NVIDIA_`、`LD_` 前缀（`devbox-init` 运行时另防御性剥离 `LD_PRELOAD`/`LD_AUDIT`/`LD_ORIGIN_PATH`/`GCONV_PATH`，同时保留镜像内置 `LD_LIBRARY_PATH` 供 CUDA/NCCL 使用） |
+| `env` | []EnvVar，≤128 | — | 追加环境变量；`DEVBOX_*`、`NVIDIA_*`、`LD_PRELOAD`、`LD_AUDIT`、`LD_LIBRARY_PATH`、`LD_ORIGIN_PATH`、`LD_DEBUG_OUTPUT`、`LD_PROFILE`、`LD_PROFILE_OUTPUT`、`GLIBC_TUNABLES`、`GCONV_PATH`、`HOSTALIASES`、`NLSPATH` 为保留/禁用名，且 `secretKeyRef` 禁止引用受管 Secret |
+| `envFrom` | []EnvFromSource，≤16 | — | 从同命名空间 `ConfigMap` 或 `Secret` 批量注入环境变量；每项须二选一且名称非空，禁止引用受管 `*-hostkey`、`*-registry`、`*-auth`、`devbox-commit-*` 及 `--devbox-registry-secret` / `--commit-pull-secret` Secret，禁止 `DEVBOX_`、`NVIDIA_`、`LD_` 前缀（控制器亦实时校验被引用 `ConfigMap`/`Secret` 的键名，`devbox-init` 运行时另防御性剥离全部 10 个动态链接器/glibc 注入变量，同时保留镜像内置 `LD_LIBRARY_PATH` 供 CUDA/NCCL 使用） |
 | `resources` | `corev1.ResourceRequirements` | 见说明 | 只写 `limits` 时自动镜像为 `requests`（Guaranteed QoS）；根据 `--gpu-resources`（默认 `nvidia.com/gpu=nvidia`）自动匹配加速器 `RuntimeClass`（支持 NVIDIA MIG 及 AMD/昇腾等自定义扩展资源）；开启 `--enable-rdma` 且申请 `--rdma-resources`（默认 `rdma/hca`）时授予 `IPC_LOCK` 并按可选 `--rdma-allowed-networks` 白名单透传 `k8s.v1.cni.cncf.io/networks`；整段留空时：带 `--instance-type-label`（默认 `workspace.scclabs.dev/instance-type`）注解/标签则留给外部 Pod Mutating Webhook 注入，否则应用 `4 CPU / 8Gi` |
 | `shmSizePercent` | int，1–100 | `50` | 内存型 `emptyDir` `/dev/shm` 占容器内存上限的百分比。已知内存上限时写入 `sizeLimit`；由 Webhook 注入内存时通过 `overlay.nri.scclabs.dev/shm-size-percent.devbox` 调整 |
 | `zone` | string | — | 映射为 `topology.kubernetes.io/zone`，与 `nodeSelector` 合并，冲突以 `nodeSelector` 为准 |
@@ -41,7 +42,7 @@
 | `access.ssh.allowLocalPortForwarding` | *bool | `true`（省略时） | 启用回环本地端口转发（`ssh -L` / `direct-tcpip`）并将 `forwarding.local: LoopbackOnly` 下发至托管 `SSHRoute`（受父 `SSHGateway.spec.forwarding` 上限约束）；显式设为 `false` 可关闭 |
 | `access.ssh.allowAgentForwarding` | bool | `false` | 按需启用 SSH Agent 转发（`auth-agent-req@openssh.com`）并同步下发至托管 `SSHRoute`，每会话在 `/run/devbox-state` 下独占 `0600` Unix Socket 并在退出时自动清理 |
 | `access.ssh.allowReversePortForwarding` | bool | `false` | 按需启用 SSH 反向端口转发（`ssh -R`）并同步下发至托管 `SSHRoute`，强制仅允许回环绑定（`127.0.0.1` / `::1`）且单连接限流 16 条 |
-| `access.ports` | []DevBoxPort，≤16 | — | 额外暴露端口：`name` ≤15 字符且不得为 `ssh`，端口号唯一；`protocol` 为 `HTTP`（默认）、`GRPC` 或 `TCP`；`visibility` 为 `Private`（默认）或 `Public`；可选 `auth`（仅 HTTP/gRPC）：设置 `auth.mode`（`Basic` 或 `Bearer`）即启用网关私有鉴权，通过 `auth.scclabs.dev/mode`、`auth.scclabs.dev/secret`、`auth.scclabs.dev/strip-authorization` 下发至路由；省略 `auth.secretRef` 时控制器自动生成同命名空间随机凭据 Secret（`<devbox>-port-<portName>-auth`） |
+| `access.ports` | []DevBoxPort，≤16 | — | 额外暴露端口：`name` ≤15 字符且不得为 `ssh`，端口号唯一；`protocol` 为 `HTTP`（默认）、`GRPC` 或 `TCP`；`visibility` 为 `Private`（默认）或 `Public`；可选 `auth`（仅 HTTP/gRPC）：设置 `auth.mode`（`Basic` 或 `Bearer`）即启用网关私有鉴权，通过 `auth.scclabs.dev/mode`、`auth.scclabs.dev/secret`、`auth.scclabs.dev/strip-authorization` 下发至路由（`auth.stripAuthorization` 为 `*bool`，`Bearer` 默认 `true`、`Basic` 默认 `false`）；省略 `auth.secretRef` 时控制器自动生成同命名空间随机凭据 Secret（`<devbox>-port-<portName>-auth`） |
 | `access.autoWake` | bool | `false` | 允许自动唤醒代理（`--wake-bind-address`）在收到流量时将 `Stopped` DevBox 唤醒为 `Running`，并在 Service 与路由上标注 `devbox.scclabs.dev/auto-wake: "true"` |
 | `security.runAsUser` / `runAsGroup` | *int64，0–2147483647 | —（容器内 root） | 可选非 root UID/GID；`devbox-init` 仍在容器 UID 0 监听 22 端口并读取 `0600` HostKey，对用户主进程、生命周期钩子、SSH 会话及独立 `--sftp-server` 子进程自动降权并施加 `PR_SET_NO_NEW_PRIVS` |
 | `security.fsGroup` / `supplementalGroups` | *int64 / []int64（≤64，0–2147483647） | — | 下发至 Pod 级 `SecurityContext`，使挂载卷对非 root 组可写 |
@@ -69,6 +70,7 @@
 | `phase` | `Pending` / `Starting` / `Running` / `Stopping` / `Stopped` / `Failed` |
 | `stopReason` | 仅在 `Stopped` 时：`UserStopped` / `IdleTimeout` / `Preempted` / `MaxRunDuration` / `Scheduled` |
 | `startingStep` | 仅在 `Starting` 时：`AllocatingResources` / `MountingStorage` / `PrepullingImage` / `PullingImage` / `StartingContainers` |
+| `message` | 当前阶段或失败原因的可读摘要说明 |
 | `activeImage` / `activeImageDigest` | 当前使用的基础镜像与锁定的不可变摘要 |
 | `pendingRebaseImage` | 下次启动时生效的 Rebase 目标镜像 |
 | `rootDiskPVC` / `rootDisk.storageClassName` | 根盘 PVC 名与实际绑定的 StorageClass |
@@ -97,7 +99,7 @@
 | `access.ports` / `access.autoWake` | 可改 | `access.ports` 会同步更新 Service、路由与 Pod 容器端口（端口变更以及集群 `--docker-storage-limit` 变更均触发 Pod 重建）；`access.autoWake` 在线更新注解 |
 | `lifecycle.idleShutdownMinutes` / `maxRunDurationMinutes` / `autoStopAt` / `schedule` / `retentionExempt` / `deletionProtection` | 可改 | 控制器在线生效，不重建 Pod |
 | `rootDisk.size` / `docker.dataDisk.size` | 仅扩容 | CEL 拒绝缩容；需 StorageClass `allowVolumeExpansion` |
-| `rootDisk.storageClassName` / `docker.dataDisk.storageClassName` | 卷存在期间不可变 | 需 Webhook 校验；先 `ResetRootDisk` 才能更换或移除 `dataDisk` |
+| `rootDisk.storageClassName` / `docker.dataDisk.storageClassName` / `docker.enabled`（当 `<name>-docker` 已存在） | 卷存在期间不可变 | 需 Webhook 校验；先停机执行 `ResetRootDisk` 才能更换 StorageClass、移除 `dataDisk` 或关闭 `docker.enabled` |
 | `image` / `templateRef`（当 `spec.image` 为空） | 绑定摘要后锁定 | 需 Webhook 校验；先 Commit + Rebase、`Rebase` 或 `ResetRootDisk` |
 
 未启用 Webhook 时，涉及 `status` 对比的锁定规则不生效，但 `rootDisk.size` 单调性等 CEL 规则与 `deletionProtection` Finalizer 仍始终生效。
@@ -154,7 +156,7 @@
 
 - **默认排除**：
   - 运行时与平台注入：`tmp/**`、`var/tmp/**`、`run/**`、`var/run/**`、`proc/**`、`sys/**`、`dev/**`、`etc/hosts`、`etc/hostname`、`etc/resolv.conf`、`etc/profile.d/zz-devbox-docker.sh`、`etc/ssh/ssh_host_*_key*`、`run/secrets/**`、`var/run/secrets/**`、`var/lib/devbox/**`。
-  - 用户凭证（同时覆盖 `/root` 与 `/home/*`）：`~/.ssh/{id_*,*.pem,*.key,authorized_keys}`、`~/.kube/**`、`~/.docker/config.json`、`~/.netrc`、`~/.npmrc`、`~/.pypirc`、`~/.pgpass`、`~/.git-credentials`、`~/.aws/{credentials,sso/cache/**}`、`~/.config/gh/hosts.yml`、`~/.config/gcloud/**`、`~/.azure/**`、`~/.vault-token`、`~/.cache/huggingface/{token,stored_tokens}`。
+  - 用户凭证（`**/...` 任意目录深度匹配，覆盖 `/root`、`/home/*` 及自定义工作目录）：`**/.ssh/{id_*,*.pem,*.key,authorized_keys}`、`**/.kube/**`、`**/.docker/config.json`、`**/.netrc`、`**/.npmrc`、`**/.pypirc`、`**/.pgpass`、`**/.git-credentials`、`**/.aws/{credentials,sso/cache/**}`、`**/.config/gh/hosts.yml`、`**/.config/gcloud/**`、`**/.azure/**`、`**/.vault-token`、`**/.cache/huggingface/{token,stored_tokens}`。
   - 包管理缓存（`cleanPackageCache: true` 时）：`var/cache/apt/archives/**`、`{root,home/*}/.cache/pip/**`、`{root,home/*}/.cache/uv/**`、`{root,home/*}/.npm/_cacache/**`。
   - 扫描器保留文件真实数字 UID/GID 属主，自动剥离非 root/未知属主文件的 `setuid`/`setgid` 位与 `security.capability` 扩展属性；推送时在同仓库域优先执行跨仓库 Blob 挂载（cross-repo mount）并按 `64Mi` 并发断点续传。
 - **Rebase 与并发约束**：同一 DevBox 串行提交；Rebase 仅离线允许（在线提交若有 Pod 持有根盘以 `RebaseOnLiveCommit` 失败）；`consistency: Freeze` 遇到不在 `--freeze-csi-drivers` 的驱动以 `FreezeUnsupported` 失败；模型缓存 ≥ 5 GiB 发出 `LargeModelCache` Warning 事件；离线提交期间请勿开机，以免 RWO Multi-Attach 阻塞。
@@ -169,12 +171,13 @@
 | `type` | 前置条件 | 行为 |
 | --- | --- | --- |
 | `Restart` | `desiredState: Running` 且阶段为 `Running` / `Failed` | 删除并重建 Pod，根盘完整保留；存在 `status.pendingRebaseImage` 时一并完成 Rebase |
-| `ResetRootDisk` | 阶段为 `Stopped` / `Failed` | 删除 `<name>-rootdisk` PVC，清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage`；下次开机按当前 `spec.image` 重建根盘 |
+| `ResetRootDisk` | 阶段为 `Stopped` / `Failed` | 永久删除 `<name>-rootdisk` PVC 及任何持久化 `<name>-docker` 数据盘 PVC，清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage` 与运行时诊断状态；下次开机按当前 `spec.image` 重建全新卷 |
 | `Rebase` | 无（受 `--allowed-image-registries` 校验） | 把 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动清空 `upper/` 并切换底座；运行中的 DevBox 立即重建 Pod |
 | `RestoreRootDisk` | 阶段为 `Stopped` / `Failed` | 校验同命名空间 `snapshotName` `VolumeSnapshot` 就绪后，删除旧 `<name>-rootdisk` PVC 并以该快照为 `DataSource` 原名重建根盘实现秒级回滚 |
 | `Snapshot` | `OfflineOnly` 要求已停机；`Sync`/`Freeze` 支持在线 | 在线时先执行 `devbox-init --sync`（`Freeze` 需驱动在 `--freeze-csi-drivers` 中），创建独立 `VolumeSnapshot`（省略 `snapshotName` 时生成 `<devbox>-snap-<op>` 并写入 `status.snapshotName`），并附加 `devbox.scclabs.dev/base-image` 与 `devbox.scclabs.dev/base-digest` 注解以便 CoW 克隆防漂移；快照不挂 `OwnerReference`，不会随 `ttlSecondsAfterFinished` 被级联删除 |
 
-- `targetImage` 仅允许 `type: Rebase`；`snapshotName` 在 `RestoreRootDisk` 时必填、`Snapshot` 时可选、其余禁止；`consistency`（`Sync` | `Freeze` | `OfflineOnly`，控制器默认 `Sync`）仅允许 `type: Snapshot`；同一 DevBox 上的操作按创建顺序串行执行（`Running` / `Pending`）。
+- `spec` 字段：`devBoxName`（必填）、`type`（必填）、`targetImage`（仅允许 `type: Rebase`）、`snapshotName`（`RestoreRootDisk` 必填、`Snapshot` 可选、其余禁止）、`consistency`（`Sync` | `Freeze` | `OfflineOnly`，控制器默认 `Sync`，仅允许 `type: Snapshot`）、`ttlSecondsAfterFinished`（`*int32`，`>= 0`）；同一 DevBox 上的操作按创建顺序串行执行（`Running` / `Pending`）。
+- `status` 字段：`observedGeneration`、`phase`（`Pending` / `Running` / `Succeeded` / `Failed`）、`message`、`snapshotName`、`startTime`、`completionTime`、`conditions[]`。
 - 前置条件不满足时直接进入 `Failed`（`DevBoxNotRunning` / `DevBoxNotStopped` / `DevBoxNotFound` / `SnapshotClassUnavailable` / `SnapshotAlreadyExists` / `FreezeUnsupported` / `ImageRegistryForbidden`），不污染 `DevBox.status.phase`。
 
 ```yaml

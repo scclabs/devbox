@@ -66,7 +66,7 @@ DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1al
    - `redirect_dir=nofollow,userxattr`：显式禁止目录重定向，同时启用 `user.overlay.*` 扩展属性命名空间，使非特权 `devbox-commit` 可直接读取 opaque 目录与 whiteout 标记，无需 `CAP_SYS_ADMIN` 维护索引文件。
 5. hook 解析 `/proc/self/mountinfo`，通过 `openat2(RESOLVE_IN_ROOT)` 定位并替换冲突符号链接，将 `rootfs` 的直接子挂载（含 GPU 驱动与设备节点、`/dev/shm`、`/etc/hosts`、额外 PVC/ConfigMap/Secret/emptyDir 卷）`MS_MOVE` 至 `merged` 中，再将 `merged` 覆盖到 `rootfs`，交由 `runc` 完成 `pivot_root` 与 `RuntimeDefault` Seccomp 锁定。
 6. 容器内 PID 1 启动 `devbox-init`（全程无 `CAP_SYS_ADMIN` / `CAP_MKNOD` 且受 `RuntimeDefault` Seccomp 约束；`/run/devbox` 以只读方式挂载保护二进制，运行时状态与每会话 Agent Socket 隔离至独立可写 tmpfs `/run/devbox-state`，通过 `DEVBOX_STATE_DIR` 传入）：
-   - 执行 Fail-Closed 检查（若 `/mnt/.devbox-rootdisk` 仍挂载说明 `overlay-nri` 未生效，立即非零退出），防御性剥离 `LD_PRELOAD` / `LD_AUDIT` / `LD_ORIGIN_PATH` / `GCONV_PATH`（**保留镜像内置 `LD_LIBRARY_PATH`**，确保 CUDA / NCCL / PyTorch / ROCm / Ascend 动态库路径不受影响）；启用非 root `runAsUser` 时跨线程设置 `PR_SET_NO_NEW_PRIVS`。
+   - 执行 Fail-Closed 检查（若 `/mnt/.devbox-rootdisk` 仍挂载说明 `overlay-nri` 未生效，立即非零退出），防御性剥离全部 10 个动态链接器与 glibc 注入变量（`LD_PRELOAD` / `LD_AUDIT` / `LD_ORIGIN_PATH` / `LD_DEBUG_OUTPUT` / `LD_PROFILE` / `LD_PROFILE_OUTPUT` / `GLIBC_TUNABLES` / `GCONV_PATH` / `HOSTALIASES` / `NLSPATH`，**保留镜像内置 `LD_LIBRARY_PATH`**，确保 CUDA / NCCL / PyTorch / ROCm / Ascend 动态库路径不受影响）；启用非 root `runAsUser` 时跨线程设置 `PR_SET_NO_NEW_PRIVS`。
    - 若配置了 `postCreateCommand` 且 `/var/lib/devbox/.post-create-done` 不存在，在受限时限内执行并在成功退出后原子落盘标记文件（随 OverlayFS `upper/` 持久化）；随后执行可选 `postStartCommand`。
    - 拉起内置 SSH（支持 Agent / 回环反向转发、自定义 `shell`、`workingDir` 与非 root 降权 + 独立 `--sftp-server`）与受管用户命令，回收僵尸进程并转发信号。
 
@@ -77,7 +77,7 @@ DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1al
 ### Rebase 与清理
 
 - **Rebase**：下次启动时校验新底座镜像就绪，原子清理旧 `upper/`、`work/`、`merged/` 并重写 `.meta/base-image.json`，`status.rebaseCount + 1`。
-- **`ResetRootDisk`**：删除 PVC，下次开机重建全新根盘，同时清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage`。这是不经过 Commit 更换 `spec.image` 或 `storageClassName` 的途径。
+- **`ResetRootDisk`**：永久删除 `<name>-rootdisk` PVC 与持久化 `<name>-docker` 数据盘 PVC，下次开机重建全新根盘/Docker 数据盘，同时清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage`。这是不经过 Commit 更换 `spec.image`、`storageClassName` 或移除 `docker.dataDisk` 的途径。
 - `spec.volumes` 挂载的共享 PVC 在两种清理下都不受影响。
 
 ## 多厂商加速器（GPU / NPU）与 RDMA

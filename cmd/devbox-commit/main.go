@@ -54,6 +54,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"github.com/scclabs/devbox/internal/commit"
+	"github.com/scclabs/devbox/internal/commitauth"
 	"github.com/scclabs/devbox/internal/ext4"
 	"github.com/scclabs/devbox/internal/initroot"
 	"github.com/scclabs/devbox/internal/netutil"
@@ -459,15 +460,26 @@ func configureRegistryClientsWithOptions(opts registryClientOptions) (*registryC
 				baseHost, basePlainHTTP, opts.allowedInternal, tlsCfg, opts.allowLoopback,
 			)
 		}
-		if baseFileKeychain != nil {
+		canReuseDestForBase := destKeychainAllowsBasePull(
+			destKeychain, opts.username, opts.password, baseRef.Context(),
+		)
+		switch {
+		case baseFileKeychain != nil && canReuseDestForBase:
 			// Honor --base-docker-config ahead of destination credentials (even
 			// when push --username/--password are passed) to keep pull and push
 			// credentials isolated, falling back to destKeychain on the same
 			// registry only when --base-docker-config has no matching entry.
 			effectiveBaseKC := authn.NewMultiKeychain(baseFileKeychain, destKeychain)
 			baseOpts, err = registryOptionsWithKeychain("", "", nil, effectiveBaseKC)
-		} else {
+		case baseFileKeychain != nil:
+			baseOpts, err = registryOptionsWithKeychain("", "", nil, baseFileKeychain)
+		case canReuseDestForBase:
 			baseOpts, err = registryOptionsWithKeychain(opts.username, opts.password, nil, destKeychain)
+		default:
+			// Token-exchange destination JWT is scoped exclusively to the
+			// destination repository; fall back to anonymous pull token
+			// negotiation so public base images on the same registry succeed.
+			baseOpts = []remote.Option{remote.WithAuth(authn.Anonymous)}
 		}
 		if err != nil {
 			return nil, err
@@ -507,6 +519,30 @@ func configureRegistryClientsWithOptions(opts registryClientOptions) (*registryC
 		destNameOptions: destNameOpts,
 		baseNameOptions: baseNameOpts,
 	}, nil
+}
+
+// destKeychainAllowsBasePull returns false when destKeychain resolves to a
+// repository-scoped OCI RegistryToken JWT whose "access" claim does not grant
+// pull permission on baseRepo, preventing Harbor/OCI 401 insufficient_scope
+// failures when pulling a public base image on the same registry.
+func destKeychainAllowsBasePull(
+	destKC authn.Keychain, username, password string, baseRepo name.Repository,
+) bool {
+	if username != "" || password != "" || destKC == nil {
+		return true
+	}
+	auth, err := destKC.Resolve(baseRepo)
+	if err != nil || auth == nil || auth == authn.Anonymous {
+		return true
+	}
+	cfg, err := auth.Authorization()
+	if err != nil || cfg == nil {
+		return true
+	}
+	if cfg.RegistryToken == "" || cfg.Username != "" || cfg.Password != "" || cfg.IdentityToken != "" {
+		return true
+	}
+	return commitauth.TokenGrantsRepositoryPull(cfg.RegistryToken, baseRepo.RepositoryStr())
 }
 
 func safeRegistryTransport(registryHost string, plainHTTP bool) http.RoundTripper {
@@ -1078,13 +1114,36 @@ func writeResult(stderr *os.File, resultPath string, payload map[string]any) {
 			}
 			compact[k] = v
 		}
-		if cdata, cerr := json.Marshal(compact); cerr == nil && len(cdata)+1 <= maxTerminationLogBytes {
+		if cdata, cerr := json.Marshal(compact); cerr == nil {
 			data = cdata
+		}
+		if errMsg, ok := compact["error"].(string); ok && len(data)+1 > maxTerminationLogBytes {
+			limit := min(len(errMsg), maxTerminationLogBytes-128)
+			for limit > 0 {
+				trimmed := truncateUTF8(errMsg, limit) + "..."
+				compact["error"] = trimmed
+				if cdata, cerr := json.Marshal(compact); cerr == nil && len(cdata)+1 <= maxTerminationLogBytes {
+					data = cdata
+					break
+				}
+				limit /= 2
+			}
 		}
 	}
 	if err := os.WriteFile(resultPath, append(data, '\n'), 0o644); err != nil {
 		_, _ = fmt.Fprintf(stderr, "devbox-commit: Could not write %s: %v\n", resultPath, err)
 	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
 }
 
 // printSummary shows the pushed references on stdout, which is what a developer

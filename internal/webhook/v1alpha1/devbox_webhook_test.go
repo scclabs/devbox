@@ -44,6 +44,10 @@ const (
 	testOtherImage = "nvidia/cuda:12.4.1-devel-ubuntu22.04"
 	// testPortName is the name the access-port specs publish.
 	testPortName = "api"
+	// testCommitPullSecret is the operator-configured commit pull secret name.
+	testCommitPullSecret = "imgbuild-registry-pull"
+	testUnlabeledSA      = "unlabeled-sa"
+	testTeamBNS          = "team-b"
 )
 
 type failingTemplateReader struct {
@@ -1140,6 +1144,109 @@ var _ = Describe("DevBox Webhook", func() {
 			_, err = errValidator.ValidateDelete(ctx, obj)
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsInternalError(err)).To(BeTrue())
+		})
+	})
+
+	Context("Operator secret isolation and template-resolved constraints", func() {
+		It("rejects mounting or referencing CommitPullSecret on DevBox", func() {
+			v := DevBoxValidator{CommitPullSecret: testCommitPullSecret}
+
+			volBox := newDevBox()
+			volBox.Spec.Volumes = []devpilotv1alpha1.DevBoxVolume{{
+				Name:      "steal-pull",
+				MountPath: "/mnt/pull",
+				Secret:    &corev1.SecretVolumeSource{SecretName: testCommitPullSecret},
+			}}
+			_, err := v.ValidateCreate(ctx, volBox)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(testCommitPullSecret))
+
+			pullBox := newDevBox()
+			pullBox.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: testCommitPullSecret}}
+			_, err = v.ValidateCreate(ctx, pullBox)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(testCommitPullSecret))
+		})
+
+		It("enforces template-inherited KubernetesSARequiredLabel, SSH port 22 conflict, and Docker disk detach immutability", func() {
+			saTpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "k8s-access-tpl"},
+				Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+					Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+						KubernetesAccess: &devpilotv1alpha1.DevBoxKubernetesAccess{
+							ServiceAccountName: testUnlabeledSA,
+						},
+						Access: &devpilotv1alpha1.DevBoxAccess{
+							SSH: &devpilotv1alpha1.SSHAccess{
+								AuthorizedKeys: []string{crdTestSSHPubKey},
+							},
+						},
+						Docker: &devpilotv1alpha1.DockerSpec{
+							Enabled: true,
+							DataDisk: &devpilotv1alpha1.DockerDiskSpec{
+								Size:             apiresource.MustParse("80Gi"),
+								StorageClassName: crdTestStorageNVMe,
+							},
+						},
+					},
+				},
+			}
+			plainTpl := &devpilotv1alpha1.DevBoxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "no-docker-tpl"},
+			}
+			unlabeledSA := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: testUnlabeledSA, Namespace: "team-a"},
+			}
+			labeledSA := &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testUnlabeledSA,
+					Namespace: testTeamBNS,
+					Labels:    map[string]string{"devbox.scclabs.dev/sa-allowed": "true"},
+				},
+			}
+			s := runtime.NewScheme()
+			Expect(corev1.AddToScheme(s)).To(Succeed())
+			Expect(devpilotv1alpha1.AddToScheme(s)).To(Succeed())
+			reader := fake.NewClientBuilder().WithScheme(s).WithObjects(saTpl, plainTpl, unlabeledSA, labeledSA).Build()
+
+			v := DevBoxValidator{
+				Reader:                    reader,
+				EnableKubernetesAccess:    true,
+				KubernetesSARequiredLabel: "devbox.scclabs.dev/sa-allowed=true",
+			}
+
+			By("rejecting unlabeled ServiceAccount inherited from template")
+			badSABox := newDevBox()
+			badSABox.Namespace = "team-a"
+			badSABox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: saTpl.Name}
+			_, err := v.ValidateCreate(ctx, badSABox)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("devbox.scclabs.dev/sa-allowed"))
+
+			By("rejecting user port 22 when built-in SSH is inherited from template")
+			port22Box := newDevBox()
+			port22Box.Namespace = testTeamBNS
+			port22Box.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: saTpl.Name}
+			port22Box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{
+				Name:     "custom-ssh",
+				Port:     22,
+				Protocol: devpilotv1alpha1.PortProtocolTCP,
+			}}
+			_, err = v.ValidateCreate(ctx, port22Box)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("22"))
+
+			By("rejecting template switch that detaches an already-provisioned Docker data disk")
+			oldBox := newDevBox()
+			oldBox.Namespace = testTeamBNS
+			oldBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: saTpl.Name}
+			oldBox.Status.DockerDiskPVC = "mybox-docker"
+
+			newBox := oldBox.DeepCopy()
+			newBox.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: plainTpl.Name}
+			_, err = v.ValidateUpdate(ctx, oldBox, newBox)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("docker.dataDisk cannot be removed while a Docker disk exists"))
 		})
 	})
 })

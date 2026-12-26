@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -2446,5 +2447,107 @@ func TestCmdSSHAutoWakeStopped(t *testing.T) {
 		"snapshot", testBoxName, "--ttl", "3000000000",
 	}); code != 2 {
 		t.Fatalf("expected exit 2 for overflowing --ttl, got %d stderr=%s", code, hTTL.stderr.String())
+	}
+}
+
+func TestConcurrentWriteSSHConfigFileAndCloneTemplateAndFlagNormalization(t *testing.T) {
+	t.Parallel()
+
+	// 1. Concurrent writeSSHConfigFile calls must serialize cleanly without losing blocks.
+	cfgPath := filepath.Join(t.TempDir(), "ssh_config")
+	var wg sync.WaitGroup
+	const workers = 12
+	errCh := make(chan error, workers)
+	for i := range workers {
+		boxName := fmt.Sprintf("box-%02d", i)
+		wg.Go(func() {
+			errCh <- writeSSHConfigFile(cfgPath, testNS, boxName, sshTarget{
+				User: defaultSSHUser,
+				Host: loopbackAddr,
+				Port: strconv.Itoa(2200 + i),
+			})
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent writeSSHConfigFile failed: %v", err)
+		}
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range workers {
+		alias := fmt.Sprintf("Host devbox.%s.box-%02d", testNS, i)
+		if !strings.Contains(string(rawCfg), alias) {
+			t.Fatalf("concurrent writeSSHConfigFile lost stanza %q:\n%s", alias, string(rawCfg))
+		}
+	}
+
+	// 2. clone from template-backed DevBox with spec.image="" resolves template image,
+	// preserves explicit deletionProtection: false override, and stamps LabelDevBoxName on operations.
+	tpl := &devpilotv1alpha1.DevBoxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "clone-gpu-tpl"},
+		Spec: devpilotv1alpha1.DevBoxTemplateSpec{
+			Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
+				Image: testPyTorchImage,
+				Lifecycle: &devpilotv1alpha1.DevBoxLifecycle{
+					DeletionProtection: new(true),
+				},
+			},
+		},
+	}
+	src := sampleRunningDevBox(testNS, testSrcBox)
+	src.Spec.Image = ""
+	src.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: tpl.Name}
+	src.Spec.Lifecycle.DeletionProtection = new(false)
+	src.Status.ActiveImage = ""
+	src.Status.ActiveImageDigest = ""
+
+	hClone := newTestHarness(t, tpl, src)
+	if code := hClone.app.run(context.Background(), []string{
+		testSubcmdClone, testSrcBox, testDstBox, testFlagSnapshot, testSnap1,
+	}); code != 0 {
+		t.Fatalf("clone template-backed DevBox failed: code=%d stderr=%s", code, hClone.stderr.String())
+	}
+	var cloned devpilotv1alpha1.DevBox
+	dstKey := types.NamespacedName{Namespace: testNS, Name: testDstBox}
+	if err := hClone.cl.Get(context.Background(), dstKey, &cloned); err != nil {
+		t.Fatalf("get cloned DevBox: %v", err)
+	}
+	if cloned.Spec.Image != testPyTorchImage {
+		t.Fatalf("cloned.Spec.Image = %q, want %q from template defaults", cloned.Spec.Image, testPyTorchImage)
+	}
+	if cloned.Spec.Lifecycle.DeletionProtection == nil || *cloned.Spec.Lifecycle.DeletionProtection {
+		t.Fatalf(
+			"cloned.Spec.Lifecycle.DeletionProtection = %v, want explicit false override preserved",
+			cloned.Spec.Lifecycle.DeletionProtection,
+		)
+	}
+
+	// Verify CLI-created operation carries LabelDevBoxName.
+	if code := hClone.app.run(context.Background(), []string{"restart", testDstBox}); code != 0 {
+		t.Fatalf("restart failed: code=%d stderr=%s", code, hClone.stderr.String())
+	}
+	var ops devpilotv1alpha1.DevBoxOperationList
+	if err := hClone.cl.List(context.Background(), &ops, ctrlclient.InNamespace(testNS)); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops.Items) != 1 || ops.Items[0].Labels[devpilotv1alpha1.LabelDevBoxName] != testDstBox {
+		t.Fatalf("expected LabelDevBoxName=%q on CLI operation, got %+v", testDstBox, ops.Items)
+	}
+
+	// 3. normalizeFlagArgs must NOT treat "--" as a value argument for a preceding value flag.
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	var tag string
+	fs.StringVar(&tag, "tag", "", "tag")
+	flagArgs, posArgs, dashArgs := normalizeFlagArgs(fs, []string{"mybox", "--tag", "--", "extra"})
+	if !slices.Equal(flagArgs, []string{"--tag"}) ||
+		!slices.Equal(posArgs, []string{"mybox"}) ||
+		!slices.Equal(dashArgs, []string{"extra"}) {
+		t.Fatalf("normalizeFlagArgs preserved '--' = (flags=%v, pos=%v, dash=%v), want ([--tag], [mybox], [extra])",
+			flagArgs, posArgs, dashArgs)
 	}
 }

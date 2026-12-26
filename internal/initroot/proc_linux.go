@@ -422,11 +422,19 @@ func reapOnceAll() bool {
 		reapMu.Lock()
 		pid, err := wait4Fn(-1, &status, unix.WNOHANG, nil)
 		if err == nil && pid > 0 {
-			if ch, ok := reapWaiters[pid]; ok {
-				delete(reapWaiters, pid)
-				ch <- status
+			switch {
+			case status.Exited() || status.Signaled():
+				if ch, ok := reapWaiters[pid]; ok {
+					delete(reapWaiters, pid)
+					ch <- status
+				}
+				reapedAny = true
+			case status.Stopped():
+				// A child attempting ptrace(PTRACE_TRACEME) reports stopped
+				// states to wait4 even without WUNTRACED; detach so it cannot
+				// hang in TASK_TRACED or masquerade as exit status -1.
+				_ = unix.PtraceDetach(pid)
 			}
-			reapedAny = true
 		}
 		reapMu.Unlock()
 

@@ -30,6 +30,7 @@ import (
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -88,6 +89,7 @@ type DevBoxCommitReconciler struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get
 // +kubebuilder:rbac:groups=snapshot.storage.k8s.io,resources=volumesnapshots,verbs=get;list;watch;create;delete
@@ -320,6 +322,12 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 	}
 	if waiting {
 		return ctrl.Result{RequeueAfter: requeueWhileSnapshotting}, nil
+	}
+	if err := r.ensureCommitNetworkPolicy(ctx, commit); err != nil {
+		if errors.Is(err, errResourceNotOwned) {
+			return ctrl.Result{}, r.failCommit(ctx, commit, reasonResourceConflict, err)
+		}
+		return ctrl.Result{}, err
 	}
 	if job == nil {
 		if job, err = r.ensureBuildJob(ctx, commit, box, source); err != nil {
@@ -807,14 +815,24 @@ func (r *DevBoxCommitReconciler) commitBaseImage(
 	if commit != nil && upstreamHost != "" {
 		var refs []types.NamespacedName
 		for _, s := range box.Spec.ImagePullSecrets {
-			if secName := strings.TrimSpace(s.Name); secName != "" {
-				refs = append(refs, types.NamespacedName{Namespace: commit.Namespace, Name: secName})
+			secName := strings.TrimSpace(s.Name)
+			if secName == "" || policy.IsManagedSecretName(secName) ||
+				(r.Config.RegistrySecret != "" && secName == r.Config.RegistrySecret) ||
+				(strings.TrimSpace(r.Config.CommitPullSecret) != "" && secName == strings.TrimSpace(r.Config.CommitPullSecret)) {
+				continue
 			}
+			sec := &corev1.Secret{}
+			if err := r.reader().Get(ctx, types.NamespacedName{Namespace: commit.Namespace, Name: secName}, sec); err != nil || isManagedDevBoxSecret(sec) {
+				continue
+			}
+			refs = append(refs, types.NamespacedName{Namespace: commit.Namespace, Name: secName})
 		}
-		if pullName := strings.TrimSpace(r.Config.CommitPullSecret); pullName != "" {
+		if pullName := strings.TrimSpace(r.Config.CommitPullSecret); pullName != "" && !policy.IsManagedSecretName(pullName) {
 			refs = append(refs, types.NamespacedName{Namespace: commit.Namespace, Name: pullName})
 		}
-		hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+		if len(refs) > 0 {
+			hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+		}
 	}
 	mirroredRef, mirrored := r.Config.RewriteMirrorImage(baseImage, hasUpstreamAuth)
 	if !mirrored || mirroredRef == baseImage {
@@ -924,7 +942,8 @@ func (r *DevBoxCommitReconciler) createGuardedCommitAuthSecret(
 func (r *DevBoxCommitReconciler) releaseCommitAuthSecret(
 	ctx context.Context, commit *devpilotv1alpha1.DevBoxCommit,
 ) error {
-	if r.Config.EffectiveCommitPushAuthMode() != CommitPushAuthModeTokenExchange {
+	if r.Config.EffectiveCommitPushAuthMode() != CommitPushAuthModeTokenExchange &&
+		strings.TrimSpace(r.Config.CommitRegistryCAFile) == "" {
 		return nil
 	}
 	key := types.NamespacedName{Namespace: commit.Namespace, Name: commitAuthSecretName(commit)}
@@ -1354,7 +1373,26 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 		return ""
 	}
 
-	pullSecrets := postCommitPrewarmPullSecrets(box)
+	pullSecrets := postCommitPrewarmPullSecretsWithConfig(box, r.Config)
+	if pullName := strings.TrimSpace(r.Config.CommitPullSecret); pullName != "" &&
+		!policy.IsManagedSecretName(pullName) &&
+		r.Config.AllowOperatorCommitPullSecretForImage(commit.Namespace, image) {
+		if resolvedPull, pullErr := r.resolveOptionalPullSecret(ctx, commit.Namespace, pullName); pullErr == nil && resolvedPull != "" {
+			hasRef := false
+			for _, ref := range pullSecrets {
+				if ref.Namespace == commit.Namespace && ref.Name == resolvedPull {
+					hasRef = true
+					break
+				}
+			}
+			if !hasRef {
+				pullSecrets = append(pullSecrets, devpilotv1alpha1.PrewarmSecretReference{
+					Namespace: commit.Namespace,
+					Name:      resolvedPull,
+				})
+			}
+		}
+	}
 
 	ipw := &devpilotv1alpha1.ImagePrewarm{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1388,10 +1426,23 @@ func (r *DevBoxCommitReconciler) ensurePostCommitPrewarm(
 func postCommitPrewarmPullSecrets(
 	box *devpilotv1alpha1.DevBox,
 ) []devpilotv1alpha1.PrewarmSecretReference {
+	return postCommitPrewarmPullSecretsWithConfig(box, Config{})
+}
+
+func postCommitPrewarmPullSecretsWithConfig(
+	box *devpilotv1alpha1.DevBox, cfg Config,
+) []devpilotv1alpha1.PrewarmSecretReference {
 	seen := make(map[string]struct{})
 	var out []devpilotv1alpha1.PrewarmSecretReference
+	commitPull := strings.TrimSpace(cfg.CommitPullSecret)
 	add := func(ns, secretName string) {
+		secretName = strings.TrimSpace(secretName)
 		if ns == "" || secretName == "" {
+			return
+		}
+		if policy.IsManagedSecretName(secretName) ||
+			(cfg.RegistrySecret != "" && secretName == cfg.RegistrySecret) ||
+			(commitPull != "" && secretName == commitPull) {
 			return
 		}
 		key := ns + "/" + secretName
@@ -1594,6 +1645,9 @@ func (r *DevBoxCommitReconciler) finalize(ctx context.Context, commit *devpilotv
 	if err := r.releaseCommitAuthSecret(ctx, commit); err != nil {
 		return err
 	}
+	if err := r.releaseCommitNetworkPolicy(ctx, commit); err != nil {
+		return err
+	}
 	// A commit deleted mid-flight still holds a clone claim and a snapshot.
 	// Releasing them is part of the finalizer contract, so an error here keeps
 	// the commit around for a retry instead of leaking the storage.
@@ -1653,6 +1707,9 @@ func (r *DevBoxCommitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if snapshotAPIAvailable(mgr.GetRESTMapper()) {
 		ctrlBuilder = ctrlBuilder.
 			Owns(&snapshotv1.VolumeSnapshot{})
+	}
+	if r.Config.EnableTenantNetworkPolicy {
+		ctrlBuilder = ctrlBuilder.Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(devBoxNetPolPredicate()))
 	}
 	return ctrlBuilder.
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).

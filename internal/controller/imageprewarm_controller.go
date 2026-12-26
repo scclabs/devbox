@@ -264,6 +264,10 @@ func (r *ImagePrewarmReconciler) prewarmKeychain(ctx context.Context, ipw *devpi
 		if policy.IsManagedSecretName(name) || (r.Config.RegistrySecret != "" && name == r.Config.RegistrySecret) {
 			return
 		}
+		if commitPull := strings.TrimSpace(r.Config.CommitPullSecret); commitPull != "" && name == commitPull &&
+			!r.Config.AllowOperatorCommitPullSecretForImage(ns, ipw.Spec.Image) {
+			return
+		}
 		sec := &corev1.Secret{}
 		if err := r.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, sec); err == nil {
 			if isForbiddenPrewarmSecret(sec) {
@@ -302,16 +306,27 @@ func (r *ImagePrewarmReconciler) mirrorImageForPrewarm(
 	hasUpstreamAuth := false
 	if ipw != nil && upstreamHost != "" && len(ipw.Spec.ImagePullSecrets) > 0 {
 		refs := make([]types.NamespacedName, 0, len(ipw.Spec.ImagePullSecrets))
+		commitPull := strings.TrimSpace(r.Config.CommitPullSecret)
 		for _, ref := range ipw.Spec.ImagePullSecrets {
 			ns := strings.TrimSpace(ref.Namespace)
 			if ns == "" {
 				ns = prewarmNS
 			}
-			if name := strings.TrimSpace(ref.Name); name != "" {
-				refs = append(refs, types.NamespacedName{Namespace: ns, Name: name})
+			name := strings.TrimSpace(ref.Name)
+			if name == "" || policy.IsManagedSecretName(name) ||
+				(r.Config.RegistrySecret != "" && name == r.Config.RegistrySecret) ||
+				(commitPull != "" && name == commitPull && !r.Config.AllowOperatorCommitPullSecretForImage(ns, ipw.Spec.Image)) {
+				continue
 			}
+			sec := &corev1.Secret{}
+			if err := r.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, sec); err != nil || isForbiddenPrewarmSecret(sec) {
+				continue
+			}
+			refs = append(refs, types.NamespacedName{Namespace: ns, Name: name})
 		}
-		hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+		if len(refs) > 0 {
+			hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+		}
 	}
 	return r.Config.RewriteMirrorImage(image, hasUpstreamAuth)
 }
@@ -436,13 +451,22 @@ func isForbiddenPrewarmSecret(sec *corev1.Secret) bool {
 }
 
 func (r *ImagePrewarmReconciler) validateSourcePullSecret(
-	ctx context.Context, srcNS, name, prewarmNS string,
+	ctx context.Context, ipw *devpilotv1alpha1.ImagePrewarm, srcNS, name, prewarmNS string,
 ) (*corev1.Secret, error) {
 	if srcNS == "" {
 		srcNS = prewarmNS
 	}
 	if policy.IsManagedSecretName(name) || (r.Config.RegistrySecret != "" && name == r.Config.RegistrySecret) {
 		return nil, fmt.Errorf("pull secret %s/%s matches an operator-managed secret name and is forbidden", srcNS, name)
+	}
+	if commitPull := strings.TrimSpace(r.Config.CommitPullSecret); commitPull != "" && name == commitPull {
+		targetImg := ""
+		if ipw != nil {
+			targetImg = ipw.Spec.Image
+		}
+		if !r.Config.AllowOperatorCommitPullSecretForImage(srcNS, targetImg) {
+			return nil, fmt.Errorf("pull secret %s/%s matches operator commit pull secret and is not authorized for image %q", srcNS, name, targetImg)
+		}
 	}
 	src := &corev1.Secret{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: srcNS, Name: name}, src); err != nil {
@@ -471,7 +495,7 @@ func (r *ImagePrewarmReconciler) validatePrewarmPullSecrets(
 		if srcNS == "" {
 			srcNS = prewarmNS
 		}
-		if _, err := r.validateSourcePullSecret(ctx, srcNS, ref.Name, prewarmNS); err != nil {
+		if _, err := r.validateSourcePullSecret(ctx, ipw, srcNS, ref.Name, prewarmNS); err != nil {
 			return err
 		}
 	}
@@ -506,7 +530,7 @@ func (r *ImagePrewarmReconciler) syncPrewarmPullSecrets(
 		if srcNS == "" {
 			srcNS = prewarmNS
 		}
-		src, err := r.validateSourcePullSecret(ctx, srcNS, ref.Name, prewarmNS)
+		src, err := r.validateSourcePullSecret(ctx, ipw, srcNS, ref.Name, prewarmNS)
 		if err != nil {
 			return nil, err
 		}

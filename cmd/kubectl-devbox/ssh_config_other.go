@@ -21,3 +21,7 @@ package main
 import "os"
 
 const sshConfigReadFlags = os.O_RDONLY
+
+func withSSHConfigLock(_, _ string, fn func() error) error {
+	return fn()
+}

@@ -501,3 +501,73 @@ func TestWriteMarkerAtomicRejectsSymlinkParentAndTarget(t *testing.T) {
 		t.Fatal("runLifecycleHooks accepted symlink post-create marker")
 	}
 }
+
+func TestApplyDockerEnvDefaults(t *testing.T) {
+	got := ApplyDockerEnvDefaults([]string{"PATH=/usr/local/bin:/usr/bin"}, DefaultDockerMount)
+	var pathVal, hostVal string
+	for _, kv := range got {
+		if after, ok := strings.CutPrefix(kv, "PATH="); ok {
+			pathVal = after
+		}
+		if after, ok := strings.CutPrefix(kv, "DOCKER_HOST="); ok {
+			hostVal = after
+		}
+	}
+	if !strings.Contains(pathVal, DefaultDockerMount+"/bin") {
+		t.Fatalf("PATH = %q, expected %s/bin appended", pathVal, DefaultDockerMount)
+	}
+	wantHost := "unix://" + DefaultDockerMount + "/docker.sock"
+	if hostVal != wantHost {
+		t.Fatalf("DOCKER_HOST = %q, want %q", hostVal, wantHost)
+	}
+
+	// Explicit DOCKER_HOST must never be overwritten.
+	explicit := ApplyDockerEnvDefaults([]string{"DOCKER_HOST=tcp://127.0.0.1:2375"}, DefaultDockerMount)
+	for _, kv := range explicit {
+		if kv == "DOCKER_HOST="+wantHost {
+			t.Fatalf("ApplyDockerEnvDefaults overwrote explicit DOCKER_HOST: %v", explicit)
+		}
+	}
+}
+
+func TestBootHonorsSignalDuringHooksAndFlushesRootFS(t *testing.T) {
+	sigCh := make(chan os.Signal, 1)
+	synced := false
+	commandStarted := false
+
+	code, err := Boot(BootOptions{
+		Root:             DefaultRootDisk,
+		StatePath:        filepath.Join(t.TempDir(), "state.json"),
+		PostStartCommand: []string{testTrueBin},
+		Signals:          sigCh,
+		HookRunner: func(_ context.Context, _ Command) error {
+			// Simulate SIGTERM arriving right as the lifecycle hook completes.
+			sigCh <- os.Interrupt
+			return nil
+		},
+		Command:      Command{Path: testTrueBin},
+		VerifyRootFn: func(string) error { return nil },
+		Starter: func(Command) (Process, error) {
+			commandStarted = true
+			p := newFakeProcess()
+			p.exits <- 0
+			return p, nil
+		},
+		SyncFn: func() error {
+			synced = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Boot(signal during hook) error = %v, want nil", err)
+	}
+	if code <= 128 {
+		t.Fatalf("Boot(signal during hook) exit code = %d, want 128+sig", code)
+	}
+	if commandStarted {
+		t.Fatal("managed command must not start after shutdown signal arrived during hooks")
+	}
+	if !synced {
+		t.Fatal("expected SyncFn to flush dirty pages when shutdown signal arrived during hooks")
+	}
+}

@@ -807,7 +807,8 @@ func (r *DevBoxReconciler) reconcilePrepull(
 		return true, ctrl.Result{}, nil
 	}
 
-	wantHash := prepullSpecHash(box, info, r.effectiveNodeSelectors(box))
+	pullSecrets := r.effectiveImagePullSecretsForImage(ctx, box, info.ImageRef)
+	wantHash := prepullSpecHash(box, info, r.effectiveNodeSelectors(box), pullSecrets)
 	drifted := prepullPod.Annotations[AnnotationSpecHash] != "" && prepullPod.Annotations[AnnotationSpecHash] != wantHash
 
 	switch prepullPod.Status.Phase {
@@ -862,7 +863,12 @@ func (r *DevBoxReconciler) reconcilePrepull(
 	}
 }
 
-func prepullSpecHash(box *devpilotv1alpha1.DevBox, info ImageInfo, selectors map[string]string) string {
+func prepullSpecHash(
+	box *devpilotv1alpha1.DevBox,
+	info ImageInfo,
+	selectors map[string]string,
+	pullSecrets []corev1.LocalObjectReference,
+) string {
 	payload := struct {
 		Image       string
 		PullSecrets []corev1.LocalObjectReference
@@ -871,7 +877,7 @@ func prepullSpecHash(box *devpilotv1alpha1.DevBox, info ImageInfo, selectors map
 		Affinity    *corev1.Affinity `json:",omitempty"`
 	}{
 		Image:       pinnedImageRef(info.EffectivePullImageRef(), info.Digest),
-		PullSecrets: box.Spec.ImagePullSecrets,
+		PullSecrets: pullSecrets,
 		NodeSelect:  selectors,
 		Tolerations: box.Spec.Tolerations,
 		Affinity:    box.Spec.Scheduling.Affinity,
@@ -894,6 +900,7 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 	}
 	affinity := mergeHostnameAffinity(box.Spec.Scheduling.Affinity, target, stickyNodeAffinityWeight)
 	selectors := maps.Clone(r.effectiveNodeSelectors(box))
+	pullSecrets := r.effectiveImagePullSecretsForImage(ctx, box, info.ImageRef)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      box.Name + PrepullPodSuffix,
@@ -905,7 +912,7 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 				LabelWorkloadRole: WorkloadRoleHelper,
 			},
 			Annotations: map[string]string{
-				AnnotationSpecHash: prepullSpecHash(box, info, selectors),
+				AnnotationSpecHash: prepullSpecHash(box, info, selectors, pullSecrets),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -917,7 +924,7 @@ func (r *DevBoxReconciler) buildPrepullPod(ctx context.Context, box *devpilotv1a
 				RunAsUser:      new(helperNonRootUID),
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
-			ImagePullSecrets: r.effectiveImagePullSecretsForImage(ctx, box, info.ImageRef),
+			ImagePullSecrets: pullSecrets,
 			InitContainers:   []corev1.Container{nonRootInitContainer(r.Config.InitImage)},
 			Containers: []corev1.Container{
 				{

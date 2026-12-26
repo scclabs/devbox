@@ -58,6 +58,50 @@ const (
 	indexDevBoxByTemplate = "spec.templateRef.name"
 )
 
+// findActiveRootDiskCommit returns an in-flight DevBoxCommit on devBoxName that
+// currently locks the persistent root disk (or any active commit when
+// rootDiskLockOnly is false), using the in-memory FieldIndexer when enabled.
+func findActiveRootDiskCommit(
+	ctx context.Context,
+	cachedClient client.Client,
+	apiReader client.Reader,
+	useFieldIndex bool,
+	namespace, devBoxName string,
+	rootDiskLockOnly bool,
+) (*devpilotv1alpha1.DevBoxCommit, error) {
+	if namespace == "" || devBoxName == "" {
+		return nil, nil
+	}
+	var reader client.Reader = cachedClient
+	var opts []client.ListOption
+	opts = append(opts, client.InNamespace(namespace))
+	if useFieldIndex && cachedClient != nil {
+		opts = append(opts, client.MatchingFields{indexActiveCommitByDevBox: devBoxName})
+	} else if apiReader != nil {
+		reader = apiReader
+	}
+	if reader == nil {
+		return nil, nil
+	}
+	commits := &devpilotv1alpha1.DevBoxCommitList{}
+	if err := reader.List(ctx, commits, opts...); err != nil {
+		return nil, fmt.Errorf("list devboxcommits in %s: %w", namespace, err)
+	}
+	for i := range commits.Items {
+		c := &commits.Items[i]
+		if c.Spec.DevBoxName != devBoxName || !c.DeletionTimestamp.IsZero() || !c.Active() {
+			continue
+		}
+		if rootDiskLockOnly &&
+			c.Status.Phase != devpilotv1alpha1.CommitPhaseSnapshotting &&
+			c.Status.Mode != devpilotv1alpha1.CommitModeOfflinePVC {
+			continue
+		}
+		return c, nil
+	}
+	return nil, nil
+}
+
 type routeIndexKey struct {
 	indexer any
 	gvk     schema.GroupVersionKind

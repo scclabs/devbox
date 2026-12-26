@@ -237,6 +237,9 @@ func (u *RegistryUploader) newSession(
 	if base == nil {
 		base = netutil.NewSafeRoundTripper(safeOpts)
 	}
+	if _, alreadyCapped := base.(*metadataCappedTransport); !alreadyCapped {
+		base = NewNonHeadCappedTransport(base, MaxRegistryMetadataBytes)
+	}
 
 	effectiveMount := strings.Trim(strings.TrimSpace(mountFromRepo), "/")
 	if effectiveMount == repo.RepositoryStr() {

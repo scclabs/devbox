@@ -278,6 +278,14 @@ func (p *DiagnosticsPool) processItem(ctx context.Context, item diagnosticsWorkI
 		forget = true
 		return
 	}
+	if item.pod != nil && item.pod.UID != "" {
+		curPod := &corev1.Pod{}
+		if err := p.Client.Get(ctx, client.ObjectKeyFromObject(item.pod), curPod); err != nil ||
+			curPod.UID != item.pod.UID || !curPod.DeletionTimestamp.IsZero() {
+			forget = true
+			return
+		}
+	}
 	if !diagnosticsMateriallyChanged(box.Status.Diagnostics, st) {
 		return
 	}
@@ -301,6 +309,34 @@ func (p *DiagnosticsPool) processItem(ctx context.Context, item diagnosticsWorkI
 	if p.OnStatusPatched != nil {
 		p.OnStatusPatched(box)
 	}
+}
+
+// clearPerPodDiagnostics clears container-scoped runtime diagnostics (OOM
+// counters, live accelerator activity, and sample timestamp) when a Pod stops
+// or is replaced, while retaining root-disk utilization across stops.
+func clearPerPodDiagnostics(box *devpilotv1alpha1.DevBox) {
+	if box == nil {
+		return
+	}
+	removeCondition(&box.Status.Conditions, ConditionOOMKilled)
+	if d := box.Status.Diagnostics; d != nil {
+		d.OOMKills = 0
+		d.LastOOMAt = nil
+		d.GPUActive = false
+		d.SampledAt = nil
+	}
+}
+
+// clearAllDiskDiagnostics clears all runtime diagnostics and disk/OOM warning
+// conditions when the persistent root disk is reset, restored, or rebased.
+func clearAllDiskDiagnostics(box *devpilotv1alpha1.DevBox) {
+	if box == nil {
+		return
+	}
+	box.Status.Diagnostics = nil
+	removeCondition(&box.Status.Conditions, ConditionOOMKilled)
+	removeCondition(&box.Status.Conditions, ConditionDiskPressure)
+	removeCondition(&box.Status.Conditions, ConditionRootDiskReadOnly)
 }
 
 // diagnosticsMateriallyChanged reports whether st differs enough from prev to

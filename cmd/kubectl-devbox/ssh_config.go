@@ -457,49 +457,51 @@ func writeSSHConfigFile(cfgPath, namespace, name string, target sshTarget) error
 		return err
 	}
 
-	existing, err := readSSHConfigFile(targetPath)
-	if err != nil {
-		return err
-	}
-
-	updated, err := upsertSSHConfigContent(existing, namespace, name, block)
-	if err != nil {
-		return fmt.Errorf("update SSH config %s: %w", targetPath, err)
-	}
-
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create SSH config directory %s: %w", dir, err)
 	}
 
-	tmp, err := os.CreateTemp(dir, ".devbox-ssh-config-*")
-	if err != nil {
-		return fmt.Errorf("create temporary SSH config in %s: %w", dir, err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+	return withSSHConfigLock(dir, filepath.Base(targetPath), func() error {
+		existing, err := readSSHConfigFile(targetPath)
+		if err != nil {
+			return err
 		}
-	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temporary SSH config: %w", err)
-	}
-	if _, err := tmp.WriteString(updated); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temporary SSH config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temporary SSH config: %w", err)
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return fmt.Errorf("replace SSH config %s: %w", targetPath, err)
-	}
-	cleanup = false
-	return nil
+		updated, err := upsertSSHConfigContent(existing, namespace, name, block)
+		if err != nil {
+			return fmt.Errorf("update SSH config %s: %w", targetPath, err)
+		}
+
+		tmp, err := os.CreateTemp(dir, ".devbox-ssh-config-*")
+		if err != nil {
+			return fmt.Errorf("create temporary SSH config in %s: %w", dir, err)
+		}
+		tmpPath := tmp.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				_ = os.Remove(tmpPath)
+			}
+		}()
+
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chmod temporary SSH config: %w", err)
+		}
+		if _, err := tmp.WriteString(updated); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("write temporary SSH config: %w", err)
+		}
+		if err := tmp.Close(); err != nil {
+			return fmt.Errorf("close temporary SSH config: %w", err)
+		}
+		if err := os.Rename(tmpPath, targetPath); err != nil {
+			return fmt.Errorf("replace SSH config %s: %w", targetPath, err)
+		}
+		cleanup = false
+		return nil
+	})
 }
 
 // splitSSHExtraArgs separates leading OpenSSH flags (such as -L, -i, -v, or

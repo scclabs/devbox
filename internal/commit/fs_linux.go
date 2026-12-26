@@ -184,35 +184,82 @@ func openRegularInRoot(h *dirHandle, rootPath, rel string) (*openedRegularFile, 
 }
 
 func openRegularFallback(h *dirHandle, rootPath, rel string) (*openedRegularFile, error) {
-	return withOSRoot(h, rootPath, func(r *os.Root) (*openedRegularFile, error) {
-		if err := ensureNoSymlinkAncestors(r, rel); err != nil {
-			return nil, err
+	fd, err := openatBeneathFallback(h, rootPath, rel, unix.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("%s is not a regular file", rel)
+	}
+	return &openedRegularFile{
+		File:     os.NewFile(uintptr(fd), filepath.Join(rootPath, rel)),
+		uid:      int(st.Uid),
+		gid:      int(st.Gid),
+		hasOwner: true,
+	}, nil
+}
+
+// openatBeneathFallback walks rel component-by-component beneath rootFD using
+// raw openat(O_NOFOLLOW) so neither intermediate directory symlinks nor leaf
+// symlinks are ever traversed when openat2 is unavailable (unlike
+// (*os.Root).OpenFile, which ignores syscall.O_NOFOLLOW without O_CREATE|O_EXCL).
+func openatBeneathFallback(h *dirHandle, rootPath, rel string, leafFlags int) (int, error) {
+	slashed := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	if slashed == "" || slashed == "." || strings.HasPrefix(slashed, "/") {
+		return -1, syscall.EINVAL
+	}
+	parts := strings.Split(slashed, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return -1, syscall.EXDEV
 		}
-		f, err := r.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	}
+
+	rootFD := -1
+	closeRoot := false
+	if h != nil && h.rootFD >= 0 {
+		rootFD = h.rootFD
+	} else {
+		fd, err := unix.Open(rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return nil, err
+			return -1, err
 		}
-		info, err := f.Stat()
+		rootFD = fd
+		closeRoot = true
+	}
+	defer func() {
+		if closeRoot && rootFD >= 0 {
+			_ = unix.Close(rootFD)
+		}
+	}()
+
+	curFD := rootFD
+	closeCur := false
+	defer func() {
+		if closeCur && curFD >= 0 {
+			_ = unix.Close(curFD)
+		}
+	}()
+
+	for i := 0; i < len(parts)-1; i++ {
+		nextFD, err := unix.Openat(curFD, parts[i], unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
-			_ = f.Close()
-			return nil, err
+			return -1, err
 		}
-		if !info.Mode().IsRegular() {
-			_ = f.Close()
-			return nil, fmt.Errorf("%s is not a regular file", rel)
+		if closeCur {
+			_ = unix.Close(curFD)
 		}
-		var uid, gid int
-		var hasOwner bool
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-			uid, gid, hasOwner = int(st.Uid), int(st.Gid), true
-		}
-		return &openedRegularFile{
-			File:     f,
-			uid:      uid,
-			gid:      gid,
-			hasOwner: hasOwner,
-		}, nil
-	})
+		curFD = nextFD
+		closeCur = true
+	}
+
+	return unix.Openat(curFD, parts[len(parts)-1], leafFlags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 }
 
 func openat2Beneath(h *dirHandle, rootPath, rel string, flags uint64) (int, error) {
@@ -286,15 +333,14 @@ func hasUserOpaqueXattrInRoot(h *dirHandle, rootPath, rel string) bool {
 		}
 		openat2Latch.Store(true)
 	}
-	ok, err := withOSRoot(h, rootPath, func(r *os.Root) (bool, error) {
-		if err := ensureNoSymlinkAncestors(r, rel); err != nil {
-			return false, err
-		}
-		var buf [16]byte
-		n, xerr := unix.Lgetxattr(filepath.Join(rootPath, rel), xattrUserOpaque, buf[:])
-		return xerr == nil && isOpaqueXattrValue(buf[:n]), nil
-	})
-	return err == nil && ok
+	fd, err := openatBeneathFallback(h, rootPath, rel, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var buf [16]byte
+	n, xerr := unix.Fgetxattr(fd, xattrUserOpaque, buf[:])
+	return xerr == nil && isOpaqueXattrValue(buf[:n])
 }
 
 // hasUserWhiteoutXattrInRoot reports whether rel beneath rootPath carries
@@ -313,14 +359,13 @@ func hasUserWhiteoutXattrInRoot(h *dirHandle, rootPath, rel string) bool {
 		}
 		openat2Latch.Store(true)
 	}
-	ok, err := withOSRoot(h, rootPath, func(r *os.Root) (bool, error) {
-		if err := ensureNoSymlinkAncestors(r, rel); err != nil {
-			return false, err
-		}
-		_, xerr := unix.Lgetxattr(filepath.Join(rootPath, rel), xattrUserWhiteout, nil)
-		return xerr == nil, nil
-	})
-	return err == nil && ok
+	fd, err := openatBeneathFallback(h, rootPath, rel, unix.O_RDONLY)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unix.Close(fd) }()
+	_, xerr := unix.Fgetxattr(fd, xattrUserWhiteout, nil)
+	return xerr == nil
 }
 
 // xattrsFromRegularFile reads safe extended attributes directly from an
@@ -376,12 +421,27 @@ func xattrsInRoot(h *dirHandle, rootPath, rel string, info fs.FileInfo, uid int,
 		}
 		openat2Latch.Store(true)
 	}
-	return withOSRoot(h, rootPath, func(r *os.Root) (map[string][]byte, error) {
-		if err := ensureNoSymlinkAncestors(r, rel); err != nil {
+	leafFlags := unix.O_RDONLY
+	if info.IsDir() {
+		leafFlags |= unix.O_DIRECTORY
+	}
+	fd, err := openatBeneathFallback(h, rootPath, rel, leafFlags)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
 			return nil, nil
 		}
-		return lgetSafeXattrs(filepath.Join(rootPath, rel), uid, hasOwner, isRegular)
-	})
+		return nil, nil
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if !info.IsDir() {
+		var st unix.Stat_t
+		if serr := unix.Fstat(fd, &st); serr == nil {
+			uid = int(st.Uid)
+			hasOwner = true
+			isRegular = st.Mode&unix.S_IFMT == unix.S_IFREG
+		}
+	}
+	return xattrsFromFD(fd, uid, hasOwner, isRegular)
 }
 
 func xattrsFromFD(fd int, uid int, hasOwner, isRegular bool) (map[string][]byte, error) {
@@ -476,89 +536,6 @@ func fgetxattrAlloc(fd int, name string, scratch []byte) ([]byte, bool, error) {
 	val := make([]byte, n)
 	copy(val, buf[:n])
 	return val, true, nil
-}
-
-func lgetSafeXattrs(fullPath string, uid int, hasOwner, isRegular bool) (map[string][]byte, error) {
-	var stackList [512]byte
-	listBuf := stackList[:]
-	n, err := unix.Llistxattr(fullPath, listBuf)
-	if errors.Is(err, unix.ERANGE) {
-		size, serr := unix.Llistxattr(fullPath, nil)
-		if serr != nil {
-			if isIgnorableXattrErr(serr) {
-				return nil, nil
-			}
-			return nil, serr
-		}
-		if size <= 0 {
-			return nil, nil
-		}
-		if size > maxXattrListBytes {
-			return nil, fmt.Errorf("xattr list size %d exceeds maximum %d", size, maxXattrListBytes)
-		}
-		listBuf = make([]byte, size)
-		n, err = unix.Llistxattr(fullPath, listBuf)
-	}
-	if err != nil {
-		if isIgnorableXattrErr(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if n <= 0 {
-		return nil, nil
-	}
-
-	var out map[string][]byte
-	var stackVal [256]byte
-	rem := listBuf[:n]
-	for len(rem) > 0 {
-		idx := bytes.IndexByte(rem, 0)
-		var rawName []byte
-		if idx < 0 {
-			rawName = rem
-			rem = nil
-		} else {
-			rawName = rem[:idx]
-			rem = rem[idx+1:]
-		}
-		if len(rawName) == 0 {
-			continue
-		}
-		name := string(rawName)
-		if !isSafeCommitXattr(name, uid, hasOwner, isRegular) {
-			continue
-		}
-		buf := stackVal[:]
-		vn, verr := unix.Lgetxattr(fullPath, name, buf)
-		if errors.Is(verr, unix.ERANGE) {
-			vsize, serr := unix.Lgetxattr(fullPath, name, nil)
-			if serr != nil {
-				if isIgnorableXattrErr(serr) {
-					continue
-				}
-				return nil, serr
-			}
-			if vsize > maxXattrValueBytes {
-				return nil, fmt.Errorf("xattr %q value size %d exceeds maximum %d", name, vsize, maxXattrValueBytes)
-			}
-			buf = make([]byte, vsize)
-			vn, verr = unix.Lgetxattr(fullPath, name, buf)
-		}
-		if verr != nil {
-			if isIgnorableXattrErr(verr) {
-				continue
-			}
-			return nil, verr
-		}
-		val := make([]byte, vn)
-		copy(val, buf[:vn])
-		if out == nil {
-			out = make(map[string][]byte)
-		}
-		out[name] = val
-	}
-	return out, nil
 }
 
 func isIgnorableXattrErr(err error) bool {

@@ -84,7 +84,7 @@ type Source interface {
 // lstat / de.Info() call.
 type filteredWalker interface {
 	WalkFiltered(
-		exclude func(rel string, typ fs.FileMode) bool,
+		exclude func(rel string, typ fs.FileMode) (matched, skipDir bool),
 		onSkipped func(rel string) error,
 		fn func(rel string, info fs.FileInfo) error,
 	) error
@@ -190,7 +190,7 @@ func (d DirSource) Walk(fn func(rel string, info fs.FileInfo) error) error {
 // the slash-separated relative path and DirEntry type before calling de.Info()
 // (avoiding lstat syscalls on excluded files and subtrees).
 func (d DirSource) WalkFiltered(
-	exclude func(rel string, typ fs.FileMode) bool,
+	exclude func(rel string, typ fs.FileMode) (matched, skipDir bool),
 	onSkipped func(rel string) error,
 	fn func(rel string, info fs.FileInfo) error,
 ) error {
@@ -218,16 +218,18 @@ func (d DirSource) WalkFiltered(
 		}
 
 		typ := de.Type()
-		if exclude != nil && exclude(rel, typ) {
-			if onSkipped != nil {
-				if err := onSkipped(rel); err != nil {
-					return err
+		if exclude != nil {
+			if matched, skipDir := exclude(rel, typ); matched {
+				if onSkipped != nil {
+					if err := onSkipped(rel); err != nil {
+						return err
+					}
 				}
+				if typ.IsDir() && skipDir {
+					return fs.SkipDir
+				}
+				return nil
 			}
-			if typ.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
 		}
 
 		info, err := de.Info()

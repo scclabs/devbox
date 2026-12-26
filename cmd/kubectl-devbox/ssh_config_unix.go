@@ -19,8 +19,24 @@ limitations under the License.
 package main
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
 const sshConfigReadFlags = os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
+func withSSHConfigLock(dir, base string, fn func() error) error {
+	lockPath := filepath.Join(dir, "."+base+".devbox.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("open SSH config lock %s: %w", lockPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock SSH config %s: %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}

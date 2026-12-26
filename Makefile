@@ -133,8 +133,9 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 # Pinned rather than @latest: the gate must fail only on real advisories, not
 # because an upstream release changed what the scanner reports.
 GOVULNCHECK_VERSION ?= v1.11.0
-vulncheck: ## Run govulncheck across all packages.
-	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+GO_MOD_VERSION := $(shell awk '/^go / {print $$2; exit}' go.mod)
+vulncheck: ## Run govulncheck across all packages using the Go patch version pinned in go.mod.
+	GOTOOLCHAIN=go$(GO_MOD_VERSION) go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 ##@ Build
 
@@ -229,8 +230,11 @@ docker-buildx-all: docker-buildx docker-buildx-init docker-buildx-commit ## Buil
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default > dist/install.yaml
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+		cp -R config "$$tmp/config" && \
+		(cd "$$tmp/config/manager" && "$(KUSTOMIZE)" edit set image controller=${IMG}) && \
+		"$(KUSTOMIZE)" build "$$tmp/config/default" | \
+		sed "s|--devbox-init-image=devbox-init:latest|--devbox-init-image=${IMG_INIT}|g" > dist/install.yaml
 
 ##@ Helm
 
@@ -283,8 +287,12 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+		cp -R config "$$tmp/config" && \
+		(cd "$$tmp/config/manager" && "$(KUSTOMIZE)" edit set image controller=${IMG}) && \
+		"$(KUSTOMIZE)" build "$$tmp/config/default" | \
+		sed "s|--devbox-init-image=devbox-init:latest|--devbox-init-image=${IMG_INIT}|g" | \
+		"$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
@@ -358,7 +366,7 @@ $(GOLANGCI_LINT): $(LOCALBIN)
 # $2 - package url which can be installed
 # $3 - specific version of package
 define go-install-tool
-@[ -f "$(1)-$(3)" ] && [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$(1)-$(3)" ] || { \
+@[ -f "$(1)-$(3)" ] && { [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$$(basename "$(1)-$(3)")" ] || [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$$(realpath "$(1)-$(3)" 2>/dev/null)" ]; } || { \
 set -e; \
 package=$(2)@$(3) ;\
 echo "Downloading $${package}" ;\
@@ -366,7 +374,7 @@ rm -f "$(1)" ;\
 GOBIN="$(LOCALBIN)" go install $${package} ;\
 mv "$(LOCALBIN)/$$(basename "$(1)")" "$(1)-$(3)" ;\
 } ;\
-ln -sf "$$(realpath "$(1)-$(3)")" "$(1)"
+ln -sf "$$(basename "$(1)-$(3)")" "$(1)"
 endef
 
 define gomodver

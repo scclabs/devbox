@@ -1024,6 +1024,7 @@ type DevBoxEndpoints struct {
 // +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.activeImage`,priority=1
 // +kubebuilder:printcolumn:name="Ports",type=string,JSONPath=`.status.endpoints.ports.*`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')",message="DevBox name must be a valid DNS-1035 label (lowercase alphanumeric or '-', starting with a letter, ending with alphanumeric, at most 63 characters)"
 type DevBox struct {
 	metav1.TypeMeta `json:",inline"`
 

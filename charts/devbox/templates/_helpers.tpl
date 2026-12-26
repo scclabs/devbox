@@ -249,3 +249,18 @@ https
 {{- .Values.access.gateway.port -}}
 {{- end -}}
 {{- end }}
+
+{{/* Effective --wake-service-name value (empty when wake.service.create is false and wake.service.name is unset). */}}
+{{- define "devbox.wakeServiceName" -}}
+{{- $wake := .Values.wake | default dict -}}
+{{- $wakeSvc := $wake.service | default dict -}}
+{{- $createSvc := true -}}
+{{- if hasKey $wakeSvc "create" -}}
+{{- $createSvc = eq (toString $wakeSvc.create) "true" -}}
+{{- end -}}
+{{- if $wakeSvc.name -}}
+{{- $wakeSvc.name -}}
+{{- else if $createSvc -}}
+{{- printf "%s-wake" (include "devbox.fullname" .) -}}
+{{- end -}}
+{{- end }}

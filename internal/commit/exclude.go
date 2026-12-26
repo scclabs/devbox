@@ -159,6 +159,7 @@ func (r anyDepthRule) match(rel string) bool {
 // excluded top-level trees resolve in O(1) without allocating.
 type excludeMatcher struct {
 	exact               map[string]struct{}
+	starDirs            map[string]struct{}
 	subtrees            map[string]struct{}
 	subtreeFirstSegs    map[string]struct{}
 	wildcardsByFirstSeg map[string][]wildcardRule
@@ -183,6 +184,7 @@ func compileExcludes(extra []string, cleanPackageCache bool) (*excludeMatcher, e
 
 	m := &excludeMatcher{
 		exact:               make(map[string]struct{}, total),
+		starDirs:            make(map[string]struct{}),
 		subtrees:            make(map[string]struct{}),
 		subtreeFirstSegs:    make(map[string]struct{}),
 		wildcardsByFirstSeg: make(map[string][]wildcardRule),
@@ -247,8 +249,9 @@ func compileExcludes(extra []string, cleanPackageCache bool) (*excludeMatcher, e
 		if base, ok := strings.CutSuffix(pattern, "/*"); ok && base != "" {
 			if !strings.ContainsAny(base, globMetaChars) {
 				// "dir/*" also hides dir itself so an empty directory is not
-				// emitted just to hold nothing.
-				m.exact[base] = struct{}{}
+				// emitted just to hold nothing, without pruning deeper
+				// subdirectories such as "dir/nested/file".
+				m.starDirs[base] = struct{}{}
 			} else {
 				rule.starDir = base
 			}
@@ -290,6 +293,9 @@ func (m *excludeMatcher) matched(rel string) bool {
 	if _, ok := m.exact[rel]; ok {
 		return true
 	}
+	if _, ok := m.starDirs[rel]; ok {
+		return true
+	}
 
 	first := firstSegment(rel)
 	if _, hasSub := m.subtreeFirstSegs[first]; hasSub {
@@ -315,6 +321,46 @@ func (m *excludeMatcher) matched(rel string) bool {
 	}
 	for _, rule := range m.globalWildcards {
 		if rule.match(rel, depth) {
+			return true
+		}
+	}
+	for _, rule := range m.anyDepthRules {
+		if rule.match(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldSkipDir reports whether an excluded directory rel prunes its entire
+// subtree (true for literal directory paths, "/**" subtrees, and "**/" rules;
+// false when rel matched only a single-level "dir/*" pattern so deeper nested
+// paths like "dir/nested/file" can still be visited).
+func (m *excludeMatcher) shouldSkipDir(rel string) bool {
+	if m == nil || rel == "" {
+		return false
+	}
+	if _, ok := m.exact[rel]; ok {
+		return true
+	}
+	first := firstSegment(rel)
+	if _, hasSub := m.subtreeFirstSegs[first]; hasSub {
+		for i := range len(rel) {
+			if rel[i] == '/' {
+				if _, ok := m.subtrees[rel[:i]]; ok {
+					return true
+				}
+			}
+		}
+	}
+	depth := segmentCount(rel)
+	for _, rule := range m.wildcardsByFirstSeg[first] {
+		if rule.subtree && rule.match(rel, depth) {
+			return true
+		}
+	}
+	for _, rule := range m.globalWildcards {
+		if rule.subtree && rule.match(rel, depth) {
 			return true
 		}
 	}

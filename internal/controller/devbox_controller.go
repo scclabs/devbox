@@ -30,9 +30,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -274,6 +276,7 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	original := box.DeepCopy()
 
 	result, pod, err := r.reconcileLifecycle(ctx, effective)
+	reconciledGen := effective.Generation
 	log.V(1).Info("Reconciled DevBox", "phase", effective.Status.Phase, "desiredState", effective.Spec.DesiredState)
 	if pod == nil && effective.Status.Phase == devpilotv1alpha1.PhaseFailed {
 		if livePod, podErr := r.currentPod(ctx, effective); podErr == nil {
@@ -330,7 +333,12 @@ func (r *DevBoxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	syncEffectiveToBox(box, effective)
-	if statusErr := r.patchStatus(ctx, original, box); statusErr != nil {
+	if !released {
+		if finErr := r.reconcileMeteringFinalizer(ctx, box); finErr != nil {
+			return result, finErr
+		}
+	}
+	if statusErr := r.patchStatusWithGeneration(ctx, original, box, reconciledGen); statusErr != nil {
 		return result, statusErr
 	}
 	meteringDeltas.flush(box.Namespace)
@@ -411,22 +419,27 @@ func (r *DevBoxReconciler) handleDeletion(
 	if openUsageSegment(box) != nil {
 		r.closeMeteringSegment(ctx, box, timeNow(), devpilotv1alpha1.EndReasonReleased)
 	}
-	if len(box.Finalizers) > 0 {
+	if len(box.Status.PendingSegments) > 0 {
+		if flushErr := r.MeteringDispatcher.FlushBox(ctx, box); flushErr != nil {
+			logf.FromContext(ctx).Error(flushErr, "Failed to flush DevBox metering segments during deletion", "devbox", box.Name)
+			if len(box.Finalizers) > 0 {
+				box.Status.Message = "Deleting devbox resources"
+				r.setCondition(box, ConditionReady, metav1ConditionFalse, "Terminating", box.Status.Message)
+				_ = r.patchStatus(ctx, original, box)
+			}
+			meteringDeltas.flush(box.Namespace)
+			return fmt.Errorf("flush metering segments during deletion: %w", flushErr)
+		}
+	}
+	if hasNonOperatorFinalizers(box) {
 		box.Status.Message = "Deleting devbox resources"
 		r.setCondition(box, ConditionReady, metav1ConditionFalse, "Terminating", box.Status.Message)
 		if err := r.patchStatus(ctx, original, box); err != nil && !isNotFound(err) {
 			return err
 		}
-		meteringDeltas.flush(box.Namespace)
-	} else {
-		meteringDeltas.flush(box.Namespace)
 	}
-	if len(box.Status.PendingSegments) > 0 {
-		if flushErr := r.MeteringDispatcher.FlushBox(ctx, box); flushErr != nil {
-			logf.FromContext(ctx).Error(flushErr, "Failed to flush DevBox metering segments during deletion", "devbox", box.Name)
-		}
-	}
-	if err := r.reconcileDeletionProtectionFinalizer(ctx, box, nil); err != nil {
+	meteringDeltas.flush(box.Namespace)
+	if err := r.removeOperatorFinalizersOnDelete(ctx, box); err != nil {
 		return err
 	}
 	// The pod and the claim carry owner references, so garbage collection
@@ -452,43 +465,27 @@ func setEarlierRequeue(result *ctrl.Result, d time.Duration) {
 
 // reconcileLifecycle ensures the root disk claim, then drives the pod.
 func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilotv1alpha1.DevBox) (ctrl.Result, *corev1.Pod, error) {
-	pvc, err := r.ensureRootDisk(ctx, box)
+	if !r.validateLifecycleSpec(ctx, box) {
+		return ctrl.Result{}, nil, nil
+	}
+
+	// Defer re-creating deleted PVCs while an already-reconciled DevBox is
+	// Stopped (e.g. immediately after ResetRootDisk) so the user can update
+	// immutable storageClassName or docker.dataDisk fields before starting.
+	// Brand-new Stopped DevBoxes (ObservedGeneration == 0 && Phase == "") still
+	// pre-provision their initial root disk claim.
+	allowDiskCreate := box.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped ||
+		(box.Status.ObservedGeneration == 0 && box.Status.Phase == "" && box.Status.StoppedAt == nil)
+
+	pvc, err := r.ensureRootDiskWithCreate(ctx, box, allowDiskCreate)
 	if err != nil {
-		if errors.Is(err, errRootDiskRestoreInProgress) {
-			return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil, nil
-		}
-		if errors.Is(err, errResourceNotOwned) {
-			r.setFailed(ctx, box, reasonResourceConflict, err)
-			return ctrl.Result{}, nil, nil
-		}
-		reason := "RootDiskFailed"
-		if errors.Is(err, errRootDiskStorageClassRequired) {
-			reason = "RootDiskStorageClassRequired"
-		}
-		r.setFailed(ctx, box, reason, err)
-		return ctrl.Result{}, nil, err
+		return r.handleDiskEnsureError(ctx, box, err, "RootDiskFailed")
 	}
-	if box.Status.RootDiskPVC != pvc.Name {
-		box.Status.RootDiskPVC = pvc.Name
-	}
-	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
-		if box.Status.RootDisk == nil || box.Status.RootDisk.StorageClassName != *pvc.Spec.StorageClassName {
-			box.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{
-				StorageClassName: *pvc.Spec.StorageClassName,
-			}
-		}
-	}
+	recordRootDiskStatus(box, pvc)
+
 	if dockerPersistent(box) && r.Config.EnableDocker {
-		if err := r.reconcileDockerDisk(ctx, box, pvc); err != nil {
-			if errors.Is(err, errRootDiskRestoreInProgress) {
-				return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil, nil
-			}
-			if errors.Is(err, errResourceNotOwned) {
-				r.setFailed(ctx, box, reasonResourceConflict, err)
-				return ctrl.Result{}, nil, nil
-			}
-			r.setFailed(ctx, box, "DockerDiskFailed", err)
-			return ctrl.Result{}, nil, err
+		if err := r.reconcileDockerDisk(ctx, box, pvc, allowDiskCreate); err != nil {
+			return r.handleDiskEnsureError(ctx, box, err, "DockerDiskFailed")
 		}
 	}
 
@@ -558,7 +555,7 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 
 	var result ctrl.Result
 	if box.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
-		result, err = r.reconcileStopped(ctx, box, pod)
+		pod, err = r.reconcileStoppedWithPod(ctx, box, pod)
 	} else {
 		result, err = r.reconcileRunning(ctx, box, pvc, pod)
 	}
@@ -568,11 +565,58 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 	return result, pod, err
 }
 
+func (r *DevBoxReconciler) validateLifecycleSpec(ctx context.Context, box *devpilotv1alpha1.DevBox) bool {
+	if msgs := validation.IsDNS1035Label(box.Name); len(msgs) > 0 {
+		r.setFailed(ctx, box, "InvalidDevBoxName",
+			fmt.Errorf("DevBox name %q must be a valid DNS-1035 label: %s", box.Name, strings.Join(msgs, "; ")))
+		return false
+	}
+	if err := validateEffectivePodSecurity(box); err != nil {
+		r.setFailed(ctx, box, "PodSpecInvalid", err)
+		return false
+	}
+	return true
+}
+
+func (r *DevBoxReconciler) handleDiskEnsureError(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, err error, defaultReason string,
+) (ctrl.Result, *corev1.Pod, error) {
+	if errors.Is(err, errRootDiskRestoreInProgress) {
+		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil, nil
+	}
+	if errors.Is(err, errResourceNotOwned) {
+		r.setFailed(ctx, box, reasonResourceConflict, err)
+		return ctrl.Result{}, nil, nil
+	}
+	reason := defaultReason
+	if errors.Is(err, errRootDiskStorageClassRequired) {
+		reason = "RootDiskStorageClassRequired"
+	}
+	r.setFailed(ctx, box, reason, err)
+	return ctrl.Result{}, nil, err
+}
+
+func recordRootDiskStatus(box *devpilotv1alpha1.DevBox, pvc *corev1.PersistentVolumeClaim) {
+	if pvc == nil {
+		return
+	}
+	if box.Status.RootDiskPVC != pvc.Name {
+		box.Status.RootDiskPVC = pvc.Name
+	}
+	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+		if box.Status.RootDisk == nil || box.Status.RootDisk.StorageClassName != *pvc.Spec.StorageClassName {
+			box.Status.RootDisk = &devpilotv1alpha1.RootDiskStatus{
+				StorageClassName: *pvc.Spec.StorageClassName,
+			}
+		}
+	}
+}
+
 func (r *DevBoxReconciler) reconcileDockerDisk(
-	ctx context.Context, box *devpilotv1alpha1.DevBox, rootDiskPVC *corev1.PersistentVolumeClaim,
+	ctx context.Context, box *devpilotv1alpha1.DevBox, rootDiskPVC *corev1.PersistentVolumeClaim, allowCreate bool,
 ) error {
-	dockerPVC, err := r.ensureDockerDisk(ctx, box, rootDiskPVC)
-	if err != nil {
+	dockerPVC, err := r.ensureDockerDiskWithCreate(ctx, box, rootDiskPVC, allowCreate)
+	if err != nil || dockerPVC == nil {
 		return err
 	}
 	if box.Status.DockerDiskPVC != dockerPVC.Name {
@@ -590,12 +634,19 @@ func (r *DevBoxReconciler) reconcileDockerDisk(
 
 // reconcileStopped deletes the pod and lands in Stopped once it is gone.
 func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod) (ctrl.Result, error) {
+	_, err := r.reconcileStoppedWithPod(ctx, box, pod)
+	return ctrl.Result{}, err
+}
+
+func (r *DevBoxReconciler) reconcileStoppedWithPod(
+	ctx context.Context, box *devpilotv1alpha1.DevBox, pod *corev1.Pod,
+) (*corev1.Pod, error) {
 	log := logf.FromContext(ctx)
 	r.clearSSHSecretCache(box)
 	r.clearPortAuthSecretCache(box)
 
 	if err := r.deletePrepullPod(ctx, box); err != nil {
-		return ctrl.Result{}, err
+		return pod, err
 	}
 	box.Status.PrepulledNode = ""
 
@@ -606,7 +657,20 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 		r.clearCondition(box, ConditionPreempted)
 	}
 
+	if pod == nil && r.APIReader != nil &&
+		(box.Status.PodName != "" || (box.Status.Phase != "" && box.Status.Phase != devpilotv1alpha1.PhaseStopped)) {
+		// Verify via APIReader before declaring Stopped so an owned Pod whose
+		// app.kubernetes.io/managed-by label was removed from the scoped
+		// informer cache cannot leak running and unbilled.
+		livePod, liveErr := findDevBoxPod(ctx, r.APIReader, box)
+		if liveErr != nil {
+			return nil, liveErr
+		}
+		pod = livePod
+	}
+
 	if pod == nil {
+		clearPerPodDiagnostics(box)
 		if box.Status.Phase != devpilotv1alpha1.PhaseStopped {
 			now := nowUTC()
 			box.Status.Phase = devpilotv1alpha1.PhaseStopped
@@ -646,7 +710,7 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 			r.setCondition(box, ConditionReady, metav1ConditionFalse, readyReason, box.Status.Message)
 			log.Info("DevBox stopped", "rootDiskPVC", box.Status.RootDiskPVC, "reason", readyReason)
 		}
-		return ctrl.Result{}, nil
+		return nil, nil
 	}
 
 	box.Status.Phase = devpilotv1alpha1.PhaseStopping
@@ -665,17 +729,17 @@ func (r *DevBoxReconciler) reconcileStopped(ctx context.Context, box *devpilotv1
 	}
 	r.setCondition(box, ConditionReady, metav1ConditionFalse, stoppingReason, box.Status.Message)
 	if !pod.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		return pod, nil
 	}
 	if !isOwnedByDevBox(pod, box) {
 		r.setFailed(ctx, box, reasonResourceConflict, fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, pod.Namespace, pod.Name))
-		return ctrl.Result{}, nil
+		return pod, nil
 	}
 	log.Info("Deleting DevBox pod", "pod", pod.Name)
 	if err := r.Delete(ctx, pod, client.PropagationPolicy(metav1DeleteBackground)); err != nil && !isNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("delete pod %s: %w", pod.Name, err)
+		return pod, fmt.Errorf("delete pod %s: %w", pod.Name, err)
 	}
-	return ctrl.Result{}, nil
+	return pod, nil
 }
 
 // handlePreemption transitions a reclaimed DevBox to Stopped via SSA and cleans
@@ -743,11 +807,48 @@ func (r *DevBoxReconciler) refreshLiveIfPodMissing(
 		return true, false, nil
 	}
 	if live.ResourceVersion != box.ResourceVersion || live.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
+		computedRootDiskPVC := box.Status.RootDiskPVC
+		computedRootDisk := box.Status.RootDisk
+		computedDockerDiskPVC := box.Status.DockerDiskPVC
+		computedDockerDisk := box.Status.DockerDisk
+		computedServiceName := box.Status.ServiceName
+		computedEndpoints := box.Status.Endpoints
+		var computedAccessCond *metav1.Condition
+		for i := range box.Status.Conditions {
+			if box.Status.Conditions[i].Type == ConditionAccessReady {
+				c := box.Status.Conditions[i]
+				computedAccessCond = &c
+				break
+			}
+		}
+
 		box.Generation = live.Generation
 		box.ResourceVersion = live.ResourceVersion
 		box.Status = live.Status
 		if pvc != nil && box.Status.RootDiskPVC == "" {
 			box.Status.RootDiskPVC = pvc.Name
+		}
+		if live.Spec.DesiredState != devpilotv1alpha1.DesiredStateStopped {
+			if computedRootDiskPVC != "" {
+				box.Status.RootDiskPVC = computedRootDiskPVC
+			}
+			if computedRootDisk != nil {
+				box.Status.RootDisk = computedRootDisk
+			}
+			if computedDockerDiskPVC != "" {
+				box.Status.DockerDiskPVC = computedDockerDiskPVC
+			}
+			if computedDockerDisk != nil {
+				box.Status.DockerDisk = computedDockerDisk
+			}
+			box.Status.ServiceName = computedServiceName
+			if computedEndpoints != nil {
+				box.Status.Endpoints = computedEndpoints
+			}
+			if computedAccessCond != nil {
+				upsertCondition(&box.Status.Conditions, computedAccessCond.Type, computedAccessCond.Status,
+					computedAccessCond.Reason, computedAccessCond.Message, box.Generation)
+			}
 		}
 	}
 	if live.Spec.DesiredState == devpilotv1alpha1.DesiredStateStopped {
@@ -918,6 +1019,16 @@ func (r *DevBoxReconciler) createPod(
 		r.setFailed(ctx, box, "PodSpecInvalid", err)
 		return ctrl.Result{}, err
 	}
+	if activeCommit, commitErr := findActiveRootDiskCommit(ctx, r.Client, r.APIReader, r.UseFieldIndex, box.Namespace, box.Name, true); commitErr != nil {
+		return ctrl.Result{}, commitErr
+	} else if activeCommit != nil {
+		box.Status.Phase = devpilotv1alpha1.PhaseStarting
+		box.Status.StartingStep = devpilotv1alpha1.StartingStepNone
+		box.Status.Message = fmt.Sprintf("Waiting for active DevBoxCommit %s to release the root disk", activeCommit.Name)
+		r.setCondition(box, ConditionReady, metav1ConditionFalse, "CommitInProgress", box.Status.Message)
+		return ctrl.Result{RequeueAfter: requeueWhileStarting}, nil
+	}
+
 	summary, cacheErr := r.inspectImageCache(ctx, box, info, "")
 	if cacheErr != nil {
 		return ctrl.Result{}, cacheErr
@@ -946,6 +1057,20 @@ func (r *DevBoxReconciler) createPod(
 				r.setFailed(ctx, box, reasonResourceConflict,
 					fmt.Errorf("%w: pod %s/%s", errResourceNotOwned, existing.Namespace, existing.Name))
 				return ctrl.Result{}, nil
+			}
+			if existing.Labels[LabelManagedBy] != ValueManagedBy ||
+				existing.Labels[LabelDevBoxName] != box.Name ||
+				existing.Labels[LabelPodRole] != PodRoleWorkload {
+				beforePod := existing.DeepCopy()
+				if existing.Labels == nil {
+					existing.Labels = map[string]string{}
+				}
+				existing.Labels[LabelManagedBy] = ValueManagedBy
+				existing.Labels[LabelDevBoxName] = box.Name
+				existing.Labels[LabelPodRole] = PodRoleWorkload
+				if patchErr := r.Patch(ctx, existing, client.MergeFrom(beforePod)); patchErr != nil && !isNotFound(patchErr) {
+					return ctrl.Result{}, fmt.Errorf("restore operator labels on pod %s: %w", existing.Name, patchErr)
+				}
 			}
 			return r.observePod(ctx, box, existing, info)
 		}
@@ -1084,11 +1209,15 @@ func (r *DevBoxReconciler) mirrorImageForBox(ctx context.Context, box *devpilotv
 	if box != nil && upstreamHost != "" && len(box.Spec.ImagePullSecrets) > 0 {
 		refs := make([]types.NamespacedName, 0, len(box.Spec.ImagePullSecrets))
 		for _, s := range box.Spec.ImagePullSecrets {
-			if name := strings.TrimSpace(s.Name); name != "" {
-				refs = append(refs, types.NamespacedName{Namespace: box.Namespace, Name: name})
+			name := strings.TrimSpace(s.Name)
+			if name == "" || r.isForbiddenUserSecretRef(ctx, box.Namespace, name) {
+				continue
 			}
+			refs = append(refs, types.NamespacedName{Namespace: box.Namespace, Name: name})
 		}
-		hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+		if len(refs) > 0 {
+			hasUpstreamAuth = secretsHaveAuthForRegistry(ctx, r.reader(), refs, upstreamHost)
+		}
 	}
 	return r.Config.RewriteMirrorImage(image, hasUpstreamAuth)
 }
@@ -1265,6 +1394,7 @@ func (r *DevBoxReconciler) consumeRebase(
 		live.Status.RebaseCount++
 	}
 	live.Status.PendingRebaseImage = ""
+	clearAllDiskDiagnostics(live)
 	if err := r.Status().Patch(ctx, live, client.MergeFrom(beforeStatus)); err != nil {
 		return fmt.Errorf("clear pendingRebaseImage on devbox %s after rebase adoption: %w", box.Name, err)
 	}
@@ -1276,6 +1406,7 @@ func (r *DevBoxReconciler) consumeRebase(
 	box.Status.ActiveImageDigest = live.Status.ActiveImageDigest
 	box.Status.RebaseCount = live.Status.RebaseCount
 	box.Status.PendingRebaseImage = ""
+	clearAllDiskDiagnostics(box)
 	if err := r.clearOverlayResetAnnotation(ctx, pod); err != nil {
 		return err
 	}
@@ -1342,7 +1473,7 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.UseFieldIndex = true
 
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
-		For(&devpilotv1alpha1.DevBox{}, builder.WithPredicates(devBoxForPredicate())).
+		For(&devpilotv1alpha1.DevBox{}, builder.WithPredicates(r.devBoxForPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(r.devBoxPodWatchPredicate())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
 		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate())).
@@ -1413,10 +1544,17 @@ func (r *DevBoxReconciler) enqueueDevBoxesForTemplate(ctx context.Context, obj c
 	return reqs
 }
 
-func devBoxForPredicate() predicate.Predicate {
+func (r *DevBoxReconciler) devBoxForPredicate() predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return true },
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if box := unwrapDevBox(e.Object); box != nil && r != nil {
+				r.DiagnosticsPool.Forget(client.ObjectKeyFromObject(box))
+				r.clearSSHSecretCache(box)
+				r.clearPortAuthSecretCache(box)
+			}
+			return false
+		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			if e.ObjectOld == nil || e.ObjectNew == nil {
@@ -1445,6 +1583,10 @@ func devBoxForPredicate() predicate.Predicate {
 			return oldBox.Status.PendingRebaseImage != newBox.Status.PendingRebaseImage
 		},
 	}
+}
+
+func devBoxForPredicate() predicate.Predicate {
+	return (*DevBoxReconciler)(nil).devBoxForPredicate()
 }
 
 func annotationsEqualIgnoring(a, b map[string]string, ignoreKey string) bool {

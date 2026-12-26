@@ -179,6 +179,19 @@ func (r *DevBoxOperationReconciler) execute(
 		return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
 	}
 
+	if op.Spec.Type == devpilotv1alpha1.OperationTypeResetRootDisk ||
+		op.Spec.Type == devpilotv1alpha1.OperationTypeRestoreRootDisk ||
+		op.Spec.Type == devpilotv1alpha1.OperationTypeRebase {
+		if activeCommit, commitErr := findActiveRootDiskCommit(ctx, r.Client, r.APIReader, r.UseFieldIndex, op.Namespace, box.Name, false); commitErr != nil {
+			return ctrl.Result{}, commitErr
+		} else if activeCommit != nil {
+			op.Status.Phase = devpilotv1alpha1.OperationPhasePending
+			op.Status.Message = fmt.Sprintf("Waiting for active DevBoxCommit %s on %s to finish", activeCommit.Name, box.Name)
+			r.setOperationCondition(op, metav1.ConditionFalse, "WaitingForCommit", op.Status.Message)
+			return ctrl.Result{RequeueAfter: requeueWhileOperationBusy}, nil
+		}
+	}
+
 	switch op.Spec.Type {
 	case devpilotv1alpha1.OperationTypeRestart:
 		return r.executeRestart(ctx, original, op, box)
@@ -273,6 +286,10 @@ func (r *DevBoxOperationReconciler) executeRestart(
 		}
 	}
 
+	if err := r.ensureOperationDevBoxLabel(ctx, op, box.Name); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -292,6 +309,7 @@ func (r *DevBoxOperationReconciler) executeRestart(
 		target.Status.Phase = devpilotv1alpha1.PhasePending
 		target.Status.StartingStep = devpilotv1alpha1.StartingStepNone
 		target.Status.Message = "Restarting the devbox pod"
+		clearPerPodDiagnostics(target)
 		setDevBoxCondition(target, ConditionReady, metav1.ConditionFalse, "Restarting", target.Status.Message)
 	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch devbox %s status after restart: %w", box.Name, err)
@@ -327,6 +345,10 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 		if err := r.markOperationRunning(ctx, original, op, box); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+
+	if err := r.ensureOperationDevBoxLabel(ctx, op, box.Name); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if err := r.deleteDevBoxPods(ctx, box); err != nil {
@@ -393,6 +415,7 @@ func (r *DevBoxOperationReconciler) executeResetRootDisk(
 		target.Status.StopReason = devpilotv1alpha1.StopReasonNone
 		target.Status.Phase = devpilotv1alpha1.PhasePending
 		target.Status.Message = "Root disk deleted; a fresh one is provisioned from spec.image"
+		clearAllDiskDiagnostics(target)
 		removeDevBoxCondition(target, ConditionPreempted)
 		removeDevBoxCondition(target, ConditionRootDiskReady)
 	}); err != nil {
@@ -634,6 +657,7 @@ func (r *DevBoxOperationReconciler) patchBoxStatusAfterRestore(
 		target.Status.PrepullPodName = ""
 		target.Status.Phase = devpilotv1alpha1.PhasePending
 		target.Status.Message = fmt.Sprintf("Restored root disk %s from snapshot %s", pvcName, snapName)
+		clearAllDiskDiagnostics(target)
 		removeDevBoxCondition(target, ConditionPreempted)
 		removeDevBoxCondition(target, ConditionRootDiskReady)
 	}); err != nil {
@@ -1191,7 +1215,9 @@ func (r *DevBoxOperationReconciler) requestsForDeletedPVC(ctx context.Context, o
 	reqs := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		op := &list.Items[i]
-		if op.Spec.DevBoxName != boxName || op.Spec.Type != devpilotv1alpha1.OperationTypeRestoreRootDisk {
+		if op.Spec.DevBoxName != boxName ||
+			(op.Spec.Type != devpilotv1alpha1.OperationTypeRestoreRootDisk &&
+				op.Spec.Type != devpilotv1alpha1.OperationTypeResetRootDisk) {
 			continue
 		}
 		if op.Status.Phase == devpilotv1alpha1.OperationPhaseSucceeded ||

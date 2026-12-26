@@ -63,6 +63,7 @@ spec:
         args:
           - --leader-elect
           - --health-probe-bind-address=:8081
+          - --webhook-port=0
           # Required at startup; the Helm chart overrides it with the real
           # registry reference via init.image.repository/tag.
           - --devbox-init-image=devbox-init:latest

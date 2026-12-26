@@ -109,11 +109,49 @@ func (d *Dispatcher) Start(ctx context.Context) error {
 			d.runWorker(ctx, q)
 		})
 	}
+	wg.Go(func() {
+		d.seedExistingPendingSegments(ctx)
+	})
 
 	<-ctx.Done()
 	q.ShutDown()
 	wg.Wait()
 	return nil
+}
+
+// seedExistingPendingSegments scans existing DevBoxes once after startup or
+// leader election so any undelivered status.pendingSegments stranded across a
+// restart are queued without waiting for the next DevBox reconcile.
+func (d *Dispatcher) seedExistingPendingSegments(ctx context.Context) {
+	if d.reader() == nil {
+		return
+	}
+	backoff := 200 * time.Millisecond
+	for range 5 {
+		if ctx.Err() != nil {
+			return
+		}
+		var list devpilotv1alpha1.DevBoxList
+		if err := d.reader().List(ctx, &list); err != nil {
+			logf.FromContext(ctx).V(1).Info("Retrying startup scan for pending DevBox metering segments", "err", err.Error())
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, 5*time.Second)
+			continue
+		}
+		for i := range list.Items {
+			box := &list.Items[i]
+			if len(box.Status.PendingSegments) > 0 {
+				d.Enqueue(client.ObjectKeyFromObject(box))
+			}
+		}
+		return
+	}
 }
 
 // NeedLeaderElection ensures only the leader dispatches metering events.
