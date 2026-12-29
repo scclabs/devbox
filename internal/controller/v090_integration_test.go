@@ -25,7 +25,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -220,74 +219,32 @@ var _ = Describe("DevBox v0.9.0 Integration", func() {
 		}, 10*time.Second).Should(BeTrue())
 	})
 
-	It("creates an owned tenant NetworkPolicy when enabled and deletes it cleanly when disabled", func() {
-		r.Config.EnableTenantNetworkPolicy = true
-		r.Config.TenantNetPolGatewayNamespaces = []string{"gateway-system"}
-
-		box := newTestDevBox("netpol-e2e", namespace)
-		box.Spec.Access.SSH = &devpilotv1alpha1.SSHAccess{AuthorizedKeys: []string{testUserKey}}
-		box.Spec.Access.Ports = []devpilotv1alpha1.DevBoxPort{{
-			Name:     "app",
-			Port:     8080,
-			Protocol: ProtocolHTTP,
-		}}
-		Expect(k8sClient.Create(ctx, box)).To(Succeed())
-		key := client.ObjectKeyFromObject(box)
-
-		_, err := reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-
-		npKey := types.NamespacedName{Namespace: namespace, Name: box.Name + NetworkPolicySuffix}
-		np := &networkingv1.NetworkPolicy{}
-		Expect(k8sClient.Get(ctx, npKey, np)).To(Succeed())
-		Expect(metav1.IsControlledBy(np, box)).To(BeTrue())
-		Expect(np.Spec.Ingress).To(HaveLen(2))
-		Expect(np.Spec.Egress).To(HaveLen(4))
-		Expect(np.Spec.Egress[2].To[0].IPBlock.Except).To(ContainElements(
-			ipv4ThisNetworkCIDR, rfc1918ClassACIDR, cgnatCIDR, alibabaMetadataCIDR,
-			ipv4LoopbackCIDR, cloudMetadataLinkLocalCIDR, rfc1918ClassBCIDR, rfc1918ClassCCIDR,
-		))
-		Expect(np.Spec.Egress[3].To[0].IPBlock.Except).To(ContainElements(
-			ipv6LoopbackCIDR, nat64WellKnownCIDR, nat64LocalUseCIDR, ipv6ULACIDR,
-			awsIPv6MetadataCIDR, ipv6LinkLocalCIDR,
-		))
-
-		By("returning without touching NetworkPolicy resources when EnableTenantNetworkPolicy is turned off")
-		r.Config.EnableTenantNetworkPolicy = false
-		_, err = reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred())
-
-		Expect(k8sClient.Get(ctx, npKey, &networkingv1.NetworkPolicy{})).To(Succeed())
-	})
-
-	It("rejects disallowed images with ImageRegistryForbidden for both direct and template-inherited specs", func() {
-		r.Config.AllowedImageRegistries = []string{"nvcr.io/nvidia", "ghcr.io/allowed-org/"}
-
-		box := newTestDevBox("disallowed-img", namespace)
-		box.Spec.Image = "docker.io/library/alpine:3.20"
+	It("rejects syntactically invalid images with InvalidImageName for both direct and template-inherited specs", func() {
+		box := newTestDevBox("invalid-img", namespace)
+		box.Spec.Image = ":::invalid-ref"
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
 		key := client.ObjectKeyFromObject(box)
 
 		res, err := reconcileOnce(r, key)
-		Expect(err).NotTo(HaveOccurred(), "disallowed registry is a non-retriable user policy failure")
+		Expect(err).NotTo(HaveOccurred(), "invalid image syntax is a non-retriable user error")
 		Expect(res.RequeueAfter).To(BeZero())
 
 		Expect(k8sClient.Get(ctx, key, box)).To(Succeed())
 		Expect(box.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
 		readyCond := conditionOf(box, ConditionReady)
 		Expect(readyCond).NotTo(BeNil())
-		Expect(readyCond.Reason).To(Equal(reasonImageRegistryForbidden))
+		Expect(readyCond.Reason).To(Equal(reasonInvalidImageName))
 
 		err = k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: box.Name + PodSuffix}, &corev1.Pod{})
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 
-		By("also blocking a disallowed image inherited from a DevBoxTemplate")
-		tplName := fmt.Sprintf("bad-reg-tpl-%d", specCounter)
+		By("also blocking an invalid image inherited from a DevBoxTemplate")
+		tplName := fmt.Sprintf("bad-img-tpl-%d", specCounter)
 		tpl := &devpilotv1alpha1.DevBoxTemplate{
 			ObjectMeta: metav1.ObjectMeta{Name: tplName},
 			Spec: devpilotv1alpha1.DevBoxTemplateSpec{
 				Defaults: devpilotv1alpha1.DevBoxTemplateDefaults{
-					Image: "quay.io/example/disallowed:v1",
+					Image: "nvcr.io/nvidia/pytorch@sha256:bad",
 					RootDisk: &devpilotv1alpha1.RootDiskSpec{
 						Size:             resource.MustParse(testVolumeSize),
 						StorageClassName: testStorageClassNVMe,
@@ -301,7 +258,7 @@ var _ = Describe("DevBox v0.9.0 Integration", func() {
 		})
 
 		tplBox := &devpilotv1alpha1.DevBox{
-			ObjectMeta: metav1.ObjectMeta{Name: "tpl-disallowed-img", Namespace: namespace},
+			ObjectMeta: metav1.ObjectMeta{Name: "tpl-invalid-img", Namespace: namespace},
 			Spec: devpilotv1alpha1.DevBoxSpec{
 				TemplateRef: &devpilotv1alpha1.DevBoxTemplateRef{Name: tplName},
 			},
@@ -315,7 +272,7 @@ var _ = Describe("DevBox v0.9.0 Integration", func() {
 		Expect(tplBox.Status.Phase).To(Equal(devpilotv1alpha1.PhaseFailed))
 		tplReady := conditionOf(tplBox, ConditionReady)
 		Expect(tplReady).NotTo(BeNil())
-		Expect(tplReady.Reason).To(Equal(reasonImageRegistryForbidden))
+		Expect(tplReady.Reason).To(Equal(reasonInvalidImageName))
 	})
 
 	It("pins fromSnapshot clones to AnnotationSnapshotBaseDigest and keeps podSpecHash stable across reconciles", func() {

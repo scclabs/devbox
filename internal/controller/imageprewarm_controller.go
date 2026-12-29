@@ -165,9 +165,9 @@ func (r *ImagePrewarmReconciler) reconcilePrewarm(
 
 	prewarmNS := r.Config.PrewarmNamespaceOrDefault()
 
-	if err := validateImageAllowed(r.Config, ipw.Spec.Image); err != nil {
-		r.markDegraded(ipw, reasonImageRegistryForbidden, err.Error())
-		r.eventf(ipw, corev1.EventTypeWarning, reasonImageRegistryForbidden, err.Error())
+	if err := validateImageRef(ipw.Spec.Image); err != nil {
+		r.markDegraded(ipw, reasonInvalidImageName, err.Error())
+		r.eventf(ipw, corev1.EventTypeWarning, reasonInvalidImageName, err.Error())
 		return ctrl.Result{}, false, nil
 	}
 	if err := validatePrewarmTolerations(ipw.Spec.Tolerations); err != nil {

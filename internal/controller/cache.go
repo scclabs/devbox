@@ -21,7 +21,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -38,8 +37,8 @@ const lastAppliedConfigurationAnnotation = "kubectl.kubernetes.io/last-applied-c
 
 // ManagerCacheOptions builds memory-hardened controller-runtime cache options:
 //   - strips ManagedFields and kubectl last-applied-configuration across all cached types,
-//   - scopes Pod, PVC, Service, NetworkPolicy, and Job informers to DevBox-managed resources,
-//   - strips unused heavy fields from Pods, Nodes, PVCs, Services, and NetworkPolicies,
+//   - scopes Pod, PVC, Service, and Job informers to DevBox-managed resources,
+//   - strips unused heavy fields from Pods, Nodes, PVCs, and Services,
 //   - disables DeepCopy on read-only Node objects to avoid O(N_nodes) copies per reconcile.
 //
 // Optional CRD types (VolumeSnapshot and Gateway/SSH routes) are added dynamically by
@@ -64,10 +63,6 @@ func ManagerCacheOptions() cache.Options {
 			&corev1.Service{}: {
 				Label:     managedSelector,
 				Transform: TransformService,
-			},
-			&networkingv1.NetworkPolicy{}: {
-				Label:     managedSelector,
-				Transform: TransformNetworkPolicy,
 			},
 			&batchv1.Job{}: {
 				Label:     managedSelector,
@@ -326,12 +321,6 @@ func TransformService(obj any) (any, error) {
 	}
 	svc.Status = corev1.ServiceStatus{}
 	return svc, nil
-}
-
-// TransformNetworkPolicy strips ManagedFields and last-applied-configuration
-// from cached NetworkPolicy objects.
-func TransformNetworkPolicy(obj any) (any, error) {
-	return StripObjectMetadata(obj)
 }
 
 // TransformRoute strips ManagedFields, last-applied-configuration, and unused

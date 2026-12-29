@@ -45,7 +45,6 @@ func TestConfigKubernetesAccessValidation(t *testing.T) {
 		EnableKubernetesAccess:           true,
 		AllowedKubernetesServiceAccounts: []string{testAgentViewSA, testAgentRunnerSA},
 		KubernetesSARequiredLabel:        testMountableReq,
-		KubernetesAccessAPIServerCIDRs:   []string{"10.96.0.1/32"},
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("expected valid config, got %v", err)
@@ -66,10 +65,6 @@ func TestConfigKubernetesAccessValidation(t *testing.T) {
 		{
 			name: "invalid label format rejected",
 			cfg:  Config{InitImage: testK8sInitImg, KubernetesSARequiredLabel: "missing-equals"},
-		},
-		{
-			name: "invalid CIDR rejected",
-			cfg:  Config{InitImage: testK8sInitImg, KubernetesAccessAPIServerCIDRs: []string{"not-a-cidr"}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -202,17 +197,5 @@ func TestBuildPodKubernetesAccessFailClosedAndProjectedVolume(t *testing.T) {
 	merged := applyDevBoxTemplateDefaults(boxNoKA, &tpl.Spec.Defaults)
 	if merged.Spec.KubernetesAccess == nil || merged.Spec.KubernetesAccess.ServiceAccountName != testAgentViewSA {
 		t.Fatalf("expected template KubernetesAccess inheritance, got %+v", merged.Spec.KubernetesAccess)
-	}
-
-	// 6. Tenant NetworkPolicy adds API server egress rule only when KubernetesAccess is set.
-	cfgNetPol := Config{
-		EnableTenantNetworkPolicy:      true,
-		KubernetesAccessAPIServerCIDRs: []string{"10.96.0.1/32"},
-	}
-	npNoKA := tenantNetworkPolicy(boxNoKA, cfgNetPol)
-	npWithKA := tenantNetworkPolicy(box, cfgNetPol)
-	if len(npWithKA.Spec.Egress) != len(npNoKA.Spec.Egress)+1 {
-		t.Fatalf("expected 1 extra API server egress rule when kubernetesAccess is set (%d vs %d)",
-			len(npWithKA.Spec.Egress), len(npNoKA.Spec.Egress))
 	}
 }

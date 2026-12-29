@@ -44,7 +44,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -122,7 +121,7 @@ func drivePodTerminated(ns, podName string) {
 }
 
 var _ = Describe("Real-Binary Controller Restart Recovery, Leader Failover & Fault Injection E2E", func() {
-	It("should survive SIGKILL mid-outbox, recover from metering faults, and prune NetworkPolicy on opt-out", func() {
+	It("should survive SIGKILL mid-outbox and recover from metering faults", func() {
 		ns := "proc-meter-" + randSuffix()
 		createTestNS(ns, nil)
 		baseRef, _ := harness.regServer.seedBaseImage("public/base", harness.caPool)
@@ -149,7 +148,7 @@ var _ = Describe("Real-Binary Controller Restart Recovery, Leader Failover & Fau
 		}
 		Expect(harness.k8sClient.Create(harness.ctx, box)).To(Succeed())
 
-		By("verifying manager creates rootdisk PVC, Pod, and tenant NetworkPolicy")
+		By("verifying manager creates rootdisk PVC and Pod")
 		drivePVCBound(ns, boxName+"-rootdisk")
 		drivePodRunningReady(ns, boxName, "node-e2e-1")
 
@@ -159,35 +158,7 @@ var _ = Describe("Real-Binary Controller Restart Recovery, Leader Failover & Fau
 			g.Expect(cur.Status.Phase).To(Equal(devpilotv1alpha1.PhaseRunning))
 			g.Expect(cur.Status.ActiveSegment).NotTo(BeNil())
 			g.Expect(cur.Status.LastSegmentID).To(Equal(int64(1)))
-
-			var np networkingv1.NetworkPolicy
-			npKey := types.NamespacedName{Namespace: ns, Name: boxName + "-netpol"}
-			g.Expect(harness.k8sClient.Get(harness.ctx, npKey, &np)).To(Succeed())
 		}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
-
-		By("verifying namespace NetworkPolicy opt-out label prunes owned per-DevBox NetworkPolicy")
-		var nsObj corev1.Namespace
-		Expect(harness.k8sClient.Get(harness.ctx, types.NamespacedName{Name: ns}, &nsObj)).To(Succeed())
-		origNS := nsObj.DeepCopy()
-		if nsObj.Labels == nil {
-			nsObj.Labels = map[string]string{}
-		}
-		nsObj.Labels["netpol.scclabs.dev/external"] = testTrueValue
-		Expect(harness.k8sClient.Patch(harness.ctx, &nsObj, client.MergeFrom(origNS))).To(Succeed())
-
-		// Trigger reconcile by touching an annotation on the DevBox.
-		var curBox devpilotv1alpha1.DevBox
-		Expect(harness.k8sClient.Get(harness.ctx, types.NamespacedName{Namespace: ns, Name: boxName}, &curBox)).To(Succeed())
-		origBox := curBox.DeepCopy()
-		curBox.Annotations = map[string]string{"e2e/reconcile": "1"}
-		Expect(harness.k8sClient.Patch(harness.ctx, &curBox, client.MergeFrom(origBox))).To(Succeed())
-
-		Eventually(func() bool {
-			var np networkingv1.NetworkPolicy
-			return apierrors.IsNotFound(harness.k8sClient.Get(
-				harness.ctx, types.NamespacedName{Namespace: ns, Name: boxName + "-netpol"}, &np,
-			))
-		}, 20*time.Second, 250*time.Millisecond).Should(BeTrue())
 
 		By("injecting metering webhook failures (503 -> timeout -> disconnect) and stopping DevBox to queue pendingSegments")
 		harness.meteringServer.setMode("503")
@@ -196,8 +167,9 @@ var _ = Describe("Real-Binary Controller Restart Recovery, Leader Failover & Fau
 		// Ensure at least 1 second elapsed so segment duration > 0.
 		time.Sleep(1200 * time.Millisecond)
 
+		var curBox devpilotv1alpha1.DevBox
 		Expect(harness.k8sClient.Get(harness.ctx, types.NamespacedName{Namespace: ns, Name: boxName}, &curBox)).To(Succeed())
-		origBox = curBox.DeepCopy()
+		origBox := curBox.DeepCopy()
 		curBox.Spec.DesiredState = devpilotv1alpha1.DesiredStateStopped
 		Expect(harness.k8sClient.Patch(harness.ctx, &curBox, client.MergeFrom(origBox))).To(Succeed())
 

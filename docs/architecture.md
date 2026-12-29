@@ -5,7 +5,7 @@
 ```text
 DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1alpha1)        DevBoxCommit (devbox.scclabs.dev/v1alpha1)
                                           │ 开关机 / FinOps 定时&限长 / 抢占 / 诊断     │ 停机直读 (Stopped) / CSI 快照克隆 (Running)
-                                          │ Auto-Wake / NetworkPolicy / 计量段          ▼
+                                          │ Auto-Wake / 路由 / 计量段                   ▼
                                           ▼                                         ┌────────────── 隔离构建任务 (Commit Job) ──────────────┐
 ┌──────────────────── 算力节点 ────────────────────┐ │ 非特权 Pod (privileged: false，无 containerd.sock)     │
 │ overlay-nri (宿主机 NRI + OCI CreateContainer)    │ │  ├─ 只读挂载 rootdisk PVC 或快照恢复的临时 PVC          │
@@ -26,7 +26,7 @@ DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1al
 
 | 组件 / Reconciler | 职责 |
 | --- | --- |
-| `DevBoxReconciler` | 模板合并（`DevBoxTemplate`）、Pod、rootdisk/docker PVC、SSH HostKey Secret、共享 Service、可选租户 `NetworkPolicy`、北向路由（HTTP/gRPC/TCP/SSH）、计量段、FinOps（闲置/最长运行/定时/保留）、删除保护 Finalizer 与运行时诊断 |
+| `DevBoxReconciler` | 模板合并（`DevBoxTemplate`）、Pod、rootdisk/docker PVC、SSH HostKey Secret、共享 Service、北向路由（HTTP/gRPC/TCP/SSH）、计量段、FinOps（闲置/最长运行/定时/保留）、删除保护 Finalizer 与运行时诊断 |
 | `DevBoxCommitReconciler` | VolumeSnapshot、只读克隆 PVC、隔离构建 Job、可选 Rebase、凭证隔离 |
 | `DevBoxOperationReconciler` | 一次性运维操作（`Restart` / `ResetRootDisk` / `Rebase` / `RestoreRootDisk` / `Snapshot`） |
 | `ImagePrewarmReconciler` | 集群级 0-GPU 分批镜像预热与哨兵 Pod |
@@ -38,8 +38,8 @@ DevBoxTemplate (Cluster) ──defaults──▶ DevBox (devbox.scclabs.dev/v1al
 主要设计约束：
 
 - `upper/` 是相对于锁定基础镜像的增量层，因此基础镜像摘要首次启动即写入 `.meta/base-image.json` 并强校验；切换基础镜像必须走 `Rebase` 或 `ResetRootDisk`。通过 `DevBoxOperation` `type: Snapshot` 生成的快照会自动标注 `devbox.scclabs.dev/base-image` 与 `devbox.scclabs.dev/base-digest`，后续 `rootDisk.fromSnapshot` 克隆首次开机自动锁定该摘要，避免基础镜像 tag 漂移触发校验失败。
-- 开发机默认以容器内 `root` 运行（方便 `apt install`），也可通过 `spec.security` 指定非 root `runAsUser`/`runAsGroup`/`fsGroup`/`supplementalGroups` 由 `devbox-init` 对用户进程、生命周期钩子、SSH 与独立 `--sftp-server` 降权执行，并在降权场景自动施加 `PR_SET_NO_NEW_PRIVS` 防止通过 setuid/文件能力回升至 UID 0；安全边界靠 `privileged: false`、Pod 级 `seccompProfile: RuntimeDefault`、`capabilities.drop: ALL`（全程不含 `CAP_SYS_ADMIN` 与 `CAP_MKNOD`）、只读 `/run/devbox` + 独立可写 `/run/devbox-state`、`automountServiceAccountToken: false`、CRD/Webhook 禁配保留变量与越权容忍、可选租户 `NetworkPolicy` 与零 `hostPath` 共同保证。
-- 网关选择、保留期、默认/上限闲置时间、镜像仓库白名单、GPU/RDMA 映射与默认 StorageClass 属于集群策略，放在 Helm values / Manager flags 中，不进入 `DevBox` spec；`DevBox` 与 `workspace` 完全解耦，规格由标准 `corev1.ResourceRequirements` 表达。
+- 开发机默认以容器内 `root` 运行（方便 `apt install`），也可通过 `spec.security` 指定非 root `runAsUser`/`runAsGroup`/`fsGroup`/`supplementalGroups` 由 `devbox-init` 对用户进程、生命周期钩子、SSH 与独立 `--sftp-server` 降权执行，并在降权场景自动施加 `PR_SET_NO_NEW_PRIVS` 防止通过 setuid/文件能力回升至 UID 0；安全边界靠 `privileged: false`、Pod 级 `seccompProfile: RuntimeDefault`、`capabilities.drop: ALL`（全程不含 `CAP_SYS_ADMIN` 与 `CAP_MKNOD`）、只读 `/run/devbox` + 独立可写 `/run/devbox-state`、`automountServiceAccountToken: false`、CRD/Webhook 禁配保留变量与越权容忍及零 `hostPath` 共同保证。多租户网络隔离（`NetworkPolicy`）、租户成员 RBAC、集群级 Pod/NRI 准入策略、镜像仓库白名单与共享 HTTP `Gateway` 由平台层（如 `workspace`）统一提供。
+- 网关引用、保留期、默认/上限闲置时间、GPU/RDMA 映射与默认 StorageClass 属于集群策略，放在 Helm values / Manager flags 中，不进入 `DevBox` spec；`DevBox` 与 `workspace` 完全解耦，规格由标准 `corev1.ResourceRequirements` 表达。
 
 ## 持久化原理
 

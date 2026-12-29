@@ -28,7 +28,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,7 +51,6 @@ const (
 	deepReviewUserPull    = "deep-review-user-pull"
 	deepReviewAllowedRepo = "cr.deep.example.com:7443/{namespace}/"
 	deepReviewAppImage    = "cr.deep.example.com:7443/deep-review-ns/deep-review-box:v1"
-	deepReviewWakeSvc     = "deep-review-wake-svc"
 )
 
 type countingMeteringSink struct {
@@ -578,12 +576,12 @@ func TestWakeServerStoppingCooldownAndTemplatePortHostIndex(t *testing.T) {
 	}
 }
 
-func TestCommitBuildNetPolAndNamespaceSecretCACleanup(t *testing.T) {
+func TestCommitNamespaceSecretCACleanup(t *testing.T) {
 	t.Parallel()
 	scheme := newOverhaulScheme(t)
 	commit := &devpilotv1alpha1.DevBoxCommit{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "commit-netpol-1",
+			Name:      "commit-ca-cleanup-1",
 			Namespace: overhaulNS,
 			UID:       types.UID("uid-commit-1"),
 		},
@@ -627,25 +625,9 @@ func TestCommitBuildNetPolAndNamespaceSecretCACleanup(t *testing.T) {
 		APIReader: cli,
 		Scheme:    scheme,
 		Config: Config{
-			EnableTenantNetworkPolicy: true,
-			CommitPushAuthMode:        CommitPushAuthModeNamespaceSecret,
-			CommitRegistryCAFile:      "/etc/devbox-commit-ca/ca.crt",
+			CommitPushAuthMode:   CommitPushAuthModeNamespaceSecret,
+			CommitRegistryCAFile: "/etc/devbox-commit-ca/ca.crt",
 		},
-	}
-
-	if err := cr.ensureCommitNetworkPolicy(context.Background(), commit); err != nil {
-		t.Fatalf("ensureCommitNetworkPolicy: %v", err)
-	}
-	var np networkingv1.NetworkPolicy
-	if err := cli.Get(context.Background(), types.NamespacedName{
-		Namespace: overhaulNS,
-		Name:      commitNetworkPolicyName(commit),
-	}, &np); err != nil {
-		t.Fatalf("expected commit build NetworkPolicy to be created: %v", err)
-	}
-	if np.Spec.PodSelector.MatchLabels[CommitJobLabel] != boundedCommitLabelValue(commit.Name) ||
-		len(np.Spec.Ingress) != 0 {
-		t.Fatalf("unexpected commit build NetworkPolicy spec: %+v", np.Spec)
 	}
 
 	// releaseCommitAuthSecret must clean up the copied CA Secret even in namespace-secret mode.
@@ -658,7 +640,7 @@ func TestCommitBuildNetPolAndNamespaceSecretCACleanup(t *testing.T) {
 	}
 }
 
-func TestDiagnosticsPoolVerifiesPodUIDAndWakeServiceNamespaceNetPol(t *testing.T) {
+func TestDiagnosticsPoolVerifiesPodUID(t *testing.T) {
 	t.Parallel()
 	scheme := newOverhaulScheme(t)
 	box := &devpilotv1alpha1.DevBox{
@@ -717,17 +699,5 @@ func TestDiagnosticsPoolVerifiesPodUIDAndWakeServiceNamespaceNetPol(t *testing.T
 	if after.Status.Diagnostics != nil {
 		raw, _ := json.Marshal(after.Status.Diagnostics)
 		t.Fatalf("stale Pod UID probe wrote diagnostics onto reincarnated Pod: %s", string(raw))
-	}
-
-	// Gateway namespace fallback for auto-wake NetworkPolicy uses WakeServiceNamespace when HTTP/SSH gateways are unset.
-	gwNS := resolveTenantNetPolGatewayNamespaces(Config{
-		WakeBindAddress:      ":8082",
-		WakeServiceName:      deepReviewWakeSvc,
-		WakeServicePort:      8082,
-		WakeServiceNamespace: "custom-operator-ns",
-		PrewarmNamespace:     "other-ns",
-	})
-	if !slices.Equal(gwNS, []string{"custom-operator-ns"}) {
-		t.Fatalf("resolveTenantNetPolGatewayNamespaces = %v, want [custom-operator-ns]", gwNS)
 	}
 }

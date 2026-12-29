@@ -122,63 +122,54 @@ type managerFlags struct {
 	wakeServiceNamespace            string
 	wakeServicePort                 int
 
-	defaultIdleShutdownMinutes          int
-	maxIdleShutdownMinutes              int
-	allowedImageRegistries              string
-	allowedInternalRegistries           string
-	registryMirrors                     string
-	enableTenantNetworkPolicy           bool
-	tenantNetPolGatewayNamespaces       string
-	tenantNetPolGatewayPodSelector      string
-	tenantNetPolBlockedCIDRs            string
-	tenantNetPolAllowedInternal         string
-	tenantNetPolAllowedEgressNamespaces string
-	tenantNetPolSkipNamespaceLabelKeys  string
-	allowedPodLabels                    string
-	instanceTypeLabel                   string
-	gpuResources                        string
-	enableRDMA                          bool
-	rdmaResources                       string
-	rdmaAllowedNetworks                 string
-	diagnosticsInterval                 time.Duration
-	pingGroupRange                      string
-	enableDocker                        bool
-	dockerStorageLimit                  string
-	dockerNodeSelector                  string
-	enableResourceView                  bool
-	enableKubernetesAccess              bool
-	allowedKubernetesServiceAccounts    string
-	kubernetesSARequiredLabel           string
-	kubernetesAccessAPIServerCIDRs      string
-	rootDiskAccessMode                  string
-	commitPushAuthMode                  string
-	commitSystemCredentialsFile         string
-	commitRegistryCAFile                string
-	commitPullSecret                    string
-	commitTokenExchangePublicPrefixes   string
-	commitAllowedRepositories           string
-	commitCPURequest                    string
-	commitCPULimit                      string
-	commitMemoryRequest                 string
-	commitMemoryLimit                   string
-	commitScratchSizeLimit              string
-	commitOptimizeCPURequest            string
-	commitOptimizeCPULimit              string
-	commitOptimizeMemoryRequest         string
-	commitOptimizeMemoryLimit           string
-	commitOptimizeScratchSizeLimit      string
-	meteringSink                        string
-	meteringCluster                     string
-	meteringWebhookURL                  string
-	meteringWebhookTokenFile            string
-	meteringWebhookHMACSecret           string
-	meteringWebhookTimeout              time.Duration
-	meteringWorkers                     int
-	meteringPendingMax                  int
-	meteringLegacySegmentsMax           int
-	kubeAPIQPS                          float64
-	kubeAPIBurst                        int
-	maxConcurrentReconciles             int
+	defaultIdleShutdownMinutes        int
+	maxIdleShutdownMinutes            int
+	allowedInternalRegistries         string
+	registryMirrors                   string
+	allowedPodLabels                  string
+	instanceTypeLabel                 string
+	gpuResources                      string
+	enableRDMA                        bool
+	rdmaResources                     string
+	rdmaAllowedNetworks               string
+	diagnosticsInterval               time.Duration
+	pingGroupRange                    string
+	enableDocker                      bool
+	dockerStorageLimit                string
+	dockerNodeSelector                string
+	enableResourceView                bool
+	enableKubernetesAccess            bool
+	allowedKubernetesServiceAccounts  string
+	kubernetesSARequiredLabel         string
+	rootDiskAccessMode                string
+	commitPushAuthMode                string
+	commitSystemCredentialsFile       string
+	commitRegistryCAFile              string
+	commitPullSecret                  string
+	commitTokenExchangePublicPrefixes string
+	commitAllowedRepositories         string
+	commitCPURequest                  string
+	commitCPULimit                    string
+	commitMemoryRequest               string
+	commitMemoryLimit                 string
+	commitScratchSizeLimit            string
+	commitOptimizeCPURequest          string
+	commitOptimizeCPULimit            string
+	commitOptimizeMemoryRequest       string
+	commitOptimizeMemoryLimit         string
+	commitOptimizeScratchSizeLimit    string
+	meteringSink                      string
+	meteringCluster                   string
+	meteringWebhookURL                string
+	meteringWebhookTokenFile          string
+	meteringWebhookHMACSecret         string
+	meteringWebhookTimeout            time.Duration
+	meteringWorkers                   int
+	meteringPendingMax                int
+	meteringLegacySegmentsMax         int
+	kubeAPIQPS                        float64
+	kubeAPIBurst                      int
+	maxConcurrentReconciles           int
 }
 
 func (f *managerFlags) bind(fs *flag.FlagSet) {
@@ -380,9 +371,6 @@ func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
 			"spec.lifecycle.idleShutdownMinutes is omitted. 0 disables.")
 	fs.IntVar(&f.maxIdleShutdownMinutes, "max-idle-shutdown-minutes", 0,
 		"Cluster-wide maximum allowed spec.lifecycle.idleShutdownMinutes. 0 disables the cap.")
-	fs.StringVar(&f.allowedImageRegistries, "allowed-image-registries", "",
-		"Optional comma-separated allowed registry hosts or repository prefixes for DevBox "+
-			"base images (e.g. nvcr.io,ghcr.io/scclabs/). Empty permits any registry.")
 	fs.StringVar(&f.allowedInternalRegistries, "allowed-internal-registries", "",
 		"Optional comma-separated internal registry host patterns (e.g. registry.devbox.svc:5000,*.corp.internal) "+
 			"permitted to resolve to private IPs or cluster-internal DNS during manifest inspection.")
@@ -390,25 +378,6 @@ func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
 		"Optional comma-separated upstream registry mirror mappings (<host>=<mirror>, e.g. "+
 			"docker.io=cr.example.com/proxy/docker.io,nvcr.io=cr.example.com/proxy/nvcr.io) for transparent "+
 			"pull-through caching and same-registry commit blob mounting.")
-	fs.BoolVar(&f.enableTenantNetworkPolicy, "enable-tenant-network-policy", false,
-		"Manage a tenant isolation NetworkPolicy for each DevBox workload Pod and isolated build namespace.")
-	fs.StringVar(&f.tenantNetPolGatewayNamespaces, "tenant-netpol-gateway-namespaces", "",
-		"Optional comma-separated namespaces permitted to reach DevBox access ports under tenant NetworkPolicy. "+
-			"Empty auto-derives namespaces from configured gateways.")
-	fs.StringVar(&f.tenantNetPolGatewayPodSelector, "tenant-netpol-gateway-pod-selector", "",
-		"Optional pod label selector (key=value[,key=value...]) narrowing gateway Ingress peers "+
-			"in tenant NetworkPolicies.")
-	fs.StringVar(&f.tenantNetPolBlockedCIDRs, "tenant-netpol-blocked-cidrs", "",
-		"Optional comma-separated IPv4/IPv6 CIDR blocks additionally excluded from tenant NetworkPolicy egress.")
-	fs.StringVar(&f.tenantNetPolAllowedInternal, "tenant-netpol-allowed-internal-cidrs", "",
-		"Optional comma-separated internal IPv4/IPv6 CIDR blocks explicitly permitted in tenant NetworkPolicy egress.")
-	fs.StringVar(&f.tenantNetPolAllowedEgressNamespaces, "tenant-netpol-allowed-egress-namespaces", "",
-		"Optional comma-separated cluster namespaces explicitly permitted in tenant NetworkPolicy egress "+
-			"(e.g. ingress-nginx,harbor).")
-	fs.StringVar(&f.tenantNetPolSkipNamespaceLabelKeys, "tenant-netpol-skip-namespace-label-keys", "",
-		"Optional comma-separated Namespace label keys indicating an external network policy controller "+
-			"manages tenant isolation; DevBox skips creating (and removes any owned) per-DevBox NetworkPolicy "+
-			"in namespaces carrying any listed key.")
 	fs.StringVar(&f.allowedPodLabels, "allowed-pod-labels", "",
 		"Optional comma-separated DevBox label keys permitted to propagate onto workload Pods "+
 			"(e.g. kueue.x-k8s.io/queue-name). Empty propagates only the instance-type label.")
@@ -448,9 +417,6 @@ func (f *managerFlags) bindRuntimeAndHardeningFlags(fs *flag.FlagSet) {
 			"DevBox spec.kubernetesAccess.serviceAccountName.")
 	fs.StringVar(&f.kubernetesSARequiredLabel, "kubernetes-sa-required-label", "",
 		"Optional key=value label required on the target ServiceAccount when spec.kubernetesAccess is enabled.")
-	fs.StringVar(&f.kubernetesAccessAPIServerCIDRs, "kubernetes-access-apiserver-cidrs", "",
-		"Optional comma-separated API server CIDR blocks allowed on TCP 443/6443 in "+
-			"operator-managed tenant NetworkPolicies when spec.kubernetesAccess is enabled.")
 	fs.StringVar(&f.meteringSink, "metering-sink", metering.SinkNone,
 		"External metering sink for closed usage segments: none (default), webhook, or event.")
 	fs.StringVar(&f.meteringCluster, "metering-cluster", "",
@@ -510,10 +476,6 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 	if err != nil {
 		return controller.Config{}, fmt.Errorf("parse --docker-node-selector: %w", err)
 	}
-	parsedGatewayPodSelector, err := controller.ParseNodeSelector(f.tenantNetPolGatewayPodSelector)
-	if err != nil {
-		return controller.Config{}, fmt.Errorf("parse --tenant-netpol-gateway-pod-selector: %w", err)
-	}
 	parsedGPUResources, err := controller.ParseGPUResources(f.gpuResources)
 	if err != nil {
 		return controller.Config{}, fmt.Errorf("parse --gpu-resources: %w", err)
@@ -525,103 +487,94 @@ func (f *managerFlags) buildOperatorConfig() (controller.Config, error) {
 
 	retentionDays := int32(f.retentionDaysAfterStop)
 	cfg := controller.Config{
-		InitImage:                           f.initImage,
-		CommitImage:                         f.commitImage,
-		RegistrySecret:                      f.registrySecret,
-		DefaultRootDiskStorageClass:         f.defaultRootDiskStorageClass,
-		DefaultSnapshotClasses:              snapshotClasses,
-		RetentionReclaim:                    f.retentionReclaim,
-		RetentionTrashLabel:                 f.retentionTrashLabel,
-		RetentionDaysAfterStop:              &retentionDays,
-		PrewarmNamespace:                    f.prewarmNamespace,
-		AutoPrewarmEnabled:                  f.autoPrewarmEnabled,
-		AutoPrewarmMirrorOnly:               new(f.autoPrewarmMirrorOnly),
-		AutoPrewarmMinSizeBytes:             autoPrewarmMinSizeBytes,
-		AutoPrewarmMaxImages:                f.autoPrewarmMaxImages,
-		AutoPrewarmMaxConcurrency:           int32(f.autoPrewarmMaxConcurrency),
-		AutoPrewarmTTLHours:                 int32(f.autoPrewarmTTLHours),
-		AutoPrewarmNodeSelector:             parsedAutoPrewarmNodeSelector,
-		AutoPrewarmTolerations:              parsedAutoPrewarmTolerations,
-		PrepullThresholdBytes:               prepullThresholdBytes,
-		FreezeCSIDrivers:                    controller.ParseCSIDriverList(f.freezeCSIDrivers),
-		TargetArch:                          f.targetArch,
-		AccessDomain:                        f.accessDomain,
-		AccessScheme:                        f.accessScheme,
-		AccessPublicPort:                    f.accessPublicPort,
-		AccessSSHHost:                       f.accessSSHHost,
-		AccessHTTPGateway:                   gatewayRefs[0],
-		AccessHTTPSection:                   f.accessHTTPSection,
-		AccessSSHGateway:                    gatewayRefs[1],
-		AccessSSHSection:                    f.accessSSHSection,
-		SSHGatewayTrustedKeys:               trustedKeysRef,
-		SSHGatewayTrustedKeysKind:           trustedKeysKind,
-		AccessTCPGateway:                    gatewayRefs[2],
-		AccessTCPSection:                    f.accessTCPSection,
-		AccessTCPHost:                       f.accessTCPHost,
-		AccessTCPPublicPort:                 f.accessTCPPublicPort,
-		WakeBindAddress:                     f.wakeBindAddress,
-		WakeAuthToken:                       resolveWakeAuthToken(f.wakeAuthToken),
-		WakeAuthTokenNamespaces:             controller.ParseStringList(f.wakeAuthTokenNamespaces),
-		WakeScopedTokensSecretName:          strings.TrimSpace(f.wakeScopedTokensSecretName),
-		WakeScopedTokensSecretNamespace:     resolveWakeServiceNamespace(f.wakeScopedTokensSecretNamespace),
-		WakeServiceName:                     strings.TrimSpace(f.wakeServiceName),
-		WakeServiceNamespace:                resolveWakeServiceNamespace(f.wakeServiceNamespace),
-		WakeServicePort:                     int32(f.wakeServicePort),
-		DefaultIdleShutdownMinutes:          int32(f.defaultIdleShutdownMinutes),
-		MaxIdleShutdownMinutes:              int32(f.maxIdleShutdownMinutes),
-		AllowedImageRegistries:              controller.ParseStringList(f.allowedImageRegistries),
-		AllowedInternalRegistries:           controller.ParseStringList(f.allowedInternalRegistries),
-		RegistryMirrors:                     parsedRegistryMirrors,
-		EnableTenantNetworkPolicy:           f.enableTenantNetworkPolicy,
-		TenantNetPolGatewayNamespaces:       controller.ParseStringList(f.tenantNetPolGatewayNamespaces),
-		TenantNetPolGatewayPodSelector:      parsedGatewayPodSelector,
-		TenantNetPolBlockedCIDRs:            controller.ParseStringList(f.tenantNetPolBlockedCIDRs),
-		TenantNetPolAllowedInternalCIDRs:    controller.ParseStringList(f.tenantNetPolAllowedInternal),
-		TenantNetPolAllowedEgressNamespaces: controller.ParseStringList(f.tenantNetPolAllowedEgressNamespaces),
-		TenantNetPolSkipNamespaceLabelKeys:  controller.ParseStringList(f.tenantNetPolSkipNamespaceLabelKeys),
-		AllowedPodLabels:                    controller.ParseStringList(f.allowedPodLabels),
-		InstanceTypeLabel:                   f.instanceTypeLabel,
-		GPUResources:                        parsedGPUResources,
-		EnableRDMA:                          f.enableRDMA,
-		RDMAResources:                       controller.ParseResourceNameList(f.rdmaResources),
-		RDMAAllowedNetworks:                 controller.ParseStringList(f.rdmaAllowedNetworks),
-		DiagnosticsInterval:                 f.diagnosticsInterval,
-		PingGroupRange:                      &parsedPingGroupRange,
-		EnableDocker:                        f.enableDocker,
-		DockerStorageLimit:                  f.dockerStorageLimit,
-		DockerNodeSelector:                  parsedDockerNodeSelector,
-		EnableResourceView:                  f.enableResourceView,
-		EnableKubernetesAccess:              f.enableKubernetesAccess,
-		AllowedKubernetesServiceAccounts:    controller.ParseStringList(f.allowedKubernetesServiceAccounts),
-		KubernetesSARequiredLabel:           strings.TrimSpace(f.kubernetesSARequiredLabel),
-		KubernetesAccessAPIServerCIDRs:      controller.ParseStringList(f.kubernetesAccessAPIServerCIDRs),
-		RootDiskAccessMode:                  corev1.PersistentVolumeAccessMode(f.rootDiskAccessMode),
-		CommitPushAuthMode:                  strings.ToLower(strings.TrimSpace(f.commitPushAuthMode)),
-		CommitSystemCredentialsFile:         strings.TrimSpace(f.commitSystemCredentialsFile),
-		CommitRegistryCAFile:                strings.TrimSpace(f.commitRegistryCAFile),
-		CommitPullSecret:                    strings.TrimSpace(f.commitPullSecret),
-		CommitTokenExchangePublicPrefixes:   controller.ParseStringList(f.commitTokenExchangePublicPrefixes),
-		CommitAllowedRepositories:           controller.ParseStringList(f.commitAllowedRepositories),
-		CommitCPURequest:                    f.commitCPURequest,
-		CommitCPULimit:                      f.commitCPULimit,
-		CommitMemoryRequest:                 f.commitMemoryRequest,
-		CommitMemoryLimit:                   f.commitMemoryLimit,
-		CommitScratchSizeLimit:              f.commitScratchSizeLimit,
-		CommitOptimizeCPURequest:            f.commitOptimizeCPURequest,
-		CommitOptimizeCPULimit:              f.commitOptimizeCPULimit,
-		CommitOptimizeMemoryRequest:         f.commitOptimizeMemoryRequest,
-		CommitOptimizeMemoryLimit:           f.commitOptimizeMemoryLimit,
-		CommitOptimizeScratchSizeLimit:      f.commitOptimizeScratchSizeLimit,
-		MeteringSink:                        strings.ToLower(strings.TrimSpace(f.meteringSink)),
-		MeteringCluster:                     strings.TrimSpace(f.meteringCluster),
-		MeteringWebhookURL:                  strings.TrimSpace(f.meteringWebhookURL),
-		MeteringWebhookToken:                strings.TrimSpace(os.Getenv("DEVBOX_METERING_WEBHOOK_TOKEN")),
-		MeteringWebhookTokenFile:            strings.TrimSpace(f.meteringWebhookTokenFile),
-		MeteringWebhookHMACSecret:           resolveMeteringHMACSecret(f.meteringWebhookHMACSecret),
-		MeteringWebhookTimeout:              f.meteringWebhookTimeout,
-		MeteringWorkers:                     f.meteringWorkers,
-		MeteringPendingMax:                  f.meteringPendingMax,
-		MeteringLegacySegmentsMax:           new(f.meteringLegacySegmentsMax),
+		InitImage:                         f.initImage,
+		CommitImage:                       f.commitImage,
+		RegistrySecret:                    f.registrySecret,
+		DefaultRootDiskStorageClass:       f.defaultRootDiskStorageClass,
+		DefaultSnapshotClasses:            snapshotClasses,
+		RetentionReclaim:                  f.retentionReclaim,
+		RetentionTrashLabel:               f.retentionTrashLabel,
+		RetentionDaysAfterStop:            &retentionDays,
+		PrewarmNamespace:                  f.prewarmNamespace,
+		AutoPrewarmEnabled:                f.autoPrewarmEnabled,
+		AutoPrewarmMirrorOnly:             new(f.autoPrewarmMirrorOnly),
+		AutoPrewarmMinSizeBytes:           autoPrewarmMinSizeBytes,
+		AutoPrewarmMaxImages:              f.autoPrewarmMaxImages,
+		AutoPrewarmMaxConcurrency:         int32(f.autoPrewarmMaxConcurrency),
+		AutoPrewarmTTLHours:               int32(f.autoPrewarmTTLHours),
+		AutoPrewarmNodeSelector:           parsedAutoPrewarmNodeSelector,
+		AutoPrewarmTolerations:            parsedAutoPrewarmTolerations,
+		PrepullThresholdBytes:             prepullThresholdBytes,
+		FreezeCSIDrivers:                  controller.ParseCSIDriverList(f.freezeCSIDrivers),
+		TargetArch:                        f.targetArch,
+		AccessDomain:                      f.accessDomain,
+		AccessScheme:                      f.accessScheme,
+		AccessPublicPort:                  f.accessPublicPort,
+		AccessSSHHost:                     f.accessSSHHost,
+		AccessHTTPGateway:                 gatewayRefs[0],
+		AccessHTTPSection:                 f.accessHTTPSection,
+		AccessSSHGateway:                  gatewayRefs[1],
+		AccessSSHSection:                  f.accessSSHSection,
+		SSHGatewayTrustedKeys:             trustedKeysRef,
+		SSHGatewayTrustedKeysKind:         trustedKeysKind,
+		AccessTCPGateway:                  gatewayRefs[2],
+		AccessTCPSection:                  f.accessTCPSection,
+		AccessTCPHost:                     f.accessTCPHost,
+		AccessTCPPublicPort:               f.accessTCPPublicPort,
+		WakeBindAddress:                   f.wakeBindAddress,
+		WakeAuthToken:                     resolveWakeAuthToken(f.wakeAuthToken),
+		WakeAuthTokenNamespaces:           controller.ParseStringList(f.wakeAuthTokenNamespaces),
+		WakeScopedTokensSecretName:        strings.TrimSpace(f.wakeScopedTokensSecretName),
+		WakeScopedTokensSecretNamespace:   resolveWakeServiceNamespace(f.wakeScopedTokensSecretNamespace),
+		WakeServiceName:                   strings.TrimSpace(f.wakeServiceName),
+		WakeServiceNamespace:              resolveWakeServiceNamespace(f.wakeServiceNamespace),
+		WakeServicePort:                   int32(f.wakeServicePort),
+		DefaultIdleShutdownMinutes:        int32(f.defaultIdleShutdownMinutes),
+		MaxIdleShutdownMinutes:            int32(f.maxIdleShutdownMinutes),
+		AllowedInternalRegistries:         controller.ParseStringList(f.allowedInternalRegistries),
+		RegistryMirrors:                   parsedRegistryMirrors,
+		AllowedPodLabels:                  controller.ParseStringList(f.allowedPodLabels),
+		InstanceTypeLabel:                 f.instanceTypeLabel,
+		GPUResources:                      parsedGPUResources,
+		EnableRDMA:                        f.enableRDMA,
+		RDMAResources:                     controller.ParseResourceNameList(f.rdmaResources),
+		RDMAAllowedNetworks:               controller.ParseStringList(f.rdmaAllowedNetworks),
+		DiagnosticsInterval:               f.diagnosticsInterval,
+		PingGroupRange:                    &parsedPingGroupRange,
+		EnableDocker:                      f.enableDocker,
+		DockerStorageLimit:                f.dockerStorageLimit,
+		DockerNodeSelector:                parsedDockerNodeSelector,
+		EnableResourceView:                f.enableResourceView,
+		EnableKubernetesAccess:            f.enableKubernetesAccess,
+		AllowedKubernetesServiceAccounts:  controller.ParseStringList(f.allowedKubernetesServiceAccounts),
+		KubernetesSARequiredLabel:         strings.TrimSpace(f.kubernetesSARequiredLabel),
+		RootDiskAccessMode:                corev1.PersistentVolumeAccessMode(f.rootDiskAccessMode),
+		CommitPushAuthMode:                strings.ToLower(strings.TrimSpace(f.commitPushAuthMode)),
+		CommitSystemCredentialsFile:       strings.TrimSpace(f.commitSystemCredentialsFile),
+		CommitRegistryCAFile:              strings.TrimSpace(f.commitRegistryCAFile),
+		CommitPullSecret:                  strings.TrimSpace(f.commitPullSecret),
+		CommitTokenExchangePublicPrefixes: controller.ParseStringList(f.commitTokenExchangePublicPrefixes),
+		CommitAllowedRepositories:         controller.ParseStringList(f.commitAllowedRepositories),
+		CommitCPURequest:                  f.commitCPURequest,
+		CommitCPULimit:                    f.commitCPULimit,
+		CommitMemoryRequest:               f.commitMemoryRequest,
+		CommitMemoryLimit:                 f.commitMemoryLimit,
+		CommitScratchSizeLimit:            f.commitScratchSizeLimit,
+		CommitOptimizeCPURequest:          f.commitOptimizeCPURequest,
+		CommitOptimizeCPULimit:            f.commitOptimizeCPULimit,
+		CommitOptimizeMemoryRequest:       f.commitOptimizeMemoryRequest,
+		CommitOptimizeMemoryLimit:         f.commitOptimizeMemoryLimit,
+		CommitOptimizeScratchSizeLimit:    f.commitOptimizeScratchSizeLimit,
+		MeteringSink:                      strings.ToLower(strings.TrimSpace(f.meteringSink)),
+		MeteringCluster:                   strings.TrimSpace(f.meteringCluster),
+		MeteringWebhookURL:                strings.TrimSpace(f.meteringWebhookURL),
+		MeteringWebhookToken:              strings.TrimSpace(os.Getenv("DEVBOX_METERING_WEBHOOK_TOKEN")),
+		MeteringWebhookTokenFile:          strings.TrimSpace(f.meteringWebhookTokenFile),
+		MeteringWebhookHMACSecret:         resolveMeteringHMACSecret(f.meteringWebhookHMACSecret),
+		MeteringWebhookTimeout:            f.meteringWebhookTimeout,
+		MeteringWorkers:                   f.meteringWorkers,
+		MeteringPendingMax:                f.meteringPendingMax,
+		MeteringLegacySegmentsMax:         new(f.meteringLegacySegmentsMax),
 	}
 	if err := cfg.Validate(); err != nil {
 		return controller.Config{}, fmt.Errorf("validate operator configuration: %w", err)
@@ -696,7 +649,6 @@ func logOperatorConfig(cfg controller.Config) {
 		"wakeRouteBackend", cfg.WakeRouteBackendEnabled(),
 		"defaultIdleShutdownMinutes", cfg.DefaultIdleShutdownMinutes,
 		"maxIdleShutdownMinutes", cfg.MaxIdleShutdownMinutes,
-		"enableTenantNetworkPolicy", cfg.EnableTenantNetworkPolicy,
 		"instanceTypeLabel", cfg.EffectiveInstanceTypeLabel(),
 		"gpuResources", cfg.GPUResourcesMapping(),
 		"enableRDMA", cfg.EnableRDMA,
@@ -712,12 +664,6 @@ func logOperatorConfig(cfg controller.Config) {
 		"meteringCluster", cfg.MeteringCluster,
 		"meteringPendingMax", cfg.EffectiveMeteringPendingMax(),
 		"meteringLegacySegmentsMax", cfg.EffectiveMeteringLegacySegmentsMax())
-	if cfg.EnableDocker && cfg.EnableTenantNetworkPolicy && len(cfg.RegistryMirrors) > 0 &&
-		len(cfg.TenantNetPolAllowedInternalCIDRs) == 0 && len(cfg.TenantNetPolAllowedEgressNamespaces) == 0 {
-		setupLog.Info("Detected Docker and tenant NetworkPolicy with registryMirrors but no internal egress allowlist",
-			"registryMirrors", cfg.RegistryMirrorsMapping(),
-			"hint", "configure allowedInternalCIDRs or allowedEgressNamespaces for in-DevBox mirror pulls")
-	}
 }
 
 func resolveMeteringHMACSecret(flagVal string) string {
@@ -894,7 +840,6 @@ func registerControllers(
 	}
 	if enableWebhooks {
 		webhookOpts := webhookv1alpha1.WebhookOptions{
-			AllowedImageRegistries:           cfg.AllowedImageRegistries,
 			DefaultIdleShutdownMinutes:       cfg.DefaultIdleShutdownMinutes,
 			MaxIdleShutdownMinutes:           cfg.MaxIdleShutdownMinutes,
 			RegistrySecret:                   cfg.RegistrySecret,

@@ -20,7 +20,7 @@
 | `displayName` | string，≤128 | — | 控制台展示名 |
 | `templateRef.name` | string，1–253 | — | 引用集群级 `DevBoxTemplate`，以模板 `defaults` 填充本对象省略字段（显式字段始终优先） |
 | `desiredState` | `Running` \| `Stopped` | `Running` | 声明式开关机。闲置超时、最长运行限制、定时停机与抢占也会由控制器以独立 fieldManager（`devbox-lifecycle`）改写为 `Stopped`；定时开机与 Auto-Wake 改写为 `Running` |
-| `image` | string | — | 基础镜像（当设置了 `templateRef.name` 且模板提供 `defaults.image` 时可省略）。首次启动把解析出的不可变摘要写入 `status.activeImageDigest`；若集群配置了 `--allowed-image-registries`，须满足仓库白名单 |
+| `image` | string | — | 基础镜像（当设置了 `templateRef.name` 且模板提供 `defaults.image` 时可省略）。首次启动把解析出的不可变摘要写入 `status.activeImageDigest` |
 | `imagePullSecrets` | []LocalObjectReference，≤16 | — | 同命名空间拉取凭证；名称非空且禁止引用受管 `*-hostkey`、`*-registry`、`*-auth`、`devbox-commit-*` 及 `--devbox-registry-secret` / `--commit-pull-secret` Secret |
 | `command` / `args` | []string，≤64 / ≤128 | — | 覆盖镜像 ENTRYPOINT/CMD；无常驻命令时兜底 `sleep infinity` |
 | `workingDir` | string，≤512 | — | 主容器进程、生命周期钩子与交互式 SSH/SFTP 会话的默认工作目录；须为规范化绝对路径 |
@@ -173,13 +173,13 @@
 | --- | --- | --- |
 | `Restart` | `desiredState: Running` 且阶段为 `Running` / `Failed` | 删除并重建 Pod，根盘完整保留；存在 `status.pendingRebaseImage` 时一并完成 Rebase |
 | `ResetRootDisk` | 阶段为 `Stopped` / `Failed` | 永久删除 `<name>-rootdisk` PVC 及任何持久化 `<name>-docker` 数据盘 PVC，清空 `activeImageDigest`、`lastNodeName`、`pendingRebaseImage` 与运行时诊断状态；下次开机按当前 `spec.image` 重建全新卷 |
-| `Rebase` | 无（受 `--allowed-image-registries` 校验） | 把 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动清空 `upper/` 并切换底座；运行中的 DevBox 立即重建 Pod |
+| `Rebase` | 无（校验 `targetImage` 语法） | 把 `status.pendingRebaseImage` 设为 `targetImage`（省略时为当前 `spec.image`），下次启动清空 `upper/` 并切换底座；运行中的 DevBox 立即重建 Pod |
 | `RestoreRootDisk` | 阶段为 `Stopped` / `Failed` | 校验同命名空间 `snapshotName` `VolumeSnapshot` 就绪后，删除旧 `<name>-rootdisk` PVC 并以该快照为 `DataSource` 原名重建根盘实现秒级回滚 |
 | `Snapshot` | `OfflineOnly` 要求已停机；`Sync`/`Freeze` 支持在线 | 在线时先执行 `devbox-init --sync`（`Freeze` 需驱动在 `--freeze-csi-drivers` 中），创建独立 `VolumeSnapshot`（省略 `snapshotName` 时生成 `<devbox>-snap-<op>` 并写入 `status.snapshotName`），并附加 `devbox.scclabs.dev/base-image` 与 `devbox.scclabs.dev/base-digest` 注解以便 CoW 克隆防漂移；快照不挂 `OwnerReference`，不会随 `ttlSecondsAfterFinished` 被级联删除 |
 
 - `spec` 字段：`devBoxName`（必填）、`type`（必填）、`targetImage`（仅允许 `type: Rebase`）、`snapshotName`（`RestoreRootDisk` 必填、`Snapshot` 可选、其余禁止）、`consistency`（`Sync` | `Freeze` | `OfflineOnly`，控制器默认 `Sync`，仅允许 `type: Snapshot`）、`ttlSecondsAfterFinished`（`*int32`，`>= 0`）；同一 DevBox 上的操作按创建顺序串行执行（`Running` / `Pending`）。
 - `status` 字段：`observedGeneration`、`phase`（`Pending` / `Running` / `Succeeded` / `Failed`）、`message`、`snapshotName`、`startTime`、`completionTime`、`conditions[]`。
-- 前置条件不满足时直接进入 `Failed`（`DevBoxNotRunning` / `DevBoxNotStopped` / `DevBoxNotFound` / `SnapshotClassUnavailable` / `SnapshotAlreadyExists` / `FreezeUnsupported` / `ImageRegistryForbidden`），不污染 `DevBox.status.phase`。
+- 前置条件不满足时直接进入 `Failed`（`DevBoxNotRunning` / `DevBoxNotStopped` / `DevBoxNotFound` / `SnapshotClassUnavailable` / `SnapshotAlreadyExists` / `FreezeUnsupported` / `InvalidImageName`），不污染 `DevBox.status.phase`。
 
 ```yaml
 apiVersion: devbox.scclabs.dev/v1alpha1
@@ -232,9 +232,9 @@ CEL 规则（始终生效）：
 Admission Webhook 额外执行（由 Helm Chart `webhook.enabled: true` 一键部署，同时注册 `DevBox` 与 `DevBoxTemplate` 准入配置）：
 
 1. **DevBox Mutating（Defaulter）**：补齐默认 `desiredState`、`prepull`、`rootDisk.size`、`docker.dataDisk.size`（引用 `templateRef` 时保留零值以便继承模板）、端口默认 `protocol: HTTP` / `visibility: Private`，并在未引用 `templateRef` 且省略 `idleShutdownMinutes` 时填充 `--default-idle-shutdown-minutes`。
-2. **DevBox Validating（Create / Update）**：校验 `--allowed-image-registries`、`idleShutdownMinutes <= --max-idle-shutdown-minutes`、OpenSSH 公钥语法（拒绝 `command=`、`restrict` 等 key options）、探针空 `host`、5 段 Cron 表达式与 IANA `timeZone`、`kubernetesAccess` 特性开关与 SA 白名单/标签校验、`rootDisk.storageClassName` / `docker.dataDisk` 存在期间不可变、已绑定 `status.activeImageDigest` 时锁定 `spec.image`（及无显式 `image` 时的 `templateRef`）。
+2. **DevBox Validating（Create / Update）**：校验镜像引用语法、`idleShutdownMinutes <= --max-idle-shutdown-minutes`、OpenSSH 公钥语法（拒绝 `command=`、`restrict` 等 key options）、探针空 `host`、5 段 Cron 表达式与 IANA `timeZone`、`kubernetesAccess` 特性开关与 SA 白名单/标签校验、`rootDisk.storageClassName` / `docker.dataDisk` 存在期间不可变、已绑定 `status.activeImageDigest` 时锁定 `spec.image`（及无显式 `image` 时的 `templateRef`）。
 3. **DevBox Validating（Delete）**：模板感知 `ValidateDelete`——当实例自身或其引用的 `DevBoxTemplate` 开启 `deletionProtection: true`（且实例未显式设为 `deletionProtection: false`）时返回 `Forbidden` 阻断删除。
-4. **DevBoxTemplate Validating（Create / Update，`vdevboxtemplate-v1alpha1.kb.io`）**：校验模板 `spec.defaults` 中的镜像仓库白名单、最大闲置时间、工作目录、挂载路径、`kubernetesAccess` 策略校验、探针空 `host`、OpenSSH 公钥与 Cron/时区合法性。
+4. **DevBoxTemplate Validating（Create / Update，`vdevboxtemplate-v1alpha1.kb.io`）**：校验模板 `spec.defaults` 中的镜像引用语法、最大闲置时间、工作目录、挂载路径、`kubernetesAccess` 策略校验、探针空 `host`、OpenSSH 公钥与 Cron/时区合法性。
 
 ---
 
@@ -246,7 +246,7 @@ Admission Webhook 额外执行（由 Helm Chart `webhook.enabled: true` 一键�
 创建 (desiredState=Running)
         │
         ▼
-    [Pending]（解析模板、创建/等待 rootdisk PVC、HostKey Secret、Service、可选 NetworkPolicy）
+    [Pending]（解析模板、创建/等待 rootdisk PVC、HostKey Secret、Service）
         │
         ▼
    [Starting]（AllocatingResources → MountingStorage → PrepullingImage → PullingImage → StartingContainers）

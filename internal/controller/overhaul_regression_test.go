@@ -33,7 +33,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
@@ -98,7 +97,6 @@ func TestManagerCacheOptionsAndOptionalObjects(t *testing.T) {
 		&corev1.Pod{},
 		&corev1.PersistentVolumeClaim{},
 		&corev1.Service{},
-		&networkingv1.NetworkPolicy{},
 		&batchv1.Job{},
 	} {
 		byObj, ok := opts.ByObject[obj]
@@ -234,9 +232,6 @@ func TestManagerCacheOptionsAndOptionalObjects(t *testing.T) {
 	}
 	if _, hasExtra := gotRoute.Object[overhaulFieldStatus].(map[string]any)["extra"]; hasExtra {
 		t.Fatal("TransformRoute did not trim extra status fields")
-	}
-	if _, err := TransformNetworkPolicy(&networkingv1.NetworkPolicy{}); err != nil {
-		t.Fatalf("TransformNetworkPolicy error = %v", err)
 	}
 }
 
@@ -442,8 +437,6 @@ func TestConfigHardeningValidation(t *testing.T) {
 		{"reserved devbox prefix in AllowedPodLabels", func(c *Config) { c.AllowedPodLabels = []string{"devbox.scclabs.dev/role"} }},
 		{"reserved NRI prefix in AllowedPodLabels", func(c *Config) { c.AllowedPodLabels = []string{"overlay.nri.scclabs.dev/mount"} }},
 		{"reserved managed-by in AllowedPodLabels", func(c *Config) { c.AllowedPodLabels = []string{LabelManagedBy} }},
-		{"invalid blocked CIDR", func(c *Config) { c.TenantNetPolBlockedCIDRs = []string{"not-a-cidr"} }},
-		{"invalid allowed internal CIDR", func(c *Config) { c.TenantNetPolAllowedInternalCIDRs = []string{"999.0.0.1/24"} }},
 		{"invalid AccessTCPPublicPort", func(c *Config) { c.AccessTCPPublicPort = 70000 }},
 		{"invalid TargetArch", func(c *Config) { c.TargetArch = "mips/bad" }},
 		{"invalid RDMA network wildcard", func(c *Config) { c.RDMAAllowedNetworks = []string{"ns/*"} }},

@@ -31,19 +31,15 @@ import (
 )
 
 const (
-	testDigest64            = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	testBlankSpaces         = "   "
-	testRegistryNVCR        = "nvcr.io"
-	testRegistryLocalPort   = "cr.local:5000"
-	testWildcardExample     = "*.example.com"
-	testWildcardExamplePort = "*.example.com:5000"
-	testRegExample          = "reg.example.com"
-	testUbuntuImage         = "ubuntu:24.04"
-	testPyTorchImage        = "nvcr.io/nvidia/pytorch:25.08"
-	testInvalidRef          = ":::invalid-ref"
-	testDockerHubUbuntu     = "docker.io/ubuntu"
-	testTolOpExists         = "Exists"
-	testTolOpEqual          = "Equal"
+	testDigest64          = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testBlankSpaces       = "   "
+	testRegistryNVCR      = "nvcr.io"
+	testRegistryLocalPort = "cr.local:5000"
+	testUbuntuImage       = "ubuntu:24.04"
+	testPyTorchImage      = "nvcr.io/nvidia/pytorch:25.08"
+	testInvalidRef        = ":::invalid-ref"
+	testTolOpExists       = "Exists"
+	testTolOpEqual        = "Equal"
 )
 
 func TestNormalizeRegistry(t *testing.T) {
@@ -70,8 +66,8 @@ func TestNormalizeRegistry(t *testing.T) {
 		{"nvcr.io.", testRegistryNVCR},
 		{"cr.local:5000/team-a/app", testRegistryLocalPort},
 		{"CR.LOCAL.:5000/team-a", testRegistryLocalPort},
-		{testWildcardExample, testWildcardExample},
-		{"*.Example.COM:5000/org", testWildcardExamplePort},
+		{"*.example.com", "*.example.com"},
+		{"*.Example.COM:5000/org", "*.example.com:5000"},
 	}
 	for _, tc := range cases {
 		if got := NormalizeRegistry(tc.in); got != tc.want {
@@ -119,49 +115,25 @@ func TestImageRegistry(t *testing.T) {
 	}
 }
 
-func TestMatchRegistry(t *testing.T) {
+func TestValidateImageRef(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		reg  string
-		pat  string
-		want bool
-	}{
-		{CanonicalDockerHub, CanonicalDockerHub, true},
-		{"index.docker.io", CanonicalDockerHub, true},
-		{"registry-1.docker.io", "https://index.docker.io/v1/", true},
-		{"", CanonicalDockerHub, false},
-		{"https:///", CanonicalDockerHub, false},
-		{CanonicalDockerHub, "", false},
-		{CanonicalDockerHub, testBlankSpaces, false},
-		{testRegistryNVCR, testRegistryNVCR, true},
-		{"nvcr.io.evil.com", testRegistryNVCR, false},
-		{testRegExample, testWildcardExample, true},
-		{"a.b.example.com", testWildcardExample, true},
-		{"example.com", testWildcardExample, false},
-		{"notexample.com", testWildcardExample, false},
-		{"reg.example.com.evil.com", testWildcardExample, false},
-		{"reg.example.com:5000", testWildcardExample, false},
-		{"reg.example.com:5000", testWildcardExamplePort, true},
-		{testRegExample, testWildcardExamplePort, false},
-		{testRegExample, "*.", false},
-		{testRegExample, "*", false},
-		{"a.b.example.com", "*.*.example.com", false},
-		{"a.example.com", "*..example.com", false},
+	okImages := []string{
+		"anything.example.com/team/img:v1",
+		testPyTorchImage,
+		"nvcr.io/nvidia/pytorch@" + testDigest64,
+		"nvcr.io/nvidia/pytorch:25.08@" + testDigest64,
+		"ghcr.io/scclabs/devbox:v0.9.0",
+		testUbuntuImage,
+		"ubuntu@" + testDigest64,
+		"cr.local:5000/team-a/my-img:v1",
 	}
-	for _, tc := range cases {
-		if got := MatchRegistry(tc.reg, tc.pat); got != tc.want {
-			t.Errorf("MatchRegistry(%q, %q) = %v, want %v", tc.reg, tc.pat, got, tc.want)
+	for _, img := range okImages {
+		if err := ValidateImageRef(img); err != nil {
+			t.Errorf("ValidateImageRef(%q) = %v, want nil", img, err)
 		}
 	}
-}
 
-func TestValidateImageAllowed(t *testing.T) {
-	t.Parallel()
-
-	if err := ValidateImageAllowed("anything.example.com/team/img:v1", nil); err != nil {
-		t.Fatalf("empty allowlist must allow any valid image, got %v", err)
-	}
 	for _, bad := range []string{
 		"",
 		testBlankSpaces,
@@ -172,76 +144,9 @@ func TestValidateImageAllowed(t *testing.T) {
 		"nvcr.io/nvidia/pytorch@sha256:bad",
 		"nvcr.io/nvidia/pytorch:25.08 extra",
 	} {
-		if err := ValidateImageAllowed(bad, nil); !errors.Is(err, ErrImageRegistryForbidden) {
-			t.Errorf("ValidateImageAllowed(%q, nil) = %v, want ErrImageRegistryForbidden", bad, err)
+		if err := ValidateImageRef(bad); !errors.Is(err, ErrInvalidImageRef) {
+			t.Errorf("ValidateImageRef(%q) = %v, want ErrInvalidImageRef", bad, err)
 		}
-	}
-
-	allowedList := []string{
-		testRegistryNVCR,
-		"https://ghcr.io/scclabs/",
-		"docker.io/library",
-		testDockerHubUbuntu,
-		"cr.local:5000/team-a",
-		"*.corp.example.com/ml",
-		"*.trusted.io",
-	}
-
-	okImages := []string{
-		testPyTorchImage,
-		"nvcr.io/nvidia/pytorch@" + testDigest64,
-		"nvcr.io/nvidia/pytorch:25.08@" + testDigest64,
-		"ghcr.io/scclabs/devbox:v0.9.0",
-		"ghcr.io/scclabs/sub/devbox@" + testDigest64,
-		testUbuntuImage,
-		"ubuntu@" + testDigest64,
-		"docker.io/library/alpine:3.20",
-		"index.docker.io/library/alpine:3.20",
-		"registry-1.docker.io/library/alpine:3.20",
-		"cr.local:5000/team-a/my-img:v1",
-		"cr.local:5000/team-a/my-img@" + testDigest64,
-		"harbor.corp.example.com/ml/trainer:v1",
-		"reg.trusted.io/any/repo:latest",
-	}
-	for _, img := range okImages {
-		if err := ValidateImageAllowed(img, allowedList); err != nil {
-			t.Errorf("ValidateImageAllowed(%q) = %v, want nil", img, err)
-		}
-	}
-
-	deniedImages := []string{
-		"",
-		testBlankSpaces,
-		"nvcr.io.evil.com/nvidia/pytorch:25.08",
-		"ghcr.io/scclabs-evil/devbox:v0.9.0",
-		"pytorch/pytorch:2.4.0",
-		"cr.local:5000/team-b/my-img:v1",
-		"harbor.corp.example.com/other/trainer:v1",
-		"corp.example.com/ml/trainer:v1",
-		"trusted.io/repo:v1",
-		"reg.trusted.io:5000/repo:v1",
-		testInvalidRef,
-		"nvcr.io/nvidia/pytorch@sha256:bad",
-		"nvcr.io/nvidia/pytorch:25.08 extra",
-	}
-	for _, img := range deniedImages {
-		err := ValidateImageAllowed(img, allowedList)
-		if !errors.Is(err, ErrImageRegistryForbidden) {
-			t.Errorf("ValidateImageAllowed(%q) = %v, want ErrImageRegistryForbidden", img, err)
-		}
-	}
-
-	// Docker Hub shorthand allowlist entry ("docker.io/ubuntu") must allow "ubuntu:24.04"
-	// while still rejecting "alpine:3.20" and "evil/ubuntu:24.04".
-	shorthandOnly := []string{testDockerHubUbuntu}
-	if err := ValidateImageAllowed(testUbuntuImage, shorthandOnly); err != nil {
-		t.Errorf("shorthand docker.io/ubuntu rejected ubuntu:24.04: %v", err)
-	}
-	if err := ValidateImageAllowed("alpine:3.20", shorthandOnly); !errors.Is(err, ErrImageRegistryForbidden) {
-		t.Errorf("shorthand docker.io/ubuntu allowed alpine:3.20")
-	}
-	if err := ValidateImageAllowed("evil/ubuntu:24.04", shorthandOnly); !errors.Is(err, ErrImageRegistryForbidden) {
-		t.Errorf("shorthand docker.io/ubuntu allowed evil/ubuntu:24.04")
 	}
 }
 
@@ -343,7 +248,7 @@ func TestPinImageDigest(t *testing.T) {
 	}
 }
 
-func TestNormalizeDigestAndValidatePinnedImageAllowed(t *testing.T) {
+func TestNormalizeDigestAndValidatePinnedImageRef(t *testing.T) {
 	t.Parallel()
 
 	digestCases := []struct {
@@ -370,18 +275,17 @@ func TestNormalizeDigestAndValidatePinnedImageAllowed(t *testing.T) {
 		}
 	}
 
-	allowed := []string{testRegistryNVCR, testDockerHubUbuntu}
-	if err := ValidatePinnedImageAllowed(testPyTorchImage, "", allowed); err != nil {
-		t.Errorf("ValidatePinnedImageAllowed without digest: %v", err)
+	if err := ValidatePinnedImageRef(testPyTorchImage, ""); err != nil {
+		t.Errorf("ValidatePinnedImageRef without digest: %v", err)
 	}
-	if err := ValidatePinnedImageAllowed(testPyTorchImage, testDigest64, allowed); err != nil {
-		t.Errorf("ValidatePinnedImageAllowed with valid digest: %v", err)
+	if err := ValidatePinnedImageRef(testPyTorchImage, testDigest64); err != nil {
+		t.Errorf("ValidatePinnedImageRef with valid digest: %v", err)
 	}
-	if err := ValidatePinnedImageAllowed(testPyTorchImage, "nvcr.io/nvidia/pytorch@"+testDigest64, allowed); err != nil {
-		t.Errorf("ValidatePinnedImageAllowed with matching repo@digest: %v", err)
+	if err := ValidatePinnedImageRef(testPyTorchImage, "nvcr.io/nvidia/pytorch@"+testDigest64); err != nil {
+		t.Errorf("ValidatePinnedImageRef with matching repo@digest: %v", err)
 	}
-	if err := ValidatePinnedImageAllowed(testUbuntuImage, testDigest64, allowed); err != nil {
-		t.Errorf("ValidatePinnedImageAllowed with Docker Hub shorthand: %v", err)
+	if err := ValidatePinnedImageRef(testUbuntuImage, testDigest64); err != nil {
+		t.Errorf("ValidatePinnedImageRef with Docker Hub shorthand: %v", err)
 	}
 	for _, bad := range []struct {
 		img    string
@@ -390,12 +294,11 @@ func TestNormalizeDigestAndValidatePinnedImageAllowed(t *testing.T) {
 		{testPyTorchImage, "sha256:bad"},
 		{testPyTorchImage, testBlankSpaces},
 		{testPyTorchImage, testDigest64 + "\n"},
-		{testPyTorchImage, "evil.io/attacker/pwn@" + testDigest64},
-		{"quay.io/org/img:v1", testDigest64},
+		{testPyTorchImage, ":::invalid@" + testDigest64},
 		{testInvalidRef, testDigest64},
 	} {
-		if err := ValidatePinnedImageAllowed(bad.img, bad.digest, allowed); !errors.Is(err, ErrImageRegistryForbidden) {
-			t.Errorf("ValidatePinnedImageAllowed(%q, %q) = %v, want ErrImageRegistryForbidden", bad.img, bad.digest, err)
+		if err := ValidatePinnedImageRef(bad.img, bad.digest); !errors.Is(err, ErrInvalidImageRef) {
+			t.Errorf("ValidatePinnedImageRef(%q, %q) = %v, want ErrInvalidImageRef", bad.img, bad.digest, err)
 		}
 	}
 }

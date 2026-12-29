@@ -36,7 +36,7 @@ const (
 )
 
 // controllerVerbs is the verb set the operator uses for the resources it owns
-// outright (routes, NetworkPolicies): read, watch and full write.
+// outright (routes): read, watch and full write.
 var controllerVerbs = []string{verbCreate, "delete", verbGet, "list", "patch", "update", "watch"}
 
 // expand renders one triple per (resource, verb) pair.
@@ -52,13 +52,11 @@ func expand(group string, verbs []string, resources ...string) []triple {
 
 // optionalGrants is the authoritative grant set of every opt-in component under
 // config/rbac/optional/. Each entry maps 1:1 to a Helm gate:
-// networkPolicy.tenant.enabled, access.httpGateway, access.tcpGateway,
-// access.sshGateway and metrics.enabled. `gateways get` rides along with the
+// access.httpGateway, access.tcpGateway, access.sshGateway,
+// kubernetesAccess.enabled and metrics.enabled. `gateways get` rides along with the
 // TCP gateway because internal/controller/devbox_routes.go only reads a Gateway
 // API Gateway for Config.AccessTCPGateway, matching the Helm chart.
 var optionalGrants = map[string][]triple{
-	"tenant-netpol": append(expand("networking.k8s.io", controllerVerbs, "networkpolicies"),
-		triple{"", "namespaces", verbGet}),
 	"http-gateway": expand(groupGateway, controllerVerbs, "httproutes", "grpcroutes"),
 	"tcp-gateway": append(expand(groupGateway, controllerVerbs, "tcproutes"),
 		triple{groupGateway, "gateways", verbGet}),
@@ -75,7 +73,7 @@ var optionalGrants = map[string][]triple{
 
 // gateComponents are the per-feature components that must stay opt-in: a
 // deployer adds them to their own overlay, config/default never includes them.
-var gateComponents = []string{"tenant-netpol", "http-gateway", "tcp-gateway", "ssh-gateway", "kubernetes-access"}
+var gateComponents = []string{"http-gateway", "tcp-gateway", "ssh-gateway", "kubernetes-access"}
 
 // forbiddenClusterScoped is the resource set that must not be granted by any
 // ClusterRole reachable from config/default. Cluster-scoped write on these
@@ -95,11 +93,9 @@ var forbiddenClusterScoped = []string{
 }
 
 // totalGrants is the size of the full manager grant set across the base
-// manifests plus every opt-in component. It pins the "no capability is lost"
-// claim of issue #122: the sum must stay at the 134 triples the kustomize
-// install granted before the fix. Update it only when RBAC intentionally
+// manifests plus every opt-in component. Update it only when RBAC intentionally
 // changes, together with the Helm chart.
-const totalGrants = 135
+const totalGrants = 127
 
 // expectedReferenceGrant is the namespace-scoped grant the wake proxy needs;
 // internal/controller/devbox_routes.go:ensureWakeReferenceGrant only ever writes

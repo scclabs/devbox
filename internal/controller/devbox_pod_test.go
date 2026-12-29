@@ -1798,7 +1798,7 @@ func TestBuildPodRDMAAndMultusPropagation(t *testing.T) {
 	}
 }
 
-func TestValidateImageAllowedAndSnapshotPinnedImage(t *testing.T) {
+func TestValidateImageRefAndSnapshotPinnedImage(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1810,15 +1810,14 @@ func TestValidateImageAllowedAndSnapshotPinnedImage(t *testing.T) {
 		pinnedTarget = "nvcr.io/nvidia/pytorch@" + snapDigest
 	)
 
-	if err := validateImageAllowed(Config{}, "any.registry.local/img:v1"); err != nil {
-		t.Fatalf("empty allowlist rejected image: %v", err)
+	if err := validateImageRef("any.registry.local/img:v1"); err != nil {
+		t.Fatalf("valid image rejected: %v", err)
 	}
-	cfg := Config{AllowedImageRegistries: []string{testRegistryNVCR, "ghcr.io/scclabs/"}}
-	if err := validateImageAllowed(cfg, baseTag); err != nil {
-		t.Fatalf("allowed image rejected: %v", err)
+	if err := validateImageRef(baseTag); err != nil {
+		t.Fatalf("valid baseTag rejected: %v", err)
 	}
-	if err := validateImageAllowed(cfg, "docker.io/library/ubuntu:24.04"); !errors.Is(err, errImageRegistryForbidden) {
-		t.Fatalf("disallowed image error = %v, want errImageRegistryForbidden", err)
+	if err := validateImageRef(":::invalid-ref"); !errors.Is(err, errInvalidImageRef) {
+		t.Fatalf("invalid image error = %v, want errInvalidImageRef", err)
 	}
 
 	s := newPodTestScheme(t)

@@ -28,7 +28,6 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -52,8 +51,7 @@ import (
 )
 
 const (
-	reasonImageRegistryForbidden = "ImageRegistryForbidden"
-	reasonTemplateNotFound       = "TemplateNotFound"
+	reasonTemplateNotFound = "TemplateNotFound"
 
 	maxPinnedImageEntries = 16_384
 	maxRVFenceEntries     = 16_384
@@ -507,15 +505,6 @@ func (r *DevBoxReconciler) reconcileLifecycle(ctx context.Context, box *devpilot
 		box.Status.ServiceName = ""
 	}
 
-	if err := r.ensureTenantNetworkPolicy(ctx, box); err != nil {
-		if errors.Is(err, errResourceNotOwned) {
-			r.setFailed(ctx, box, reasonResourceConflict, err)
-			return ctrl.Result{}, nil, nil
-		}
-		r.setFailed(ctx, box, "NetworkPolicyFailed", err)
-		return ctrl.Result{}, nil, err
-	}
-
 	pod, err := r.currentPod(ctx, box)
 	if err != nil {
 		if errors.Is(err, errResourceNotOwned) {
@@ -901,11 +890,11 @@ func (r *DevBoxReconciler) reconcileRunning(ctx context.Context, box *devpilotv1
 
 	info, err := r.resolveImage(ctx, box)
 	if err != nil {
-		if errors.Is(err, errImageRegistryForbidden) {
+		if errors.Is(err, errInvalidImageRef) {
 			if err := r.deleteForbiddenRunningPod(ctx, pod); err != nil {
 				return ctrl.Result{}, err
 			}
-			r.setFailed(ctx, box, reasonImageRegistryForbidden, err)
+			r.setFailed(ctx, box, reasonInvalidImageName, err)
 			return ctrl.Result{}, nil
 		}
 		// A registry outage must not fail a devbox whose pod is already up:
@@ -997,14 +986,14 @@ func (r *DevBoxReconciler) checkRunningPreconditions(ctx context.Context, box *d
 	if candidateImage == "" {
 		candidateImage = box.Status.ActiveImage
 	}
-	if err := validateImageAllowed(r.Config, candidateImage); err != nil {
+	if err := validateImageRef(candidateImage); err != nil {
 		if delErr := r.deleteForbiddenRunningPod(ctx, pod); delErr != nil {
 			return true, delErr
 		}
 		if delErr := r.deletePrepullPod(ctx, box); delErr != nil {
 			return true, delErr
 		}
-		r.setFailed(ctx, box, reasonImageRegistryForbidden, err)
+		r.setFailed(ctx, box, reasonInvalidImageName, err)
 		return true, nil
 	}
 	return false, nil
@@ -1270,7 +1259,7 @@ func (r *DevBoxReconciler) resolveImageWithKeychain(ctx context.Context, box *de
 
 func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alpha1.DevBox) (ImageInfo, error) {
 	if pending := box.Status.PendingRebaseImage; pending != "" {
-		if err := validateImageAllowed(r.Config, pending); err != nil {
+		if err := validateImageRef(pending); err != nil {
 			return ImageInfo{}, err
 		}
 		return r.resolveImageWithKeychain(ctx, box, pending)
@@ -1286,7 +1275,7 @@ func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alph
 		if pinnedTarget == "" {
 			pinnedTarget = box.Status.ActiveImage
 		}
-		if err := validatePinnedImageAllowed(r.Config, pinnedTarget, pinned); err != nil {
+		if err := validatePinnedImageRef(pinnedTarget, pinned); err != nil {
 			return ImageInfo{}, err
 		}
 		return r.resolvePinnedImage(ctx, box, pinned)
@@ -1302,7 +1291,7 @@ func (r *DevBoxReconciler) resolveImage(ctx context.Context, box *devpilotv1alph
 	if targetImage == "" {
 		return ImageInfo{}, errors.New("base image is empty; set spec.image or reference a DevBoxTemplate with defaults.image")
 	}
-	if err := validateImageAllowed(r.Config, targetImage); err != nil {
+	if err := validateImageRef(targetImage); err != nil {
 		return ImageInfo{}, err
 	}
 	info, err := r.resolveImageWithKeychain(ctx, box, targetImage)
@@ -1480,9 +1469,6 @@ func (r *DevBoxReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(devBoxPVCPredicate())).
 		Owns(&corev1.Service{}, builder.WithPredicates(devBoxServicePredicate())).
 		Watches(&devpilotv1alpha1.DevBoxTemplate{}, handler.EnqueueRequestsFromMapFunc(r.enqueueDevBoxesForTemplate))
-	if r.Config.EnableTenantNetworkPolicy {
-		ctrlBuilder = ctrlBuilder.Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(devBoxNetPolPredicate()))
-	}
 	// Routes are watched only for the gateways the operator is configured to
 	// use and only when their API is served, for the same reason: a route's
 	// status turning Accepted is what moves AccessReady.
@@ -1609,24 +1595,6 @@ func annotationsEqualIgnoring(a, b map[string]string, ignoreKey string) bool {
 		}
 	}
 	return true
-}
-
-func devBoxNetPolPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return true },
-		DeleteFunc:  func(event.DeleteEvent) bool { return true },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldNP, okOld := e.ObjectOld.(*networkingv1.NetworkPolicy)
-			newNP, okNew := e.ObjectNew.(*networkingv1.NetworkPolicy)
-			if !okOld || !okNew {
-				return true
-			}
-			return oldNP.DeletionTimestamp.IsZero() != newNP.DeletionTimestamp.IsZero() ||
-				oldNP.Generation != newNP.Generation ||
-				!equality.Semantic.DeepEqual(oldNP.Spec, newNP.Spec)
-		},
-	}
 }
 
 func (r *DevBoxReconciler) devBoxPodWatchPredicate() predicate.Predicate {

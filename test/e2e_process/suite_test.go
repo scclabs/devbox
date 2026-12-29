@@ -64,7 +64,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	nodev1 "k8s.io/api/node/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -600,8 +599,6 @@ func (h *processHarness) startManager(extraArgs ...string) *managedProcess {
 		"--metering-webhook-url=" + h.meteringServer.server.URL,
 		"--metering-webhook-timeout=1s",
 		"--metering-workers=2",
-		"--enable-tenant-network-policy=true",
-		"--tenant-netpol-skip-namespace-label-keys=netpol.scclabs.dev/external",
 		"--target-arch=amd64",
 	}
 	args := make([]string, 0, len(baseArgs)+len(extraArgs))
@@ -728,7 +725,6 @@ var _ = BeforeSuite(func() {
 	Expect(snapshotv1.AddToScheme(sch)).To(Succeed())
 	Expect(batchv1.AddToScheme(sch)).To(Succeed())
 	Expect(coordinationv1.AddToScheme(sch)).To(Succeed())
-	Expect(networkingv1.AddToScheme(sch)).To(Succeed())
 	Expect(nodev1.AddToScheme(sch)).To(Succeed())
 	Expect(storagev1.AddToScheme(sch)).To(Succeed())
 	harness.scheme = sch

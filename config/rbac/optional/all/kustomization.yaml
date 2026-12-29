@@ -8,7 +8,6 @@ kind: Component
 # ../metrics (matching the Helm default metrics.enabled: true), and listing it
 # here as well would emit the auth role twice under two different names.
 components:
-- ../tenant-netpol
 - ../http-gateway
 - ../tcp-gateway
 - ../ssh-gateway

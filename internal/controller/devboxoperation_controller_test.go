@@ -314,7 +314,7 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
-	It("rejects Rebase onto a disallowed image registry without mutating the DevBox", func() {
+	It("rejects Rebase onto an invalid image reference without mutating the DevBox", func() {
 		const allowedRebaseImage = "nvcr.io/nvidia/pytorch:25.11-py3"
 		box := newTestDevBox("rebase-reg-guard", namespace)
 		Expect(k8sClient.Create(ctx, box)).To(Succeed())
@@ -322,20 +322,18 @@ var _ = Describe("DevBoxOperation Controller", func() {
 		_, err := reconcileOnce(boxRec, boxKey)
 		Expect(err).NotTo(HaveOccurred())
 
-		opRec.Config.AllowedImageRegistries = []string{testRegistryNVCR, "ghcr.io/scclabs/"}
-
 		badOp := &devpilotv1alpha1.DevBoxOperation{
 			ObjectMeta: metav1.ObjectMeta{Name: "rebase-blocked", Namespace: namespace},
 			Spec: devpilotv1alpha1.DevBoxOperationSpec{
 				DevBoxName:  box.Name,
 				Type:        devpilotv1alpha1.OperationTypeRebase,
-				TargetImage: "docker.io/library/ubuntu:24.04",
+				TargetImage: ":::invalid-image-ref",
 			},
 		}
 		Expect(k8sClient.Create(ctx, badOp)).To(Succeed())
 		got := reconcileOp(client.ObjectKeyFromObject(badOp))
 		Expect(got.Status.Phase).To(Equal(devpilotv1alpha1.OperationPhaseFailed))
-		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, reasonImageRegistryForbidden)))
+		Expect(got.Status.Conditions).To(ContainElement(HaveField(opFieldReason, reasonInvalidImageName)))
 
 		Expect(k8sClient.Get(ctx, boxKey, box)).To(Succeed())
 		Expect(box.Status.PendingRebaseImage).To(BeEmpty())

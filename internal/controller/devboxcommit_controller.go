@@ -30,7 +30,6 @@ import (
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -331,12 +330,6 @@ func (r *DevBoxCommitReconciler) reconcileCommit(ctx context.Context, commit *de
 	}
 	if waiting {
 		return ctrl.Result{RequeueAfter: requeueWhileSnapshotting}, nil
-	}
-	if err := r.ensureCommitNetworkPolicy(ctx, commit); err != nil {
-		if errors.Is(err, errResourceNotOwned) {
-			return ctrl.Result{}, r.failCommit(ctx, commit, reasonResourceConflict, err)
-		}
-		return ctrl.Result{}, err
 	}
 	if job == nil {
 		if job, err = r.ensureBuildJob(ctx, commit, box, source); err != nil {
@@ -1682,9 +1675,6 @@ func (r *DevBoxCommitReconciler) finalize(ctx context.Context, commit *devpilotv
 	if err := r.releaseCommitAuthSecret(ctx, commit); err != nil {
 		return err
 	}
-	if err := r.releaseCommitNetworkPolicy(ctx, commit); err != nil {
-		return err
-	}
 	// A commit deleted mid-flight still holds a clone claim and a snapshot.
 	// Releasing them is part of the finalizer contract, so an error here keeps
 	// the commit around for a retry instead of leaking the storage.
@@ -1744,9 +1734,6 @@ func (r *DevBoxCommitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if snapshotAPIAvailable(mgr.GetRESTMapper()) {
 		ctrlBuilder = ctrlBuilder.
 			Owns(&snapshotv1.VolumeSnapshot{})
-	}
-	if r.Config.EnableTenantNetworkPolicy {
-		ctrlBuilder = ctrlBuilder.Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(devBoxNetPolPredicate()))
 	}
 	return ctrlBuilder.
 		WithOptions(controller.Options{MaxConcurrentReconciles: effectiveMaxConcurrentReconciles(r.MaxConcurrentReconciles)}).

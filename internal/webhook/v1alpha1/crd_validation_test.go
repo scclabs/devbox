@@ -81,6 +81,7 @@ const (
 	crdTestRegistrySecret   = "box-registry"
 	crdTestPullSecret       = "team-regcred"
 	crdTestBlankSpaces      = "   "
+	crdTestInvalidImageRef  = ":::invalid-ref"
 	crdTestGPUDockerTpl     = "gpu-docker"
 	crdTestScratchVol       = "scratch"
 )

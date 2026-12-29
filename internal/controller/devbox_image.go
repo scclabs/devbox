@@ -673,29 +673,27 @@ func targetArchForSelector(cfg Config, nodeSelector map[string]string) string {
 	return cfg.EffectiveArch()
 }
 
-// errImageRegistryForbidden is returned when a DevBox or Rebase target image
-// is outside Config.AllowedImageRegistries.
-var errImageRegistryForbidden = policy.ErrImageRegistryForbidden
+// errInvalidImageRef is returned when a DevBox, Rebase, or ImagePrewarm image
+// reference or pinned digest fails OCI syntax validation.
+var errInvalidImageRef = policy.ErrInvalidImageRef
 
-// validateImageAllowed verifies image against Config.AllowedImageRegistries and
-// returns a clear error wrapping errImageRegistryForbidden when disallowed.
-func validateImageAllowed(cfg Config, image string) error {
-	trimmed := strings.TrimSpace(image)
-	if trimmed == "" || len(cfg.AllowedImageRegistries) == 0 {
+// validateImageRef verifies that image is a syntactically valid OCI image
+// reference when non-empty.
+func validateImageRef(image string) error {
+	if image == "" {
 		return nil
 	}
-	return policy.ValidateImageAllowed(trimmed, cfg.AllowedImageRegistries)
+	return policy.ValidateImageRef(image)
 }
 
-// validatePinnedImageAllowed verifies that imageRef—and the pinned repo@digest
-// reference when digest is non-empty—is syntactically valid and permitted by
-// Config.AllowedImageRegistries.
-func validatePinnedImageAllowed(cfg Config, imageRef, digest string) error {
+// validatePinnedImageRef verifies that imageRef—and the pinned repo@digest
+// reference when digest is non-empty—is syntactically valid.
+func validatePinnedImageRef(imageRef, digest string) error {
 	trimmed := strings.TrimSpace(imageRef)
 	if trimmed == "" {
 		return nil
 	}
-	return policy.ValidatePinnedImageAllowed(trimmed, strings.TrimSpace(digest), cfg.AllowedImageRegistries)
+	return policy.ValidatePinnedImageRef(trimmed, strings.TrimSpace(digest))
 }
 
 // resolveSnapshotPinnedImage pins the base image reference on the first boot of

@@ -31,9 +31,10 @@ import (
 // Docker Hub aliases ("", "docker.io", "index.docker.io", "registry-1.docker.io").
 const CanonicalDockerHub = "docker.io"
 
-// ErrImageRegistryForbidden is returned by ValidateImageAllowed when an image
-// reference is invalid or outside the configured registry allowlist.
-var ErrImageRegistryForbidden = errors.New("image registry is not allowed")
+// ErrInvalidImageRef is returned by ValidateImageRef and ValidatePinnedImageRef
+// when an image reference or digest fails OCI syntax or control-character
+// validation.
+var ErrInvalidImageRef = errors.New("invalid image reference")
 
 // NormalizeRegistry canonicalizes a registry host or URL by stripping any URL
 // scheme and path, lowercasing, removing any trailing FQDN dot, and mapping all
@@ -97,96 +98,14 @@ func ImageRegistry(imageRef string) (string, error) {
 	return NormalizeRegistry(ref.Context().RegistryStr()), nil
 }
 
-// MatchRegistry reports whether registry matches pattern. Both exact matches
-// (with Docker Hub alias normalization) and wildcard host prefixes such as
-// "*.example.com" or "*.example.com:5000" are supported. An empty registry or
-// empty pattern never matches.
-func MatchRegistry(registry, pattern string) bool {
-	pat := stripSchemeAndPath(pattern)
-	if pat == "" {
-		return false
+// ValidateImageRef verifies that imageRef is a syntactically valid OCI image
+// reference (tagged, untagged, or digest-pinned such as repo@sha256:...)
+// without whitespace or control characters.
+func ValidateImageRef(imageRef string) error {
+	if _, err := parseValidImageRef(imageRef); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidImageRef, err)
 	}
-	reg := NormalizeRegistry(registry)
-	if reg == "" {
-		return false
-	}
-	patHost, patPort := splitHostPortLoose(pat)
-	if strings.HasPrefix(patHost, "*.") {
-		suffix := patHost[1:] // ".example.com"
-		if len(suffix) <= 1 || strings.Contains(suffix, "*") || strings.HasPrefix(suffix, "..") {
-			return false
-		}
-		regHost, regPort := splitHostPortLoose(reg)
-		if regPort != patPort {
-			return false
-		}
-		return len(regHost) > len(suffix) && strings.HasSuffix(regHost, suffix)
-	}
-	return reg == NormalizeRegistry(pat)
-}
-
-func splitHostPortLoose(hostport string) (host, port string) {
-	if h, p, err := net.SplitHostPort(hostport); err == nil {
-		return h, p
-	}
-	return hostport, ""
-}
-
-// ValidateImageAllowed verifies that imageRef is a valid OCI image reference
-// (including digest-pinned references such as repo@sha256:...) without
-// whitespace or control characters, and matches at least one entry in allowed
-// when allowed is non-empty. Each entry in allowed may be a registry host
-// ("nvcr.io"), a wildcard host ("*.example.com"), a URL ("https://ghcr.io/org/"),
-// or a host/repository prefix ("docker.io/library", "cr.local:5000/team-a").
-//
-// An empty allowed slice permits any syntactically valid image reference.
-func ValidateImageAllowed(imageRef string, allowed []string) error {
-	ref, err := parseValidImageRef(imageRef)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrImageRegistryForbidden, err)
-	}
-	if len(allowed) == 0 {
-		return nil
-	}
-	reg := NormalizeRegistry(ref.Context().RegistryStr())
-	repo := strings.ToLower(ref.Context().RepositoryStr())
-
-	for _, rawPattern := range allowed {
-		if matchImagePattern(reg, repo, rawPattern) {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: image %q is not permitted by allowed image registries (%s)",
-		ErrImageRegistryForbidden, imageRef, strings.Join(allowed, ", "))
-}
-
-func matchImagePattern(reg, repo, rawPattern string) bool {
-	pat := strings.TrimSpace(rawPattern)
-	if _, after, ok := strings.Cut(pat, "://"); ok {
-		pat = after
-	}
-	pat = strings.TrimRight(strings.ToLower(strings.TrimSpace(pat)), "/")
-	if pat == "" {
-		return false
-	}
-	patHost, patPath, hasPath := strings.Cut(pat, "/")
-	if !MatchRegistry(reg, patHost) {
-		return false
-	}
-	if !hasPath {
-		return true
-	}
-	if repo == patPath || strings.HasPrefix(repo, patPath+"/") {
-		return true
-	}
-	// Docker Hub shorthand: allowing "docker.io/ubuntu" also permits canonical "library/ubuntu".
-	if !strings.HasPrefix(patHost, "*.") &&
-		NormalizeRegistry(patHost) == CanonicalDockerHub &&
-		!strings.Contains(patPath, "/") &&
-		repo == "library/"+patPath {
-		return true
-	}
-	return false
+	return nil
 }
 
 // NormalizeDigest extracts and validates an OCI sha256 digest ("sha256:<64 hex>")
@@ -238,30 +157,30 @@ func PinImageDigest(imageRef, digest string) string {
 	return ref.Context().Digest(d).String()
 }
 
-// ValidatePinnedImageAllowed verifies that imageRef—and the resulting pinned
-// reference when digest is non-empty—is syntactically valid and permitted by
-// allowed. When digest is non-empty it must contain a valid sha256 digest; if
-// digest carries an explicit repository prefix before '@', that reference must
-// also be syntactically valid and permitted by allowed.
-func ValidatePinnedImageAllowed(imageRef, digest string, allowed []string) error {
-	if err := ValidateImageAllowed(imageRef, allowed); err != nil {
+// ValidatePinnedImageRef verifies that imageRef—and the resulting pinned
+// reference when digest is non-empty—is syntactically valid. When digest is
+// non-empty it must contain a valid sha256 digest; if digest carries an
+// explicit repository prefix before '@', that reference must also be
+// syntactically valid.
+func ValidatePinnedImageRef(imageRef, digest string) error {
+	if err := ValidateImageRef(imageRef); err != nil {
 		return err
 	}
 	if digest == "" {
 		return nil
 	}
 	if HasWhitespaceOrControl(digest) {
-		return fmt.Errorf("%w: image digest %q contains whitespace or control characters", ErrImageRegistryForbidden, digest)
+		return fmt.Errorf("%w: image digest %q contains whitespace or control characters", ErrInvalidImageRef, digest)
 	}
 	d := NormalizeDigest(digest)
 	if d == "" {
-		return fmt.Errorf("%w: invalid image digest %q", ErrImageRegistryForbidden, digest)
+		return fmt.Errorf("%w: invalid image digest %q", ErrInvalidImageRef, digest)
 	}
 	if strings.Contains(digest, "@") {
-		if err := ValidateImageAllowed(digest, allowed); err != nil {
+		if err := ValidateImageRef(digest); err != nil {
 			return err
 		}
 	}
 	pinned := PinImageDigest(imageRef, d)
-	return ValidateImageAllowed(pinned, allowed)
+	return ValidateImageRef(pinned)
 }
