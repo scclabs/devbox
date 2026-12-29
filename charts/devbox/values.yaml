@@ -159,9 +159,6 @@ kubernetesAccess:
   # Optional exact "key=value" label required on the target ServiceAccount in
   # the DevBox namespace (e.g. "workspace.scclabs.dev/pod-mountable-sa=true").
   saRequiredLabel: ""
-  # Optional API server CIDR blocks allowed on TCP 443/6443 in operator-managed
-  # tenant NetworkPolicies when spec.kubernetesAccess is configured.
-  apiServerCIDRs: []
 
 # Optional RDMA support for DevBoxes requesting configured extended resources.
 # Grants IPC_LOCK and propagates k8s.v1.cni.cncf.io/networks on matching Pods.
@@ -180,49 +177,6 @@ rdma:
 # Set to a Go duration (e.g. "5m") to enable; "" or "0" disables.
 diagnostics:
   interval: ""
-
-# Optional operator-managed tenant isolation NetworkPolicy per DevBox workload
-# Pod (blocks IPv4/IPv6 cloud metadata IMDS 169.254.0.0/16, 100.100.100.200/32, fe80::/10, fd00:ec2::254/128, loopback,
-# RFC 1918/CGNAT/ULA/NAT64/0.0.0.0/8 private ranges, and Kubernetes API server
-# IP by default while permitting kube-system DNS, same-namespace traffic,
-# public internet egress, and scoped gateway ingress).
-networkPolicy:
-  tenant:
-    enabled: false
-    # Optional list of namespaces permitted to reach DevBox access ports.
-    # Empty auto-derives namespaces from configured gateways (plus the operator
-    # namespace when wake.enabled is true).
-    gatewayNamespaces: []
-    # Optional pod label selector (map or "k=v,...") narrowing gateway Ingress
-    # peers inside gatewayNamespaces.
-    gatewayPodSelector: {}
-    # Optional additional IPv4/IPv6 CIDR blocks excluded from tenant and
-    # commit-build NetworkPolicy egress.
-    blockedCIDRs: []
-    # Optional internal IPv4/IPv6 CIDR blocks explicitly permitted in tenant
-    # and commit-build NetworkPolicy egress (required to reach in-cluster/VPC
-    # registries or private services when tenant NetworkPolicy is enabled).
-    allowedInternalCIDRs: []
-    # Optional cluster namespaces explicitly permitted in tenant and
-    # commit-build NetworkPolicy egress via namespaceSelector (required on
-    # Cilium clusters where ipBlock rules do not match in-cluster Pod endpoints
-    # such as ingress-nginx or harbor).
-    allowedEgressNamespaces: []
-    # Optional list of Namespace label keys indicating that an external
-    # network-policy controller manages tenant isolation in that namespace.
-    # In namespaces carrying any listed label key, DevBox skips creating (and
-    # deletes any DevBox-owned) per-DevBox NetworkPolicy and excludes those
-    # namespaces from ciliumNodeLocalDNS. Keep empty (or set enabled: false
-    # when all DevBoxes run in externally isolated namespaces).
-    skipNamespaceLabelKeys: []
-    # Optional CiliumClusterwideNetworkPolicy permitting DevBox workload and
-    # commit-build Pods to reach host-networked NodeLocal DNSCache (e.g.
-    # 169.254.25.10:53) on Cilium clusters, where standard Kubernetes
-    # NetworkPolicy ipBlock rules cannot match Cilium's reserved:host entity.
-    # Only rendered when networkPolicy.tenant.enabled is also true. Requires
-    # the cilium.io/v2 CiliumClusterwideNetworkPolicy CRD.
-    ciliumNodeLocalDNS:
-      enabled: false
 
 # Scale-to-Zero auto-wake HTTP proxy for DevBoxes with spec.access.autoWake=true.
 # Serves GET /healthz (the only unauthenticated route) and POST
@@ -291,12 +245,10 @@ wake:
 # routing and status.endpoints are left to another component. Off by default.
 access:
   # Gateway API Gateway for HTTP/gRPC access ports, <namespace>/<name>. The
-  # operator creates one HTTPRoute (GRPCRoute for gRPC ports) per port. When
-  # empty and access.gateway.create is true, defaults to
-  # <namespace>/<access.gateway.name>.
+  # operator creates one HTTPRoute (GRPCRoute for gRPC ports) per port pointing
+  # to this platform-managed Gateway.
   httpGateway: ""
-  # Listener (sectionName) on httpGateway to bind to; empty binds to all (or
-  # to access.gateway's listener when access.gateway.create is true).
+  # Listener (sectionName) on httpGateway to bind to; empty binds to all.
   httpSection: ""
   # Gateway API Gateway for protocol=TCP access ports, <namespace>/<name>.
   # The operator creates one TCPRoute per TCP port. Empty disables TCP routing.
@@ -328,54 +280,15 @@ access:
   # Required with httpGateway.
   domain: ""
   # URL scheme for published HTTP endpoints: https or http (which also switches
-  # gRPC endpoints to grpc). When empty, defaults to https (or http when
-  # access.gateway.create is true and access.gateway.tls.enabled is false).
+  # gRPC endpoints to grpc). When empty, defaults to https.
   scheme: ""
   # External port used in published URLs; 0 omits the port for the scheme
-  # default (443/80), or uses access.gateway.port when access.gateway.create
-  # is true.
+  # default (443/80).
   publicPort: 0
   # Public SSH address, optionally with port, e.g. gw.example.com:2222,
   # published in status.endpoints.ssh. Empty uses SSHRoute status.parents[].endpoint
   # first, falling back to SSHGateway status.addresses[0].
   sshHost: ""
-
-  # Optional chart-managed Gateway API Gateway and TLS Certificate for DevBox
-  # HTTP/gRPC access ports. Off by default so clusters can bring their own
-  # Gateway.
-  gateway:
-    create: false
-    name: devbox
-    # Required when access.gateway.create is true (e.g. envoy, cilium, istio).
-    gatewayClassName: ""
-    port: 2233
-    # Listener name on the Gateway. Defaults to "https" when tls.enabled is
-    # true, otherwise "http".
-    listenerName: ""
-    # Listener hostname filter (e.g. "*.dev.example.com"). When empty and
-    # tls.enabled is true with access.domain set, defaults to "*.<access.domain>".
-    hostname: ""
-    annotations: {}
-    # Optional Gateway spec.infrastructure (controller-specific parametersRef,
-    # labels, or annotations).
-    infrastructure: {}
-    # Optional TLS termination on the Gateway listener.
-    tls:
-      enabled: false
-      # TLS Secret name in the Gateway namespace. Defaults to "<gateway.name>-tls".
-      secretName: ""
-      # Optional cert-manager Certificate to automatically issue and renew the
-      # TLS Secret above (wildcard hostnames require a DNS-01 issuer).
-      certManager:
-        enabled: false
-        issuerRef:
-          kind: ClusterIssuer
-          name: ""
-          group: ""
-        # Optional explicit SANs; defaults to [listener hostname] (or
-        # ["*.<access.domain>"]).
-        dnsNames: []
-        annotations: {}
 
 imagePullSecrets: []
 
@@ -392,24 +305,6 @@ rbac:
   # Create the ClusterRole/ClusterRoleBinding granting the controller access to
   # devboxes and their child resources.
   create: true
-  # Opt-in end-user ClusterRoles (<prefix>-member-edit and <prefix>-member-view)
-  # granting access to DevBox APIs (read-only on DevBoxTemplates and /status).
-  # Off by default so clusters integrate their own RBAC or aggregation labels.
-  memberRoles: false
-  # Name prefix for member ClusterRoles. Empty defaults to "<fullname>"; set
-  # "devbox" for legacy unprefixed names (devbox-member-edit / devbox-member-view).
-  memberRolesNamePrefix: ""
-  # Optional extra labels added to the member ClusterRoles for RBAC aggregation,
-  # for example:
-  #   edit:
-  #     rbac.authorization.k8s.io/aggregate-to-edit: "true"
-  #     # or workspace.scclabs.dev/aggregate-to-member: edit
-  #   view:
-  #     rbac.authorization.k8s.io/aggregate-to-view: "true"
-  #     # or workspace.scclabs.dev/aggregate-to-member: view
-  memberRoleLabels:
-    edit: {}
-    view: {}
 
 leaderElection:
   enabled: true
@@ -462,10 +357,10 @@ metrics:
     tlsConfig: {}
 
 webhook:
-  # Admission webhook for spec validation, defaults, deletionProtection, and
-  # image registry allowlist enforcement. When enabled, the chart renders the
-  # webhook Service, MutatingWebhookConfiguration, and ValidatingWebhookConfiguration,
-  # and mounts secretName (containing tls.crt and tls.key) into the manager.
+  # Admission webhook for spec validation, defaults, and deletionProtection.
+  # When enabled, the chart renders the webhook Service,
+  # MutatingWebhookConfiguration, and ValidatingWebhookConfiguration, and mounts
+  # secretName (containing tls.crt and tls.key) into the manager.
   enabled: false
   port: 9443
   secretName: webhook-server-cert
@@ -531,18 +426,6 @@ resources:
     cpu: 50m
     memory: 128Mi
 
-# Optional ValidatingAdmissionPolicy (Kubernetes >= 1.30) restricting NRI Pod
-# annotations (overlay.nri.scclabs.dev/*, docker.nri.scclabs.dev/*, and
-# resview.nri.scclabs.dev/*) to the DevBox controller ServiceAccount and
-# explicitly exempted users. Keep false if another cluster policy already
-# enforces it.
-admissionPolicy:
-  nri:
-    enabled: false
-    exemptUsers: []
-    exemptGroups:
-      - system:masters
-
 # Defaults applied to generated DevBox pods.
 defaults:
   # Default RWO block StorageClass applied to newly created DevBox root disk
@@ -579,9 +462,6 @@ defaults:
   # Cluster-wide maximum allowed spec.lifecycle.idleShutdownMinutes.
   # Set to 0 to disable the cap.
   maxIdleShutdownMinutes: 0
-  # Optional list of allowed registry hosts or repository prefixes for DevBox
-  # base images (e.g. ["nvcr.io", "ghcr.io/scclabs/"]). Empty permits any registry.
-  allowedImageRegistries: []
   # Optional list of internal registry host patterns (e.g.
   # ["registry.devbox.svc:5000", "*.corp.internal"]) permitted to resolve to
   # private IPs or cluster-internal DNS during manifest inspection.

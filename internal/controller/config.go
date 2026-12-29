@@ -203,10 +203,6 @@ type Config struct {
 	// Zero disables the cap.
 	MaxIdleShutdownMinutes int32
 
-	// AllowedImageRegistries optionally restricts DevBox spec.image values to
-	// matching registry hosts or repository prefixes (e.g. "nvcr.io",
-	// "ghcr.io/scclabs/"). Empty permits any registry.
-	AllowedImageRegistries []string
 	// AllowedInternalRegistries optionally lists internal registry hosts or
 	// wildcards (e.g. "harbor.corp.internal", "registry.devbox.svc:5000")
 	// permitted to resolve to RFC1918/ULA private IPs or cluster-internal DNS.
@@ -219,34 +215,6 @@ type Config struct {
 	// status.activeImage unchanged. Private upstream images with explicit
 	// user pull credentials for the upstream host bypass mirror rewriting.
 	RegistryMirrors map[string]string
-
-	// EnableTenantNetworkPolicy enables operator-managed NetworkPolicy isolation
-	// for DevBox workload Pods and isolated Commit build namespaces.
-	EnableTenantNetworkPolicy bool
-	// TenantNetPolGatewayNamespaces lists namespaces permitted to reach DevBox
-	// access ports under tenant NetworkPolicy. When empty, namespaces are
-	// auto-derived from configured gateways (plus operator namespace when wake
-	// proxy is enabled).
-	TenantNetPolGatewayNamespaces []string
-	// TenantNetPolGatewayPodSelector optionally narrows gateway Ingress peers
-	// to pods carrying all specified labels.
-	TenantNetPolGatewayPodSelector map[string]string
-	// TenantNetPolBlockedCIDRs lists additional IPv4/IPv6 CIDR blocks excluded
-	// from tenant and build-namespace NetworkPolicy egress.
-	TenantNetPolBlockedCIDRs []string
-	// TenantNetPolAllowedInternalCIDRs lists explicit internal IPv4/IPv6 CIDR
-	// blocks permitted for tenant and build-namespace NetworkPolicy egress.
-	TenantNetPolAllowedInternalCIDRs []string
-	// TenantNetPolAllowedEgressNamespaces lists explicit cluster namespaces
-	// permitted for tenant and commit-build NetworkPolicy egress (e.g.
-	// ingress-nginx, harbor) so Cilium and other CNI plugins can reach in-cluster
-	// registries via namespaceSelector rather than Pod IP CIDRs.
-	TenantNetPolAllowedEgressNamespaces []string
-	// TenantNetPolSkipNamespaceLabelKeys lists optional Namespace label keys
-	// whose presence causes the operator to skip creating (and clean up any
-	// owned) per-DevBox tenant NetworkPolicy in that namespace, delegating
-	// tenant network isolation to an external namespace policy controller.
-	TenantNetPolSkipNamespaceLabelKeys []string
 
 	// AllowedPodLabels lists additional DevBox label keys permitted to propagate
 	// onto workload Pods (e.g. "kueue.x-k8s.io/queue-name"). Reserved operator
@@ -314,10 +282,6 @@ type Config struct {
 	// ServiceAccount in the DevBox namespace to carry this exact "key=value"
 	// label (e.g. "workspace.scclabs.dev/pod-mountable-sa=true").
 	KubernetesSARequiredLabel string
-	// KubernetesAccessAPIServerCIDRs optionally lists API server CIDR blocks
-	// permitted on TCP ports 443 and 6443 in operator-managed tenant
-	// NetworkPolicies for DevBoxes with spec.kubernetesAccess enabled.
-	KubernetesAccessAPIServerCIDRs []string
 
 	// RootDiskAccessMode sets the PVC access mode for newly created root disk
 	// and persistent Docker disk claims: ReadWriteOnce (default) or
@@ -719,10 +683,10 @@ func (c Config) AllowedPodAnnotationSet() map[string]struct{} {
 // EffectiveAllowedInternalRegistries returns the deduplicated list of operator-
 // configured registry hosts permitted to resolve to RFC1918/ULA private IPs or
 // cluster-internal DNS in RegistryResolver. Public FQDNs and wildcards from
-// AllowedImageRegistries or CommitAllowedRepositories are never trusted for
-// internal-IP resolution; only explicit --allowed-internal-registries entries
-// (plus unambiguous cluster-local *.svc / *.cluster.local or private IP literal
-// hosts from InitImage/CommitImage) are included.
+// CommitAllowedRepositories are never trusted for internal-IP resolution; only
+// explicit --allowed-internal-registries entries (plus unambiguous cluster-local
+// *.svc / *.cluster.local or private IP literal hosts from InitImage/CommitImage
+// and RegistryMirrors) are included.
 func (c Config) EffectiveAllowedInternalRegistries() []string {
 	var out []string
 	addHost := func(raw string) {
@@ -1144,9 +1108,6 @@ func (c Config) validateHardeningConfig() error {
 	if err := c.validateRegistryMirrors(); err != nil {
 		errs = append(errs, err)
 	}
-	if err := c.validateNetworkPolicyConfig(); err != nil {
-		errs = append(errs, err)
-	}
 	if err := c.validateKubernetesAccessConfig(); err != nil {
 		errs = append(errs, err)
 	}
@@ -1202,52 +1163,6 @@ func (c Config) validateKubernetesAccessConfig() error {
 	}
 	if _, _, _, err := ParseLabelRequirement(c.KubernetesSARequiredLabel); err != nil {
 		errs = append(errs, fmt.Errorf("invalid kubernetes SA required label: %w", err))
-	}
-	for _, raw := range c.KubernetesAccessAPIServerCIDRs {
-		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
-			errs = append(errs, fmt.Errorf("invalid kubernetes access API server CIDR %q: %w", raw, err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (c Config) validateNetworkPolicyConfig() error {
-	var errs []error
-	for _, raw := range c.TenantNetPolGatewayNamespaces {
-		ns := strings.TrimSpace(raw)
-		if ns == "" {
-			continue
-		}
-		if msgs := validation.IsDNS1123Label(ns); len(msgs) > 0 {
-			errs = append(errs, fmt.Errorf("invalid tenant network policy gateway namespace %q: %s", raw, strings.Join(msgs, "; ")))
-		}
-	}
-	for k, v := range c.TenantNetPolGatewayPodSelector {
-		if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {
-			errs = append(errs, fmt.Errorf("invalid tenant network policy gateway pod selector key %q: %s", k, strings.Join(msgs, "; ")))
-		}
-		if msgs := validation.IsValidLabelValue(v); len(msgs) > 0 {
-			errs = append(errs, fmt.Errorf("invalid tenant network policy gateway pod selector value %q for key %q: %s", v, k, strings.Join(msgs, "; ")))
-		}
-	}
-	for _, raw := range c.TenantNetPolBlockedCIDRs {
-		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
-			errs = append(errs, fmt.Errorf("invalid tenant network policy blocked CIDR %q: %w", raw, err))
-		}
-	}
-	for _, raw := range c.TenantNetPolAllowedInternalCIDRs {
-		if _, err := netip.ParsePrefix(strings.TrimSpace(raw)); err != nil {
-			errs = append(errs, fmt.Errorf("invalid tenant network policy allowed internal CIDR %q: %w", raw, err))
-		}
-	}
-	for _, raw := range c.TenantNetPolSkipNamespaceLabelKeys {
-		key := strings.TrimSpace(raw)
-		if key == "" {
-			continue
-		}
-		if msgs := validation.IsQualifiedName(key); len(msgs) > 0 {
-			errs = append(errs, fmt.Errorf("invalid tenant network policy skip namespace label key %q: %s", raw, strings.Join(msgs, "; ")))
-		}
 	}
 	return errors.Join(errs...)
 }
@@ -1896,17 +1811,4 @@ func (c Config) WakeRouteBackendEnabled() bool {
 		strings.TrimSpace(c.WakeServiceName) != "" &&
 		strings.TrimSpace(c.WakeServiceNamespace) != "" &&
 		c.WakeServicePort > 0
-}
-
-// ImageRegistryAllowed reports whether image is allowed by Config.AllowedImageRegistries.
-func (c Config) ImageRegistryAllowed(image string) bool {
-	return ImageRegistryAllowed(image, c.AllowedImageRegistries)
-}
-
-// ImageRegistryAllowed reports whether image matches at least one allowed
-// registry host or repository prefix (empty allowlist permits all images).
-// Docker Hub aliases (docker.io, index.docker.io, registry-1.docker.io, and
-// bare official images such as "ubuntu:24.04") normalize to "docker.io".
-func ImageRegistryAllowed(image string, allowed []string) bool {
-	return policy.ValidateImageAllowed(image, allowed) == nil
 }

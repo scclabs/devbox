@@ -80,8 +80,8 @@ kubectl delete devbox <name>
 **修改 `spec.image` 或 `spec.templateRef` 被拒绝**
 根盘已绑定 `status.activeImageDigest`。保留环境切换底座：关机后创建 `rebaseDevBox: true` 的离线 `DevBoxCommit`；只换底座不要旧改动：`DevBoxOperation` `type: Rebase`（可选 `targetImage`）；连根盘也不要：关机后 `type: ResetRootDisk`，再改 `spec.image` 开机。
 
-**`ImageRegistryForbidden`（创建或 Rebase 失败）**
-集群启用了 `--allowed-image-registries`（Helm `defaults.allowedImageRegistries`），镜像仓库不在允许列表内。请使用受信任仓库镜像或由管理员更新白名单。
+**`InvalidImageName`（创建或 Rebase 失败）**
+`spec.image` 或 `targetImage` 不是合法的 OCI 镜像引用（或包含空白/控制字符）。如需集群级镜像仓库白名单，请由平台层准入策略（如 `workspace`）统一配置。
 
 **`fromSnapshot` 克隆开机失败（摘要不匹配）**
 快照注解 `devbox.scclabs.dev/base-digest` 记录了制作快照时的基础镜像摘要。如果克隆 DevBox 显式写了 `@sha256:...` 且与快照摘要不一致，控制器会拒绝启动以防 `overlay-nri` 报错；建议使用无摘要标签（控制器会自动锁定快照摘要）或使用 `kubectl devbox clone`。
@@ -128,5 +128,5 @@ kubectl delete devbox <name>
 1. 核对 `kube-system` ConfigMap `docker-nri-config` 中的 `daemon.registryMirrors` 与 `devbox` 的 `defaults.registryMirrors` 是否一致（需使用 map 形态 `<upstreamHost>: <mirrorPrefix>`）。
 2. 在开发机内查看 `/run/devbox-docker/status.json` 的 `lastLogTail` 或宿主机 `/run/docker-nri/<podKey>/private/dockerd.log`，确认 `--mirror-proxy` 是否报错或回退上游。
 3. 若出现 `x509: certificate signed by unknown authority`，确认私有代理仓库 CA 已同步配置在 `docker-nri` 的 `registryCerts.<mirrorHost>.ca.crt`（内层 Docker 使用）及 `devbox` 的 `commit.registryCAConfigMap`（控制面解析与 Commit 使用）。
-4. 若启用了 `networkPolicy.tenant.enabled: true` 且访问内网 Harbor 超时，因 `docker-nri` 的 `dockerd` 与 `--mirror-proxy` 共享 DevBox Pod 网络命名空间，须确认 `networkPolicy.tenant.allowedInternalCIDRs`（VIP/VPC IP）与 `allowedEgressNamespaces`（如 Cilium 下的 `harbor`/`ingress-nginx`）已放行目标代理地址。
+4. 若平台在租户命名空间配置了网络隔离策略（如 `workspace` 托管的 `NetworkPolicy`）且访问内网 Harbor 超时，因 `docker-nri` 的 `dockerd` 与 `--mirror-proxy` 共享 DevBox Pod 网络命名空间，须确认平台网络策略已放行目标代理地址及对应命名空间（如 `harbor`/`ingress-nginx`）。
 5. 若容器内 `~/.docker/config.json` 配置了目标上游仓库的 `docker login` 凭据，或正在执行 `docker push`，`docker-nri` 按设计自动绕过公共代理直连真实上游。

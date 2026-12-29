@@ -36,7 +36,6 @@ resources:
 # default install keeps the same blast radius as the Helm chart with every
 # optional feature off (issue #122). Add the component that matches the manager
 # flags you pass, otherwise the matching reconcile fails with Forbidden:
-#   ../rbac/optional/tenant-netpol      --enable-tenant-network-policy
 #   ../rbac/optional/kubernetes-access  --enable-kubernetes-access
 #   ../rbac/optional/http-gateway       --access-http-gateway
 #   ../rbac/optional/tcp-gateway        --access-tcp-gateway

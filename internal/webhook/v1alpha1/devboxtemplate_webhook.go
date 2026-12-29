@@ -45,7 +45,6 @@ var devBoxTemplateGroupKind = schema.GroupKind{
 func SetupDevBoxTemplateWebhookWithManager(mgr ctrl.Manager, opts WebhookOptions) error {
 	return ctrl.NewWebhookManagedBy(mgr, &devpilotv1alpha1.DevBoxTemplate{}).
 		WithValidator(&DevBoxTemplateCustomValidator{
-			AllowedImageRegistries:           opts.AllowedImageRegistries,
 			MaxIdleShutdownMinutes:           opts.MaxIdleShutdownMinutes,
 			RegistrySecret:                   opts.RegistrySecret,
 			CommitPullSecret:                 opts.CommitPullSecret,
@@ -64,9 +63,6 @@ func SetupDevBoxTemplateWebhookWithManager(mgr ctrl.Manager, opts WebhookOptions
 // NOTE: The +kubebuilder:object:generate=false marker prevents controller-gen from generating DeepCopy methods,
 // as this struct is used only for temporary operations and does not need to be deeply copied.
 type DevBoxTemplateCustomValidator struct {
-	// AllowedImageRegistries restricts spec.defaults.image to matching registry
-	// hosts or repository prefixes. Empty permits any registry.
-	AllowedImageRegistries []string
 	// MaxIdleShutdownMinutes caps spec.defaults.lifecycle.idleShutdownMinutes.
 	// Zero disables the cap.
 	MaxIdleShutdownMinutes int32
@@ -115,8 +111,8 @@ func (v *DevBoxTemplateCustomValidator) validateDefaults(d *devpilotv1alpha1.Dev
 	if d.Image != "" {
 		if strings.TrimSpace(d.Image) == "" {
 			errs = append(errs, field.Invalid(base.Child("image"), d.Image, "image must not be whitespace-only"))
-		} else if err := policy.ValidateImageAllowed(d.Image, v.AllowedImageRegistries); err != nil {
-			errs = append(errs, field.Forbidden(base.Child("image"), err.Error()))
+		} else if err := policy.ValidateImageRef(d.Image); err != nil {
+			errs = append(errs, field.Invalid(base.Child("image"), d.Image, err.Error()))
 		}
 	}
 	if d.WorkingDir != "" && !policy.IsCleanAbsPath(d.WorkingDir) {

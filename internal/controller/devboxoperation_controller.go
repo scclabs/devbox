@@ -447,8 +447,8 @@ func (r *DevBoxOperationReconciler) executeRebase(
 			fmt.Sprintf("Rebase requires spec.targetImage when devbox %s has no resolved base image", box.Name))
 		return ctrl.Result{}, nil
 	}
-	if err := validateImageAllowed(r.Config, targetImage); err != nil {
-		r.failOperation(op, reasonImageRegistryForbidden, err.Error())
+	if err := validateImageRef(targetImage); err != nil {
+		r.failOperation(op, reasonInvalidImageName, err.Error())
 		return ctrl.Result{}, nil
 	}
 	alreadyApplying := op.Status.Phase == devpilotv1alpha1.OperationPhaseRunning

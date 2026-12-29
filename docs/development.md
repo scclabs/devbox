@@ -8,9 +8,9 @@ cmd/devbox-init/               Fail-Closed 校验、钩子、内置 SSH/SFTP 与
 cmd/devbox-commit/             流式 OCI 层构建器
 cmd/kubectl-devbox/            开发者 CLI / kubectl 插件
 api/v1alpha1/*_types.go        CRD Schema（DevBox/DevBoxTemplate/DevBoxCommit/DevBoxOperation/ImagePrewarm）
-internal/controller/           Reconciler、模板解析、FinOps 调度、NetworkPolicy、诊断、Wake 与 O(1) 事件驱动指标
+internal/controller/           Reconciler、模板解析、FinOps 调度、路由、诊断、Wake 与 O(1) 事件驱动指标
 internal/cron/                 标准 5 段 Cron 解析与 IANA 时区调度计算
-internal/policy/               共享策略校验（镜像仓库白名单、路径规范化、保留变量、受管资源名、SSH 公钥校验）
+internal/policy/               共享策略校验（镜像引用语法、路径规范化、保留变量、受管资源名、SSH 公钥校验）
 internal/netutil/              SSRF 加固 HTTP 传输、IP/主机边界校验与 URL 凭证脱敏
 internal/initroot/             PID 1 进程监管、信号转发、钩子、环境清洗、非 root 降权（NO_NEW_PRIVS）与活跃度诊断
 internal/sshhost/              纯 Go SSH/SFTP 服务器、Agent 转发、回环反向端口转发与凭证降权
@@ -18,7 +18,7 @@ internal/ext4/                 非特权只读 ext4 解析
 internal/commit/               层压缩、跨仓库 Blob 挂载、分块断点续传与 OCI 推送
 internal/commitauth/           OCI Distribution v2 单仓库短效 Bearer Token Exchange
 internal/metering/             运行计量段异步有界 Outbox 分发器与 Event/Webhook Sink
-internal/webhook/v1alpha1/     DevBox 与 DevBoxTemplate 准入校验（含模板感知 deletionProtection、SSH 公钥、探针空 host、镜像白名单、Cron/时区）与默认值
+internal/webhook/v1alpha1/     DevBox 与 DevBoxTemplate 准入校验（含模板感知 deletionProtection、SSH 公钥、探针空 host、镜像引用语法、Cron/时区）与默认值
 charts/devbox/                 Helm Chart（内置 Webhook/ServiceMonitor/Wake 模板；crds/ 由 make manifests 同步）
 config/                        Kustomize 清单（含 config/rbac/optional/ 按需特性最小权限组件）
 deploy/examples/               场景示例 CR（模板、快照克隆、FinOps 定时与 Scale-to-Zero 等）

@@ -466,32 +466,6 @@ func TestEffectiveImagePullSecretsAndKeychainCheckTargetImageScope(t *testing.T)
 	}
 }
 
-func TestExternalEgressRulesDropsAllowedCIDRCoveredByBlockedCIDR(t *testing.T) {
-	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.99")
-	cfg := Config{
-		TenantNetPolBlockedCIDRs: []string{"10.20.0.0/16"},
-		TenantNetPolAllowedInternalCIDRs: []string{
-			"10.20.1.0/24",       // subnet of blocked /16 -> must be dropped
-			"10.96.0.99/32",      // exact KUBERNETES_SERVICE_HOST -> must be dropped
-			"169.254.169.254/32", // subnet of IMDS 169.254.0.0/16 -> must be dropped
-			alibabaMetadataCIDR,  // exact Alibaba IMDS -> must be dropped
-			"10.30.0.0/16",       // safe internal network -> must be kept
-		},
-	}
-	rules := externalEgressRules(cfg)
-	for _, rule := range rules {
-		for _, peer := range rule.To {
-			if peer.IPBlock == nil {
-				continue
-			}
-			switch peer.IPBlock.CIDR {
-			case "10.20.1.0/24", "10.96.0.99/32", "169.254.169.254/32", alibabaMetadataCIDR:
-				t.Fatalf("blocked/sensitive CIDR %q was re-opened in egress peers", peer.IPBlock.CIDR)
-			}
-		}
-	}
-}
-
 func TestEnsureWakeReferenceGrantScalesPast16Namespaces(t *testing.T) {
 	s := reviewTestScheme(t)
 	rm := meta.NewDefaultRESTMapper([]schema.GroupVersion{referenceGrantGVK.GroupVersion()})

@@ -495,7 +495,6 @@ func TestConfigIdleShutdownWakeTCPAndDiagnostics(t *testing.T) {
 		WakeBindAddress:            ":8090",
 		AccessTCPGateway:           types.NamespacedName{Namespace: "gateway", Name: "tcp-gw"},
 		AccessTCPSection:           "tcp",
-		EnableTenantNetworkPolicy:  true,
 		DiagnosticsInterval:        5 * time.Minute,
 	}
 	if err := cfg.Validate(); err != nil {
@@ -532,48 +531,6 @@ func TestConfigIdleShutdownWakeTCPAndDiagnostics(t *testing.T) {
 	for i, bad := range invalidConfigs {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("invalidConfigs[%d] (%+v) unexpectedly passed Validate()", i, bad)
-		}
-	}
-}
-
-func TestConfigImageRegistryAllowed(t *testing.T) {
-	t.Parallel()
-
-	if !(Config{}).ImageRegistryAllowed("anything.example.com/team/img:v1") {
-		t.Fatal("empty allowlist must allow any image")
-	}
-
-	cfg := Config{
-		AllowedImageRegistries: []string{
-			testRegistryNVCR,
-			"https://ghcr.io/scclabs/",
-			"docker.io/library",
-			"cr.local:5000/team-a",
-		},
-	}
-	allowed := []string{
-		testTplImage,
-		"ghcr.io/scclabs/devbox:v0.9.0",
-		"ubuntu:24.04",
-		"docker.io/library/alpine:3.20",
-		"cr.local:5000/team-a/my-img:v1",
-	}
-	for _, img := range allowed {
-		if !cfg.ImageRegistryAllowed(img) {
-			t.Fatalf("ImageRegistryAllowed(%q) = false, want true", img)
-		}
-	}
-
-	denied := []string{
-		"nvcr.io.evil.com/nvidia/pytorch:25.08",
-		"ghcr.io/scclabs-evil/devbox:v0.9.0",
-		"pytorch/pytorch:2.4.0",
-		"cr.local:5000/team-b/my-img:v1",
-		":::invalid-ref",
-	}
-	for _, img := range denied {
-		if cfg.ImageRegistryAllowed(img) {
-			t.Fatalf("ImageRegistryAllowed(%q) = true, want false", img)
 		}
 	}
 }

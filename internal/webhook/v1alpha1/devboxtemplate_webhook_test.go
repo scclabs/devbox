@@ -140,19 +140,15 @@ var _ = Describe("DevBoxTemplate Webhook", func() {
 			Expect(warnings).To(BeEmpty())
 		})
 
-		It("enforces AllowedImageRegistries when defaults.image is set and allows empty defaults.image", func() {
-			restricted := DevBoxTemplateCustomValidator{
-				AllowedImageRegistries: []string{"nvcr.io", "ghcr.io/scclabs/"},
-			}
-
-			By("allowing empty defaults.image even when AllowedImageRegistries is configured")
+		It("validates defaults.image syntax and defaults.imagePullSecrets while allowing empty defaults.image", func() {
+			By("allowing empty defaults.image")
 			noImg := newDevBoxTemplate()
 			noImg.Spec.Defaults.Image = ""
-			_, err := restricted.ValidateCreate(ctx, noImg)
+			_, err := validator.ValidateCreate(ctx, noImg)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("rejecting whitespace-only and syntactically invalid defaults.image even without AllowedImageRegistries")
-			for _, badImg := range []string{crdTestBlankSpaces, ":::invalid-ref", "nvcr.io/nvidia/pytorch:25.08\n"} {
+			By("rejecting whitespace-only and syntactically invalid defaults.image")
+			for _, badImg := range []string{crdTestBlankSpaces, crdTestInvalidImageRef, "nvcr.io/nvidia/pytorch:25.08\n"} {
 				badImgTpl := newDevBoxTemplate()
 				badImgTpl.Spec.Defaults.Image = badImg
 				_, err = validator.ValidateCreate(ctx, badImgTpl)
@@ -187,17 +183,13 @@ var _ = Describe("DevBoxTemplate Webhook", func() {
 			_, err = validator.ValidateCreate(ctx, okPull)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("allowing matching images and rejecting disallowed registries on create and update")
-			_, err = restricted.ValidateCreate(ctx, tpl)
+			By("allowing valid images on create and update")
+			_, err = validator.ValidateCreate(ctx, tpl)
 			Expect(err).NotTo(HaveOccurred())
 
 			bad := tpl.DeepCopy()
-			bad.Spec.Defaults.Image = "quay.io/untrusted/img:v1"
-			_, err = restricted.ValidateCreate(ctx, bad)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("spec.defaults.image"))
-
-			_, err = restricted.ValidateUpdate(ctx, tpl, bad)
+			bad.Spec.Defaults.Image = crdTestInvalidImageRef
+			_, err = validator.ValidateUpdate(ctx, tpl, bad)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.defaults.image"))
 		})

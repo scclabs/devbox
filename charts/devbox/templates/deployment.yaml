@@ -153,10 +153,6 @@ spec:
             - {{ printf "--devbox-ping-group-range=%s" (ternary "" (toString $pingRange) (kindIs "invalid" $pingRange)) | quote }}
             - --default-idle-shutdown-minutes={{ $defaults.idleShutdownMinutes | default 0 }}
             - --max-idle-shutdown-minutes={{ $defaults.maxIdleShutdownMinutes | default 0 }}
-            {{- $allowedImageRegistries := include "devbox.csvList" $defaults.allowedImageRegistries }}
-            {{- if $allowedImageRegistries }}
-            - {{ printf "--allowed-image-registries=%s" $allowedImageRegistries | quote }}
-            {{- end }}
             {{- $allowedInternalRegistries := include "devbox.csvList" $defaults.allowedInternalRegistries }}
             {{- if $allowedInternalRegistries }}
             - {{ printf "--allowed-internal-registries=%s" $allowedInternalRegistries | quote }}
@@ -233,10 +229,6 @@ spec:
             {{- with $k8sAccess.saRequiredLabel }}
             - {{ printf "--kubernetes-sa-required-label=%s" . | quote }}
             {{- end }}
-            {{- $k8sAPICIDRs := include "devbox.csvList" $k8sAccess.apiServerCIDRs }}
-            {{- if $k8sAPICIDRs }}
-            - {{ printf "--kubernetes-access-apiserver-cidrs=%s" $k8sAPICIDRs | quote }}
-            {{- end }}
             {{- $rdma := .Values.rdma | default dict }}
             - --enable-rdma={{ ternary true false (eq (toString $rdma.enabled) "true") }}
             {{- if hasKey $rdma "resources" }}
@@ -253,36 +245,9 @@ spec:
             {{- with (.Values.diagnostics).interval }}
             - --diagnostics-interval={{ . }}
             {{- end }}
-            {{- $netPol := .Values.networkPolicy | default dict }}
-            {{- $tenantNetPol := $netPol.tenant | default dict }}
-            - --enable-tenant-network-policy={{ ternary true false (eq (toString $tenantNetPol.enabled) "true") }}
-            {{- $netPolGWNS := include "devbox.csvList" $tenantNetPol.gatewayNamespaces }}
-            {{- if $netPolGWNS }}
-            - {{ printf "--tenant-netpol-gateway-namespaces=%s" $netPolGWNS | quote }}
-            {{- end }}
-            {{- $netPolGWPodSel := include "devbox.tenantNetPolGatewayPodSelector" . }}
-            {{- if $netPolGWPodSel }}
-            - {{ printf "--tenant-netpol-gateway-pod-selector=%s" $netPolGWPodSel | quote }}
-            {{- end }}
-            {{- $netPolBlocked := include "devbox.csvList" $tenantNetPol.blockedCIDRs }}
-            {{- if $netPolBlocked }}
-            - {{ printf "--tenant-netpol-blocked-cidrs=%s" $netPolBlocked | quote }}
-            {{- end }}
-            {{- $netPolAllowedInternal := include "devbox.csvList" $tenantNetPol.allowedInternalCIDRs }}
-            {{- if $netPolAllowedInternal }}
-            - {{ printf "--tenant-netpol-allowed-internal-cidrs=%s" $netPolAllowedInternal | quote }}
-            {{- end }}
-            {{- $netPolAllowedEgressNS := include "devbox.csvList" $tenantNetPol.allowedEgressNamespaces }}
-            {{- if $netPolAllowedEgressNS }}
-            - {{ printf "--tenant-netpol-allowed-egress-namespaces=%s" $netPolAllowedEgressNS | quote }}
-            {{- end }}
-            {{- $netPolSkipNSLabels := include "devbox.csvList" $tenantNetPol.skipNamespaceLabelKeys }}
-            {{- if $netPolSkipNSLabels }}
-            - {{ printf "--tenant-netpol-skip-namespace-label-keys=%s" $netPolSkipNSLabels | quote }}
-            {{- end }}
             {{- $httpGateway := include "devbox.httpGatewayRef" . }}
             {{- if and $httpGateway (not (trim (toString .Values.access.domain))) }}
-            {{- fail "access.domain is required when access.httpGateway is set or access.gateway.create is true" }}
+            {{- fail "access.domain is required when access.httpGateway is set" }}
             {{- end }}
             {{- with $httpGateway }}
             - --access-http-gateway={{ . }}

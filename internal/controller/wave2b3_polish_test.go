@@ -877,7 +877,6 @@ func TestEffectiveAllowedInternalRegistriesAndNormalizeHost(t *testing.T) {
 
 	cfg := Config{
 		AllowedInternalRegistries: []string{polishHarborHost},
-		AllowedImageRegistries:    []string{"ghcr.io/scclabs", "docker.io/library", "nvcr.io/nvidia", "*.public.example.com"},
 		CommitAllowedRepositories: []string{"ghcr.io/{namespace}/"},
 		InitImage:                 "ghcr.io/scclabs/devbox-init:v1",
 		CommitImage:               "registry.devbox-system.svc.cluster.local:5000/devbox-commit:v1",

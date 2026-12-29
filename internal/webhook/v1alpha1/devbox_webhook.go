@@ -62,9 +62,6 @@ const (
 // WebhookOptions configures operator-level admission policies enforced by the
 // DevBox and DevBoxTemplate webhooks.
 type WebhookOptions struct {
-	// AllowedImageRegistries restricts base images to matching registry hosts or
-	// repository prefixes. Empty permits any registry.
-	AllowedImageRegistries []string
 	// DefaultIdleShutdownMinutes fills DevBox spec.lifecycle.idleShutdownMinutes
 	// when omitted (and no templateRef is set). Zero disables defaulting.
 	DefaultIdleShutdownMinutes int32
@@ -106,7 +103,6 @@ func SetupDevBoxWebhookWithOptions(mgr ctrl.Manager, opts WebhookOptions) error 
 	}
 	return ctrl.NewWebhookManagedBy(mgr, &devpilotv1alpha1.DevBox{}).
 		WithValidator(&DevBoxValidator{
-			AllowedImageRegistries:           opts.AllowedImageRegistries,
 			MaxIdleShutdownMinutes:           opts.MaxIdleShutdownMinutes,
 			RegistrySecret:                   opts.RegistrySecret,
 			CommitPullSecret:                 opts.CommitPullSecret,
@@ -171,7 +167,7 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 // +kubebuilder:webhook:path=/validate-devbox-scclabs-dev-v1alpha1-devbox,mutating=false,failurePolicy=fail,sideEffects=None,groups=devbox.scclabs.dev,resources=devboxes,verbs=create;update;delete,versions=v1alpha1,name=vdevbox-v1alpha1.kb.io,admissionReviewVersions=v1
 
 // DevBoxValidator enforces the invariants that protect the persistent root
-// disk, deletion protection, image registry policies, and cross-field rules.
+// disk, deletion protection, and cross-field rules.
 // The CEL rules in the CRD cover what they can see in the spec; status-backed
 // pins, deletion protection, cron/timezone parsing, and cluster-level policies
 // live here.
@@ -179,9 +175,6 @@ func (d *DevBoxDefaulter) Default(_ context.Context, obj *devpilotv1alpha1.DevBo
 // NOTE: The +kubebuilder:object:generate=false marker prevents controller-gen from generating DeepCopy methods,
 // as this struct is used only for temporary operations and does not need to be deeply copied.
 type DevBoxValidator struct {
-	// AllowedImageRegistries restricts spec.image to matching registry hosts or
-	// repository prefixes. Empty permits any registry.
-	AllowedImageRegistries []string
 	// MaxIdleShutdownMinutes caps spec.lifecycle.idleShutdownMinutes. Zero
 	// disables the cap.
 	MaxIdleShutdownMinutes int32
@@ -361,7 +354,7 @@ func (v *DevBoxValidator) ValidateDelete(ctx context.Context, obj *devpilotv1alp
 
 // validateDevBoxSpec checks the stateless rules. They mirror the CRD's CEL
 // rules so the same message reaches the user whether or not the webhook is
-// installed, plus richer checks (registry allowlist, cron, timezone, ports, SSH keys).
+// installed, plus richer checks (image reference syntax, cron, timezone, ports, SSH keys).
 func (v *DevBoxValidator) validateDevBoxSpec(obj *devpilotv1alpha1.DevBox) field.ErrorList {
 	var errs field.ErrorList
 	spec := &obj.Spec
@@ -477,8 +470,8 @@ func (v *DevBoxValidator) validateImageAndTemplate(spec *devpilotv1alpha1.DevBox
 		return errs
 	}
 	if spec.Image != "" {
-		if err := policy.ValidateImageAllowed(spec.Image, v.AllowedImageRegistries); err != nil {
-			errs = append(errs, field.Forbidden(specPath.Child("image"), err.Error()))
+		if err := policy.ValidateImageRef(spec.Image); err != nil {
+			errs = append(errs, field.Invalid(specPath.Child("image"), spec.Image, err.Error()))
 		}
 	}
 	return errs

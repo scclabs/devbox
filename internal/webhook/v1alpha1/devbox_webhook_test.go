@@ -250,9 +250,9 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err.Error()).To(ContainSubstring("docker.dataDisk.size"))
 		})
 
-		It("validates image syntax and control chars even without AllowedImageRegistries, plus imagePullSecrets", func() {
+		It("validates image syntax and control chars, plus imagePullSecrets", func() {
 			for _, badImg := range []string{
-				":::invalid-ref",
+				crdTestInvalidImageRef,
 				"nvcr.io/nvidia/pytorch:25.08\n",
 				" nvcr.io/nvidia/pytorch:25.08 ",
 				"nvcr.io/nvidia/pytorch@sha256:short",
@@ -585,7 +585,7 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("admits templateRef without image or rootDisk.size and enforces allowedImageRegistries", func() {
+		It("admits templateRef without image or rootDisk.size and accepts valid image references", func() {
 			obj.Spec.Image = ""
 			obj.Spec.RootDisk.Size = apiresource.Quantity{}
 			obj.Spec.TemplateRef = &devpilotv1alpha1.DevBoxTemplateRef{Name: "pytorch-h100"}
@@ -597,10 +597,7 @@ var _ = Describe("DevBox Webhook", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("templateRef.name"))
 
-			restricted := DevBoxValidator{
-				AllowedImageRegistries: []string{"nvcr.io", "ghcr.io/scclabs/", "docker.io/library", "*.corp.example.com/ml"},
-			}
-			for _, allowedImg := range []string{
+			for _, validImg := range []string{
 				"nvcr.io/nvidia/pytorch:25.08-py3",
 				"nvcr.io/nvidia/pytorch@" + testPinnedDigest,
 				"ghcr.io/scclabs/devbox:v0.9.0",
@@ -609,22 +606,9 @@ var _ = Describe("DevBox Webhook", func() {
 				"harbor.corp.example.com/ml/trainer:v1",
 			} {
 				box := newDevBox()
-				box.Spec.Image = allowedImg
-				_, err = restricted.ValidateCreate(ctx, box)
-				Expect(err).NotTo(HaveOccurred(), "expected %q to be allowed", allowedImg)
-			}
-			for _, blockedImg := range []string{
-				"nvcr.io.evil.com/nvidia/pytorch:25.08",
-				"ghcr.io/scclabs-evil/devbox:v0.9.0",
-				"quay.io/org/image:v1",
-				"pytorch/pytorch:2.4.0",
-				"harbor.corp.example.com/other/trainer:v1",
-			} {
-				box := newDevBox()
-				box.Spec.Image = blockedImg
-				_, err = restricted.ValidateCreate(ctx, box)
-				Expect(err).To(HaveOccurred(), "expected %q to be rejected", blockedImg)
-				Expect(err.Error()).To(ContainSubstring("not permitted by allowed image registries"))
+				box.Spec.Image = validImg
+				_, err = validator.ValidateCreate(ctx, box)
+				Expect(err).NotTo(HaveOccurred(), "expected %q to be valid", validImg)
 			}
 		})
 
